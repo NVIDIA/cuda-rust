@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
+- Preserve rank-zero tile types when folding constant arithmetic across helper
+  calls.
 
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.

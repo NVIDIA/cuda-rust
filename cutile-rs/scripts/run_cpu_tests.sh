@@ -51,6 +51,7 @@ run_step \
 
 for test_target in \
     basics_and_inlining \
+    rank_zero_arithmetic \
     binary_math_ops \
     bitwise_and_bitcast_ops \
     compile_error_quality \

@@ -4468,13 +4468,23 @@ pub fn encode_literal_bytes(lit_string: &str, cuda_tile_ty: &str) -> Result<Vec<
         ScalarType::I16 => encode_integer_literal(lit_string, 16)?,
         ScalarType::I32 => encode_integer_literal(lit_string, 32)?,
         ScalarType::I64 => encode_integer_literal(lit_string, 64)?,
-        ScalarType::F16 => {
-            let v = parse_float_or_hex(lit_string);
-            half::f16::from_f64(v).to_le_bytes().to_vec()
-        }
-        ScalarType::BF16 => {
-            let v = parse_float_or_hex(lit_string);
-            half::bf16::from_f64(v).to_le_bytes().to_vec()
+        ScalarType::F16 | ScalarType::BF16 => {
+            // Associated constants already contain the target's raw bits.
+            // Interpreting bf16::ONE (0x3f80) as f16 would yield 1.875.
+            let bits = match parse_half_hex_bits(lit_string)? {
+                Some(bits) => bits,
+                None => {
+                    let value = lit_string
+                        .parse::<f64>()
+                        .map_err(|_| format!("invalid {cuda_tile_ty} literal `{lit_string}`"))?;
+                    if scalar == ScalarType::F16 {
+                        half::f16::from_f64(value).to_bits()
+                    } else {
+                        half::bf16::from_f64(value).to_bits()
+                    }
+                }
+            };
+            bits.to_le_bytes().to_vec()
         }
         ScalarType::F32 => {
             let v = parse_float_or_hex(lit_string);
@@ -4519,6 +4529,25 @@ fn encode_integer_literal(literal: &str, bits: u32) -> Result<Vec<u8>, String> {
     Ok(value.to_le_bytes()[..(bits / 8) as usize].to_vec())
 }
 
+/// Parse raw hexadecimal bits, leaving decimal conversion to the caller.
+/// Negation flips the sign bit in both formats.
+fn parse_half_hex_bits(s: &str) -> Result<Option<u16>, String> {
+    let (hex, sign) = if let Some(hex) = s.strip_prefix("-0x") {
+        (hex, 0x8000)
+    } else if let Some(hex) = s.strip_prefix("0x") {
+        (hex, 0)
+    } else {
+        return Ok(None);
+    };
+    // from_str_radix also accepts a leading '+' after the prefix.
+    let invalid = || format!("invalid 16-bit float bit pattern `{s}`");
+    if hex.starts_with('+') {
+        return Err(invalid());
+    }
+    let bits = u16::from_str_radix(hex, 16).map_err(|_| invalid())?;
+    Ok(Some(bits ^ sign))
+}
+
 /// Parse a float literal string, handling both decimal ("3.14") and hex ("0x40490fdb") forms.
 fn parse_float_or_hex(s: &str) -> f64 {
     if s.starts_with("0x") || s.starts_with("-0x") {
@@ -4543,6 +4572,37 @@ fn parse_float_or_hex(s: &str) -> f64 {
 #[cfg(test)]
 mod literal_encoding_tests {
     use super::encode_literal_bytes;
+
+    #[test]
+    fn sixteen_bit_hex_constants_decode_by_target_type() {
+        // bf16 1.0 and f16 1.0 have different bit patterns.
+        assert_eq!(encode_literal_bytes("0x3f80", "bf16"), Ok(vec![0x80, 0x3F]));
+        assert_eq!(encode_literal_bytes("0x3c00", "f16"), Ok(vec![0x00, 0x3C]));
+        // Decimal spellings are unaffected.
+        assert_eq!(encode_literal_bytes("1.0", "bf16"), Ok(vec![0x80, 0x3F]));
+        assert_eq!(encode_literal_bytes("1.0", "f16"), Ok(vec![0x00, 0x3C]));
+    }
+
+    #[test]
+    fn half_literals_preserve_bits_and_reject_invalid_input() {
+        for ty in ["bf16", "f16"] {
+            for bits in [0x0001u16, 0x8000, 0xffff] {
+                assert_eq!(
+                    encode_literal_bytes(&format!("0x{bits:x}"), ty).unwrap(),
+                    bits.to_le_bytes()
+                );
+            }
+            for literal in ["0x", "0xzz", "0x+1", "0x10000", "-0x10000", "1.2.3"] {
+                let error = encode_literal_bytes(literal, ty).unwrap_err();
+                assert!(error.contains(literal), "{ty}: {error}");
+            }
+        }
+        assert_eq!(
+            encode_literal_bytes("-0x3f80", "bf16"),
+            Ok(vec![0x80, 0xbf])
+        );
+        assert_eq!(encode_literal_bytes("-0x3c00", "f16"), Ok(vec![0x00, 0xbc]));
+    }
 
     #[test]
     fn boolean_spellings_preserve_values() {

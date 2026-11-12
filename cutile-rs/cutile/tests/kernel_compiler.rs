@@ -173,6 +173,29 @@ mod literal_constants {
     }
 
     #[cutile::entry()]
+    fn one_f16(output: &mut Tensor<f16, { [32] }>) {
+        let value: Tile<f16, { [32] }> = constant(f16::ONE, output.shape());
+        output.store(value);
+    }
+
+    #[cutile::entry()]
+    fn one_bf16(output: &mut Tensor<bf16, { [32] }>) {
+        let value: Tile<bf16, { [32] }> = constant(bf16::ONE, output.shape());
+        output.store(value);
+    }
+
+    // Fractal sampling uses all three high-bit constants in one SplitMix64 step.
+    #[cutile::entry()]
+    fn splitmix64(output: &mut Tensor<u64, { [32] }>) {
+        let shape = output.shape();
+        let seed: Tile<u64, { [32] }> = load_tile_mut(output);
+        let a = seed + constant(0x9e3779b97f4a7c15u64, shape);
+        let b = xori(a, a >> constant(30u64, shape)) * constant(0xbf58476d1ce4e5b9u64, shape);
+        let c = xori(b, b >> constant(27u64, shape)) * constant(0x94d049bb133111ebu64, shape);
+        output.store(xori(c, c >> constant(31u64, shape)));
+    }
+
+    #[cutile::entry()]
     fn scalar_i64_min(output: &mut Tensor<i64, { [32] }>) {
         let value = -9223372036854775808i64;
         output.store(value.broadcast(output.shape()));
@@ -185,7 +208,7 @@ mod literal_constants {
     }
 }
 
-fn check_literal_constant(kernel: &str, expected: &str) {
+fn literal_ir(kernel: &str) -> String {
     let artifacts = KernelCompiler::new(
         literal_constants::__module_ast_self,
         "literal_constants",
@@ -195,11 +218,15 @@ fn check_literal_constant(kernel: &str, expected: &str) {
     .target("sm_80")
     .compile()
     .expect("literal kernel should compile without a GPU");
-    let ir = artifacts.ir_text();
-    assert!(ir.contains(expected), "{kernel}: missing {expected}\n{ir}");
     artifacts
         .bytecode()
         .expect("literal kernel should serialize");
+    artifacts.ir_text()
+}
+
+fn check_literal_constant(kernel: &str, expected: &str) {
+    let ir = literal_ir(kernel);
+    assert!(ir.contains(expected), "{kernel}: missing {expected}\n{ir}");
 }
 
 #[test]
@@ -207,6 +234,14 @@ fn kernel_compiler_preserves_boolean_constants() {
     common::with_test_stack(|| {
         check_literal_constant("true_mask", "constant <i1: 1>");
         check_literal_constant("false_mask", "constant <i1: 0>");
+    });
+}
+
+#[test]
+fn kernel_compiler_preserves_half_constants() {
+    common::with_test_stack(|| {
+        check_literal_constant("one_f16", "constant <f16: 1.0>");
+        check_literal_constant("one_bf16", "constant <bf16: 1.0>");
     });
 }
 
@@ -222,6 +257,21 @@ fn kernel_compiler_preserves_unsigned_constants() {
             ("scalar_i64_min", "constant <i64: -9223372036854775808>"),
         ] {
             check_literal_constant(kernel, expected);
+        }
+    });
+}
+
+#[test]
+fn kernel_compiler_preserves_splitmix64_constants() {
+    common::with_test_stack(|| {
+        let ir = literal_ir("splitmix64");
+        for bits in [
+            0x9e3779b97f4a7c15u64,
+            0xbf58476d1ce4e5b9,
+            0x94d049bb133111eb,
+        ] {
+            let expected = format!("constant <i64: {}>", bits as i64);
+            assert!(ir.contains(&expected), "missing {bits:#x}\n{ir}");
         }
     });
 }
@@ -259,12 +309,17 @@ fn kernel_compiler_rejects_out_of_range_integer_literals() {
 #[ignore = "requires a CUDA device"]
 fn literal_constants_execute_on_gpu() {
     common::with_test_stack(|| {
-        use cutile::{api, tensor::*, tile_kernel::DeviceOp};
+        use cutile::{
+            api,
+            half::{bf16, f16},
+            tensor::*,
+            tile_kernel::DeviceOp,
+        };
         use std::sync::Arc;
 
         macro_rules! check {
             ($kernel:ident, $ty:ty, $expected:expr) => {{
-                let input: Arc<Vec<$ty>> = Arc::new(vec![42; 32]);
+                let input: Arc<Vec<$ty>> = Arc::new(vec![<$ty>::from(42u8); 32]);
                 let output = api::copy_host_vec_to_device(&input).sync().unwrap();
                 let (output,) = literal_constants::$kernel(output.partition([32]))
                     .sync()
@@ -273,6 +328,8 @@ fn literal_constants_execute_on_gpu() {
                 assert_eq!(host, vec![$expected; 32], stringify!($kernel));
             }};
         }
+        check!(one_f16, f16, f16::ONE);
+        check!(one_bf16, bf16, bf16::ONE);
         check!(false_mask, i32, 0);
         check!(true_mask, i32, 1);
         check!(unsigned_8, u8, u8::MAX);
@@ -281,5 +338,19 @@ fn literal_constants_execute_on_gpu() {
         check!(unsigned_64, u64, u64::MAX);
         check!(scalar_u64, u64, 0x9e3779b97f4a7c15u64);
         check!(scalar_i64_min, i64, i64::MIN);
+
+        let seeds = Arc::new((0..32u64).map(|i| i.wrapping_sub(16)).collect::<Vec<_>>());
+        let output = api::copy_host_vec_to_device(&seeds).sync().unwrap();
+        let (output,) = literal_constants::splitmix64(output.partition([32]))
+            .sync()
+            .unwrap();
+        let host: Vec<u64> = output.unpartition().to_host_vec().sync().unwrap();
+        assert_eq!(host.len(), seeds.len());
+        for (&seed, actual) in seeds.iter().zip(host) {
+            let a = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let b = (a ^ (a >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            let c = (b ^ (b >> 27)).wrapping_mul(0x94d049bb133111eb);
+            assert_eq!(actual, c ^ (c >> 31), "SplitMix64 seed {seed}");
+        }
     });
 }

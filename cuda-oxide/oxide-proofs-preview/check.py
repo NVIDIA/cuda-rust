@@ -39,6 +39,7 @@ REJECTED_BARRIERS = (
     ("RejectedConditionalUniformInit.lean", "conditional uniform diamond leaving shared memory uninitialized"),
     ("RejectedDivergentWarpVote.lean", "full-warp vote collective inside sub-warp divergent guard"),
     ("RejectedSubwarpSyncMask.lean", "sub-warp divergent warp::sync_mask"),
+    ("RejectedTmaS2GMissingFence.lean", "TMA S2G store without fence_proxy_async_shared_cta"),
 )
 
 

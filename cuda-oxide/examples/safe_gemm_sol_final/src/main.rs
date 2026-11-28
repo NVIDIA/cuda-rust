@@ -16,7 +16,6 @@ use std::sync::OnceLock;
 
 use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, LaunchConfig1D};
 use cuda_device::{
-    DisjointSlice,
     barrier::{
         Barrier, fence_proxy_async_shared_cta, mbarrier_arrive, mbarrier_arrive_cluster,
         mbarrier_arrive_expect_tx, mbarrier_init, mbarrier_try_wait_parity,
@@ -37,7 +36,9 @@ use cuda_device::{
     },
     thread,
     tma::{
-        TmaDescriptor, cp_async_bulk_tensor_2d_g2s_cta, cp_async_bulk_tensor_2d_g2s_multicast_cg2,
+        TmaDescriptor, cp_async_bulk_commit_group, cp_async_bulk_tensor_2d_g2s_cta,
+        cp_async_bulk_tensor_2d_g2s_multicast_cg2, cp_async_bulk_tensor_2d_s2g,
+        cp_async_bulk_wait_group_read,
     },
     verify, warp,
 };
@@ -296,6 +297,56 @@ fn encode_tma_2d_f16_swizzled(
     }
 }
 
+/// Encode a 2D `BFLOAT16` output `TmaDescriptor` (`SWIZZLE_128B` for `box_n == 64`, `SWIZZLE_NONE` for `16`)
+/// consumed by epilogue warps via `cp_async_bulk_tensor_2d_s2g`.
+fn encode_tma_2d_bf16_out(
+    buf: &DeviceBuffer<u32>,
+    global_width: u64,
+    global_height: u64,
+    box_n: u32,
+    box_m: u32,
+) -> Result<TmaDescriptor, Box<dyn std::error::Error>> {
+    use cuda_core::sys::{
+        CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE, cuTensorMapEncodeTiled,
+    };
+
+    let mut tensor_map = MaybeUninit::<cuda_core::sys::CUtensorMap>::uninit();
+    let global_dim: [u64; 2] = [global_width, global_height];
+    let global_strides: [u64; 1] = [global_width * 2];
+    let box_dim: [u32; 2] = [box_n, box_m];
+    let element_strides: [u32; 2] = [1, 1];
+    let swizzle = if box_n == 64 {
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B
+    } else {
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE
+    };
+
+    // SAFETY: `buf.cu_deviceptr()` holds `global_width * global_height` packed `bf16` elements (`u32` pairs).
+    unsafe {
+        cuTensorMapEncodeTiled(
+            tensor_map.as_mut_ptr(),
+            CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+            2,
+            buf.cu_deviceptr() as *mut std::ffi::c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swizzle,
+            CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+        .result()?;
+        Ok(tensor_map.as_ptr().cast::<TmaDescriptor>().read())
+    }
+}
+
 /// Validate `gemm_sol_clc_multicast_4_stage_pipeline` bit-for-bit on `4096^3` using 12-bit Walsh codes.
 fn validate_4096_walsh(
     stream: &CudaStream,
@@ -331,20 +382,13 @@ fn validate_4096_walsh(
     let wide_total = tiles_m * (tiles_n / 2);
     let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
 
-    let mut dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 16, 16)?;
     let cfg = LaunchConfig1D::new(total_tiles * 2, 192, 0);
     let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
     unsafe {
         module.gemm_sol_clc_multicast_4_stage_pipeline(
-            stream,
-            &prep,
-            a_tma,
-            b_tma,
-            &mut dev_out,
-            M as u32,
-            M as u32,
-            tiles_m,
-            tiles_n,
+            stream, &prep, a_tma, b_tma, c_tma, M as u32, M as u32, tiles_m, tiles_n,
         )?;
     }
     stream.synchronize()?;
@@ -416,18 +460,19 @@ fn validate_4096_short_k_walsh(
 
     // 1. Validate `gemm_sol_short_k_m128n256` (`M128xN256`, 1-CTA persistent + `N192` wave tail).
     let b_tma_short = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 64)?;
-    let mut dev_out_short = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let dev_out_short = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let c_tma_short = encode_tma_2d_bf16_out(&dev_out_short, M as u64, M as u64, 64, 32)?;
     let short_grid = B200_SMS.min((tiles_m * 2) * (tiles_n / 2));
     let prep_short =
         module.prepare_gemm_sol_short_k_m128n256(LaunchConfig1D::new(short_grid, 192, 0))?;
-    // SAFETY: `a_tma`, `b_tma_short`, and `dev_out_short` match `M x M x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma_short`, and `c_tma_short` match `M x M x k` on `stream`.
     unsafe {
         module.gemm_sol_short_k_m128n256(
             stream,
             &prep_short,
             a_tma,
             b_tma_short,
-            &mut dev_out_short,
+            c_tma_short,
             M as u32,
             k as u32,
             tiles_m,
@@ -463,21 +508,14 @@ fn validate_4096_short_k_walsh(
     let wide_total = tiles_m * (tiles_n / 2);
     let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
 
-    let mut dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 16, 16)?;
     let cfg = LaunchConfig1D::new(total_tiles * 2, 192, 0);
     let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
-    // SAFETY: `a_tma`, `b_tma`, and `dev_out` match `M x M x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma`, and `c_tma` match `M x M x k` on `stream`.
     unsafe {
         module.gemm_sol_clc_multicast_4_stage_pipeline(
-            stream,
-            &prep,
-            a_tma,
-            b_tma,
-            &mut dev_out,
-            M as u32,
-            k as u32,
-            tiles_m,
-            tiles_n,
+            stream, &prep, a_tma, b_tma, c_tma, M as u32, k as u32, tiles_m, tiles_n,
         )?;
     }
     stream.synchronize()?;
@@ -543,23 +581,16 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
 
     let output_u32_count = m * n / 2;
-    let mut dev_out = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_out = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, n as u64, m as u64, 16, 16)?;
     let n_arg = n as u32;
     let k_arg = k as u32;
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma`, `b_tma`, and `dev_out` match the validated `m x n x k` allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
         unsafe {
             module.gemm_sol_clc_multicast_4_stage_pipeline(
-                stream,
-                &prep,
-                a_tma,
-                b_tma,
-                &mut dev_out,
-                n_arg,
-                k_arg,
-                tiles_m,
-                tiles_n,
+                stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
             )?;
         }
     }
@@ -570,18 +601,10 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma`, `b_tma`, and `dev_out` remain valid across the timed batch.
+            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed batch.
             unsafe {
                 module.gemm_sol_clc_multicast_4_stage_pipeline(
-                    stream,
-                    &prep,
-                    a_tma,
-                    b_tma,
-                    &mut dev_out,
-                    n_arg,
-                    k_arg,
-                    tiles_m,
-                    tiles_n,
+                    stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
                 )?;
             }
         }
@@ -652,23 +675,16 @@ fn run_benchmark_short_k_m128n256(
     let prep = module.prepare_gemm_sol_short_k_m128n256(cfg)?;
 
     let output_u32_count = m * n / 2;
-    let mut dev_out = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_out = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, n as u64, m as u64, 64, 32)?;
     let n_arg = n as u32;
     let k_arg = k as u32;
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma`, `b_tma`, and `dev_out` match the validated `m x n x k` allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
         unsafe {
             module.gemm_sol_short_k_m128n256(
-                stream,
-                &prep,
-                a_tma,
-                b_tma,
-                &mut dev_out,
-                n_arg,
-                k_arg,
-                tiles_m,
-                tiles_n,
+                stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
             )?;
         }
     }
@@ -679,18 +695,10 @@ fn run_benchmark_short_k_m128n256(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma`, `b_tma`, and `dev_out` remain valid across the timed batch.
+            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed batch.
             unsafe {
                 module.gemm_sol_short_k_m128n256(
-                    stream,
-                    &prep,
-                    a_tma,
-                    b_tma,
-                    &mut dev_out,
-                    n_arg,
-                    k_arg,
-                    tiles_m,
-                    tiles_n,
+                    stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
                 )?;
             }
         }

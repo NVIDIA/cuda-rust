@@ -227,6 +227,8 @@ inductive Stmt where
   | syncWarp
   /-- Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr`. -/
   | barrierSlotCheck (ptr : Nat)
+  /-- Asynchronous TMA `S2G` shared-memory source read `cp_async_bulk_tensor_*_s2g(ptr, ...)`. -/
+  | tmaCopyS2G (ptr : Nat)
   /-- Bounds-checked peer CTA rank (`rank < clusterDimX`) on `cluster::map_shared_rank*`. -/
   | clusterRankCheck (rankVar : Nat)
   /-- Plain thread arrival `mbarrier_arrive*(&BAR[slot])` (`isRelease = false` for `.relaxed` arrives). -/
@@ -719,7 +721,7 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             | _ => []
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
           (r', p', ev ++ evs, tevs)
-      | .barrierSlotCheck ptr =>
+      | .barrierSlotCheck ptr | .tmaCopyS2G ptr =>
           let ev := match regs ptr with
             | .ptr sp bid off =>
                 [{ isWrite := false, space := sp, bufId := bid, index := off,

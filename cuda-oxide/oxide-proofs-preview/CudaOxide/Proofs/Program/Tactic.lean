@@ -240,7 +240,8 @@ elab "mir_mul_mono" : tactic => withMainContext do
       if !sub.hasLooseBVars then
         if sub.isAppOfArity ``HMul.hMul 6 then
           let args := sub.getAppArgs
-          if !args[4]!.hasLooseBVars && !args[5]!.hasLooseBVars then
+          if !args[4]!.hasLooseBVars && !args[5]!.hasLooseBVars
+              && args[4]!.nat?.isNone && args[5]!.nat?.isNone then
             pushUniq mulRef args[4]! args[5]!
         else if sub.isAppOfArity ``HAnd.hAnd 6 then
           let args := sub.getAppArgs
@@ -432,7 +433,7 @@ elab "mir_word_mod" : tactic => withMainContext do
       pure (some (← instantiateMVars sg))
     catch _ => pure none
   let mut k := 0
-  for _ in [:32] do
+  for _ in [:12] do
     if (← getGoals).isEmpty then break
     let modRef ← IO.mkRef (#[] : Array (Expr × Expr))
     let pushMod (a m : Expr) : IO Unit :=
@@ -462,32 +463,43 @@ elab "mir_word_mod" : tactic => withMainContext do
           if !hasIte dTy then
             scanExpr dTy
     let cands := (← modRef.get).reverse
-    let mut foundPf : Option (Expr × Expr × Expr) := none
+    let mut layerIds : Array (TSyntax `Lean.Parser.Tactic.simpLemma) := #[]
     for (a, m) in cands do
-      if foundPf.isNone then
-        let pfOpt ← withMainContext do proveByOmega (← mkAppM ``LT.lt #[a, m])
-        if let some pfLt := pfOpt then
-          foundPf := some (a, m, pfLt)
-    if let some (a, m, pfLt) := foundPf then
-      k := k + 1
-      let hName := Name.mkSimple s!"hmod_{k}"
-      let hId := mkIdent hName
-      let g'' ← withMainContext do
-        let pf ← mkAppOptM ``Nat.mod_eq_of_lt #[some a, some m, some pfLt]
-        let g' ← (← getMainGoal).assert hName (← inferType pf) pf
-        let (_, g'') ← g'.intro1P
-        pure g''
-      replaceMainGoal [g'']
-      try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$hId:ident])) catch _ => pure ()
+      let pfOpt ← withMainContext do proveByOmega (← mkAppM ``LT.lt #[a, m])
+      if let some pfLt := pfOpt then
+        k := k + 1
+        let hName := Name.mkSimple s!"hmod_{k}"
+        let hId := mkIdent hName
+        let g'' ← withMainContext do
+          let pf ← mkAppOptM ``Nat.mod_eq_of_lt #[some a, some m, some pfLt]
+          let g' ← (← getMainGoal).assert hName (← inferType pf) pf
+          let (_, g'') ← g'.intro1P
+          pure g''
+        replaceMainGoal [g'']
+        layerIds := layerIds.push (← `(Lean.Parser.Tactic.simpLemma| $hId:ident))
+    if layerIds.isEmpty then
+      break
+    else
+      try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*])) catch _ => pure ()
       let decls ← withMainContext do pure (← getLCtx).decls.toList
+      let mut locIds : Array Ident := #[]
       for dOpt in decls do
         if let some d := dOpt then
           let nm := d.userName.toString
-          if !d.isImplementationDetail && d.userName != hName && !(nm.startsWith "hmod_") then
-            let dId := mkIdent d.userName
-            try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$hId:ident] at $dId:ident)) catch _ => pure ()
-    else
-      break
+          if !d.isImplementationDetail && !(nm.startsWith "hmod_") then
+            let dTy ← withMainContext do instantiateMVars d.type
+            if !hasIte dTy then
+              locIds := locIds.push (mkIdent d.userName)
+      if !locIds.isEmpty then
+        try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*] at $locIds*)) catch _ => pure ()
+      let mut gClr ← getMainGoal
+      let mut hmodIds : Array FVarId := #[]
+      for decl in (← gClr.getDecl).lctx do
+        if !decl.isImplementationDetail && decl.userName.toString.startsWith "hmod_" then
+          hmodIds := hmodIds.push decl.fvarId
+      if !hmodIds.isEmpty then
+        gClr ← gClr.tryClearMany hmodIds
+        replaceMainGoal [gClr]
 
 /-- Classical double-negation elimination as an unconditional equality for `simp only` (`0` typeclass search). -/
 theorem prop_not_not (p : Prop) : (¬¬p) = p := propext Classical.not_not
@@ -531,7 +543,8 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
                evalCmpOp_eq_true, evalCmpOp_eq_false, evalCmpProp,
                CudaOxide.Mir.Program.evalBinOp, CudaOxide.Mir.Program.wordMod, Option.getD,
                ↓reduceIte, eq_self, ne_eq, Nat.not_lt_zero,
-               Nat.zero_add, Nat.add_zero, Nat.reduceAdd, Nat.reduceLT, Nat.lt_irrefl,
+               Nat.zero_add, Nat.add_zero, Nat.zero_mul, Nat.mul_zero,
+               Nat.reduceAdd, Nat.reduceLT, Nat.lt_irrefl,
                Nat.max_def, Nat.reduceLeDiff, Nat.reduceMod, Nat.reducePow,
                pow2_8, pow2_16, pow2_32, pow2_64,
                pow2_succ_8, pow2_succ_16, pow2_succ_32, pow2_succ_64,
@@ -555,7 +568,7 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
   if (← getGoals).isEmpty then return
   withMainContext do
     let tgtSimp ← instantiateMVars (← getMainTarget)
-    if tgtSimp.isAppOfArity ``And 2 then
+    if tgtSimp.isAppOfArity ``And 2 || tgtSimp.isForall then
       solveVcGoals (fuel - 1) iteFuel
       return
     let hasDeepWordMod (root : Expr) : MetaM Bool := do
@@ -565,7 +578,9 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
         if !sub.hasLooseBVars && sub.isAppOfArity ``HMod.hMod 6 then
           let m := sub.getAppArgs[5]!.nat?
           if m == some 4294967296 then cnt.modify (· + 1)
-          else if m == some 18446744073709551616 then has64.set true
+          else if m == some 18446744073709551616 then
+            cnt.modify (· + 1)
+            has64.set true
       pure ((← has64.get) && (← cnt.get) ≥ 3)
     let mut needsMod ← hasDeepWordMod tgtSimp
     if !needsMod then
@@ -636,16 +651,26 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
           for decl in (← g.getDecl).lctx do
             if !decl.isImplementationDetail then
               let dTy ← instantiateMVars decl.type
-              let hasIteRef ← IO.mkRef (dTy.isAppOfArity ``Or 2)
+              let dropRef ← IO.mkRef (dTy.isAppOfArity ``Or 2)
               dTy.forEach fun sub => do
-                if sub.isAppOfArity ``ite 5 then hasIteRef.set true
-              if (← hasIteRef.get) then
+                if sub.isAppOfArity ``ite 5 then dropRef.set true
+                if sub.isAppOfArity ``LE.le 4 || sub.isAppOfArity ``LT.lt 4 then
+                  let lhs := sub.getAppArgs[2]!
+                  let rhs := sub.getAppArgs[3]!
+                  if let some n := lhs.nat? then
+                    if n ≥ 281474976710656 then dropRef.set true
+                  if let some n := rhs.nat? then
+                    if n ≥ 281474976710656 then dropRef.set true
+              if (← dropRef.get) then
                 dropIds := dropIds.push decl.fvarId
           if !dropIds.isEmpty then
             g ← g.tryClearMany dropIds
             replaceMainGoal [g]
-          evalTactic (← `(tactic| (mir_word_mod; mir_mul_mono; omega)))
-          pure true
+          if (← try evalTactic (← `(tactic| (mir_word_mod; omega))); pure true catch _ => pure false) then
+            pure true
+          else
+            evalTactic (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))
+            pure true
         catch _ =>
           restoreState saved
           pure false
@@ -669,7 +694,8 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
           setGoals []
           return
     if (← try evalTactic (← `(tactic| (mir_mul_mono; omega))); pure true catch _ => pure false) then return
-    evalTactic (← `(tactic| (mir_word_mod; mir_mul_mono; omega)))
+    if (← try evalTactic (← `(tactic| (mir_word_mod; omega))); pure true catch _ => pure false) then return
+    evalTactic (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))
 
 /-- Invoke `solveVcGoals` with structural fuel `512` and `ite` case-split fuel `16`. -/
 elab "mir_solve_vc" : tactic => solveVcGoals 512 16

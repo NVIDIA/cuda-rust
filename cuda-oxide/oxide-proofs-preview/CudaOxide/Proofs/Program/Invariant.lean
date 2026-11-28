@@ -233,18 +233,26 @@ def inferCycleBarrierCount (isBar : Stmt → Bool) (f : MirFunc) (hdr : Nat) : N
 def inferLoopBarrierModulus (f : MirFunc) (hdr : Nat) : Nat :=
   inferCycleBarrierCount (· == .syncThreads) f hdr
 
-/-- Infer the `Stmt.syncWarp` modulus across `hdr` and any nested inner loop headers inside `hdr`'s loop span. -/
+/-- Infer the `Stmt.syncWarp` modulus across `hdr` and all nested inner loop headers `h ≥ hdr`
+    that can reach `hdr` along paths staying within blocks `≥ hdr` (robust to RPO block ordering). -/
 def inferLoopWarpModulus (f : MirFunc) (hdr : Nat) : Nat :=
   let n := f.blocks.length
-  let termHits := fun (term : Terminator) (target : Nat) =>
-    match term with
-    | .goto dst _ => dst == target
-    | .condBr _ tBlk _ fBlk _ => tBlk == target || fBlk == target
-    | .ret | .unreachable => false
-  let maxLatch := (List.range n).foldl (fun mx b =>
-    if b ≥ hdr && termHits (f.blockAt b).term hdr then max mx b else mx) hdr
-  (List.range n).foldl (fun g h =>
-    if h ≥ hdr && h ≤ maxLatch && (f.blockAt h).isLoopHeader then
+  let succsOf := fun (u : Nat) =>
+    match (f.blockAt u).term with
+    | .goto dst _ => [dst]
+    | .condBr _ tBlk _ fBlk _ => [tBlk, fBlk]
+    | .ret | .unreachable => []
+  let rec bwdWave : Nat → List Nat → List Nat → List Nat
+    | 0, _, vis => vis
+    | _ + 1, [], vis => vis
+    | fuel + 1, front, vis =>
+        let preds := (List.range n).filter fun u =>
+          u ≥ hdr && !(vis.contains u) && (succsOf u).any (front.contains ·)
+        if preds.isEmpty then vis
+        else bwdWave fuel preds (preds ++ vis)
+  let inLoop := bwdWave (n + 1) [hdr] [hdr]
+  inLoop.foldl (fun g h =>
+    if (f.blockAt h).isLoopHeader then
       Nat.gcd g (inferCycleBarrierCount (· == .syncWarp) f h)
     else g) 0
 
@@ -269,7 +277,7 @@ def stmtUsedVars : Stmt → List Nat
   | .assign _ rhs => rhsUsedVars rhs
   | .store p v | .atomicStore _ p v => [p, v]
   | .assertCond _ c => [c]
-  | .barrierSlotCheck p | .tmemAlloc p _ | .smemDescRead p _ | .tmemAccess p _ _ _ => [p]
+  | .barrierSlotCheck p | .tmaCopyS2G p | .tmemAlloc p _ | .smemDescRead p _ | .tmemAccess p _ _ _ => [p]
   | .clusterRankCheck r => [r]
   | .mbarArrive _ sv _ | .mbarArriveExpectTx _ sv _ => [sv]
   | .tmaCopyG2S p _ sv _ => [p, sv]

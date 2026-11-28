@@ -1,21 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-/// 16-byte aligned 4-word (`128`-bit) register packet used by the epilogue to emit
-/// a single vectorized `st.global.v4.b32` (`STG.E.128`) store of 8 packed `bf16` values.
-#[derive(Clone, Copy)]
-#[repr(C, align(16))]
-struct U32x4(
-    /// First pair of `bf16` output elements (`cols + 0..1`).
-    u32,
-    /// Second pair of `bf16` output elements (`cols + 2..3`).
-    u32,
-    /// Third pair of `bf16` output elements (`cols + 4..5`).
-    u32,
-    /// Fourth pair of `bf16` output elements (`cols + 6..7`).
-    u32,
-);
-
 /// Number of pipeline stages in the contiguous shared-memory `A`/`B` ring buffer (`7` stages).
 /// Holds `7 x 16 KiB` of `A` tiles followed by `7 x 16 KiB` of `B` tiles (`224 KiB` total per CTA).
 const NUM_SMEM_STAGES: usize = 7;
@@ -148,17 +133,21 @@ fn pack_u128(w0: u32, w1: u32, w2: u32, w3: u32) -> u128 {
     (w0 as u128) | ((w1 as u128) << 32) | ((w2 as u128) << 64) | ((w3 as u128) << 96)
 }
 
-/// Padded row stride in `u128` (`16`-byte) packets (`9` packets = `8` data + `1` skew = `64` BF16s).
-/// Shifts each row by `4` SMEM banks (`16` bytes) so `STS.128` and `LDS.128` have `0` bank conflicts.
-const EPI_ROW_PKTS: usize = 9;
+/// Row width in `u128` (`16`-byte) packets (`8` packets = `128` bytes = `64` BF16s) for `SWIZZLE_128B` TMA `S2G`.
+/// Matches one `128`-byte cache line per row with zero padding (`p ^ (row & 7)` swizzle eliminates bank conflicts).
+const EPI_ROW_PKTS: usize = 8;
 
-/// Per-warp staging buffer size in `U32x4` packets (`32` rows x `9` packets = `288` packets = `4,608` bytes).
-/// Gives each of `Warps 0..3` a disjoint `4.5 KiB` bank-conflict-free `64`-column staging slice.
+/// Per-warp `SWIZZLE_128B` TMA `S2G` box capacity in `u128` packets (`32` rows x `8` packets = `256` packets = `4 KiB`).
+/// Each warp stages one `[64, 32]` `bf16` tile (`4,096` bytes, `128`-byte aligned).
 const EPI_WARP_PKTS: usize = 32 * EPI_ROW_PKTS;
 
-/// Total `U32x4` capacity (`4 x 288 = 1,152` packets = `18,432` bytes = `18 KiB`) of `SMEM_EPI`.
-/// Converts `32x32b.x64` zero-shuffle register tiles into `128`-byte (`1` full L2 cache line/row) bursts.
-const EPI_TOTAL_PKTS: usize = 4 * EPI_WARP_PKTS;
+/// Per-stage `SMEM_EPI` capacity across all `4` epilogue warps (`4 x 256 = 1,024` packets = `16 KiB`).
+/// Double-buffered (`2 x 16 KiB = 32 KiB`) to overlap TMA `S2G` with the next `64`-column `tcgen05.ld`.
+const EPI_STAGE_PKTS: usize = 4 * EPI_WARP_PKTS;
+
+/// Total double-buffered `u128` capacity (`2 x 1,024 = 2,048` packets = `32,768` bytes = `32 KiB`) of `SMEM_EPI`.
+/// Combined with `192 KiB` `SMEM_BUF` (`224 KiB` total), fits cleanly inside `228 KiB` per B200 SM.
+const EPI_TOTAL_PKTS: usize = 2 * EPI_STAGE_PKTS;
 
 /// Compile-time `tcgen05` instruction descriptor for 1-CTA `M128 x N256` FP16 -> FP32 MMA.
 const SHORT_IDESC_256: u32 = Tcgen05InstructionDescriptor::builder()
@@ -210,19 +199,27 @@ mod kernels {
             n == _tiles_n * 128,
             tiles_m >= 1,
             _tiles_n >= 2,
-            out.len() >= (tiles_m * 256) * (_tiles_n * 64),
         ),
     )]
     #[verify(
-        no_oob_idx(SMEM_BUF, TMEM_ADDR, TILE_INFO, CLC_RESPONSE, TMA_BAR, MMA_BAR, TILE_READY),
-        no_data_race(SMEM_BUF, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
+        no_oob_idx(
+            SMEM_BUF,
+            SMEM_EPI,
+            TMEM_ADDR,
+            TILE_INFO,
+            CLC_RESPONSE,
+            TMA_BAR,
+            MMA_BAR,
+            TILE_READY
+        ),
+        no_data_race(SMEM_BUF, SMEM_EPI, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
         uniform_barriers,
         tmem_lifecycle
     )]
     pub fn gemm_sol_clc_multicast_4_stage_pipeline(
         #[grid_constant] a_tma: &TmaDescriptor,
         #[grid_constant] b_tma: &TmaDescriptor,
-        mut out: DisjointSlice<u32>,
+        #[grid_constant] c_tma: &TmaDescriptor,
         n: u32,
         k: u32,
         tiles_m: u32,
@@ -232,13 +229,17 @@ mod kernels {
         /// Written by `TMA_WARP` via 2D TMA multicast and consumed by `MMA_WARP` via `tcgen05.mma`.
         static mut SMEM_BUF: SharedArray<u8, 229376, 128> = SharedArray::UNINIT;
 
+        /// Compact `2 KiB` (`4 x 32` `u128` packets = `4 x 512`B) `128`-byte-aligned TMA `S2G` staging window.
+        /// Stages `[16, 16]` `bf16` sub-tiles from `Warps 0..3` with zero `unsafe` blocks in kernel source.
+        static mut SMEM_EPI: SharedArray<u128, 128, 128> = SharedArray::UNINIT;
+
         /// Single 32-bit shared-memory slot holding the base `TMEM` column address allocated by `Warp 0`.
         /// Broadcast to all warps after the initial `cluster_sync()`.
         static mut TMEM_ADDR: SharedArray<u32, 1, 4> = SharedArray::UNINIT;
 
-        /// Four-slot (`4 x 4` `u32`) tile mailbox passing `(tile_m, packed_col, has_work, pad)`
-        /// from `TMA_WARP` to `MMA_WARP` and `Warps 0..3`.
-        static mut TILE_INFO: SharedArray<u32, 16, 4> = SharedArray::UNINIT;
+        /// Eight-slot (`8 x 4` `u32`, `> 7` TMA stages) tile mailbox passing `(tile_m, packed_col, has_work, pad)`
+        /// from `TMA_WARP` to `MMA_WARP` and `Warps 0..3` without wrapping at `K = 64` (`k_iters == 1`).
+        static mut TILE_INFO: SharedArray<u32, 32, 4> = SharedArray::UNINIT;
 
         /// Per-stage `mbarrier` array (`7` active stages) signaled when 2-CTA TMA loads complete.
         /// Waited on by `MMA_WARP` before issuing `tcgen05.mma` for that stage.
@@ -264,9 +265,9 @@ mod kernels {
         /// Signaled by `lane_id == 0` of each epilogue warp immediately after the final `tcgen05.wait::ld`.
         static mut ACCUM_EMPTY1: Barrier = Barrier::UNINIT;
 
-        /// Four-slot `mbarrier` array synchronizing the 4-slot `TILE_INFO` descriptor mailbox.
+        /// Eight-slot `mbarrier` array synchronizing the 8-slot `TILE_INFO` descriptor mailbox.
         /// Signaled by `TMA_WARP` once `TILE_INFO[t_slot * 4 .. +3]` is written.
-        static mut TILE_READY: SharedArray<Barrier, 4, 8> = SharedArray::UNINIT;
+        static mut TILE_READY: SharedArray<Barrier, 8, 8> = SharedArray::UNINIT;
 
         /// 16-byte (`2 x u64`) response buffer written by `clusterlaunchcontrol.try_cancel`.
         /// Read by `TMA_WARP` after `CLC_BAR` completes to decode the next stolen CTA ID.
@@ -301,7 +302,7 @@ mod kernels {
             mbarrier_init(&raw mut ACCUM_EMPTY0, 8);
             mbarrier_init(&raw mut ACCUM_EMPTY1, 8);
             let mut ts = 0usize;
-            while ts < 4 {
+            while ts < 8 {
                 mbarrier_init(&raw mut TILE_READY[ts], 1);
                 ts += 1;
             }
@@ -409,7 +410,7 @@ mod kernels {
 
                         let packed_col = (col_bf16_base >> 5) | (tile_kind << 30);
 
-                        let t_slot = tile_seq & 3;
+                        let t_slot = tile_seq & 7;
                         TILE_INFO[t_slot * 4] = tile_m;
                         TILE_INFO[t_slot * 4 + 1] = packed_col;
                         TILE_INFO[t_slot * 4 + 2] = 1;
@@ -537,7 +538,7 @@ mod kernels {
                     let resp_hi = CLC_RESPONSE[1];
                     let is_canceled = clc_query_is_canceled(resp_lo, resp_hi);
                     if is_canceled == 0 {
-                        let t_slot = tile_seq & 3;
+                        let t_slot = tile_seq & 7;
                         TILE_INFO[t_slot * 4 + 2] = 0;
                         let _ = mbarrier_arrive(&raw const TILE_READY[t_slot]);
                         break;
@@ -563,8 +564,8 @@ mod kernels {
                     build_smem_descriptor(smem_b_base0, LBO_BYTES, SBO_BYTES, SWIZZLE_128B);
 
                 loop {
-                    let t_slot = (tile_iter & 3) as usize;
-                    let t_parity = (tile_iter >> 2) & 1;
+                    let t_slot = (tile_iter & 7) as usize;
+                    let t_parity = (tile_iter >> 3) & 1;
                     while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                     let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -659,14 +660,17 @@ mod kernels {
                 cluster::map_shared_rank(&raw const ACCUM_EMPTY1, 0).cast::<u8>(),
             );
 
+            let _ = n;
             let is_odd_lane = (lane_id & 1) != 0;
             let is_bit1_lane = (lane_id & 2) != 0;
-            let lane_row_in_16 = ((lane_id / 4) + (lane_id & 1) * 8) as usize;
-            let lane_col_u32 = ((lane_id & 2) * 2) as usize;
+            let lane_row_in_16 = (lane_id / 4) + (lane_id % 2) * 8;
+            let lane_pkt_in_16 = (lane_id / 2) % 2;
+            let epi_warp_base = warp_id * 32;
+            let epi_lane_slot = (epi_warp_base + lane_row_in_16 * 2 + lane_pkt_in_16) as usize;
 
             loop {
-                let t_slot = (epi_tile_iter & 3) as usize;
-                let t_parity = (epi_tile_iter >> 2) & 1;
+                let t_slot = (epi_tile_iter & 7) as usize;
+                let t_parity = (epi_tile_iter >> 3) & 1;
                 while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                 let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -677,7 +681,7 @@ mod kernels {
                 let tile_m = TILE_INFO[t_slot * 4];
                 let packed_col = TILE_INFO[t_slot * 4 + 1];
                 let tile_kind = packed_col >> 30;
-                let col_u32_start = ((packed_col & 0x3FFF_FFFF) * 16) as usize;
+                let col_bf16_start = (packed_col & 0x3FFF_FFFF) * 32;
 
                 let accum_stage = epi_tile_iter % NUM_ACCUM_STAGES;
                 let tmem_stage_offset = accum_stage * ACCUM_STAGE_COLS;
@@ -690,17 +694,13 @@ mod kernels {
                 }
                 tcgen05_fence_after_thread_sync();
 
-                let n_u32 = (n / 2) as usize;
-                let tile_row_base = (tile_m * 256 + my_rank * 128 + warp_id * 32) as usize;
-                let tile_col_base = col_u32_start + lane_col_u32;
+                let tile_row_base = tile_m * 256 + my_rank * 128 + warp_id * 32;
                 let col_chunks: u32 = if tile_kind == TILE_KIND_N192 { 3 } else { 4 };
 
                 let mut tmem_row_block = 0u32;
                 while tmem_row_block < 2 {
                     let tmem_row = warp_id * 32 + tmem_row_block * 16;
-                    let global_row =
-                        tile_row_base + (tmem_row_block as usize * 16) + lane_row_in_16;
-                    let row_out_base = global_row * n_u32 + tile_col_base;
+                    let box_row = (tile_row_base + tmem_row_block * 16) as i32;
 
                     let mut col_chunk = 0u32;
                     #[unroll(never)]
@@ -712,7 +712,6 @@ mod kernels {
                         );
                         tcgen05_load_wait();
 
-                        let col_u32_base = (col_chunk as usize) * 32;
                         let max_pairs: usize =
                             if tile_kind == TILE_KIND_N224 && col_chunk == 3 {
                                 2
@@ -748,14 +747,21 @@ mod kernels {
                                 let w2 = if is_bit1_lane { lo1 } else { recv_a };
                                 let w3 = if is_bit1_lane { hi1 } else { recv_b };
 
-                                // SAFETY: Only the 128-bit (`STG.E.128`) global output packet store uses raw
-                                // pointer addressing at the CLC-scheduled `(tile_m, col_u32_start)` output tile;
-                                // all 224 KiB SMEM, 11 mbarriers, DSMEM, CLC, and 512-column TMEM operations
-                                // above are formally proved safe in Lean 4.
-                                unsafe {
-                                    *out.as_mut_ptr()
-                                        .add(row_out_base + col_u32_base + pair * 8)
-                                        .cast::<U32x4>() = U32x4(w0, w1, w2, w3);
+                                if lane_id == 0 {
+                                    cp_async_bulk_wait_group_read(0);
+                                }
+                                warp::sync_mask(u32::MAX);
+                                SMEM_EPI[epi_lane_slot] = pack_u128(w0, w1, w2, w3);
+                                fence_proxy_async_shared_cta();
+                                warp::sync_mask(u32::MAX);
+                                if lane_id == 0 {
+                                    cp_async_bulk_tensor_2d_s2g(
+                                        (&raw const SMEM_EPI[epi_warp_base as usize]).cast::<u8>(),
+                                        c_tma,
+                                        (col_bf16_start + col_offset + (pair as u32) * 16) as i32,
+                                        box_row,
+                                    );
+                                    cp_async_bulk_commit_group();
                                 }
                             }
                             pair += 1;
@@ -782,6 +788,9 @@ mod kernels {
                 }
 
                 epi_tile_iter += 1;
+            }
+            if lane_id == 0 {
+                cp_async_bulk_wait_group_read(0);
             }
         }
 
@@ -813,7 +822,6 @@ mod kernels {
             n == tiles_n * 128,
             tiles_m >= 1,
             tiles_n >= 2,
-            out.len() >= (tiles_m * 256) * (tiles_n * 64),
         ),
     )]
     #[verify(
@@ -825,7 +833,7 @@ mod kernels {
     pub fn gemm_sol_short_k_m128n256(
         #[grid_constant] a_tma: &TmaDescriptor,
         #[grid_constant] b_tma: &TmaDescriptor,
-        mut out: DisjointSlice<u32>,
+        #[grid_constant] c_tma: &TmaDescriptor,
         n: u32,
         k: u32,
         tiles_m: u32,
@@ -835,9 +843,9 @@ mod kernels {
         /// Written by `TMA_WARP` via 2D TMA and consumed by `MMA_WARP` via `tcgen05.mma`.
         static mut SMEM_BUF: SharedArray<u8, SHORT_SMEM_TOTAL_BYTES, 128> = SharedArray::UNINIT;
 
-        /// Per-warp `18 KiB` (`4 x 32 x 9` `u128` packets) bank-conflict-free epilogue staging buffer.
-        /// Synchronized intra-warp via `warp::sync_mask(u32::MAX)` to emit `128B` coalesced `STG.E.128`.
-        static mut SMEM_EPI: SharedArray<u128, EPI_TOTAL_PKTS, 16> = SharedArray::UNINIT;
+        /// Double-buffered `32 KiB` (`2 x 4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging ring.
+        /// Overlaps hardware `cp_async_bulk_tensor_2d_s2g` with `tcgen05.ld` with zero `unsafe` blocks.
+        static mut SMEM_EPI: SharedArray<u128, EPI_TOTAL_PKTS, 128> = SharedArray::UNINIT;
 
         /// Single 32-bit shared-memory slot holding the base `TMEM` column address allocated by `Warp 0`.
         /// Broadcast to all warps after the initial `sync_threads()`.
@@ -1095,14 +1103,12 @@ mod kernels {
         }
 
         if warp_id < 4 {
+            let _ = n;
             let mut epi_tile_iter: u32 = 0;
-            let w_base = warp_id * (EPI_WARP_PKTS as u32);
-            let l_base = tid * (EPI_ROW_PKTS as u32);
-            let sub_r = lane_id >> 3;
-            let sub_c = lane_id & 7;
-            let sub_c_words = sub_c * 4;
+            let w_base = (warp_id as usize) * EPI_WARP_PKTS;
+            let l_base = (tid as usize) * EPI_ROW_PKTS;
+            let swz_mask = (lane_id % 8) as usize;
             let t_row = warp_id * 32;
-            let n_u32 = (n / 2) as usize;
 
             let mut raw_tile_idx = cta_id;
             while raw_tile_idx < total_work {
@@ -1156,8 +1162,7 @@ mod kernels {
                 while !mbarrier_try_wait_parity(&raw const ACCUM_FULL[accum_stage], full_parity) {}
                 tcgen05_fence_after_thread_sync();
 
-                let base_row = (tm * 128 + t_row) as usize;
-                let tile_col_u32 = (col_bf16_base / 2) as usize;
+                let box_row = (tm * 128 + t_row) as i32;
                 let tmem_base = tmem_addr + tmem_stage_offset + (t_row << 16);
 
                 let mut chunk = 0u32;
@@ -1173,17 +1178,17 @@ mod kernels {
                             }
                         }
 
-                        SMEM_EPI[l_base as usize] = pack_u128(
-                            cvt_bf16x2_f32(f32::from_bits(raw[0]), f32::from_bits(raw[1])),
-                            cvt_bf16x2_f32(f32::from_bits(raw[2]), f32::from_bits(raw[3])),
-                            cvt_bf16x2_f32(f32::from_bits(raw[4]), f32::from_bits(raw[5])),
-                            cvt_bf16x2_f32(f32::from_bits(raw[6]), f32::from_bits(raw[7])),
-                        );
-                        let mut p = 1u32;
+                        let stage_off = ((chunk % 2) as usize) * EPI_STAGE_PKTS;
+                        if lane_id == 0 {
+                            cp_async_bulk_wait_group_read(1);
+                        }
+                        warp::sync_mask(u32::MAX);
+
+                        let mut p = 0usize;
                         #[unroll]
                         while p < 8 {
-                            let b = (p * 8) as usize;
-                            SMEM_EPI[(l_base + p) as usize] = pack_u128(
+                            let b = p * 8;
+                            SMEM_EPI[stage_off + l_base + (p ^ swz_mask)] = pack_u128(
                                 cvt_bf16x2_f32(
                                     f32::from_bits(raw[b]),
                                     f32::from_bits(raw[b + 1]),
@@ -1204,33 +1209,27 @@ mod kernels {
                             p += 1;
                         }
 
+                        fence_proxy_async_shared_cta();
                         warp::sync_mask(u32::MAX);
 
-                        let col_u32_base = tile_col_u32 + (chunk * 32 + sub_c_words) as usize;
-                        let mut r_step = 0u32;
-                        #[unroll]
-                        while r_step < 8 {
-                            let r = r_step * 4 + sub_r;
-                            let pkt = SMEM_EPI[(w_base + r * (EPI_ROW_PKTS as u32) + sub_c) as usize];
-                            // SAFETY: Only the 128-bit (`STG.E.128`) global output packet store uses
-                            // raw pointer addressing; all `192 KiB` `SMEM_BUF`, `18 KiB` `SMEM_EPI`,
-                            // `mbarrier`, `warp::sync_mask`, and `512`-column `TMEM` operations above
-                            // are formally proved safe in Lean 4 (`0 sorryAx`).
-                            unsafe {
-                                *out.as_mut_ptr()
-                                    .add((base_row + r as usize) * n_u32 + col_u32_base)
-                                    .cast::<u128>() = pkt;
-                            }
-                            r_step += 1;
+                        if lane_id == 0 {
+                            cp_async_bulk_tensor_2d_s2g(
+                                (&raw const SMEM_EPI[stage_off + w_base]).cast::<u8>(),
+                                c_tma,
+                                (col_bf16_base + chunk * 64) as i32,
+                                box_row,
+                            );
+                            cp_async_bulk_commit_group();
                         }
-
-                        warp::sync_mask(u32::MAX);
                     }
                     chunk += 1;
                 }
 
                 epi_tile_iter += 1;
                 raw_tile_idx += grid_ctas;
+            }
+            if lane_id == 0 {
+                cp_async_bulk_wait_group_read(0);
             }
         }
 

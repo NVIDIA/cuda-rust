@@ -163,6 +163,12 @@ def GuardExpr.selectsAtMostOneThread (g : GuardExpr) (blockDimX : Nat := 32) (bl
 def GuardExpr.isSingleLeader (g : GuardExpr) (blockDimX blockDimY : Nat) : Bool :=
   g.selectsAtMostOneThread blockDimX blockDimY
 
+/-- True when `g` narrows execution to at most one lane per 32-lane hardware warp
+    (`isSingleLeader` or an explicit `tx % 32 == L` lane guard on 1D / 32-aligned 2D blocks). -/
+def GuardExpr.isWarpLeader (g : GuardExpr) (blockDimX blockDimY : Nat) : Bool :=
+  g.isSingleLeader blockDimX blockDimY ||
+  ((blockDimY == 1 || blockDimX % 32 == 0) && g.hasLaneEq)
+
 /-- True when `g` splits lanes within a 32-lane hardware warp or depends on lane-divergent `.unknown`. -/
 def GuardExpr.hasSubwarpDivergence (g : GuardExpr) : Bool :=
   match g with
@@ -303,6 +309,12 @@ inductive CfgOp where
   | mbarArriveExpectTx (barId txBytes : Nat) (isCluster : Bool := false)
   /-- Asynchronous TMA copy `cp_async_bulk_tensor_*_g2s(SMEM, BAR, ...)` (`isCg2` = 2-CTA, `isMulticast` = cluster multicast). -/
   | tmaCopyG2S (sharedId barId : Nat) (isCg2 : Bool := false) (isMulticast : Bool := false)
+  /-- Asynchronous TMA store `cp_async_bulk_tensor_*_s2g(SMEM, TMAP, ...)` reading `sharedId` to global memory. -/
+  | tmaCopyS2G (sharedId : Nat)
+  /-- `cp_async_bulk_commit_group()` committing prior async bulk operations as one group. -/
+  | tmaBulkCommitGroup
+  /-- `cp_async_bulk_wait_group_read(maxPending)` / `cp_async_bulk_wait_group(maxPending)`. -/
+  | tmaBulkWaitGroupRead (maxPending : Nat)
   /-- Asynchronous Blackwell CLC `clc_try_cancel*` writing `sharedId` on `barId` (`isMulticast` = `.multicast::cluster::all`). -/
   | clcTryCancel (sharedId barId : Nat) (isMulticast : Bool := false)
   /-- Warp-collective `tcgen05_alloc(&TMEM_ADDR[0], cols)` (`isCg2` = 2-CTA mode). -/
@@ -391,6 +403,78 @@ def ProxyState.subsumes (abs conc : ProxyState) : Bool :=
   | .needsFence, .needsFence | .needsFence, .clean => true
   | .clean, .clean => true
   | _, _ => false
+
+/-- Intra-warp / CTA generic-to-async proxy state before `cp_async_bulk_tensor_*_s2g`. -/
+inductive S2GProxyState where
+  /-- Clean: generic writes have been both proxy-fenced and warp/CTA-synchronized. -/
+  | clean
+  /-- Every writing lane executed `fence_proxy_async_shared_cta()`; needs `sync_mask` / `sync_threads`. -/
+  | fencedNeedSync
+  /-- Writing lanes synchronized (or single-leader write); needs `fence_proxy_async_shared_cta()`. -/
+  | syncedNeedFence
+  /-- Unfenced, unsynchronized multi-lane generic write. -/
+  | dirty
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+/-- Join (worst-case dirty state) of two `S2GProxyState` values. -/
+def S2GProxyState.merge (a b : S2GProxyState) : S2GProxyState :=
+  match a, b with
+  | .clean, x | x, .clean => x
+  | a, b => if a == b then a else .dirty
+
+/-- Subsumption order on `S2GProxyState` (`.dirty` top, `.clean` bottom). -/
+def S2GProxyState.subsumes (abs conc : S2GProxyState) : Bool :=
+  match abs, conc with
+  | .dirty, _ => true
+  | _, .clean => true
+  | a, c => a == c
+
+/-- Step `S2GProxyState` across a full-warp or CTA barrier. -/
+def S2GProxyState.stepSync : S2GProxyState → S2GProxyState
+  | .dirty => .syncedNeedFence
+  | .fencedNeedSync => .clean
+  | o => o
+
+/-- Step `S2GProxyState` across `fence_proxy_async_shared_cta()` (`warpConv` = warp-convergent guard). -/
+def S2GProxyState.stepFence (warpConv : Bool) : S2GProxyState → S2GProxyState
+  | .syncedNeedFence => .clean
+  | .dirty => if warpConv then .fencedNeedSync else .dirty
+  | o => o
+
+/-- Read-completion state of an async TMA `S2G` transfer from a `SharedArray`. -/
+inductive S2GWaitState where
+  /-- No un-awaited TMA `S2G` read hazard on this `SharedArray`. -/
+  | idle
+  /-- Warp/CTA leader called `cp_async_bulk_wait_group_read`; needs `sync_mask` / `sync_threads` before peer writes. -/
+  | waitedNeedSync
+  /-- TMA `S2G` read is in flight; overwriting this `SharedArray` without `wait_group_read` + sync is a race. -/
+  | inFlight
+  deriving Repr, DecidableEq, Lean.ToExpr
+
+/-- Join (worst-case read hazard) of two `S2GWaitState` values. -/
+def S2GWaitState.merge (a b : S2GWaitState) : S2GWaitState :=
+  match a, b with
+  | .inFlight, _ | _, .inFlight => .inFlight
+  | .waitedNeedSync, _ | _, .waitedNeedSync => .waitedNeedSync
+  | .idle, .idle => .idle
+
+/-- Subsumption order on `S2GWaitState` (`.inFlight` top, `.idle` bottom). -/
+def S2GWaitState.subsumes (abs conc : S2GWaitState) : Bool :=
+  match abs, conc with
+  | .inFlight, _ => true
+  | .waitedNeedSync, .waitedNeedSync | .waitedNeedSync, .idle => true
+  | .idle, .idle => true
+  | _, _ => false
+
+/-- Step `S2GWaitState` across a full-warp or CTA barrier. -/
+def S2GWaitState.stepSync : S2GWaitState → S2GWaitState
+  | .waitedNeedSync => .idle
+  | o => o
+
+/-- Step `S2GWaitState` across `cp_async_bulk_wait_group_read`. -/
+def S2GWaitState.stepWait : S2GWaitState → S2GWaitState
+  | .inFlight => .waitedNeedSync
+  | o => o
 
 /-- Lifecycle state of a 64-bit shared-memory `Barrier` (`mbarrier`). -/
 inductive MbarState where
@@ -518,6 +602,14 @@ structure CtaState where
   relinquishedPermitCg2 : Bool := false
   /-- Positive-trip counted loop body blocks visited along any incoming CTA path. -/
   visitedPosBodies : List Nat := []
+  /-- Generic-to-async `S2G` proxy state for each `SharedArray` (`0 .. numShared - 1`). -/
+  s2gProxy : List S2GProxyState := []
+  /-- Async TMA `S2G` read-completion state for each `SharedArray` (`0 .. numShared - 1`). -/
+  s2gWait : List S2GWaitState := []
+  /-- True when a `cp_async_bulk_tensor_*_s2g` has not yet been committed by `cp_async_bulk_commit_group()`. -/
+  s2gNeedsCommit : Bool := false
+  /-- True when any committed TMA `S2G` group has not yet been drained to `0` (`wait_group_read(0)`). -/
+  s2gPendingDrain : Bool := false
   deriving Repr, DecidableEq, Lean.ToExpr
 
 /-- Initial CTA state at kernel entry (`block 0`). -/
@@ -527,7 +619,9 @@ def CtaState.initial (cfg : ControlFlowCfg) : CtaState :=
   , sharedClusterSynced := List.replicate cfg.numShared true
   , barProxy := List.replicate cfg.numBarriers .clean
   , barState := List.replicate cfg.numBarriers .uninit
-  , clusterLaunched := decide (cfg.clusterDimX ≤ 1) }
+  , clusterLaunched := decide (cfg.clusterDimX ≤ 1)
+  , s2gProxy := List.replicate cfg.numShared .clean
+  , s2gWait := List.replicate cfg.numShared .idle }
 
 /-- Sound abstract join of two `CtaState`s at a CFG merge block (`1` summary per block). -/
 def CtaState.join (a b : CtaState) : CtaState :=
@@ -550,7 +644,11 @@ def CtaState.join (a b : CtaState) : CtaState :=
   , syncedSinceTmemUse := a.syncedSinceTmemUse && b.syncedSinceTmemUse
   , clusterSyncedSinceTmemUse := a.clusterSyncedSinceTmemUse && b.clusterSyncedSinceTmemUse
   , relinquishedPermitCg2 := a.relinquishedPermitCg2 && b.relinquishedPermitCg2
-  , visitedPosBodies := unionSortedNat a.visitedPosBodies b.visitedPosBodies }
+  , visitedPosBodies := unionSortedNat a.visitedPosBodies b.visitedPosBodies
+  , s2gProxy := List.zipWith S2GProxyState.merge a.s2gProxy b.s2gProxy
+  , s2gWait := List.zipWith S2GWaitState.merge a.s2gWait b.s2gWait
+  , s2gNeedsCommit := a.s2gNeedsCommit || b.s2gNeedsCommit
+  , s2gPendingDrain := a.s2gPendingDrain || b.s2gPendingDrain }
 
 /-- Decidable subsumption `abs.subsumes conc`: `abs` is at least as conservative as `conc`
     on every safety/hazard component, so `abs` passing `stepOp`/`stepEdge`/`validReturnState`
@@ -575,7 +673,11 @@ def CtaState.subsumes (abs conc : CtaState) : Bool :=
   (!abs.syncedSinceTmemUse || conc.syncedSinceTmemUse) &&
   (!abs.clusterSyncedSinceTmemUse || conc.clusterSyncedSinceTmemUse) &&
   (!abs.relinquishedPermitCg2 || conc.relinquishedPermitCg2) &&
-  natSubset conc.visitedPosBodies abs.visitedPosBodies
+  natSubset conc.visitedPosBodies abs.visitedPosBodies &&
+  listSubsumes S2GProxyState.subsumes abs.s2gProxy conc.s2gProxy &&
+  listSubsumes S2GWaitState.subsumes abs.s2gWait conc.s2gWait &&
+  (!conc.s2gNeedsCommit || abs.s2gNeedsCommit) &&
+  (!conc.s2gPendingDrain || abs.s2gPendingDrain)
 
 /-- Wave-by-wave breadth-first search avoiding `avoid` (recursion depth ≤ `cfg.blocks.length`,
     using non-dependent `List.contains` so `whnf` never constructs `DecidableEq` proof terms). -/
@@ -735,12 +837,17 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             | .initUnsynced => .syncedIdle
             | other => other
           unFencedTmemLoad := if cleanDone then false else st.unFencedTmemLoad
-          syncedSinceTmemUse := cleanDone }
+          syncedSinceTmemUse := cleanDone
+          s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
+          s2gWait := st.s2gWait.map S2GWaitState.stepSync }
   | .syncWarp fullMask =>
       if !fullMask || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY then
         none
       else
-        some st
+        some
+          { st with
+            s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
+            s2gWait := st.s2gWait.map S2GWaitState.stepSync }
   | .clusterSync =>
       if cfg.clusterDimX ≤ 1 then
         none
@@ -762,8 +869,11 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             allocClusterSynced := true
             unFencedTmemLoad := if cleanDone then false else st.unFencedTmemLoad
             syncedSinceTmemUse := cleanDone
-            clusterSyncedSinceTmemUse := cleanDone }
+            clusterSyncedSinceTmemUse := cleanDone
+            s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
+            s2gWait := st.s2gWait.map S2GWaitState.stepSync }
   | .proxyFenceAsyncShared =>
+      let warpConv := blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY
       some
         { st with
           sharedProxy := st.sharedProxy.map fun
@@ -771,7 +881,8 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             | other => other
           barProxy := st.barProxy.map fun
             | .needsFence => .clean
-            | other => other }
+            | other => other
+          s2gProxy := st.s2gProxy.map (S2GProxyState.stepFence warpConv) }
   | .sharedRead s =>
       if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length then
         none
@@ -787,17 +898,20 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
       else
         some st
   | .sharedWrite s =>
-      if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length then
+      if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length || s ≥ st.s2gWait.length then
         none
-      else if !(st.sharedPendingTma.getD s []).isEmpty then
+      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .inFlight != .idle then
         none
       else
         let dirty : ProxyState := if leaderClean then .needsFence else .needsSyncAndFence
         let merged := ProxyState.merge (st.sharedProxy.getD s .clean) dirty
+        let s2gDirty : S2GProxyState := if leaderClean then .syncedNeedFence else .dirty
+        let s2gMerged := S2GProxyState.merge (st.s2gProxy.getD s .clean) s2gDirty
         some
           { st with
             sharedProxy := st.sharedProxy.set s merged
-            sharedClusterSynced := st.sharedClusterSynced.set s false }
+            sharedClusterSynced := st.sharedClusterSynced.set s false
+            s2gProxy := st.s2gProxy.set s s2gMerged }
   | .mbarInit barId count =>
       if barId ≥ st.barState.length || count == 0 then
         none
@@ -837,9 +951,11 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
         | _ => false
       if (isCg2 && cfg.clusterDimX != 2) || (isMc && cfg.clusterDimX ≤ 1)
           || !leaderClean || sharedId ≥ st.sharedProxy.length
-          || sharedId ≥ st.sharedPendingTma.length || barId ≥ st.barState.length then
+          || sharedId ≥ st.sharedPendingTma.length || sharedId ≥ st.s2gWait.length
+          || barId ≥ st.barState.length then
         none
       else if st.sharedProxy.getD sharedId .needsFence != .clean
+          || st.s2gWait.getD sharedId .inFlight != .idle
           || st.barProxy.getD barId .needsFence != .clean then
         none
       else if !barArmedOk then
@@ -850,6 +966,33 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             sharedPendingTma := st.sharedPendingTma.set sharedId
               (insertSortedNat barId (st.sharedPendingTma.getD sharedId []))
             sharedClusterSynced := st.sharedClusterSynced.set sharedId false }
+  | .tmaCopyS2G sharedId =>
+      if !blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY
+          || sharedId ≥ st.sharedPendingTma.length
+          || sharedId ≥ st.s2gProxy.length || sharedId ≥ st.s2gWait.length then
+        none
+      else if st.s2gProxy.getD sharedId .dirty != .clean
+          || !(st.sharedPendingTma.getD sharedId []).isEmpty then
+        none
+      else
+        some
+          { st with
+            s2gWait := st.s2gWait.set sharedId .inFlight
+            s2gNeedsCommit := true
+            s2gPendingDrain := true }
+  | .tmaBulkCommitGroup =>
+      if !blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY then
+        none
+      else
+        some { st with s2gNeedsCommit := false }
+  | .tmaBulkWaitGroupRead maxPending =>
+      if !blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY || st.s2gNeedsCommit then
+        none
+      else
+        some
+          { st with
+            s2gWait := st.s2gWait.map S2GWaitState.stepWait
+            s2gPendingDrain := if maxPending == 0 then false else st.s2gPendingDrain }
   | .clcTryCancel sharedId barId isMc =>
       if cfg.clusterDimX < 1 || (isMc && cfg.clusterDimX ≤ 1)
           || !leaderClean || sharedId ≥ st.sharedProxy.length
@@ -1160,7 +1303,11 @@ def validReturnState (requireTmem : Bool) (st : CtaState) : Bool :=
       match st.tmemPhase with
       | .uninit | .freed _ _ => true
       | .allocated _ _ | .conflict => false
-  phaseOk && !st.mmaHazard && st.pendingLoads.isEmpty
+  phaseOk && !st.mmaHazard && st.pendingLoads.isEmpty && !st.s2gNeedsCommit && !st.s2gPendingDrain
+
+/-- True when `cfg` contains at least one `.tmaCopyS2G` async bulk store operation. -/
+def hasTmaS2G (cfg : ControlFlowCfg) : Bool :=
+  cfg.blocks.any fun blk => blk.ops.any fun | .tmaCopyS2G _ => true | _ => false
 
 /-- Indices of all basic blocks in `cfg` terminating in `mir.return`. -/
 def returnBlocks (cfg : ControlFlowCfg) : List Nat :=

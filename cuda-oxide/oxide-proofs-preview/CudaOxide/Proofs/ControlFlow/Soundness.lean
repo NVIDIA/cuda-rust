@@ -412,7 +412,7 @@ def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
     ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) &&
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY) &&
   validMbarArrivalCounts cfg &&
-  (!(decide (0 < cfg.numBarriers) && decide (tmemAllocSites cfg = [])) ||
+  (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))
 
 /-- Reusable soundness theorem for `UniformBarriersCfg` using a precomputed `inv : StateMap`. -/
@@ -460,9 +460,13 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hsinit (s, rBlk) hsite)
   · intro wBlk hwBlk
     exact Bool.and_eq_true_iff.mp (List.all_eq_true.mp hwsync wBlk hwBlk)
-  · intro ⟨hbars, hnotmem⟩
-    have hcond : (decide (0 < cfg.numBarriers) && decide (tmemAllocSites cfg = [])) = true := by
-      simp [hbars, hnotmem]
+  · intro ⟨hbarsOrS2g, hnotmem⟩
+    have hor : (decide (0 < cfg.numBarriers) || hasTmaS2G cfg) = true := by
+      rcases hbarsOrS2g with hbars | hs2g
+      · simp [hbars]
+      · simp [hs2g]
+    have hcond : ((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) = true := by
+      simp [hor, hnotmem]
     rcases Bool.or_eq_true_iff.mp hasync with hneg | hboth
     · rw [hcond] at hneg; contradiction
     · rcases Bool.and_eq_true_iff.mp hboth with ⟨hvalid, hloop⟩

@@ -36,14 +36,16 @@ use cuda_device::tcgen05::{
     Tcgen05AccumulatorType, Tcgen05ElementType, Tcgen05InstructionDescriptor, Tcgen05MmaShape,
     tcgen05_alloc, tcgen05_alloc_cg2, tcgen05_commit_multicast_cg2, tcgen05_commit_shared_cluster,
     tcgen05_dealloc, tcgen05_dealloc_cg2, tcgen05_fence_after_thread_sync,
-    tcgen05_fence_before_thread_sync, tcgen05_ld_16x256b_x8_pure, tcgen05_ld_32x32b_x64_raw,
-    tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2, tcgen05_relinquish_alloc_permit,
-    tcgen05_relinquish_alloc_permit_cg2,
+    tcgen05_fence_before_thread_sync, tcgen05_ld_16x256b_x8_pure, tcgen05_ld_32x32b_x32_raw,
+    tcgen05_ld_32x32b_x64_raw, tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2,
+    tcgen05_relinquish_alloc_permit, tcgen05_relinquish_alloc_permit_cg2,
 };
 use cuda_device::tma::{
-    TmaDescriptor, cp_async_bulk_tensor_2d_g2s_cta, cp_async_bulk_tensor_2d_g2s_multicast_cg2,
+    TmaDescriptor, cp_async_bulk_commit_group, cp_async_bulk_tensor_2d_g2s_cta,
+    cp_async_bulk_tensor_2d_g2s_multicast_cg2, cp_async_bulk_tensor_2d_s2g,
+    cp_async_bulk_wait_group_read,
 };
-use cuda_device::{DisjointSlice, cluster_launch, kernel, thread, warp};
+use cuda_device::{cluster_launch, kernel, thread, warp};
 use cuda_host::{
     KernelFamily, KernelFamilyBuildError, KernelFamilyId, KernelProblem, KernelSelector,
     KernelVariant, NoKernelSelectionCache, SelectedVariant, SelectionMode, cuda_module,
@@ -303,9 +305,9 @@ type GemmKernelLauncher = unsafe fn(
     &kernels::LoadedModule,
     &CudaStream,
     LaunchConfig,
-    *const TmaDescriptor,
-    *const TmaDescriptor,
-    &mut DeviceBuffer<u32>,
+    TmaDescriptor,
+    TmaDescriptor,
+    TmaDescriptor,
     i32,
     i32,
     u32,
@@ -905,9 +907,6 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
         if m == 4096 { 32 } else { 128 },
     )?;
 
-    let dev_a_tma = DeviceBuffer::from_host(stream, &a_tma.opaque)?;
-    let dev_b_tma = DeviceBuffer::from_host(stream, &b_tma.opaque)?;
-
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
     let wide_total = tiles_m * (tiles_n / 2);
@@ -928,29 +927,23 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     println!("K-loop: {} outer iters (BK=64, 4 MMAs each)", k / 64);
 
     let output_u32_count = m * n / 2;
-    let mut dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let c_box = if kernel_name.ends_with("_large") {
+        16
+    } else {
+        32
+    };
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, c_box, c_box)?;
 
-    let a_tma_ptr = dev_a_tma.cu_deviceptr() as *const TmaDescriptor;
-    let b_tma_ptr = dev_b_tma.cu_deviceptr() as *const TmaDescriptor;
     let n_arg = n as i32;
     let k_arg = k as i32;
 
     println!("\nLaunching {kernel_name} (cg2)...");
 
-    // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` live in device memory on `stream`
-    // and match the `m × n × k` dimensions validated above.
+    // SAFETY: `a_tma`, `b_tma`, and `c_tma` reference live device buffers matching `m x n x k`.
     unsafe {
         launch_kernel(
-            module,
-            stream,
-            cfg,
-            a_tma_ptr,
-            b_tma_ptr,
-            &mut dev_output,
-            n_arg,
-            k_arg,
-            tiles_m,
-            tiles_n,
+            module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
         )
     }?;
 
@@ -1063,8 +1056,6 @@ fn run_short_k_correctness_test(
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
     let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box_mn)?;
-    let dev_a_tma = DeviceBuffer::from_host(stream, &a_tma.opaque)?;
-    let dev_b_tma = DeviceBuffer::from_host(stream, &b_tma.opaque)?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
@@ -1079,21 +1070,17 @@ fn run_short_k_correctness_test(
         block_dim: (192, 1, 1),
         shared_mem_bytes: 0,
     };
-    let mut dev_output = DeviceBuffer::<u32>::zeroed(stream, m * n / 2)?;
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, m * n / 2)?;
+    let c_tma = if fixed_clusters > 0 {
+        encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?
+    } else {
+        encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 32, 32)?
+    };
 
-    // SAFETY: `dev_a_tma`, `dev_b_tma`, and `dev_output` match `m x n x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma`, and `c_tma` match `m x n x k` on `stream`.
     unsafe {
         launch_kernel(
-            module,
-            stream,
-            cfg,
-            dev_a_tma.cu_deviceptr() as *const TmaDescriptor,
-            dev_b_tma.cu_deviceptr() as *const TmaDescriptor,
-            &mut dev_output,
-            n as i32,
-            k as i32,
-            tiles_m,
-            tiles_n,
+            module, stream, cfg, a_tma, b_tma, c_tma, n as i32, k as i32, tiles_m, tiles_n,
         )
     }?;
     stream.synchronize()?;
@@ -1163,10 +1150,6 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
     let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box_mn)?;
 
-    let dev_a_tma = DeviceBuffer::from_host(stream, &a_tma.opaque)?;
-    let dev_b_tma = DeviceBuffer::from_host(stream, &b_tma.opaque)?;
-    let a_tma_ptr = dev_a_tma.cu_deviceptr() as *const TmaDescriptor;
-    let b_tma_ptr = dev_b_tma.cu_deviceptr() as *const TmaDescriptor;
     let n_arg = n as i32;
     let k_arg = k as i32;
 
@@ -1186,22 +1169,24 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     };
 
     let output_u32_count = m * n / 2;
-    let mut dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let c_tma = match selected_id {
+        GemmVariantId::M128xN256 => {
+            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?
+        }
+        GemmVariantId::M256xN256 => {
+            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 32, 32)?
+        }
+        GemmVariantId::M512xN256 => {
+            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 16, 16)?
+        }
+    };
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` are valid device allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, and `c_tma` are valid device allocations on `stream`.
         unsafe {
             launch_kernel(
-                module,
-                stream,
-                cfg,
-                a_tma_ptr,
-                b_tma_ptr,
-                &mut dev_output,
-                n_arg,
-                k_arg,
-                tiles_m,
-                tiles_n,
+                module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
             )
         }?;
     }
@@ -1212,19 +1197,10 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` remain valid across the timed loop.
+            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed loop.
             unsafe {
                 launch_kernel(
-                    module,
-                    stream,
-                    cfg,
-                    a_tma_ptr,
-                    b_tma_ptr,
-                    &mut dev_output,
-                    n_arg,
-                    k_arg,
-                    tiles_m,
-                    tiles_n,
+                    module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
                 )
             }?;
         }
@@ -1283,7 +1259,7 @@ fn verify_ptx_only() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Encode a 2D `SWIZZLE_128B` + `L2_128B` `CUtensorMap` descriptor for an `f16` (`u16`) device buffer
+/// Encode a 2D `SWIZZLE_128B` + `L2_128B` `TmaDescriptor` for an `f16` (`u16`) device buffer
 /// of shape `[global_height, global_width]` with tile box `[box_mn, box_k]`.
 fn encode_tma_2d_f16_swizzled(
     buf: &DeviceBuffer<u16>,
@@ -1291,7 +1267,7 @@ fn encode_tma_2d_f16_swizzled(
     global_height: u64,
     box_k: u32,
     box_mn: u32,
-) -> Result<cuda_core::sys::CUtensorMap, Box<dyn std::error::Error>> {
+) -> Result<TmaDescriptor, Box<dyn std::error::Error>> {
     use cuda_core::sys::{
         CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
         CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
@@ -1324,7 +1300,58 @@ fn encode_tma_2d_f16_swizzled(
             CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
         )
         .result()?;
-        Ok(tensor_map.assume_init())
+        Ok(tensor_map.as_ptr().cast::<TmaDescriptor>().read())
+    }
+}
+
+/// Encode a 2D `BFLOAT16` output `TmaDescriptor` (`SWIZZLE_128B`, `SWIZZLE_64B`, or `SWIZZLE_NONE`) for `C` (`[m, n]`).
+/// Used by epilogue warps via `cp_async_bulk_tensor_2d_s2g`.
+fn encode_tma_2d_bf16_out(
+    buf: &DeviceBuffer<u32>,
+    global_width: u64,
+    global_height: u64,
+    box_n: u32,
+    box_m: u32,
+) -> Result<TmaDescriptor, Box<dyn std::error::Error>> {
+    use cuda_core::sys::{
+        CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_64B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE, cuTensorMapEncodeTiled,
+    };
+
+    let mut tensor_map = MaybeUninit::<cuda_core::sys::CUtensorMap>::uninit();
+    let global_dim: [u64; 2] = [global_width, global_height];
+    let global_strides: [u64; 1] = [global_width * 2];
+    let box_dim: [u32; 2] = [box_n, box_m];
+    let element_strides: [u32; 2] = [1, 1];
+    let swizzle = match box_n {
+        64 => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        32 => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_64B,
+        _ => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE,
+    };
+
+    // SAFETY: `buf.cu_deviceptr()` holds `global_width * global_height` packed `bf16` elements (`u32` pairs).
+    unsafe {
+        cuTensorMapEncodeTiled(
+            tensor_map.as_mut_ptr(),
+            CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+            2,
+            buf.cu_deviceptr() as *mut std::ffi::c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swizzle,
+            CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+        .result()?;
+        Ok(tensor_map.as_ptr().cast::<TmaDescriptor>().read())
     }
 }
 

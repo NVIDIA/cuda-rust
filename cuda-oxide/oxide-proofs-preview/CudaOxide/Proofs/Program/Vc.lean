@@ -878,7 +878,9 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {cfg : ControlFlowCfg} {tbl : List
              ((p.1.indexOpt.getD (.const 0)).eval env t₁ h₁)
              ((p.2.1.indexOpt.getD (.const 0)).eval env t₂ h₂)
              (match p.2.2.1 with
-              | true => (t₁.ty * f.blockDimX + t₁.tx) / 32 = (t₂.ty * f.blockDimX + t₂.tx) / 32
+              | true =>
+                  if f.blockDimY == 1 then t₁.tx / 32 = t₂.tx / 32
+                  else (t₁.ty * f.blockDimX + t₁.tx) / 32 = (t₂.ty * f.blockDimX + t₂.tx) / 32
               | false => t₁.tx = t₂.tx ∧ t₁.ty = t₂.ty))) ∧ acc) True) :
     MirNoSharedRace f cfg sharedId := by
   refine ⟨hunif, ?_⟩                                        -- Supply `UniformBarriers cfg` for phase alignment
@@ -927,7 +929,15 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {cfg : ControlFlowCfg} {tbl : List
               rcases hconc with ⟨htx, hty⟩
               cases t₁; cases t₂; simp_all
             · rw [hwdisj] at hconc
-              exact False.elim (phaseSpec_disjoint_sound hwdisj hwps1 hwps2 (hwp hconc))
+              have hwEq : (t₁.ty * f.blockDimX + t₁.tx) / 32 = (t₂.ty * f.blockDimX + t₂.tx) / 32 := by
+                by_cases hby1 : (f.blockDimY == 1) = true
+                · rw [if_pos hby1] at hconc
+                  have h1d : f.blockDimY = 1 := beq_iff_eq.mp hby1
+                  have hty1 : t₁.ty = 0 := by have := hT1.2.1; omega
+                  have hty2 : t₂.ty = 0 := by have := hT2.2.1; omega
+                  simp [hty1, hty2, hconc]
+                · rw [if_neg hby1] at hconc; exact hconc
+              exact False.elim (phaseSpec_disjoint_sound hwdisj hwps1 hwps2 (hwp hwEq))
           · have hnotOrd2 : ¬ asyncOrdered f env ev₂ ev₁ := fun ho => hnotOrd ho.symm
             have hnotAt2 : ¬ morallyStrongAtomic t₂ t₁ ev₂ ev₁ := by
               intro hm; apply hnotAt
@@ -971,7 +981,15 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {cfg : ControlFlowCfg} {tbl : List
                       rcases hconc with ⟨htx, hty⟩
                       cases t₁; cases t₂; simp_all
                     · rw [hwdisj2] at hconc
-                      exact False.elim (phaseSpec_disjoint_sound hwdisj2 hwps2 hwps1 (hwp hconc.symm).symm)
+                      have hwEq2 : (t₂.ty * f.blockDimX + t₂.tx) / 32 = (t₁.ty * f.blockDimX + t₁.tx) / 32 := by
+                        by_cases hby1 : (f.blockDimY == 1) = true
+                        · rw [if_pos hby1] at hconc
+                          have h1d : f.blockDimY = 1 := beq_iff_eq.mp hby1
+                          have hty1 : t₁.ty = 0 := by have := hT1.2.1; omega
+                          have hty2 : t₂.ty = 0 := by have := hT2.2.1; omega
+                          simp [hty1, hty2, hconc]
+                        · rw [if_neg hby1] at hconc; exact hconc
+                      exact False.elim (phaseSpec_disjoint_sound hwdisj2 hwps2 hwps1 (hwp hwEq2.symm).symm)
 
 /-- Soundness of `vcNoGlobalRace` (`no_data_race(slice_param)`) from `memEvs = collectSymMemEvents f tbl`:
     - Device/system atomic pairs are pruned in `O(1)` via `symGlobalAtomicOrdered`,
@@ -1219,7 +1237,7 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, List.Mem.tail _ hmem, hp, hrEq⟩
-      | store _ _ | atomicStore _ _ _ | barrierSlotCheck _ | assertCond _ _ | mbarArrive _ _ _ | mbarArriveExpectTx _ _ _
+      | store _ _ | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | assertCond _ _ | mbarArrive _ _ _ | mbarArriveExpectTx _ _ _
       | tmaCopyG2S _ _ _ _ | tmemAlloc _ _ | smemDescRead _ _ | tmemAccess _ _ _ _ =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
@@ -1435,7 +1453,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (phases.1 + 1, phases.2) hmatch
       | syncWarp =>
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (phases.1, phases.2 + 1) hmatch
-      | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyG2S _ _ _ _ | tmemAlloc _ _ | smemDescRead _ _ =>
+      | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | tmaCopyG2S _ _ _ _ | tmemAlloc _ _ | smemDescRead _ _ =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs phases hmatch
           exact ⟨hr, hnt, fun idxSym hs => by
             obtain ⟨ev, hev, hprops⟩ := hw idxSym hs

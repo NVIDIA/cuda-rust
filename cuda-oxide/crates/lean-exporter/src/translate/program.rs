@@ -13,8 +13,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use dialect_mir::types::{
-    MirArrayType, MirDisjointSliceType, MirEnumType, MirPtrType, MirSliceType, MirStructType,
-    MirTupleType,
+    MirArrayType, MirDisjointSliceType, MirEnumType, MirPointerKind, MirPtrType, MirSliceType,
+    MirStructType, MirTupleType,
 };
 use dialect_nvvm::ops::atomic::{
     AtomicScope as NvvmAtomicScope, NvvmAtomicCmpxchgOp, NvvmAtomicLoadOp, NvvmAtomicOpInterface,
@@ -165,6 +165,8 @@ pub enum MirStmt {
     SyncWarp,
     /// Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr_var`.
     BarrierSlotCheck(usize),
+    /// Asynchronous TMA `S2G` shared-memory source read `cp_async_bulk_tensor_*_s2g(ptr_var, ...)`.
+    TmaCopyS2G(usize),
     /// Bounds-checked peer CTA rank (`rank < clusterDimX`) on `cluster::map_shared_rank*`.
     ClusterRankCheck(usize),
     /// Plain arrival `mbarrier_arrive*(&BAR[slot])` on `(bar_id, slot_var, is_release)`.
@@ -553,6 +555,16 @@ pub(super) fn translate_mir_program(
                 tags.insert(arg, LocalTag::UnverifiedPtr);
             }
         } else {
+            if let Some(ptr) = ty_ref.downcast_ref::<MirPtrType>()
+                && (ptr.is_mutable || ptr.kind == MirPointerKind::Erased)
+            {
+                return Err(reject(
+                    "kernel contract",
+                    format!(
+                        "raw pointer parameter {idx} is forbidden in `#[verify]` kernel `{kernel_name}`"
+                    ),
+                ));
+            }
             let w = mir_uint_width(ctx, ty);
             if w <= 1
                 && (ty_ref.downcast_ref::<MirPtrType>().is_some()
@@ -2245,137 +2257,182 @@ pub(super) fn translate_mir_program(
                     ));
                 }
                 _ if opid.starts_with("nvvm.cp_async_bulk") => {
-                    if !opid.starts_with("nvvm.cp_async_bulk_tensor_g2s") {
-                        return Err(reject(
-                            &opid,
-                            format!("unsupported async bulk operation `{opid}`"),
-                        ));
-                    }
-                    let (
-                        Some(smem_v),
-                        Some(LocalTag::SharedPtr(sid, sz)),
-                        Some(bar_v),
-                        Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
-                    ) = (
-                        op.operands().next(),
-                        op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1),
-                        op.operands().nth(1).and_then(|v| tags.get(&v).copied()),
-                    )
-                    else {
-                        return Err(reject(
-                            &opid,
-                            "`cp_async_bulk_tensor_g2s` requires a verified `SharedArray` destination and static `Barrier`",
-                        ));
-                    };
-                    if let Some((bar_sid, _)) = shared_opt {
-                        if !spec.no_oob_shared.contains(&bar_sid) {
+                    if opid == "nvvm.cp_async_bulk_commit_group" && op.get_num_operands() == 0 {
+                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaBulkCommitGroup);
+                    } else if matches!(
+                        opid.as_str(),
+                        "nvvm.cp_async_bulk_wait_group_read" | "nvvm.cp_async_bulk_wait_group"
+                    ) && op.get_num_operands() == 1
+                    {
+                        let Some(max_pending) = const_u64_vals.get(&op.get_operand(0)).copied()
+                        else {
                             return Err(reject(
                                 &opid,
-                                "`SharedArray<Barrier, ...>` must be listed in `no_oob_idx(...)`",
+                                format!("`{opid}` requires a constant group count"),
+                            ));
+                        };
+                        cfg_blocks[new_b]
+                            .ops
+                            .push(CfgOpItem::TmaBulkWaitGroupRead { max_pending });
+                    } else if opid.starts_with("nvvm.cp_async_bulk_tensor_s2g") {
+                        let (Some(smem_v), Some(LocalTag::SharedPtr(sid, _))) = (
+                            op.operands().next(),
+                            op.operands().next().and_then(|v| tags.get(&v).copied()),
+                        ) else {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_s2g` requires a verified `SharedArray` source",
+                            ));
+                        };
+                        if !spec.no_oob_shared.contains(&sid) {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_s2g` source `SharedArray` must be listed in `no_oob_idx(...)`",
                             ));
                         }
-                        accessed_shared.insert(bar_sid);
-                        if let Some(pair) = ptr_assert_map.remove(&bar_v)
+                        accessed_shared.insert(sid);
+                        if let Some(pair) = ptr_assert_map.remove(&smem_v)
                             && !candidate_asserts.contains(&pair)
                         {
                             candidate_asserts.push(pair);
                         }
-                        stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
-                    }
-                    let elem_bytes = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
-                    if elem_bytes == 0 {
+                        cfg_blocks[new_b]
+                            .ops
+                            .push(CfgOpItem::TmaCopyS2G { shared_id: sid });
+                        stmts.push(MirStmt::TmaCopyS2G(val_ids[&smem_v]));
+                    } else if !opid.starts_with("nvvm.cp_async_bulk_tensor_g2s") {
                         return Err(reject(
                             &opid,
-                            "cannot determine SharedArray element byte size for async bulk copy",
+                            format!("unsupported async bulk operation `{opid}`"),
                         ));
-                    }
-                    accessed_shared.insert(sid);
-                    if let Some(pair) = ptr_assert_map.remove(&smem_v)
-                        && !candidate_asserts.contains(&pair)
-                    {
-                        candidate_asserts.push(pair);
-                    }
-                    let slot_vid = if shared_opt.is_some() {
-                        bar_slot_vars.get(&bar_v).copied().ok_or_else(|| {
+                    } else {
+                        let (
+                            Some(smem_v),
+                            Some(LocalTag::SharedPtr(sid, sz)),
+                            Some(bar_v),
+                            Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
+                        ) = (
+                            op.operands().next(),
+                            op.operands().next().and_then(|v| tags.get(&v).copied()),
+                            op.operands().nth(1),
+                            op.operands().nth(1).and_then(|v| tags.get(&v).copied()),
+                        )
+                        else {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_g2s` requires a verified `SharedArray` destination and static `Barrier`",
+                            ));
+                        };
+                        if let Some((bar_sid, _)) = shared_opt {
+                            if !spec.no_oob_shared.contains(&bar_sid) {
+                                return Err(reject(
+                                    &opid,
+                                    "`SharedArray<Barrier, ...>` must be listed in `no_oob_idx(...)`",
+                                ));
+                            }
+                            accessed_shared.insert(bar_sid);
+                            if let Some(pair) = ptr_assert_map.remove(&bar_v)
+                                && !candidate_asserts.contains(&pair)
+                            {
+                                candidate_asserts.push(pair);
+                            }
+                            stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
+                        }
+                        let elem_bytes = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
+                        if elem_bytes == 0 {
+                            return Err(reject(
+                                &opid,
+                                "cannot determine SharedArray element byte size for async bulk copy",
+                            ));
+                        }
+                        accessed_shared.insert(sid);
+                        if let Some(pair) = ptr_assert_map.remove(&smem_v)
+                            && !candidate_asserts.contains(&pair)
+                        {
+                            candidate_asserts.push(pair);
+                        }
+                        let slot_vid = if shared_opt.is_some() {
+                            bar_slot_vars.get(&bar_v).copied().ok_or_else(|| {
                             reject(
                                 &opid,
                                 "`SharedArray<Barrier, ...>` pointer requires a resolved element slot index",
                             )
                         })?
-                    } else {
-                        zero_slot_vid
-                    };
-                    let is_cg2 = opid.ends_with("_cg2");
-                    let is_multicast = opid.contains("multicast");
-                    let bar_dests = tma_dests_per_bar.get(&bar_id);
-                    let total_sites = bar_dests.map_or(1, Vec::len);
-                    let sub_step_for = |dv: Value| -> Option<u64> {
-                        let ds = bar_dests?;
-                        let root_v = if let Some(&(pv, off)) = ptr_const_offset.get(&dv)
-                            && off > 0
-                            && ds.contains(&pv)
-                        {
-                            pv
-                        } else if ds.iter().any(|other| {
-                            ptr_const_offset
-                                .get(other)
-                                .is_some_and(|&(pv, o)| pv == dv && o > 0)
-                        }) {
-                            dv
                         } else {
-                            return None;
+                            zero_slot_vid
                         };
-                        ds.iter()
-                            .filter_map(|other| {
+                        let is_cg2 = opid.ends_with("_cg2");
+                        let is_multicast = opid.contains("multicast");
+                        let bar_dests = tma_dests_per_bar.get(&bar_id);
+                        let total_sites = bar_dests.map_or(1, Vec::len);
+                        let sub_step_for = |dv: Value| -> Option<u64> {
+                            let ds = bar_dests?;
+                            let root_v = if let Some(&(pv, off)) = ptr_const_offset.get(&dv)
+                                && off > 0
+                                && ds.contains(&pv)
+                            {
+                                pv
+                            } else if ds.iter().any(|other| {
                                 ptr_const_offset
                                     .get(other)
-                                    .filter(|&&(pv, o)| pv == root_v && o > 0)
-                                    .map(|&(_, o)| o)
-                            })
-                            .min()
-                    };
-                    let sub_panel_step = sub_step_for(smem_v);
-                    let (sub_total_bytes, non_sub_sites) = bar_dests.map_or((0u64, 1u64), |ds| {
-                        let mut sub_bytes = 0u64;
-                        let mut non_sub = 0u64;
-                        for &dv in ds {
-                            if let Some(st) = sub_step_for(dv) {
-                                sub_bytes = sub_bytes.saturating_add(st * elem_bytes);
+                                    .is_some_and(|&(pv, o)| pv == dv && o > 0)
+                            }) {
+                                dv
                             } else {
-                                non_sub += 1;
-                            }
-                        }
-                        (sub_bytes, non_sub.max(1))
-                    });
-                    let span_elems = arrived_tx_bytes_per_bar
-                        .get(&bar_id)
-                        .map_or(sz, |&tx| {
-                            let per_cta_tx = if is_cg2 { tx / 2 } else { tx };
-                            let per_call_tx = if let Some(step_elems) = sub_panel_step {
-                                step_elems * elem_bytes
-                            } else if sub_total_bytes > 0 && sub_total_bytes < per_cta_tx {
-                                (per_cta_tx - sub_total_bytes) / non_sub_sites
-                            } else if is_cg2 && total_sites >= 2 {
-                                per_cta_tx / 2
-                            } else {
-                                per_cta_tx
+                                return None;
                             };
-                            per_call_tx.div_ceil(elem_bytes)
-                        })
-                        .max(1);
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmaCopyG2S {
-                        shared_id: sid,
-                        bar_id,
-                        is_cg2,
-                        is_multicast,
-                    });
-                    stmts.push(MirStmt::TmaCopyG2S(
-                        val_ids[&smem_v],
-                        bar_id,
-                        slot_vid,
-                        span_elems,
-                    ));
+                            ds.iter()
+                                .filter_map(|other| {
+                                    ptr_const_offset
+                                        .get(other)
+                                        .filter(|&&(pv, o)| pv == root_v && o > 0)
+                                        .map(|&(_, o)| o)
+                                })
+                                .min()
+                        };
+                        let sub_panel_step = sub_step_for(smem_v);
+                        let (sub_total_bytes, non_sub_sites) =
+                            bar_dests.map_or((0u64, 1u64), |ds| {
+                                let mut sub_bytes = 0u64;
+                                let mut non_sub = 0u64;
+                                for &dv in ds {
+                                    if let Some(st) = sub_step_for(dv) {
+                                        sub_bytes = sub_bytes.saturating_add(st * elem_bytes);
+                                    } else {
+                                        non_sub += 1;
+                                    }
+                                }
+                                (sub_bytes, non_sub.max(1))
+                            });
+                        let span_elems = arrived_tx_bytes_per_bar
+                            .get(&bar_id)
+                            .map_or(sz, |&tx| {
+                                let per_cta_tx = if is_cg2 { tx / 2 } else { tx };
+                                let per_call_tx = if let Some(step_elems) = sub_panel_step {
+                                    step_elems * elem_bytes
+                                } else if sub_total_bytes > 0 && sub_total_bytes < per_cta_tx {
+                                    (per_cta_tx - sub_total_bytes) / non_sub_sites
+                                } else if is_cg2 && total_sites >= 2 {
+                                    per_cta_tx / 2
+                                } else {
+                                    per_cta_tx
+                                };
+                                per_call_tx.div_ceil(elem_bytes)
+                            })
+                            .max(1);
+                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaCopyG2S {
+                            shared_id: sid,
+                            bar_id,
+                            is_cg2,
+                            is_multicast,
+                        });
+                        stmts.push(MirStmt::TmaCopyG2S(
+                            val_ids[&smem_v],
+                            bar_id,
+                            slot_vid,
+                            span_elems,
+                        ));
+                    }
                 }
                 "nvvm.clc_try_cancel" | "nvvm.clc_try_cancel_multicast" => {
                     let (
@@ -4619,6 +4676,7 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
         }
         MirStmt::AssertCond(_, c) => out.push(*c),
         MirStmt::BarrierSlotCheck(r)
+        | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
         | MirStmt::MbarArrive(_, r, _)
         | MirStmt::MbarArriveExpectTx(_, r, _)

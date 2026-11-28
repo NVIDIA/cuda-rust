@@ -664,18 +664,24 @@ fn cuda_module_kernel(
     });
     let mut writes_all_elems_params = Vec::new();
     for attr in &item_fn.attrs {
-        if crate::common::attr_path_ends_with(attr, "verify")
-            && let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>()
-        {
-            for ident in v_args.writes_all_elems {
-                if launch_contract.as_ref().map(|c| c.domain) != Some(1) {
-                    return Err(syn::Error::new(
-                        ident.span(),
-                        "`writes_all_elems(...)` requires `#[launch_contract(domain = 1, ...)]`",
-                    ));
-                }
-                if !writes_all_elems_params.iter().any(|p| p == &ident) {
-                    writes_all_elems_params.push(ident);
+        if crate::common::attr_path_ends_with(attr, "verify") {
+            if let Some(unsafety) = &item_fn.sig.unsafety {
+                return Err(syn::Error::new_spanned(
+                    unsafety,
+                    "`#[verify]` kernels must be safe functions (`fn`, not `unsafe fn`)",
+                ));
+            }
+            if let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>() {
+                for ident in v_args.writes_all_elems {
+                    if launch_contract.as_ref().map(|c| c.domain) != Some(1) {
+                        return Err(syn::Error::new(
+                            ident.span(),
+                            "`writes_all_elems(...)` requires `#[launch_contract(domain = 1, ...)]`",
+                        ));
+                    }
+                    if !writes_all_elems_params.iter().any(|p| p == &ident) {
+                        writes_all_elems_params.push(ident);
+                    }
                 }
             }
         }

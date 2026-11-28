@@ -439,7 +439,7 @@ def symExecStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) (pss : Pha
           let mev := [symSinglePtrEvent pCond pss true (sregs.getVar ptr) (some scope)]
           let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
           (r', pss', mev ++ mevs, aevs, tevs)
-      | .barrierSlotCheck ptr =>
+      | .barrierSlotCheck ptr | .tmaCopyS2G ptr =>
           let mev := [symSinglePtrEvent pCond pss false (sregs.getVar ptr)]
           let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
           (r', pss', mev ++ mevs, aevs, tevs)
@@ -754,7 +754,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simp only [List.cons_append, List.cons.injEq] at heq
                 rcases heq with ⟨rfl, htl⟩
                 simpa [execStmts] using hmA tl sfx aid cond htl
-      | barrierSlotCheck ptr =>                           -- Case 3: `SharedArray<Barrier, N>` slot bounds check
+      | barrierSlotCheck ptr | tmaCopyS2G ptr =>             -- Case 3: `SharedArray` slot / TMA `S2G` source bounds check
           simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
           obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]

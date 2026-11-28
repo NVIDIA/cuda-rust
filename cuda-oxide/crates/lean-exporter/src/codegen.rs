@@ -196,6 +196,11 @@ fn format_cfg_op(op: &CfgOpItem) -> String {
             is_cg2,
             is_multicast,
         } => format!("(.tmaCopyG2S {shared_id} {bar_id} {is_cg2} {is_multicast})"),
+        CfgOpItem::TmaCopyS2G { shared_id } => format!("(.tmaCopyS2G {shared_id})"),
+        CfgOpItem::TmaBulkCommitGroup => ".tmaBulkCommitGroup".to_string(),
+        CfgOpItem::TmaBulkWaitGroupRead { max_pending } => {
+            format!("(.tmaBulkWaitGroupRead {max_pending})")
+        }
         CfgOpItem::ClcTryCancel {
             shared_id,
             bar_id,
@@ -384,6 +389,7 @@ fn render_mir_program_module(
                 MirStmt::SyncThreads => ".syncThreads".to_string(),
                 MirStmt::SyncWarp => ".syncWarp".to_string(),
                 MirStmt::BarrierSlotCheck(p) => format!("(.barrierSlotCheck {p})"),
+                MirStmt::TmaCopyS2G(p) => format!("(.tmaCopyS2G {p})"),
                 MirStmt::ClusterRankCheck(r) => format!("(.clusterRankCheck {r})"),
                 MirStmt::MbarArrive(b, s, is_rel) => format!("(.mbarArrive {b} {s} {is_rel})"),
                 MirStmt::MbarArriveExpectTx(b, s, tx) => {

@@ -225,6 +225,18 @@ pub enum CfgOpItem {
         /// True when the TMA instruction carries `.multicast::cluster`.
         is_multicast: bool,
     },
+    /// Asynchronous TMA store `cp_async_bulk_tensor_*_s2g(SMEM, TMAP, ...)`.
+    TmaCopyS2G {
+        /// Source `SharedArray` static index (`0..num_shared`).
+        shared_id: usize,
+    },
+    /// `cp_async_bulk_commit_group()` committing prior async bulk operations as one group.
+    TmaBulkCommitGroup,
+    /// `cp_async_bulk_wait_group_read(max_pending)` / `cp_async_bulk_wait_group(max_pending)`.
+    TmaBulkWaitGroupRead {
+        /// Maximum bulk-copy groups allowed to remain in flight (`0` drains all pending groups).
+        max_pending: u64,
+    },
     /// Asynchronous Blackwell CLC `clc_try_cancel*` writing `shared_id` on `bar_id`.
     ClcTryCancel {
         /// Destination `CLC_RESPONSE` `SharedArray` index (`0..num_shared`).

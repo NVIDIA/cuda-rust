@@ -24,7 +24,7 @@ use cuda_device::{
     clc::{clc_query_get_first_ctaid_x, clc_query_is_canceled, clc_try_cancel_multicast},
     cluster, cluster_launch,
     convert::{bf16_to_f32, cvt_bf16x2_f32},
-    cuda_module, kernel, launch_bounds, launch_contract,
+    cuda_module, kernel, launch_bounds, launch_contract, programmatic_dependent_launch,
     shared::{SharedArray, cvta_generic_to_shared_offset},
     tcgen05::{
         Tcgen05AccumulatorType, Tcgen05ElementType, Tcgen05InstructionDescriptor, Tcgen05MmaShape,
@@ -243,6 +243,7 @@ fn verify_tcgen05_ptx_contract(ptx: &str) -> Result<(), String> {
     }
     for entry in [
         "gemm_sol_clc_multicast_4_stage_pipeline",
+        "gemm_sol_clc_multicast_4_stage_pipeline_large",
         "gemm_sol_short_k_m128n256",
     ] {
         if !document
@@ -375,7 +376,8 @@ fn validate_4096_walsh(
     let dev_a = DeviceBuffer::from_host(stream, &host_a)?;
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, M as u64, M as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, M as u64, M as u64, 64, 32)?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, M as u64, M as u64, 64, 128)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, M as u64, M as u64, 64, 96)?;
 
     let tiles_m = (M / 256) as u32;
     let tiles_n = (M / 128) as u32;
@@ -383,12 +385,12 @@ fn validate_4096_walsh(
     let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
 
     let dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
-    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 16, 16)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 64, 32)?;
     let cfg = LaunchConfig1D::new(total_tiles * 2, 192, 0);
     let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
     unsafe {
         module.gemm_sol_clc_multicast_4_stage_pipeline(
-            stream, &prep, a_tma, b_tma, c_tma, M as u32, M as u32, tiles_m, tiles_n,
+            stream, &prep, a_tma, b_tma, b_tma_tail, c_tma, M as u32, M as u32, tiles_m, tiles_n,
         )?;
     }
     stream.synchronize()?;
@@ -415,6 +417,32 @@ fn validate_4096_walsh(
     }
     println!(
         "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline 4096x4096x4096 (all 16,777,216 BF16 elements exact!)"
+    );
+
+    let b_tma_large = encode_tma_2d_f16_swizzled(&dev_b, M as u64, M as u64, 64, 32)?;
+    let dev_out_large = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
+    let c_tma_large = encode_tma_2d_bf16_out(&dev_out_large, M as u64, M as u64, 16, 16)?;
+    let prep_large = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline_large(cfg)?;
+    unsafe {
+        module.gemm_sol_clc_multicast_4_stage_pipeline_large(
+            stream,
+            &prep_large,
+            a_tma,
+            b_tma_large,
+            c_tma_large,
+            M as u32,
+            M as u32,
+            tiles_m,
+            tiles_n,
+        )?;
+    }
+    stream.synchronize()?;
+    let host_out_large = dev_out_large.to_host_vec(stream)?;
+    if host_out_large != host_out {
+        return Err("gemm_sol_clc_multicast_4_stage_pipeline_large 4096^3 output mismatch".into());
+    }
+    println!(
+        "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline_large 4096x4096x4096 (all 16,777,216 BF16 elements exact!)"
     );
     Ok(())
 }
@@ -453,25 +481,28 @@ fn validate_4096_short_k_walsh(
     let dev_a = DeviceBuffer::from_host(stream, &host_a)?;
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, M as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 32)?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 128)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 96)?;
 
     let tiles_m = (M / 256) as u32;
     let tiles_n = (M / 128) as u32;
 
     // 1. Validate `gemm_sol_short_k_m128n256` (`M128xN256`, 1-CTA persistent + `N192` wave tail).
-    let b_tma_short = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 64)?;
+    let b_tma_short = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 256)?;
+    let b_tma_short_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, M as u64, 64, 192)?;
     let dev_out_short = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
     let c_tma_short = encode_tma_2d_bf16_out(&dev_out_short, M as u64, M as u64, 64, 32)?;
     let short_grid = B200_SMS.min((tiles_m * 2) * (tiles_n / 2));
     let prep_short =
         module.prepare_gemm_sol_short_k_m128n256(LaunchConfig1D::new(short_grid, 192, 0))?;
-    // SAFETY: `a_tma`, `b_tma_short`, and `c_tma_short` match `M x M x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma_short`, `b_tma_short_tail`, and `c_tma_short` match `M x M x k` on `stream`.
     unsafe {
         module.gemm_sol_short_k_m128n256(
             stream,
             &prep_short,
             a_tma,
             b_tma_short,
+            b_tma_short_tail,
             c_tma_short,
             M as u32,
             k as u32,
@@ -509,13 +540,13 @@ fn validate_4096_short_k_walsh(
     let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
 
     let dev_out = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
-    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 16, 16)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_out, M as u64, M as u64, 64, 32)?;
     let cfg = LaunchConfig1D::new(total_tiles * 2, 192, 0);
     let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
-    // SAFETY: `a_tma`, `b_tma`, and `c_tma` match `M x M x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match `M x M x k` on `stream`.
     unsafe {
         module.gemm_sol_clc_multicast_4_stage_pipeline(
-            stream, &prep, a_tma, b_tma, c_tma, M as u32, k as u32, tiles_m, tiles_n,
+            stream, &prep, a_tma, b_tma, b_tma_tail, c_tma, M as u32, k as u32, tiles_m, tiles_n,
         )?;
     }
     stream.synchronize()?;
@@ -565,33 +596,49 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let dev_a = DeviceBuffer::<u16>::zeroed(stream, m * k)?;
     let dev_b = DeviceBuffer::<u16>::zeroed(stream, n * k)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(
-        &dev_b,
-        k as u64,
-        n as u64,
-        64,
-        if m == 4096 { 32 } else { 128 },
-    )?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 128)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 96)?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
     let wide_total = tiles_m * (tiles_n / 2);
     let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
     let cfg = LaunchConfig1D::new(total_tiles * 2, 192, 0);
-    let prep = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
+    let use_large = m >= 8192;
+    let prep_med = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg)?;
+    let prep_large = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline_large(cfg)?;
 
     let output_u32_count = m * n / 2;
     let dev_out = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
-    let c_tma = encode_tma_2d_bf16_out(&dev_out, n as u64, m as u64, 16, 16)?;
+    let c_tma = if use_large {
+        encode_tma_2d_bf16_out(&dev_out, n as u64, m as u64, 16, 16)?
+    } else {
+        encode_tma_2d_bf16_out(&dev_out, n as u64, m as u64, 64, 32)?
+    };
     let n_arg = n as u32;
     let k_arg = k as u32;
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma`, `b_tma`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
         unsafe {
-            module.gemm_sol_clc_multicast_4_stage_pipeline(
-                stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
-            )?;
+            if use_large {
+                module.gemm_sol_clc_multicast_4_stage_pipeline_large(
+                    stream,
+                    &prep_large,
+                    a_tma,
+                    b_tma,
+                    c_tma,
+                    n_arg,
+                    k_arg,
+                    tiles_m,
+                    tiles_n,
+                )?;
+            } else {
+                module.gemm_sol_clc_multicast_4_stage_pipeline(
+                    stream, &prep_med, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
+                    tiles_n,
+                )?;
+            }
         }
     }
     stream.synchronize()?;
@@ -601,11 +648,26 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed batch.
+            // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` remain valid across the timed batch.
             unsafe {
-                module.gemm_sol_clc_multicast_4_stage_pipeline(
-                    stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
-                )?;
+                if use_large {
+                    module.gemm_sol_clc_multicast_4_stage_pipeline_large(
+                        stream,
+                        &prep_large,
+                        a_tma,
+                        b_tma,
+                        c_tma,
+                        n_arg,
+                        k_arg,
+                        tiles_m,
+                        tiles_n,
+                    )?;
+                } else {
+                    module.gemm_sol_clc_multicast_4_stage_pipeline(
+                        stream, &prep_med, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
+                        tiles_n,
+                    )?;
+                }
             }
         }
         let end_event =
@@ -666,7 +728,8 @@ fn run_benchmark_short_k_m128n256(
     let dev_a = DeviceBuffer::<u16>::zeroed(stream, m * k)?;
     let dev_b = DeviceBuffer::<u16>::zeroed(stream, n * k)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 64)?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 256)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 192)?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
@@ -681,10 +744,10 @@ fn run_benchmark_short_k_m128n256(
     let k_arg = k as u32;
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma`, `b_tma`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match the validated `m x n x k` allocations on `stream`.
         unsafe {
             module.gemm_sol_short_k_m128n256(
-                stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
+                stream, &prep, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m, tiles_n,
             )?;
         }
     }
@@ -695,10 +758,10 @@ fn run_benchmark_short_k_m128n256(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed batch.
+            // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` remain valid across the timed batch.
             unsafe {
                 module.gemm_sol_short_k_m128n256(
-                    stream, &prep, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
+                    stream, &prep, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m, tiles_n,
                 )?;
             }
         }

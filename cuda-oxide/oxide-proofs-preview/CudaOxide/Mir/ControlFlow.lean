@@ -341,6 +341,12 @@ inductive CfgOp where
   | tmemFenceAfterSync
   /-- Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`). -/
   | warpSyncFull
+  /-- Programmatic Dependent Launch wait (`grid::dependency::wait`, PTX `griddepcontrol.wait`). -/
+  | gridDepWait
+  /-- Programmatic Dependent Launch trigger (`grid::dependency::trigger_dependents`, PTX `griddepcontrol.launch_dependents`). -/
+  | gridDepTrigger
+  /-- Global-memory read, write, or atomic operation (`MirMemSpace.global`). -/
+  | globalMemAccess
   deriving Repr, DecidableEq, Lean.ToExpr
 
 /-- One basic block in the kernel's transcribed `PostMem2Reg` control-flow graph. -/
@@ -1137,6 +1143,8 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
         none
       else
         some st
+  | .gridDepWait | .gridDepTrigger | .globalMemAccess =>
+      some st
   | .tmemDealloc cols isCg2 =>
       if (isCg2 && cfg.clusterDimX != 2)
           || inCycle || (blkGuard.selectsSingleFullWarp cfg.blockDimX cfg.blockDimY).isNone then
@@ -1385,11 +1393,11 @@ def signaledMbarReadyBlocks (cfg : ControlFlowCfg) : List Nat :=
       | _ => none
   raw.filter fun dst => activeGuardAt cfg dst == .tr
 
-/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` operations plus signaled `mbarrier` wait edges in `cfg`. -/
+/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
 def countEffectiveBarriers (cfg : ControlFlowCfg) : Nat :=
   let syncCount := (cfg.blocks.map fun blk =>
     (blk.ops.filter fun
-      | .syncThreads | .clusterSync | .warpSyncFull | .syncWarp _ => true
+      | .syncThreads | .clusterSync | .warpSyncFull | .syncWarp _ | .gridDepWait | .gridDepTrigger => true
       | _ => false).length).sum
   let sig := signaledBarrierIds cfg
   let mbarCount := (cfg.blocks.flatMap fun blk =>
@@ -1534,6 +1542,32 @@ def sharedInitDominators (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
 def sharedReadSites (cfg : ControlFlowCfg) : List (Nat × Nat) :=
   (List.range cfg.numShared).flatMap fun s =>
     (exposedSharedReadBlocks cfg s).map fun rBlk => (s, rBlk)
+
+/-- True when `cfg` uses Programmatic Dependent Launch (`grid::dependency::wait` or `trigger_dependents`). -/
+def hasGridDep (cfg : ControlFlowCfg) : Bool :=
+  cfg.blocks.any fun blk =>
+    blk.ops.any fun
+      | .gridDepWait | .gridDepTrigger => true
+      | _ => false
+
+/-- Blocks in `cfg` containing `grid::dependency::wait()` (`CfgOp.gridDepWait`). -/
+def pdlWaitBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any (· == .gridDepWait)
+
+/-- Blocks in `cfg` where a global/TMA access or `gridDepTrigger` occurs before any intra-block `gridDepWait`
+    when Programmatic Dependent Launch (`hasGridDep cfg`) is active. -/
+def exposedPdlDepBlocks (cfg : ControlFlowCfg) : List Nat :=
+  if !hasGridDep cfg then []
+  else
+    (List.range cfg.blocks.length).filter fun b =>
+      let (_, exposed) := (cfg.blockAt b).ops.foldl (fun (waited, exp) op =>
+        match op with
+        | .gridDepWait => (true, exp)
+        | .gridDepTrigger | .globalMemAccess | .tmaCopyG2S _ _ _ _ | .tmaCopyS2G _ =>
+            if !waited then (waited, true) else (waited, exp)
+        | _ => (waited, exp)) (false, false)
+      exposed
 
 /-- Computable check that every 1-CTA `Barrier`'s arrival sites match its `mbarrier_init` thread count
     (rejecting multi-thread arrivals on `count = 1` barriers and single non-cyclic leader arrivals on `count > 1` barriers). -/

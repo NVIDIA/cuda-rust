@@ -461,6 +461,15 @@ impl VerifiedSharedArrayRewriter {
                         || self.uniform_barriers
                         || self.tmem_lifecycle)
             }
+            "wait" | "trigger_dependents" => {
+                call_expr.args.is_empty()
+                    && self.uniform_barriers
+                    && path_expr
+                        .path
+                        .segments
+                        .iter()
+                        .any(|seg| seg.ident == "dependency")
+            }
             "mbarrier_init"
             | "mbarrier_inval"
             | "mbarrier_arrive"

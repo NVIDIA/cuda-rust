@@ -237,6 +237,9 @@ fn format_cfg_op(op: &CfgOpItem) -> String {
         CfgOpItem::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
         CfgOpItem::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
         CfgOpItem::WarpSyncFull => ".warpSyncFull".to_string(),
+        CfgOpItem::GridDepWait => ".gridDepWait".to_string(),
+        CfgOpItem::GridDepTrigger => ".gridDepTrigger".to_string(),
+        CfgOpItem::GlobalMemAccess => ".globalMemAccess".to_string(),
     }
 }
 

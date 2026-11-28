@@ -36,16 +36,16 @@ use cuda_device::tcgen05::{
     Tcgen05AccumulatorType, Tcgen05ElementType, Tcgen05InstructionDescriptor, Tcgen05MmaShape,
     tcgen05_alloc, tcgen05_alloc_cg2, tcgen05_commit_multicast_cg2, tcgen05_commit_shared_cluster,
     tcgen05_dealloc, tcgen05_dealloc_cg2, tcgen05_fence_after_thread_sync,
-    tcgen05_fence_before_thread_sync, tcgen05_ld_16x256b_x8_pure, tcgen05_ld_32x32b_x32_raw,
-    tcgen05_ld_32x32b_x64_raw, tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2,
-    tcgen05_relinquish_alloc_permit, tcgen05_relinquish_alloc_permit_cg2,
+    tcgen05_fence_before_thread_sync, tcgen05_ld_16x256b_x8_pure, tcgen05_ld_32x32b_x64_raw,
+    tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2, tcgen05_relinquish_alloc_permit,
+    tcgen05_relinquish_alloc_permit_cg2,
 };
 use cuda_device::tma::{
     TmaDescriptor, cp_async_bulk_commit_group, cp_async_bulk_tensor_2d_g2s_cta,
     cp_async_bulk_tensor_2d_g2s_multicast_cg2, cp_async_bulk_tensor_2d_s2g,
     cp_async_bulk_wait_group_read,
 };
-use cuda_device::{cluster_launch, kernel, thread, warp};
+use cuda_device::{cluster_launch, kernel, programmatic_dependent_launch, thread, warp};
 use cuda_host::{
     KernelFamily, KernelFamilyBuildError, KernelFamilyId, KernelProblem, KernelSelector,
     KernelVariant, NoKernelSelectionCache, SelectedVariant, SelectionMode, cuda_module,
@@ -308,6 +308,7 @@ type GemmKernelLauncher = unsafe fn(
     TmaDescriptor,
     TmaDescriptor,
     TmaDescriptor,
+    TmaDescriptor,
     i32,
     i32,
     u32,
@@ -317,11 +318,11 @@ type GemmKernelLauncher = unsafe fn(
 /// Stable identifier for each compiled variant in the `gemm_sol_final/output_tile@1` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GemmVariantId {
-    /// Persistent 1-CTA `128 × 256` macro tile (`4 × 148` wave-balanced + zero-shuffle `32x32b`), selected for `K <= 512`.
+    /// Persistent 1-CTA `128 × 256` macro tile (`1`-call `B` TMA `[64, 256]`/`[64, 192]`), selected for `K <= 512`.
     M128xN256,
-    /// Persistent `256 × 256` macro tile per 2-CTA cluster, selected for `4096³` and `8192³`.
+    /// Persistent `256 × 256` macro tile per 2-CTA cluster (`CLC`), selected for `4096³`.
     M256xN256,
-    /// Persistent `512 × 256` macro tile per 2-CTA cluster, selected for `16384³` (`tiles_m >= 64`).
+    /// Persistent 7-stage `224 KiB` 2-CTA cluster pipeline, selected for `8192³` and `16384³` (`tiles_m >= 32`).
     M512xN256,
 }
 
@@ -330,7 +331,7 @@ enum GemmVariantId {
 struct GemmVariantMetadata {
     /// PTX entry symbol name in the compiled device module.
     kernel_name: &'static str,
-    /// Human-readable macro-tile label (`"M256xN128"`, `"M256xN256"`, or `"M512xN256"`).
+    /// Human-readable macro-tile label.
     output_tile: &'static str,
     /// Required `M` divisibility and minimum `M` dimension for this variant.
     m_tile: usize,
@@ -338,8 +339,10 @@ struct GemmVariantMetadata {
     n_tile: usize,
     /// Required `K` divisibility and minimum `K` dimension (`64` = 1 outer K-iteration of 64).
     k_tile_multiple: usize,
-    /// Maximum `K` for which the automatic selector prefers this short-`K` variant (`usize::MAX` otherwise).
+    /// Maximum `K` for which the automatic selector prefers this variant (`usize::MAX` otherwise).
     preferred_up_to_k: usize,
+    /// Maximum `tiles_m = M / 256` for which the automatic selector prefers this variant.
+    preferred_up_to_tiles_m: usize,
     /// Minimum `tiles_m = M / 256` at which the automatic selector prefers this variant.
     preferred_from_tiles_m: usize,
 }
@@ -351,7 +354,6 @@ type GemmKernelFamily = KernelFamily<GemmVariantId, GemmKernelLauncher, GemmVari
 type GemmVariant = KernelVariant<GemmVariantId, GemmKernelLauncher, GemmVariantMetadata>;
 
 /// Construct the three-entry `gemm_sol_final/output_tile@1` kernel family.
-/// Registers `M256xN128` (`K <= 512`), `M256xN256` (`K > 512`, `tiles_m < 64`), and `M512xN256` (`tiles_m >= 64`).
 fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
     KernelFamily::try_new(
         "gemm_sol_final/output_tile",
@@ -367,6 +369,7 @@ fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
                     n_tile: 256,
                     k_tile_multiple: 64,
                     preferred_up_to_k: 512,
+                    preferred_up_to_tiles_m: usize::MAX,
                     preferred_from_tiles_m: 0,
                 },
             ),
@@ -381,6 +384,7 @@ fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
                     n_tile: 256,
                     k_tile_multiple: 64,
                     preferred_up_to_k: usize::MAX,
+                    preferred_up_to_tiles_m: usize::MAX,
                     preferred_from_tiles_m: 0,
                 },
             ),
@@ -395,7 +399,8 @@ fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
                     n_tile: 256,
                     k_tile_multiple: 64,
                     preferred_up_to_k: usize::MAX,
-                    preferred_from_tiles_m: 64,
+                    preferred_up_to_tiles_m: usize::MAX,
+                    preferred_from_tiles_m: 32,
                 },
             ),
         ],
@@ -547,11 +552,13 @@ impl KernelSelector<GemmProblem, GemmVariant, GemmVariantId> for GemmSelector {
             .copied()
             .filter(|variant| {
                 problem.k <= variant.metadata().preferred_up_to_k
+                    && problem.tiles_m <= variant.metadata().preferred_up_to_tiles_m
                     && variant.metadata().preferred_from_tiles_m <= problem.tiles_m
             })
             .min_by_key(|variant| {
                 (
                     variant.metadata().preferred_up_to_k,
+                    variant.metadata().preferred_up_to_tiles_m,
                     usize::MAX - variant.metadata().preferred_from_tiles_m,
                 )
             })
@@ -560,7 +567,7 @@ impl KernelSelector<GemmProblem, GemmVariant, GemmVariantId> for GemmSelector {
     }
 }
 
-/// Parse a `GEMM_SOL_VARIANT` string (`"auto"`, `"m128xn256"`, `"m256xn256"`, or `"m512xn256"`) into a [`SelectionMode`].
+/// Parse a `GEMM_SOL_VARIANT` string into a [`SelectionMode`].
 fn gemm_selection_mode(value: Option<&str>) -> Result<SelectionMode<GemmVariantId>, String> {
     match value.unwrap_or("auto") {
         "auto" => Ok(SelectionMode::Auto),
@@ -721,7 +728,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 4096,
                 4096,
                 short_k,
-                64,
+                256,
                 B200_CLUSTER_PAIRS,
             )?;
             run_short_k_correctness_test(
@@ -733,7 +740,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 4096,
                 4096,
                 short_k,
-                32,
+                128,
                 0,
             )?;
         }
@@ -898,14 +905,16 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     let dev_a = DeviceBuffer::from_host(stream, &host_a)?;
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
 
+    let is_large = kernel_name.ends_with("_large");
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
     let b_tma = encode_tma_2d_f16_swizzled(
         &dev_b,
         k as u64,
         n as u64,
         64,
-        if m == 4096 { 32 } else { 128 },
+        if is_large { 32 } else { 128 },
     )?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 96)?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
@@ -919,8 +928,9 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     };
 
     println!(
-        "Grid: {} CTAs (1D, CLC-managed), cluster: 2x1x1 (cg2), block: 192 threads (6 warps)",
-        total_tiles * 2
+        "Grid: {} CTAs (1D, CLC-managed), cluster: 2x1x1 (cg2), block: {} threads",
+        total_tiles * 2,
+        cfg.block_dim.0
     );
     let swizzle_g = if tiles_m <= 16 { 2 } else { 8 };
     println!("Host work IDs: {total_tiles} ({tiles_m}x{tiles_n}), logical L2 band G={swizzle_g}");
@@ -928,22 +938,18 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
 
     let output_u32_count = m * n / 2;
     let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
-    let c_box = if kernel_name.ends_with("_large") {
-        16
-    } else {
-        32
-    };
-    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, c_box, c_box)?;
+    let (c_box_n, c_box_m) = if is_large { (16, 16) } else { (64, 32) };
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, c_box_n, c_box_m)?;
 
     let n_arg = n as i32;
     let k_arg = k as i32;
 
     println!("\nLaunching {kernel_name} (cg2)...");
 
-    // SAFETY: `a_tma`, `b_tma`, and `c_tma` reference live device buffers matching `m x n x k`.
+    // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` reference live device buffers matching `m x n x k`.
     unsafe {
         launch_kernel(
-            module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
+            module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m, tiles_n,
         )
     }?;
 
@@ -1056,6 +1062,13 @@ fn run_short_k_correctness_test(
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
     let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box_mn)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(
+        &dev_b,
+        k as u64,
+        n as u64,
+        64,
+        if b_box_mn == 256 { 192 } else { 96 },
+    )?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
@@ -1071,16 +1084,13 @@ fn run_short_k_correctness_test(
         shared_mem_bytes: 0,
     };
     let dev_output = DeviceBuffer::<u32>::zeroed(stream, m * n / 2)?;
-    let c_tma = if fixed_clusters > 0 {
-        encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?
-    } else {
-        encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 32, 32)?
-    };
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?;
 
-    // SAFETY: `a_tma`, `b_tma`, and `c_tma` match `m x n x k` on `stream`.
+    // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match `m x n x k` on `stream`.
     unsafe {
         launch_kernel(
-            module, stream, cfg, a_tma, b_tma, c_tma, n as i32, k as i32, tiles_m, tiles_n,
+            module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n as i32, k as i32, tiles_m,
+            tiles_n,
         )
     }?;
     stream.synchronize()?;
@@ -1140,26 +1150,31 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let dev_b = DeviceBuffer::<u16>::zeroed(stream, n * k)?;
 
     let selected_id = *selected.variant().id();
-    let b_box_mn = if selected_id == GemmVariantId::M128xN256 {
-        64
-    } else if m == 4096 {
-        32
+    let b_box = if selected_id == GemmVariantId::M128xN256 {
+        256
     } else {
         128
     };
+    let b_tail_box = if selected_id == GemmVariantId::M128xN256 {
+        192
+    } else {
+        96
+    };
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box_mn)?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_tail_box)?;
 
     let n_arg = n as i32;
     let k_arg = k as i32;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
-    let total_tiles = if selected_id == GemmVariantId::M128xN256 {
-        B200_CLUSTER_PAIRS
-    } else {
-        let wide_total = tiles_m * (tiles_n / 2);
-        wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS
+    let total_tiles = match selected_id {
+        GemmVariantId::M128xN256 => B200_CLUSTER_PAIRS,
+        GemmVariantId::M256xN256 | GemmVariantId::M512xN256 => {
+            let wide_total = tiles_m * (tiles_n / 2);
+            wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS
+        }
     };
 
     let cfg = LaunchConfig {
@@ -1171,11 +1186,8 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let output_u32_count = m * n / 2;
     let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
     let c_tma = match selected_id {
-        GemmVariantId::M128xN256 => {
+        GemmVariantId::M128xN256 | GemmVariantId::M256xN256 => {
             encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?
-        }
-        GemmVariantId::M256xN256 => {
-            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 32, 32)?
         }
         GemmVariantId::M512xN256 => {
             encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 16, 16)?
@@ -1183,10 +1195,11 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     };
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma`, `b_tma`, and `c_tma` are valid device allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` are valid device allocations on `stream`.
         unsafe {
             launch_kernel(
-                module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
+                module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
+                tiles_n,
             )
         }?;
     }
@@ -1197,10 +1210,11 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma`, `b_tma`, and `c_tma` remain valid across the timed loop.
+            // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` remain valid across the timed loop.
             unsafe {
                 launch_kernel(
-                    module, stream, cfg, a_tma, b_tma, c_tma, n_arg, k_arg, tiles_m, tiles_n,
+                    module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
+                    tiles_n,
                 )
             }?;
         }
@@ -1418,7 +1432,7 @@ mod kernel_family_tests {
         );
         assert_eq!(
             selected_id(&family, 8192, SelectionMode::Auto),
-            (GemmVariantId::M256xN256, SelectionSource::Selector)
+            (GemmVariantId::M512xN256, SelectionSource::Selector)
         );
         assert_eq!(
             selected_id(&family, 16384, SelectionMode::Auto),

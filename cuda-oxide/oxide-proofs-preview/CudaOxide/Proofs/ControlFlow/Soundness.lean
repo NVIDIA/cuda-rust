@@ -411,6 +411,8 @@ def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   ((warpSyncBlocks cfg).all fun wBlk =>
     ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) &&
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY) &&
+  ((exposedPdlDepBlocks cfg).all fun pBlk =>
+    certifyUnreachable cfg (pdlWaitBlocks cfg) 0 pBlk) &&
   validMbarArrivalCounts cfg &&
   (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))
@@ -421,8 +423,9 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     UniformBarriersCfg cfg := by
   unfold checkUniformBarriersWith at hcheck
   dsimp only at hcheck
-  rcases Bool.and_eq_true_iff.mp hcheck with ⟨h01234567, hasync⟩
-  rcases Bool.and_eq_true_iff.mp h01234567 with ⟨h0123456, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp hcheck with ⟨h012345678, hasync⟩
+  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h01234567 with ⟨h0123456, hpdl⟩
   rcases Bool.and_eq_true_iff.mp h0123456 with ⟨h012345, hwsync⟩
   rcases Bool.and_eq_true_iff.mp h012345 with ⟨h01234, hsinit⟩
   rcases Bool.and_eq_true_iff.mp h01234 with ⟨h0123, hdsmem⟩
@@ -431,7 +434,7 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
   rcases Bool.and_eq_true_iff.mp h01 with ⟨hcntFwd, hsync⟩
   rcases Bool.and_eq_true_iff.mp hcntFwd with ⟨hcnt, hfwd0⟩
   rcases Bool.and_eq_true_iff.mp hcyc with ⟨hhasHdr, hloops⟩
-  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
+  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
   · intro b hb
     have hb_ok := List.all_eq_true.mp hsync b hb
     rcases Bool.and_eq_true_iff.mp hb_ok with ⟨htr, hacyc⟩
@@ -460,6 +463,8 @@ theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hsinit (s, rBlk) hsite)
   · intro wBlk hwBlk
     exact Bool.and_eq_true_iff.mp (List.all_eq_true.mp hwsync wBlk hwBlk)
+  · intro pBlk hpBlk
+    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hpdl pBlk hpBlk)
   · intro ⟨hbarsOrS2g, hnotmem⟩
     have hor : (decide (0 < cfg.numBarriers) || hasTmaS2G cfg) = true := by
       rcases hbarsOrS2g with hbars | hs2g

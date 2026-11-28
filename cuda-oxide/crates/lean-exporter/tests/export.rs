@@ -4341,5 +4341,34 @@ builtin.module @tma_s2g_stage {
         lean_exporter::runner::check_generated_lean(&undrained_lean, &lean_dir).expect_err(
             "returning with pending S2G groups (`wait_group_read(1)`) must fail in Lean 4",
         );
+
+        // Positive + Negative 4: Programmatic Dependent Launch (`grid_dependency_wait` +
+        // `grid_dependency_launch_dependents`) passes when `wait` dominates TMA `S2G` + `trigger`,
+        // and fails in Lean 4 when `wait` is omitted!
+        let valid_pdl_s2g = valid_s2g_mir
+            .replace(
+                "        nvvm.cp_async_bulk_tensor_s2g_tile_2d",
+                "        nvvm.grid_dependency_wait () [] []: <() -> ()>;\n        nvvm.cp_async_bulk_tensor_s2g_tile_2d",
+            )
+            .replace(
+                "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;",
+                "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;\n        nvvm.grid_dependency_launch_dependents () [] []: <() -> ()>;",
+            );
+        let valid_pdl_lean = export_named_source(&valid_pdl_s2g, "tma_s2g_epilogue_k")
+            .expect("exports valid PDL + TMA S2G kernel");
+        assert!(valid_pdl_lean.contains(".gridDepWait"));
+        assert!(valid_pdl_lean.contains(".gridDepTrigger"));
+        lean_exporter::runner::check_generated_lean(&valid_pdl_lean, &lean_dir)
+            .expect("valid PDL wait -> TMA S2G -> trigger_dependents must pass Lean 4");
+
+        let pdl_missing_wait = valid_pdl_s2g.replace(
+            "        nvvm.grid_dependency_wait () [] []: <() -> ()>;\n",
+            "",
+        );
+        let pdl_missing_wait_lean = export_named_source(&pdl_missing_wait, "tma_s2g_epilogue_k")
+            .expect("exports PDL kernel missing grid_dependency_wait");
+        lean_exporter::runner::check_generated_lean(&pdl_missing_wait_lean, &lean_dir).expect_err(
+            "PDL kernel issuing TMA S2G or trigger_dependents without grid_dependency_wait must fail in Lean 4",
+        );
     }
 }

@@ -130,7 +130,7 @@ const EPI_WARP_PKTS: usize = 32 * EPI_ROW_PKTS;
 const EPI_STAGE_PKTS: usize = 4 * EPI_WARP_PKTS;
 
 /// Total double-buffered `U32x4` capacity (`2 x 1,024 = 2,048` packets = `32,768` bytes = `32 KiB`) of `SMEM_EPI`.
-/// Combined with `144 KiB` `SMEM_BUF` (`176 KiB` total), fits cleanly inside `228 KiB` per B200 SM.
+/// Combined with `192 KiB` `SMEM_BUF` (`224 KiB` total), fits cleanly inside `228 KiB` per B200 SM.
 const EPI_TOTAL_PKTS: usize = 2 * EPI_STAGE_PKTS;
 
 /// Device kernel module containing the `M256×N256` (`4096³`/`8192³`) and `M512×N256` (`16384³`)
@@ -172,9 +172,12 @@ mod kernels {
     )]
     #[kernel(unchecked_indexing)]
     #[cluster_launch(2, 1, 1)]
+    #[programmatic_dependent_launch]
+    #[cuda_device::launch_bounds(192)]
     pub unsafe fn gemm_sol_clc_multicast_4_stage_pipeline(
         #[grid_constant] a_tma: &TmaDescriptor,
         #[grid_constant] b_tma: &TmaDescriptor,
+        #[grid_constant] b_tma_tail: &TmaDescriptor,
         #[grid_constant] c_tma: &TmaDescriptor,
         _n: i32,
         k: i32,
@@ -236,7 +239,7 @@ mod kernels {
             /// Waited on by `TMA_WARP` before querying `clc_query_is_canceled`.
             static mut CLC_BAR: Barrier = Barrier::UNINIT;
 
-            let num_stages: usize = 6;
+            let num_stages_m256: usize = 6;
             let b_smem_offset: usize = 6 * SMEM_STAGE_BYTES;
             let swizzle_g: u32 = if tiles_m == 16 { 2 } else { 8 };
 
@@ -300,6 +303,7 @@ mod kernels {
             // Phase 1: Warp 4 (lane 0) — 7-Stage Multicast TMA Producer + Wave-Tail Balancing + Overlapped CLC.
             if warp_id == TMA_WARP {
                 if lane_id == 0 {
+                    cuda_device::grid::dependency::wait();
                     let mut stage: usize = 0;
                     let mut mma_parity: u32 = 1;
                     let mut tile_seq: usize = 0;
@@ -316,7 +320,7 @@ mod kernels {
                     let num_waves = (wide_total + (B200_CLUSTER_PAIRS - 1)) / B200_CLUSTER_PAIRS;
                     let work_total = num_waves * B200_CLUSTER_PAIRS;
                     let num_convert = work_total - wide_total;
-                    let use_n224 = tiles_m >= 32;
+                    let use_n224 = false;
                     let full_tiles = if use_n224 {
                         wide_total - 7 * num_convert
                     } else {
@@ -437,53 +441,21 @@ mod kernels {
                                     aliased_bar,
                                     self_mask,
                                 );
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr,
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset,
-                                    aliased_bar,
-                                    self_mask,
-                                );
                                 if tile_kind == TILE_KIND_N192 {
                                     cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                        smem_b_ptr.add(B_PANEL32_BYTES),
-                                        b_tma,
+                                        smem_b_ptr,
+                                        b_tma_tail,
                                         k_base,
-                                        b_n_offset + 32,
+                                        b_n_offset,
                                         aliased_bar,
                                         self_mask,
                                     );
+                                } else {
                                     cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                        smem_b_ptr.add(B_PANEL32_BYTES * 2),
+                                        smem_b_ptr,
                                         b_tma,
                                         k_base,
-                                        b_n_offset + 64,
-                                        aliased_bar,
-                                        self_mask,
-                                    );
-                                } else if tiles_m == 16 {
-                                    cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                        smem_b_ptr.add(B_PANEL32_BYTES),
-                                        b_tma,
-                                        k_base,
-                                        b_n_offset + 32,
-                                        aliased_bar,
-                                        self_mask,
-                                    );
-                                    cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                        smem_b_ptr.add(B_PANEL32_BYTES * 2),
-                                        b_tma,
-                                        k_base,
-                                        b_n_offset + 64,
-                                        aliased_bar,
-                                        self_mask,
-                                    );
-                                    cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                        smem_b_ptr.add(B_PANEL32_BYTES * 3),
-                                        b_tma,
-                                        k_base,
-                                        b_n_offset + 96,
+                                        b_n_offset,
                                         aliased_bar,
                                         self_mask,
                                     );
@@ -500,7 +472,7 @@ mod kernels {
                                 }
 
                                 stage += 1;
-                                if stage == num_stages {
+                                if stage == num_stages_m256 {
                                     stage = 0;
                                     mma_parity ^= 1;
                                 }
@@ -529,6 +501,7 @@ mod kernels {
                         let first_stolen = clc_query_get_first_ctaid_x(resp_lo, resp_hi);
                         raw_tile_idx = first_stolen / 2;
                     }
+                    cuda_device::grid::dependency::trigger_dependents();
                 }
             }
 
@@ -633,7 +606,7 @@ mod kernels {
                             );
 
                             stage += 1;
-                            if stage == num_stages {
+                            if stage == num_stages_m256 {
                                 stage = 0;
                                 tma_parity ^= 1;
                             }
@@ -671,9 +644,9 @@ mod kernels {
                 );
 
                 let mut epi_step: usize = 0;
-                let w_base = (warp_id as usize) * 128;
-                let l_base = (tid as usize) * 4;
-                let swz_mask = ((lane_id >> 1) as usize) & 3;
+                let w_base = (warp_id as usize) * EPI_WARP_PKTS;
+                let l_base = (tid as usize) * EPI_ROW_PKTS;
+                let swz_mask = (lane_id as usize) & 7;
 
                 loop {
                     let t_slot = (epi_tile_iter & 7) as usize;
@@ -710,80 +683,77 @@ mod kernels {
                     let t_row = warp_id * 32;
                     let box_row = (tile_m * 256 + my_rank * 128 + t_row) as i32;
                     let tmem_base = tmem_addr + tmem_stage_offset + (t_row << 16);
-                    let num_boxes: u32 = if tile_kind == TILE_KIND_N192 {
-                        6
-                    } else if tile_kind == TILE_KIND_N224 {
-                        7
-                    } else {
-                        8
-                    };
+                    let is_n192 = tile_kind == TILE_KIND_N192;
 
-                    let mut bx = 0u32;
-                    #[unroll(2)]
-                    while bx < num_boxes {
-                        let col_off = bx * 32;
-                        let raw = tcgen05_ld_32x32b_x32_raw(tmem_base + col_off);
-                        tcgen05_load_wait();
-                        if bx + 1 == num_boxes {
-                            tcgen05_fence_before_thread_sync();
-                            if lane_id == 0 {
-                                if elect_one_cta {
-                                    if accum_stage == 0 {
-                                        mbarrier_arrive(&raw const ACCUM_EMPTY0);
+                    let chunks: usize = if is_n192 { 3 } else { 4 };
+                    let mut c = 0usize;
+                    #[unroll]
+                    while c < 4 {
+                        if c < chunks {
+                            let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + (c as u32) * 64);
+                            tcgen05_load_wait();
+                            if c + 1 == chunks {
+                                tcgen05_fence_before_thread_sync();
+                                if lane_id == 0 {
+                                    if elect_one_cta {
+                                        if accum_stage == 0 {
+                                            mbarrier_arrive(&raw const ACCUM_EMPTY0);
+                                        } else {
+                                            mbarrier_arrive(&raw const ACCUM_EMPTY1);
+                                        }
+                                    } else if accum_stage == 0 {
+                                        mbarrier_arrive_cluster(leader_accum_empty0_addr);
                                     } else {
-                                        mbarrier_arrive(&raw const ACCUM_EMPTY1);
+                                        mbarrier_arrive_cluster(leader_accum_empty1_addr);
                                     }
-                                } else if accum_stage == 0 {
-                                    mbarrier_arrive_cluster(leader_accum_empty0_addr);
-                                } else {
-                                    mbarrier_arrive_cluster(leader_accum_empty1_addr);
                                 }
                             }
-                        }
 
-                        let stage_off = (epi_step & 3) * 512;
-                        if epi_step >= 4 {
-                            if lane_id == 0 {
-                                cp_async_bulk_wait_group_read(3);
+                            let stage_off = (epi_step & 1) * EPI_STAGE_PKTS;
+                            if epi_step >= 2 {
+                                if lane_id == 0 {
+                                    cp_async_bulk_wait_group_read(1);
+                                }
+                                warp::sync_mask(u32::MAX);
                             }
+                            let mut p = 0usize;
+                            #[unroll]
+                            while p < 8 {
+                                let b = p * 8;
+                                SMEM_EPI[stage_off + l_base + (p ^ swz_mask)] = U32x4(
+                                    cvt_bf16x2_f32(
+                                        f32::from_bits(raw[b]),
+                                        f32::from_bits(raw[b + 1]),
+                                    ),
+                                    cvt_bf16x2_f32(
+                                        f32::from_bits(raw[b + 2]),
+                                        f32::from_bits(raw[b + 3]),
+                                    ),
+                                    cvt_bf16x2_f32(
+                                        f32::from_bits(raw[b + 4]),
+                                        f32::from_bits(raw[b + 5]),
+                                    ),
+                                    cvt_bf16x2_f32(
+                                        f32::from_bits(raw[b + 6]),
+                                        f32::from_bits(raw[b + 7]),
+                                    ),
+                                );
+                                p += 1;
+                            }
+                            fence_proxy_async_shared_cta();
                             warp::sync_mask(u32::MAX);
+                            if lane_id == 0 {
+                                cp_async_bulk_tensor_2d_s2g(
+                                    (&raw const SMEM_EPI[stage_off + w_base]).cast::<u8>(),
+                                    c_tma,
+                                    (col_bf16_start + (c as u32) * 64) as i32,
+                                    box_row,
+                                );
+                                cp_async_bulk_commit_group();
+                            }
+                            epi_step += 1;
                         }
-
-                        let mut q = 0usize;
-                        #[unroll]
-                        while q < 4 {
-                            let b = q * 8;
-                            SMEM_EPI[stage_off + l_base + (q ^ swz_mask)] = U32x4(
-                                cvt_bf16x2_f32(f32::from_bits(raw[b]), f32::from_bits(raw[b + 1])),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 2]),
-                                    f32::from_bits(raw[b + 3]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 4]),
-                                    f32::from_bits(raw[b + 5]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 6]),
-                                    f32::from_bits(raw[b + 7]),
-                                ),
-                            );
-                            q += 1;
-                        }
-
-                        fence_proxy_async_shared_cta();
-                        warp::sync_mask(u32::MAX);
-                        if lane_id == 0 {
-                            cp_async_bulk_tensor_2d_s2g(
-                                (&raw const SMEM_EPI[stage_off + w_base]).cast::<u8>(),
-                                c_tma,
-                                (col_bf16_start + col_off) as i32,
-                                box_row,
-                            );
-                            cp_async_bulk_commit_group();
-                        }
-                        epi_step += 1;
-                        bx += 1;
+                        c += 1;
                     }
 
                     epi_tile_iter += 1;
@@ -819,9 +789,11 @@ mod kernels {
     )]
     #[kernel(unchecked_indexing)]
     #[cluster_launch(2, 1, 1)]
+    #[programmatic_dependent_launch]
     pub unsafe fn gemm_sol_clc_multicast_4_stage_pipeline_large(
         #[grid_constant] a_tma: &TmaDescriptor,
         #[grid_constant] b_tma: &TmaDescriptor,
+        #[grid_constant] _b_tma_tail: &TmaDescriptor,
         #[grid_constant] c_tma: &TmaDescriptor,
         n: i32,
         k: i32,
@@ -948,6 +920,7 @@ mod kernels {
             // Phase 1: Warp 4 (lane 0) — 7-Stage Multicast TMA Producer + Wave-Tail Balancing + Overlapped CLC.
             if warp_id == TMA_WARP {
                 if lane_id == 0 {
+                    cuda_device::grid::dependency::wait();
                     let mut stage: usize = 0;
                     let mut mma_parity: u32 = 1;
                     let mut tile_seq: usize = 0;
@@ -1177,6 +1150,7 @@ mod kernels {
                         let first_stolen = clc_query_get_first_ctaid_x(resp_lo, resp_hi);
                         raw_tile_idx = first_stolen / 2;
                     }
+                    cuda_device::grid::dependency::trigger_dependents();
                 }
             }
 
@@ -1375,6 +1349,22 @@ mod kernels {
                                 tmem_addr + tmem_stage_offset + (tmem_row << 16) + col_offset,
                             );
                             tcgen05_load_wait();
+                            if tmem_row_block == 1 && col_chunk + 1 == col_chunks {
+                                tcgen05_fence_before_thread_sync();
+                                if lane_id == 0 {
+                                    if elect_one_cta {
+                                        if accum_stage == 0 {
+                                            mbarrier_arrive(&raw const ACCUM_EMPTY0);
+                                        } else {
+                                            mbarrier_arrive(&raw const ACCUM_EMPTY1);
+                                        }
+                                    } else if accum_stage == 0 {
+                                        mbarrier_arrive_cluster(leader_accum_empty0_addr);
+                                    } else {
+                                        mbarrier_arrive_cluster(leader_accum_empty1_addr);
+                                    }
+                                }
+                            }
 
                             let max_pairs: usize =
                                 if tile_kind == TILE_KIND_N224 && col_chunk == 3 {
@@ -1440,21 +1430,6 @@ mod kernels {
                         tmem_row_block += 1;
                     }
 
-                    tcgen05_fence_before_thread_sync();
-                    if lane_id == 0 {
-                        if elect_one_cta {
-                            if accum_stage == 0 {
-                                mbarrier_arrive(&raw const ACCUM_EMPTY0);
-                            } else {
-                                mbarrier_arrive(&raw const ACCUM_EMPTY1);
-                            }
-                        } else if accum_stage == 0 {
-                            mbarrier_arrive_cluster(leader_accum_empty0_addr);
-                        } else {
-                            mbarrier_arrive_cluster(leader_accum_empty1_addr);
-                        }
-                    }
-
                     epi_tile_iter += 1;
                 }
                 if s2g_issued && lane_id == 0 {
@@ -1476,23 +1451,25 @@ mod kernels {
     ///
     /// Eliminates cross-SM `cluster_sync()`, `CLC` GigaThread round-trips, and `16x256b` warp butterfly
     /// shuffles by combining a `4`-stage TMA ring (`192 KiB`), a `2`-stage `TMEM` ring (`2 x 256` cols),
-    /// zero-shuffle `tcgen05_ld_32x32b_x64_raw` loads, and per-warp `18 KiB` `SMEM_EPI` (`32 x 9` `U32x4`)
-    /// into `128`-byte (`1` full L2 cache line per row) coalesced global `STG.E.128` bursts:
+    /// zero-shuffle `tcgen05_ld_32x32b_x64_raw` loads, double-buffered `32 KiB` `SWIZZLE_128B` TMA `S2G`
+    /// (`SMEM_EPI`), and Programmatic Dependent Launch (`PDL`):
     ///
     /// ```text
-    /// [148 Persistent CTAs] ──► [4-Stage TMA (192 KiB)] ──► [2-Stage TMEM (2x256)] ──► [32x32b.x64 -> SMEM_EPI -> 128B STG.E.128]
+    /// [148 Persistent CTAs] -> [4-Stage TMA (192 KiB)] -> [2-Stage TMEM (2x256)] -> [32x32b.x64 -> SMEM_EPI -> TMA S2G]
     /// ```
     ///
     /// # Safety
     ///
     /// Requires `sm_100a` (`grid = (148, 1, 1)`, `block = (192, 1, 1)`), `128B`-swizzled TMA descriptors
-    /// (`A`: `64x128`, `B`: `64x64`), `output` sized to `M * N / 2` `u32` words, and `M >= 256`, `N >= 256`,
+    /// (`A`: `64x128`, `B`: `64x256` and `64x192`, `C`: `64x32`), and `M >= 256`, `N >= 256`,
     /// `K >= 64` aligned to `(256, 256, 64)`.
     #[kernel(unchecked_indexing)]
+    #[programmatic_dependent_launch]
     #[cuda_device::launch_bounds(192)]
     pub unsafe fn gemm_sol_short_k_m128n256(
         #[grid_constant] a_tma: &TmaDescriptor,
         #[grid_constant] b_tma: &TmaDescriptor,
+        #[grid_constant] b_tma_tail: &TmaDescriptor,
         #[grid_constant] c_tma: &TmaDescriptor,
         _n: i32,
         k: i32,
@@ -1581,6 +1558,7 @@ mod kernels {
 
             if warp_id == TMA_WARP {
                 if lane_id == 0 {
+                    cuda_device::grid::dependency::wait();
                     let mut stage: usize = 0;
                     let mut mma_parity: u32 = 1;
                     let mut raw_tile_idx = cta_id;
@@ -1654,33 +1632,20 @@ mod kernels {
                                 m_offset,
                                 tma_bar_mut,
                             );
-                            cp_async_bulk_tensor_2d_g2s_cta(
-                                smem_b_ptr,
-                                b_tma,
-                                k_base,
-                                n_offset,
-                                tma_bar_mut,
-                            );
-                            cp_async_bulk_tensor_2d_g2s_cta(
-                                smem_b_ptr.add(8_192),
-                                b_tma,
-                                k_base,
-                                n_offset + 64,
-                                tma_bar_mut,
-                            );
-                            cp_async_bulk_tensor_2d_g2s_cta(
-                                smem_b_ptr.add(16_384),
-                                b_tma,
-                                k_base,
-                                n_offset + 128,
-                                tma_bar_mut,
-                            );
-                            if !is_n192 {
+                            if is_n192 {
                                 cp_async_bulk_tensor_2d_g2s_cta(
-                                    smem_b_ptr.add(24_576),
+                                    smem_b_ptr,
+                                    b_tma_tail,
+                                    k_base,
+                                    n_offset,
+                                    tma_bar_mut,
+                                );
+                            } else {
+                                cp_async_bulk_tensor_2d_g2s_cta(
+                                    smem_b_ptr,
                                     b_tma,
                                     k_base,
-                                    n_offset + 192,
+                                    n_offset,
                                     tma_bar_mut,
                                 );
                             }
@@ -1694,6 +1659,7 @@ mod kernels {
                         }
                         raw_tile_idx += grid_ctas;
                     }
+                    cuda_device::grid::dependency::trigger_dependents();
                 }
             } else if warp_id == MMA_WARP {
                 if lane_id == 0 {

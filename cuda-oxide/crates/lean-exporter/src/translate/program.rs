@@ -1958,6 +1958,24 @@ pub(super) fn translate_mir_program(
                     stmts.push(MirStmt::SyncThreads);
                     cfg_blocks[new_b].ops.push(CfgOpItem::ClusterSync);
                 }
+                "nvvm.grid_dependency_wait" => {
+                    if !spec.uniform_barriers {
+                        return Err(reject(
+                            &opid,
+                            "`grid::dependency::wait` in a `#[verify]` kernel requires `uniform_barriers`",
+                        ));
+                    }
+                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepWait);
+                }
+                "nvvm.grid_dependency_launch_dependents" => {
+                    if !spec.uniform_barriers {
+                        return Err(reject(
+                            &opid,
+                            "`grid::dependency::trigger_dependents` in a `#[verify]` kernel requires `uniform_barriers`",
+                        ));
+                    }
+                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepTrigger);
+                }
                 "nvvm.fence_proxy_async_shared_cta"
                 | "nvvm.fence_mbarrier_init_release_cluster"
                 | "nvvm.fence_acquire_shared_cluster_cluster"
@@ -2876,8 +2894,12 @@ pub(super) fn translate_mir_program(
                         }
                     }
                     match tags.get(&ptr_v).copied() {
-                        Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr) => {}
+                        Some(LocalTag::StackSlot) => {}
+                        Some(LocalTag::UnverifiedPtr) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                        }
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             if matches!(params.get(p), Some(MirParamKind::Slice(false))) {
                                 return Err(reject(
                                     "mir.store",
@@ -3719,6 +3741,7 @@ pub(super) fn translate_mir_program(
                     let (ptr_v, res) = (op.get_operand(0), op.get_result(0));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             let actual_eb = ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx));
                             if expected_eb > 0 && actual_eb != expected_eb {
@@ -3866,6 +3889,9 @@ pub(super) fn translate_mir_program(
                                 tags.get(&ptr_v),
                                 Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr)
                             ) {
+                                if matches!(tags.get(&ptr_v), Some(LocalTag::UnverifiedPtr)) {
+                                    cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                                }
                                 tags.insert(res, LocalTag::UnverifiedPtr);
                                 stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                             } else {
@@ -4304,6 +4330,7 @@ pub(super) fn translate_mir_program(
                         .unwrap_or_else(|| ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx)));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             if expected_eb == 0 || actual_eb != expected_eb {
                                 return Err(reject(

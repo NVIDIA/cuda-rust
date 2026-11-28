@@ -133,8 +133,10 @@ def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
   (∀ wBlk : Nat, wBlk ∈ warpSyncBlocks cfg →                --   (7) every `warp::sync_mask` uses full `0xffff_ffff` mask
     ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) = true ∧
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY = true) ∧ -- and warp-convergent control flow, AND
-  validMbarArrivalCounts cfg = true ∧                       --   (8) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
-  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --   (9) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
+  (∀ pBlk : Nat, pBlk ∈ exposedPdlDepBlocks cfg →           --   (8) when PDL (`griddepcontrol`) is active, every global/TMA
+    ¬ PathAvoiding cfg (pdlWaitBlocks cfg) 0 pBlk) ∧        --       access or `trigger_dependents` is dominated from entry `0` by `grid::dependency::wait()`, AND
+  validMbarArrivalCounts cfg = true ∧                       --   (9) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
+  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (10) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
     tmemAllocSites cfg = [] →
     SafeCtaExecution false cfg ∧ NoUnbackpressuredLoop cfg) --       `mbarrier` & TMA `S2G` proxy/wait invariants hold on all paths.
 

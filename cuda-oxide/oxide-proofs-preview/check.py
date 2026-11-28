@@ -40,6 +40,7 @@ REJECTED_BARRIERS = (
     ("RejectedDivergentWarpVote.lean", "full-warp vote collective inside sub-warp divergent guard"),
     ("RejectedSubwarpSyncMask.lean", "sub-warp divergent warp::sync_mask"),
     ("RejectedTmaS2GMissingFence.lean", "TMA S2G store without fence_proxy_async_shared_cta"),
+    ("RejectedPdlMissingWait.lean", "PDL trigger_dependents / global access without grid::dependency::wait"),
 )
 
 

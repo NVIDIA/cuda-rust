@@ -294,6 +294,23 @@ pub(super) fn cuda_module_cooperative(attrs: &[syn::Attribute]) -> syn::Result<b
     Ok(false)
 }
 
+pub(super) fn cuda_module_programmatic_dependent_launch(
+    attrs: &[syn::Attribute],
+) -> syn::Result<bool> {
+    for attr in attrs {
+        if attr_path_ends_with(attr, "programmatic_dependent_launch") {
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
+                ));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn cuda_module_launch_contract(
     attrs: &[syn::Attribute],
     _fn_name: &Ident,

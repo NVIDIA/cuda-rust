@@ -303,6 +303,12 @@ pub enum CfgOpItem {
     TmemFenceAfterSync,
     /// Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`).
     WarpSyncFull,
+    /// Programmatic Dependent Launch wait (`grid::dependency::wait`, PTX `griddepcontrol.wait`).
+    GridDepWait,
+    /// Programmatic Dependent Launch trigger (`grid::dependency::trigger_dependents`, PTX `griddepcontrol.launch_dependents`).
+    GridDepTrigger,
+    /// Global-memory read, write, or atomic operation (`MirMemSpace.global`).
+    GlobalMemAccess,
 }
 
 /// One basic block transcribed into `CudaOxide.Mir.ControlFlow.CfgBlock`.

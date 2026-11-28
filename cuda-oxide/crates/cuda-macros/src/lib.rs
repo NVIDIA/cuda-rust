@@ -901,6 +901,20 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
     launch_attrs::cooperative_launch_entry(attr, item)
 }
 
+/// Marks a kernel inside `#[cuda_module]` for Programmatic Dependent Launch
+/// (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`).
+///
+/// Enabling programmatic dependent launch lets a successor kernel launch onto
+/// idle SMs as soon as the predecessor kernel executes
+/// `cuda_device::grid::dependency::trigger_dependents()`, and requires the
+/// successor kernel to call `cuda_device::grid::dependency::wait()` before
+/// accessing dependent global memory. May be combined with
+/// `#[cluster_launch(x, y, z)]`.
+#[proc_macro_attribute]
+pub fn programmatic_dependent_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
+    launch_attrs::programmatic_dependent_launch_entry(attr, item)
+}
+
 /// Marks a function as a CUDA device function.
 ///
 /// Device functions run on the GPU and can be called from kernels or other device functions,

@@ -5,19 +5,20 @@ SPDX-License-Identifier: Apache-2.0
 
 import CudaOxide.Mir.ControlFlow
 import CudaOxide.Mir.Program
+import CudaOxide.Mir.DeriveCfg
 
 /-!
 # Declarative Control-Flow & Lifecycle Contracts (`CudaOxide.Contracts.ControlFlow`)
 
 Defines the path-level and operational reachability propositions (`Prop`) proved
-in Lean 4 over a kernel's transcribed `MirFunc` and `ControlFlowCfg`, mapping
-1-to-1 to the control-flow clauses written in `#[verify(...)]`:
+in Lean 4 over a kernel's transcribed `MirFunc` (and its Lean-derived
+`ControlFlowCfg`), mapping 1-to-1 to the control-flow clauses in `#[verify(...)]`:
 
 ```text
   Rust `#[verify(...)]` Clause     Lean Proposition (`CudaOxide.Contracts.ControlFlow`)
   ────────────────────────────     ────────────────────────────────────────────────────
-  `uniform_barriers`               `UniformBarriers mirFunc controlFlowCfg`
-  `tmem_lifecycle`                 `TmemLifecycle controlFlowCfg`
+  `uniform_barriers`               `UniformBarriers mirFunc`
+  `tmem_lifecycle`                 `TmemLifecycleMir mirFunc` (`TmemLifecycle cfg`)
 ```
 
 Every proposition quantifies over inductive CFG paths (`PathAvoiding`) and
@@ -159,27 +160,31 @@ def armReachesEdge (cfg : ControlFlowCfg) (u armBlk armIdx : Nat) (avoid : List 
     (e : Nat × Nat × Nat × Nat × Nat × Nat) : Prop :=
   (e.2.2.2.1 = u ∧ e.2.2.2.2.1 = armIdx) ∨ PathAvoiding cfg avoid armBlk e.2.2.2.1
 
-/-- Declarative `Split -> Assign -> Meet` CTA-uniformity invariant over `MirFunc`:
-    `uniVars` and `rfPtrs` name the cross-block SSA variables guaranteed CTA-uniform
-    (resp. race-free `SharedArray` pointers), while `checkExecUniStmts` steps block-local
-    scratch registers sequentially to each block's terminator (`exitAt b`). -/
-def MirValidUniSet (f : MirFunc) (uniVars rfPtrs uniConds : List Nat) : Prop :=
+/-- Declarative `Split -> Assign -> Meet` CTA-uniformity (`allowWarpDiv = false`) or
+    32-lane warp-uniformity (`allowWarpDiv = true` on 1D blocks) invariant over `MirFunc`:
+    `uniVars` and `rfPtrs` name the cross-block SSA variables guaranteed uniform across the
+    scope, while `checkExecUniStmtsWith` steps block-local scratch registers to `exitAt b`. -/
+def MirValidUniSetWith (allowWarpDiv : Bool) (f : MirFunc) (uniVars rfPtrs uniConds : List Nat) : Prop :=
   let mcfg := mirToCfg f
   let allEdges := collectAllArgEdges f
-  let exitAt := fun b => checkExecUniStmts f uniVars rfPtrs uniVars rfPtrs (f.blockAt b).stmts
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], Assoc16.empty)
+  let gUni := NatSet16.ofList uniVars
+  let gRf := NatSet16.ofList rfPtrs
+  let initTx := if allowWarpDiv then NatSet16.ofList seedTx else NatSet16.empty
+  let exitAt := fun b => checkExecUniStmtsSet allowWarpDiv f gUni gRf initTx seedC gUni gRf (f.blockAt b).stmts
   (∀ v : Nat, v ∈ (f.blockAt 0).args.map BlockArg.varId → v ∉ rfPtrs) ∧ -- (1) Entry params are not SMEM pointers,
   (∀ b : Nat, b < f.blocks.length → (exitAt b).1 = true) ∧  -- (2) Every assignment to `uniVars`/`rfPtrs` is valid,
   (∀ e : Nat × Nat × Nat × Nat × Nat × Nat, e ∈ allEdges →  -- (3) Incoming block-argument edges preserve uniformity:
-    (e.2.2.1 ∈ uniVars → e.2.2.2.2.2 ∈ (exitAt e.2.2.2.1).2.1) ∧
-    (e.2.2.1 ∈ rfPtrs → e.2.2.2.2.2 ∈ (exitAt e.2.2.2.1).2.2)) ∧
+    (e.2.2.1 ∈ uniVars → (exitAt e.2.2.2.1).2.1.contains e.2.2.2.2.2 = true) ∧
+    (e.2.2.1 ∈ rfPtrs → (exitAt e.2.2.2.1).2.2.contains e.2.2.2.2.2 = true)) ∧
   (∀ mb : Nat, mb < f.blocks.length →                       -- (4) Every `cond ∈ uniConds` is exit-uniform at its `condBr`:
     ∀ cond tBlk fBlk : Nat, ∀ tArgs fArgs : List Nat,
       (f.blockAt mb).term = .condBr cond tBlk tArgs fBlk fArgs →
-      cond ∈ uniConds → cond ∈ (exitAt mb).2.1) ∧
+      cond ∈ uniConds → (exitAt mb).2.1.contains cond = true) ∧
   (∀ u : Nat, u < f.blocks.length →                         -- (5) `Split -> Assign -> Meet`: for every divergent `condBr` at `u`,
     ∀ cond tBlk fBlk : Nat, ∀ tArgs fArgs : List Nat,
       (f.blockAt u).term = .condBr cond tBlk tArgs fBlk fArgs →
-      cond ∉ (exitAt u).2.1 →
+      (exitAt u).2.1.contains cond = false →
       ∃ mOpt : Option Nat,                                  --     there exists an optional single reconvergence block `mOpt` with:
         (∀ m : Nat, mOpt = some m →                         --     • if `mOpt = some m`, `m ≠ u` post-dominates `u` to all `return`s,
           m ≠ u ∧ ∀ ret : Nat, ret ∈ returnBlocks mcfg → ¬ PathAvoiding mcfg [m] u ret) ∧
@@ -198,30 +203,17 @@ def MirValidUniSet (f : MirFunc) (uniVars rfPtrs uniConds : List Nat) : Prop :=
           (armReachesEdge mcfg u tBlk 0 avoid e ∨ armReachesEdge mcfg u fBlk 1 avoid e) →
           e.2.2.2.2.2 = e.2.2.1))
 
-/-- Downgrade `.uniform` and `.posLoopExit` branch labels at block `cb` to `.unknown` whenever
-    its recorded `condVarOpt` is not in the certified `uniConds` list. -/
-def refineCfgWithUni (cfg : ControlFlowCfg) (uniConds : List Nat) : ControlFlowCfg :=
-  { cfg with
-    blocks := cfg.blocks.map fun cb =>
-      let condUni :=
-        match cb.condVarOpt with
-        | some cond => uniConds.contains cond
-        | none => false
-      if condUni then cb
-      else
-        { cb with
-          succs := cb.succs.map fun (bc, dst) =>
-            match bc with
-            | .uniform | .posLoopExit _ => (.unknown, dst)
-            | _ => (bc, dst) } }
+/-- Shorthand CTA-uniformity invariant (`allowWarpDiv = false`). -/
+abbrev MirValidUniSet := MirValidUniSetWith false
 
-/-- **`uniform_barriers`**: There exists a CTA-uniformity set `(uniVars, rfPtrs, uniConds)`
-    certified over `f` (`MirValidUniSet f uniVars rfPtrs uniConds`) under which the refined
-    `ControlFlowCfg` satisfies all structural barrier-uniformity and lifecycle obligations. -/
-def UniformBarriers (f : MirFunc) (cfg : ControlFlowCfg) : Prop :=
-  ∃ uniVars rfPtrs uniConds : List Nat,                     -- Certified CTA-uniform SSA variables & condition IDs:
-    MirValidUniSet f uniVars rfPtrs uniConds ∧              --   (1) Satisfies `Split -> Assign -> Meet` over `f`, AND
-    UniformBarriersCfg (refineCfgWithUni cfg uniConds)      --   (2) Proves `UniformBarriersCfg` after downgrading divergent branches.
+/-- **`uniform_barriers`**: There exist certified CTA-uniform `(uniVars, rfPtrs, uniConds)` and
+    certified warp-uniform `(warpVars, warpRfPtrs, warpUniConds)` sets over `f` under which the
+    Lean-derived `deriveControlFlowCfg f uniConds warpUniConds` satisfies `UniformBarriersCfg`. -/
+def UniformBarriers (f : MirFunc) : Prop :=
+  ∃ (allowWarp : Bool) (uniVars rfPtrs uniConds warpVars warpRfPtrs warpUniConds : List Nat), -- Certified CTA & warp uniformity sets:
+    MirValidUniSetWith false f uniVars rfPtrs uniConds ∧    --   (1) CTA-uniform `Split -> Assign -> Meet` holds over `f`,
+    MirValidUniSetWith allowWarp f warpVars warpRfPtrs warpUniConds ∧ -- (2) CTA- or warp-uniform `Split -> Assign -> Meet` holds, AND
+    UniformBarriersCfg (deriveControlFlowCfg f uniConds warpUniConds) -- (3) Derived `ControlFlowCfg` satisfies all barrier/proxy obligations.
 
 /-- **`tmem_lifecycle`**: Blackwell Tensor Memory (`TMEM`) is allocated once by a
     single full 32-lane warp with a valid power-of-two column count in `[32, 512]`,
@@ -247,5 +239,13 @@ def TmemLifecycle (cfg : ControlFlowCfg) : Prop :=
   validMbarArrivalCounts cfg = true ∧                       --   (8) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts,
   SafeCtaExecution true cfg ∧                               -- Full `tcgen05` / `TMEM` / proxy / `mbarrier` state machine holds,
   NoUnbackpressuredLoop cfg                                 -- AND cyclic `TMEM` / TMA loops enforce back-pressure.
+
+/-- **`tmem_lifecycle` on `MirFunc`**: Certified CTA-uniform and warp-uniform sets over `f`
+    establish `TmemLifecycle` on the Lean-derived `deriveControlFlowCfg f uniConds warpUniConds`. -/
+def TmemLifecycleMir (f : MirFunc) : Prop :=
+  ∃ (allowWarp : Bool) (uniVars rfPtrs uniConds warpVars warpRfPtrs warpUniConds : List Nat), -- Certified CTA & warp uniformity sets:
+    MirValidUniSetWith false f uniVars rfPtrs uniConds ∧    --   (1) CTA-uniform `Split -> Assign -> Meet` holds over `f`,
+    MirValidUniSetWith allowWarp f warpVars warpRfPtrs warpUniConds ∧ -- (2) CTA- or warp-uniform `Split -> Assign -> Meet` holds, AND
+    TmemLifecycle (deriveControlFlowCfg f uniConds warpUniConds) -- (3) Derived `ControlFlowCfg` satisfies `TmemLifecycle`.
 
 end CudaOxide.Contracts.ControlFlow

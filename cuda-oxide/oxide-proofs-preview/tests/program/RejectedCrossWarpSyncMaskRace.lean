@@ -29,14 +29,7 @@ def crossWarpMir : MirFunc :=
                   .assign 9 (.ptrOffset 2 8), .assign 10 (.load 9)]
       , term := .ret } ] }
 
-def crossWarpCfg : ControlFlowCfg :=
-  { blockDimX := 64, blockDimY := 1, numShared := 1, numBarriers := 0
-  , blocks := [
-      { ops := [.sharedWrite 0], succs := [(.always, 1)] },
-      { ops := [.syncWarp true], succs := [(.always, 2)] },
-      { ops := [.sharedRead 0], isReturn := true } ] }
-
-cfg_def_uni_state_map crossWarpMir crossWarpCfg
+cfg_def_mir_control_flow crossWarpMir
 mir_def_sym_table crossWarpMir
 
 theorem crossWarpMir_valid :
@@ -46,17 +39,20 @@ theorem crossWarpEvents_eq :
     CudaOxide.Proofs.Program.collectSymMemEvents crossWarpMir symTable = symMemEvents := rfl
 
 theorem crossWarpUni_valid :
-    CudaOxide.Proofs.ControlFlow.checkMirValidUniSetFast crossWarpMir cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true := rfl
+    CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith false crossWarpMir cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true := rfl
+
+theorem crossWarpWarpUni_valid :
+    CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith true crossWarpMir cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true := rfl
 
 theorem crossWarpBarriers_valid :
-    CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgRefined cfgUniStateMap = true := rfl
+    CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgDerived cfgStateMap = true := rfl
 
 theorem crossWarp_uniform_barriers :
-    UniformBarriers crossWarpMir crossWarpCfg :=
-  CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs rfl rfl rfl rfl rfl crossWarpUni_valid crossWarpBarriers_valid
+    UniformBarriers crossWarpMir :=
+  CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs crossWarpUni_valid crossWarpWarpUni_valid crossWarpBarriers_valid rfl rfl rfl rfl rfl rfl rfl
 
 -- Intentionally false: `(tx + 32) % 64` crosses from Warp 0 into Warp 1 across `syncWarp` alone.
 theorem rejected_cross_warp_sync_mask_race :
-    MirNoSharedRace crossWarpMir crossWarpCfg 0 := by
+    MirNoSharedRace crossWarpMir 0 := by
   apply CudaOxide.Proofs.Program.vcNoSharedRace_of_table crossWarp_uniform_barriers crossWarpMir_valid crossWarpEvents_eq (by mir_bind_shared_pairs)
   mir_vc crossWarpMir

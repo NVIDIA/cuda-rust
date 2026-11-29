@@ -79,12 +79,6 @@ impl BlockGraph {
         }
     }
 
-    /// Return the total number of basic blocks in the function region.
-    /// Entry block is always index `0` when non-empty.
-    pub(super) fn len(&self) -> usize {
-        self.blocks.len()
-    }
-
     /// Look up the 0-based block index of `target` in `self.blocks`.
     /// Returns `None` if `target` is outside this function region.
     pub(super) fn idx_of(&self, target: Ptr<BasicBlock>) -> Option<usize> {
@@ -266,16 +260,4 @@ pub(super) fn parse_tcgen05_cp_shape(opid: &str) -> Option<(u64, u64)> {
         "32x128b_warpx4" => Some((128, 4)),
         _ => None,
     }
-}
-
-/// Decode `(height_lanes, width_cols)` from a constant 32-bit `Tcgen05InstructionDescriptor`.
-/// Halves the per-CTA `M` lane height when `.cta_group::2` (`is_cg2`) is active.
-pub(super) fn decode_tcgen05_idesc_shape(raw: u128, is_cg2: bool) -> Option<(u64, u64)> {
-    let v = u32::try_from(raw).ok()?;
-    let n_dim = u64::from(((v >> 17) & 0x3F) * 8);
-    let m_full = u64::from(((v >> 24) & 0x1F) * 16);
-    if n_dim == 0 || m_full == 0 {
-        return None;
-    }
-    Some((if is_cg2 { m_full / 2 } else { m_full }, n_dim))
 }

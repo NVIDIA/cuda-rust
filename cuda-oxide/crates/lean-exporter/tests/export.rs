@@ -661,11 +661,9 @@ fn verifies_2d_sgemm_tiled_views_and_rejects_shared_races_oob_and_divergent_barr
         "early_cond = mir.lt (tx, k) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;\n    mir.cond_br (early_cond) [^exit, ^enter_loop] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>\n\n  ^enter_loop():\n    mir.goto (zero_f32, zero_u32) [^tile_header] []: <(builtin.fp32, builtin.integer ui32) -> ()>",
     );
     let divergent_lean = export_named_source(&divergent_barrier, "sgemm_tiled_views")
-        .expect("exports controlFlowCfg for divergent barrier obligation");
-    assert!(
-        divergent_lean
-            .contains("CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc controlFlowCfg")
-    );
+        .expect("exports MirFunc for divergent barrier obligation");
+    assert!(divergent_lean.contains("CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc"));
+    assert!(!divergent_lean.contains("def controlFlowCfg"));
     let err = lean_exporter::runner::check_generated_lean(&divergent_lean, &lean_dir)
         .expect_err("Lean must reject divergent barrier when early return skips barrier loop");
     assert!(
@@ -1014,7 +1012,8 @@ fn verifies_stage5_async_copy_and_mbarrier_token_ordering() {
     );
     let oversized_lean =
         export_named_source(&oversized_tma, "async_copy_stage").expect("exports oversized TMA OOB");
-    assert!(oversized_lean.contains("8192)"));
+    assert!(oversized_lean.contains("(.constInt 32 32768)"));
+    assert!(oversized_lean.contains("(.mbarArriveExpectTx"));
     let err = lean_exporter::runner::check_generated_lean(&oversized_lean, &lean_dir)
         .expect_err("Lean must reject 32 KB TMA transfer into 16 KB (4096-float) TILE");
     assert!(
@@ -1554,8 +1553,8 @@ fn verifies_stage6_tcgen05_tmem_proxy_and_mbarrier_lifecycle() {
         1,
     );
     let nested_3_lean = export_named_source(&nested_3_ifs_dealloc, "tcgen05_matmul_verified")
-        .expect("transcribes 3-deep nested unknown ifs around tcgen05_dealloc into controlFlowCfg");
-    assert!(nested_3_lean.contains(".warpUniform"));
+        .expect("transcribes 3-deep nested unknown ifs around tcgen05_dealloc into MirFunc");
+    assert!(!nested_3_lean.contains("def controlFlowCfg"));
     lean_exporter::runner::check_generated_lean(&nested_3_lean, &lean_dir).expect_err(
         "Lean 4 must reject 3-level nested runtime `if`s around `tcgen05_dealloc` inside `if warp_id == 0`",
     );
@@ -1582,11 +1581,8 @@ fn verifies_stage6_tcgen05_tmem_proxy_and_mbarrier_lifecycle() {
         1,
     );
     let use_before_wait_lean = export_named_source(&use_before_ld_wait, "tcgen05_matmul_verified")
-        .expect("transcribes tmemLoadUse before tmemLoadWait into controlFlowCfg");
-    assert!(
-        use_before_wait_lean
-            .contains("(.tmemLoad 0), (.tmemLoadUse 0), (.sharedWrite 2), .tmemLoadWait")
-    );
+        .expect("transcribes tmemLoadUse before tmemLoadWait into MirFunc");
+    assert!(use_before_wait_lean.contains("(.cfgNote (.tmemLoadUse 0))"));
     lean_exporter::runner::check_generated_lean(&use_before_wait_lean, &lean_dir).expect_err(
         "Lean 4 must reject reading `tcgen05_ld` register before `tcgen05_load_wait()`",
     );
@@ -1599,7 +1595,7 @@ fn verifies_stage6_tcgen05_tmem_proxy_and_mbarrier_lifecycle() {
     );
     let smem_oob_lean = export_named_source(&smem_desc_byte_oob, "tcgen05_matmul_verified")
         .expect("exports byte_offset + tile_bytes = 6144 against 4096-byte SMEM_A");
-    assert!(smem_oob_lean.contains("(.smemDescRead"));
+    assert!(smem_oob_lean.contains("(.tcgen05Mma"));
     let err = lean_exporter::runner::check_generated_lean(&smem_oob_lean, &lean_dir)
         .expect_err("Lean 4 must reject `smem_a_off + 2048` overflowing 4096-byte SMEM_A");
     assert!(
@@ -1643,7 +1639,7 @@ fn verifies_tcgen05_smem_descriptor_operation_like_the_written_out_encoding() {
     let valid_lean = export_named_source(&with_operation, "tcgen05_matmul_verified")
         .expect("the descriptor operation must export cleanly");
     assert!(valid_lean.contains("(.tcgen05SmemDesc"));
-    assert!(valid_lean.contains("(.smemDescRead"));
+    assert!(valid_lean.contains("(.tcgen05Mma"));
     assert!(valid_lean.contains("theorem verify_tmem_lifecycle"));
     lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
         .expect("the descriptor operation must pass Lean 4 verification");
@@ -1929,8 +1925,8 @@ fn verifies_stage8_warp_ring_and_rejects_slot_mismatch_wrap_oob_and_missing_back
     let ring_lean =
         export_named_source(WARP_RING_FIXTURE, "warp_ring_stage").expect("exports warp_ring_stage");
     assert!(ring_lean.contains("(.barrierSlotCheck"));
-    assert!(ring_lean.contains("(.mbarReady 0 true .ctaAcquire)"));
-    assert!(ring_lean.contains("(.posLoopExit"));
+    assert!(ring_lean.contains(".ctaAcquire)"));
+    assert!(!ring_lean.contains("def controlFlowCfg"));
     lean_exporter::runner::check_generated_lean(&ring_lean, &lean_dir)
         .expect("Lean 4 proves warp_ring_stage with 0 sorryAx");
 
@@ -2006,9 +2002,9 @@ fn verifies_stage9_cluster_dsmem_clc_and_cg2_tmem_lifecycle() {
         .expect("exports cluster_clc_stage");
     assert!(clc_lean.contains("clusterDimX := 2"));
     assert!(clc_lean.contains("(.clusterRankCheck"));
-    assert!(clc_lean.contains("(.dsmemAccess 1)"));
-    assert!(clc_lean.contains("(.clcTryCancel 0 0 true)"));
-    assert!(clc_lean.contains("(.mbarReady 0 false .clusterAcquire)"));
+    assert!(clc_lean.contains("(.mapSharedRank"));
+    assert!(clc_lean.contains("(.clcTryCancel"));
+    assert!(clc_lean.contains(".clusterAcquire)"));
     assert!(clc_lean.contains("CudaOxide.Contracts.Program.MirNoOobClusterRank mirFunc"));
     lean_exporter::runner::check_generated_lean(&clc_lean, &lean_dir)
         .expect("Lean 4 proves cluster_clc_stage with 0 sorryAx");
@@ -3287,7 +3283,7 @@ builtin.module @continue_split {
 /// Collect all source register IDs read by `stmt` via an exhaustive match over
 /// [`lean_exporter::translate::program::MirStmt`] and [`lean_exporter::translate::program::MirRhs`].
 fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<usize> {
-    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    use lean_exporter::translate::program::{MirCfgNote, MirRhs, MirStmt};
 
     match stmt {
         MirStmt::Assign(_, rhs) => match rhs {
@@ -3296,16 +3292,17 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             | MirRhs::IntCast(_, src)
             | MirRhs::Load(src)
             | MirRhs::CvtaShared(src)
-            | MirRhs::LoadTmemBase(src, _)
+            | MirRhs::LoadTmemBase(src)
             | MirRhs::AtomicOp(_, _, src, _, _)
             | MirRhs::CtaUint1(_, _, src)
             | MirRhs::CtaUnary(src) => vec![*src],
-            MirRhs::BinOp(_, _, l, r)
+            MirRhs::MapSharedRank(l, r)
+            | MirRhs::BinOp(_, _, l, r)
             | MirRhs::CheckedOvf(_, _, l, r)
             | MirRhs::CmpOp(_, l, r)
             | MirRhs::PtrOffset(l, r)
-            | MirRhs::CtaBin(l, r) => vec![*l, *r],
-            MirRhs::MbarTryWait(_, slot, _) => vec![*slot],
+            | MirRhs::CtaBin(l, r)
+            | MirRhs::MbarTryWait(_, l, r, _) => vec![*l, *r],
             MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
                 vec![*a, *lbo, *sbo, *base, *mode, *swz]
             }
@@ -3321,19 +3318,34 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             | MirRhs::CtaConst
             | MirRhs::OpaqueVal => Vec::new(),
         },
-        MirStmt::Store(p, v) | MirStmt::AtomicStore(_, p, v) | MirStmt::TmaCopyG2S(p, _, v, _) => {
+        MirStmt::Store(p, v)
+        | MirStmt::AtomicStore(_, p, v)
+        | MirStmt::MbarArriveExpectTx(_, p, v, _)
+        | MirStmt::TmaCopyG2S(p, _, v, _, _)
+        | MirStmt::ClcTryCancel(p, _, v, _)
+        | MirStmt::TmemAlloc(p, v, _)
+        | MirStmt::TmemDealloc(p, v, _)
+        | MirStmt::Tcgen05Cp(p, v, _, _, _) => {
             vec![*p, *v]
         }
+        MirStmt::Tcgen05Mma(tv, iv, dvs, _) => {
+            let mut v = vec![*tv, *iv];
+            v.extend_from_slice(dvs);
+            v
+        }
         MirStmt::AssertCond(_, r)
+        | MirStmt::SyncWarp(r)
         | MirStmt::BarrierSlotCheck(r)
         | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
-        | MirStmt::MbarArrive(_, r, _)
-        | MirStmt::MbarArriveExpectTx(_, r, _)
-        | MirStmt::TmemAlloc(r, _)
-        | MirStmt::SmemDescRead(r, _)
-        | MirStmt::TmemAccess(r, _, _, _) => vec![*r],
-        MirStmt::SyncThreads | MirStmt::SyncWarp => Vec::new(),
+        | MirStmt::MbarArrive(_, r, _, _)
+        | MirStmt::Tcgen05Ld(_, r, _, _) => vec![*r],
+        MirStmt::CfgNote(
+            MirCfgNote::MbarInit(_, r)
+            | MirCfgNote::TmaWaitGroupRead(r)
+            | MirCfgNote::WarpVoteSync(r),
+        ) => vec![*r],
+        MirStmt::SyncThreads | MirStmt::ClusterSync | MirStmt::CfgNote(_) => Vec::new(),
     }
 }
 
@@ -3617,7 +3629,7 @@ builtin.module @bar_slot_tier2 {
         valid_prog.blocks[1]
             .stmts
             .iter()
-            .any(|s| matches!(s, MirStmt::MbarArrive(0, sreg, _) if *sreg == slot_reg)),
+            .any(|s| matches!(s, MirStmt::MbarArrive(0, sreg, _, _) if *sreg == slot_reg)),
         "^use_bar MbarArrive must reference block 0's slot register {slot_reg}"
     );
 
@@ -4183,7 +4195,7 @@ mir.func @ballot_and_atomics: builtin.function <(mir.slice <builtin.fp32 ,mutabl
 "#;
     let valid_lean =
         export_named_source(valid_mir, "ballot_and_atomics").expect("transcribes ballot + atomics");
-    assert!(valid_lean.contains(".warpSyncFull"));
+    assert!(valid_lean.contains("(.cfgNote (.warpVoteSync"));
     assert!(valid_lean.contains("(.atomicOp true .block"));
     assert!(valid_lean.contains("(.atomicOp true .device"));
     assert!(valid_lean.contains("CudaOxide.Contracts.Program.MirNoGlobalRace mirFunc 1"));
@@ -4309,8 +4321,8 @@ builtin.module @warp_sync_stage {
     let valid_lean =
         export_named_source(valid_mir, "warp_sync_transpose_k").expect("exports valid warp sync");
     assert!(valid_lean.contains(".sreg .nctaidX"));
-    assert!(valid_lean.contains(".syncWarp"));
-    assert!(valid_lean.contains("(.syncWarp true)"));
+    assert!(valid_lean.contains("(.syncWarp (some"));
+    assert!(!valid_lean.contains("def controlFlowCfg"));
 
     if let Some(lean_dir) = lean_package_dir_if_available() {
         lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
@@ -4326,11 +4338,11 @@ builtin.module @warp_sync_stage {
         lean_exporter::runner::check_generated_lean(&no_sync_lean, &lean_dir)
             .expect_err("intra-warp peer read without nvvm.bar_warp_sync must fail in Lean 4");
 
-        // Negative 2: partial mask `0x0000_ffff` (`65535`) emits `(.syncWarp false)` and fails `UniformBarriers`.
+        // Negative 2: partial mask `0x0000_ffff` (`65535`) is derived as `(.syncWarp false)` inside Lean and fails `UniformBarriers`.
         let partial_mask_mir = valid_mir.replace("<4294967295: ui32>", "<65535: ui32>");
         let partial_mask_lean = export_named_source(&partial_mask_mir, "warp_sync_transpose_k")
             .expect("exports partial warp sync mask");
-        assert!(partial_mask_lean.contains("(.syncWarp false)"));
+        assert!(partial_mask_lean.contains("(.constInt 32 65535)"));
         lean_exporter::runner::check_generated_lean(&partial_mask_lean, &lean_dir)
             .expect_err("partial-mask nvvm.bar_warp_sync must fail UniformBarriers in Lean 4");
 
@@ -4400,9 +4412,9 @@ builtin.module @tma_s2g_stage {
 
     let valid_lean = export_named_source(valid_s2g_mir, "tma_s2g_epilogue_k")
         .expect("exports valid TMA S2G kernel");
-    assert!(valid_lean.contains("(.tmaCopyS2G 0)"));
-    assert!(valid_lean.contains(".tmaBulkCommitGroup"));
-    assert!(valid_lean.contains("(.tmaBulkWaitGroupRead 0)"));
+    assert!(valid_lean.contains("(.tmaCopyS2G"));
+    assert!(valid_lean.contains("(.cfgNote .tmaCommitGroup)"));
+    assert!(valid_lean.contains("(.cfgNote (.tmaWaitGroupRead"));
 
     if let Some(lean_dir) = lean_package_dir_if_available() {
         lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
@@ -4468,4 +4480,97 @@ builtin.module @tma_s2g_stage {
             "PDL kernel issuing TMA S2G or trigger_dependents without grid_dependency_wait must fail in Lean 4",
         );
     }
+}
+
+#[test]
+fn lean_derives_all_four_cfg_tags_from_mir_func_without_exporter_hints() {
+    // 1. Exported `.lean` module must NEVER contain `ControlFlowCfg` or pre-decoded shapes/parities:
+    let stage6_lean =
+        export_named_source(TCGEN05_MATMUL_FIXTURE, "tcgen05_matmul_verified").unwrap();
+    assert!(!stage6_lean.contains("ControlFlow.ControlFlowCfg"));
+    assert!(!stage6_lean.contains("def controlFlowCfg"));
+    assert!(stage6_lean.contains("deriveControlFlowCfg mirFunc"));
+    assert!(!stage6_lean.contains(".warpUniform"));
+    assert!(!stage6_lean.contains(".posLoopExit"));
+    assert!(!stage6_lean.contains(".mbarReady"));
+    assert!(!stage6_lean.contains("(.smemDescRead"));
+    assert!(stage6_lean.contains("cfg_def_mir_control_flow mirFunc"));
+    assert!(stage6_lean.contains("(.tcgen05Mma"));
+
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    // 2. Positive + Negative (`initFree` derived in Lean): polling `BAR` in `.syncedIdle` BEFORE
+    //    `mbarrier_arrive_expect_tx` with `parity = 1` derives `initFree = true` (phase 1 is
+    //    hardware-complete at init) and passes, whereas `parity = 0` derives `initFree = false`
+    //    and is rejected by Lean's `UniformBarriers`!
+    let pre_poll_template = ASYNC_COPY_FIXTURE.replacen(
+        "      ^issue_tma():\n",
+        "      ^issue_tma():\n        mir.goto () [^pre_poll] []: <() -> ()>\n\n      ^pre_poll():\n        bar_pre = mir.shared_alloc () [] [elem_type: builtin.type builtin.integer ui64, size: builtin.integer <1: i64>, alloc_key: builtin.string \"BAR\", source_name: builtin.string \"safe_async_copy::kernels::async_copy_stage::BAR\"]: <() -> (mir.ptr <builtin.integer ui64 ,mutable:true,addrspace:3,kind:Erased>)>;\n        par_pre = mir.constant () [] [value: builtin.integer <__PAR__: ui32>]: <() -> (builtin.integer ui32)>;\n        pre_rdy = nvvm.mbarrier_try_wait_parity_shared (bar_pre, par_pre) [] []: <(mir.ptr <builtin.integer ui64 ,mutable:true,addrspace:3,kind:Erased>, builtin.integer ui32) -> (builtin.integer i1)>;\n        pre_spin_c = mir.not (pre_rdy) [] []: <(builtin.integer i1) -> (builtin.integer i1)>;\n        mir.cond_br (pre_spin_c) [^pre_spin, ^issue_tma_body] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>\n\n      ^pre_spin():\n        mir.goto () [^pre_poll] []: <() -> ()>\n\n      ^issue_tma_body():\n",
+        1,
+    );
+    let init_free_true_lean = export_named_source(
+        &pre_poll_template.replace("__PAR__", "1"),
+        "async_copy_stage",
+    )
+    .expect("transcribes parity=1 pre-poll 1-to-1 into MirFunc");
+    lean_exporter::runner::check_generated_lean(&init_free_true_lean, &lean_dir)
+        .expect("Lean 4 derives initFree = true when parity = 1");
+
+    let init_free_false_lean = export_named_source(
+        &pre_poll_template.replace("__PAR__", "0"),
+        "async_copy_stage",
+    )
+    .expect("transcribes parity=0 pre-poll 1-to-1 into MirFunc");
+    lean_exporter::runner::check_generated_lean(&init_free_false_lean, &lean_dir).expect_err(
+        "Lean 4 must derive initFree = false when parity = 0 and reject unarmed BAR pre-poll",
+    );
+
+    // 3. Negative (`PosLoopExit` derived in Lean): changing `init_loop` upper bound from `4` (`c4_u64`)
+    //    to `0` (`zero_u64`) in `warp_ring_stage` makes `0 < 0` a zero-trip loop, so Lean must NOT
+    //    derive `PosLoopExit` and must reject subsequent uninitialized `Barrier` operations!
+    let zero_trip_init = WARP_RING_FIXTURE.replacen(
+        "s_lt_4 = mir.lt (s_idx, c4_u64)",
+        "s_lt_4 = mir.lt (s_idx, zero_u64)",
+        1,
+    );
+    let zero_trip_lean = export_named_source(&zero_trip_init, "warp_ring_stage")
+        .expect("transcribes zero-trip init loop 1-to-1 into MirFunc");
+    lean_exporter::runner::check_generated_lean(&zero_trip_lean, &lean_dir).expect_err(
+        "Lean 4 must not derive PosLoopExit on `0 < 0` init loop and must reject uninitialized mbarrier ops",
+    );
+
+    // 4. Negative (`idesc` bitfield decoded in Lean): zero/invalid `idesc = 0` on `tcgen05_mma_f16`
+    //    transcribes 1-to-1 into `MirFunc` and is rejected fail-closed by Lean's `MirNoOobTmem`!
+    let zero_idesc = TCGEN05_MATMUL_FIXTURE.replacen(
+        "idesc = mir.constant () [] [value: builtin.integer <136314896: ui32>]",
+        "idesc = mir.constant () [] [value: builtin.integer <0: ui32>]",
+        1,
+    );
+    let zero_idesc_lean = export_named_source(&zero_idesc, "tcgen05_matmul_verified")
+        .expect("transcribes raw idesc = 0 1-to-1 into MirFunc");
+    lean_exporter::runner::check_generated_lean(&zero_idesc_lean, &lean_dir)
+        .expect_err("Lean 4 must decode idesc in Lean and reject zero/invalid idesc");
+
+    // 5. Negative (`warpUniform` / `coord` verified in Lean): placing a per-lane `tid < 16`
+    //    sub-warp branch around warp-restricted `tcgen05_ld` in `tcgen05_matmul_verified` is
+    //    excluded from `cfgWarpUniConds` and rejected by Lean's `TmemLifecycleMir`!
+    let lane_div_ld = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        c16_lane = mir.constant () [] [value: builtin.integer <16: ui64>]: <() -> (builtin.integer ui64)>;\n        half_warp = mir.lt (tid, c16_lane) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;\n        mir.cond_br (half_warp) [^ld_half, ^ld_join] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>\n\n      ^ld_half():\n        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        mir.goto () [^ld_join] []: <() -> ()>\n\n      ^ld_join():",
+            1,
+        );
+    assert_ne!(lane_div_ld, TCGEN05_MATMUL_FIXTURE);
+    let lane_div_lean = export_named_source(&lane_div_ld, "tcgen05_matmul_verified")
+        .expect("transcribes sub-warp tcgen05_ld guard 1-to-1 into MirFunc");
+    lean_exporter::runner::check_generated_lean(&lane_div_lean, &lean_dir).expect_err(
+        "Lean 4 must reject warp-restricted tcgen05_ld inside sub-warp `tid < 16` branch",
+    );
 }

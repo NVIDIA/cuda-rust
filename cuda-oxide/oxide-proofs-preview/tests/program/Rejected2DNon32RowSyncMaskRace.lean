@@ -40,22 +40,6 @@ def non32RowMir : MirFunc :=
       { stmts := [.assign 16 (.load 12)], term := .goto 11 [] },
       { term := .ret } ] }
 
-def non32RowCfg : ControlFlowCfg :=
-  { blockDimX := 48, blockDimY := 2, numShared := 1, numBarriers := 0
-  , blocks := [
-      { succs := [(.coord (.eq .tx (.const 0)), 1), (.coord (.ne .tx (.const 0)), 3)] },
-      { succs := [(.coord (.eq .ty (.const 1)), 2), (.coord (.ne .ty (.const 1)), 3)] },
-      { ops := [.sharedWrite 0], succs := [(.always, 3)] },
-      { ops := [.syncThreads], succs := [(.always, 4)] },
-      { succs := [(.coord (.eq .tx (.const 0)), 5), (.coord (.ne .tx (.const 0)), 7)] },
-      { succs := [(.coord (.eq .ty (.const 1)), 6), (.coord (.ne .ty (.const 1)), 7)] },
-      { ops := [.sharedWrite 0], succs := [(.always, 7)] },
-      { ops := [.syncWarp true], succs := [(.always, 8)] },
-      { succs := [(.coord (.eq .tx (.const 20)), 9), (.coord (.ne .tx (.const 20)), 11)] },
-      { succs := [(.coord (.eq .ty (.const 1)), 10), (.coord (.ne .ty (.const 1)), 11)] },
-      { ops := [.sharedRead 0], succs := [(.always, 11)] },
-      { isReturn := true } ] }
-
 mir_def_sym_table non32RowMir
 
 theorem non32RowMir_valid :
@@ -66,7 +50,7 @@ theorem non32RowEvents_eq :
 
 -- Intentionally false: `(0, 1)` (`linear_tid = 48`, Warp 1) and `(20, 1)` (`linear_tid = 68`, Warp 2)
 -- are NOT in the same hardware warp (`48 / 32 != 68 / 32`), so `MirNoSharedRace` fails!
-theorem rejected_2d_non32_row_sync_mask_race (hunif : UniformBarriers non32RowMir non32RowCfg) :
-    MirNoSharedRace non32RowMir non32RowCfg 0 := by
+theorem rejected_2d_non32_row_sync_mask_race (hunif : UniformBarriers non32RowMir) :
+    MirNoSharedRace non32RowMir 0 := by
   apply CudaOxide.Proofs.Program.vcNoSharedRace_of_table hunif non32RowMir_valid non32RowEvents_eq (by mir_bind_shared_pairs)
   mir_vc non32RowMir

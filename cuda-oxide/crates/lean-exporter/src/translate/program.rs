@@ -33,19 +33,14 @@ use pliron::{
 use super::{
     TranslatedFunction,
     ir_utils::{
-        BlockGraph, attribute_field_index, decode_int_constant, decode_tcgen05_idesc_shape,
-        int_attr_u64, is_mbarrier_shared_alloc, mir_type_elem_bytes, op_name,
-        parse_tcgen05_cp_shape, parse_tcgen05_ld_shape, ptr_pointee_elem_bytes,
-        shared_alloc_elem_bytes,
+        BlockGraph, attribute_field_index, decode_int_constant, int_attr_u64,
+        is_mbarrier_shared_alloc, mir_type_elem_bytes, op_name, parse_tcgen05_cp_shape,
+        parse_tcgen05_ld_shape, ptr_pointee_elem_bytes, shared_alloc_elem_bytes,
     },
 };
 use crate::{
     ExportError, reject,
     spec::{KernelVerificationSpec, get_string_attr},
-    ssa::{
-        CfgBranchCond, CfgMbarWaitKind, CfgOpItem, GuardExpr, IdxExpr, TranscribedCfgBlock,
-        TranscribedControlFlowCfg,
-    },
     symbol_name,
 };
 
@@ -91,6 +86,54 @@ impl MirAtomicScope {
     }
 }
 
+/// Memory-consistency scope and ordering qualifier on `mbarrier_try_wait*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirWaitKind {
+    /// `.acquire.cta`.
+    CtaAcquire,
+    /// `.acquire.cluster`.
+    ClusterAcquire,
+    /// `.relaxed.cluster`.
+    ClusterRelaxed,
+}
+
+/// Control-flow-only hardware instruction transcribed 1-to-1 into `Stmt.cfgNote`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirCfgNote {
+    /// `mbarrier_init(&BAR, count_var)`.
+    MbarInit(usize, usize),
+    /// `mbarrier_inval(&BAR)`.
+    MbarInval(usize),
+    /// `fence_proxy_async_shared_cta()`.
+    ProxyFenceAsyncShared,
+    /// `cp_async_bulk_commit_group()`.
+    TmaCommitGroup,
+    /// `cp_async_bulk_wait_group_read(max_pending_var)`.
+    TmaWaitGroupRead(usize),
+    /// `grid::dependency::wait()`.
+    GridDepWait,
+    /// `grid::dependency::trigger_dependents()`.
+    GridDepTrigger,
+    /// Unclaimed global-memory load/store or TMA descriptor access.
+    UnverifiedGlobalAccess,
+    /// `tcgen05_relinquish_alloc_permit*`.
+    TmemRelinquishPermit(bool),
+    /// `tcgen05_commit*(&BAR)` (`(bar_id, is_cg2, is_multicast)`).
+    TmemCommit(usize, bool, bool),
+    /// `tcgen05_load_wait()`.
+    TmemLoadWait,
+    /// Consumer read of register produced by `tcgen05_ld` site `ld_id`.
+    TmemLoadUse(usize),
+    /// `tcgen05_store_wait()`.
+    TmemStoreWait,
+    /// `tcgen05_fence_before_thread_sync()`.
+    TmemFenceBeforeSync,
+    /// `tcgen05_fence_after_thread_sync()`.
+    TmemFenceAfterSync,
+    /// Synchronous warp collective (`vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `mask_var`.
+    WarpVoteSync(usize),
+}
+
 /// Transcribed `Rhs` of a `Stmt.assign` in `CudaOxide.Mir.Program`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirRhs {
@@ -112,6 +155,8 @@ pub enum MirRhs {
     SliceLen(usize),
     /// Base pointer of `SharedArray` `shared_id`.
     SharedBase(usize),
+    /// Cross-CTA DSMEM pointer `cluster::map_shared_rank(ptr_var, rank_var)`.
+    MapSharedRank(usize, usize),
     /// Unsigned `width`-bit binary operator `(op_lean_name, width, lhs, rhs)`.
     BinOp(&'static str, u32, usize, usize),
     /// Unsigned `width`-bit overflow boolean `(op_lean_name, width, lhs, rhs)`.
@@ -126,15 +171,15 @@ pub enum MirRhs {
     PtrOffset(usize, usize),
     /// Memory load `*ptr`.
     Load(usize),
-    /// `mbarrier_try_wait*(&BAR[slot], parity)` poll on `(bar_id, slot_var, is_acquire)`.
-    MbarTryWait(usize, usize, bool),
+    /// `mbarrier_try_wait*(&BAR[slot], parity)` poll on `(bar_id, slot_var, parity_var, wait_kind)`.
+    MbarTryWait(usize, usize, usize, MirWaitKind),
     /// `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr_var)`.
     CvtaShared(usize),
     /// 64-bit `tcgen05` shared-memory matrix descriptor `nvvm.tcgen05_smem_descriptor`
     /// packing `(addr_var, lbo_var, sbo_var, base_var, mode_var, swizzle_var)` 1-to-1.
     Tcgen05SmemDesc(usize, usize, usize, usize, usize, usize),
-    /// Load base `TMEM` handle of `cols` columns from shared-memory slot `ptr_var`.
-    LoadTmemBase(usize, u64),
+    /// Load base `TMEM` handle from shared-memory slot `ptr_var`.
+    LoadTmemBase(usize),
     /// Result-producing atomic memory access `(is_write, scope, ptr_var, opaque_id, uint_width)`.
     AtomicOp(bool, MirAtomicScope, usize, usize, u32),
     /// Arbitrary `width`-bit unsigned integer produced by an opaque operation `(var_id, width)`.
@@ -164,26 +209,36 @@ pub enum MirStmt {
     AssertCond(usize, usize),
     /// CTA-wide `thread::sync_threads()` (`nvvm.barrier0`).
     SyncThreads,
-    /// Full-warp `warp::sync_mask(u32::MAX)` (`nvvm.bar_warp_sync` with `0xffff_ffff`).
-    SyncWarp,
+    /// Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync`).
+    ClusterSync,
+    /// Intra-warp `warp::sync_mask(mask_var)` (`nvvm.bar_warp_sync`).
+    SyncWarp(usize),
     /// Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr_var`.
     BarrierSlotCheck(usize),
     /// Asynchronous TMA `S2G` shared-memory source read `cp_async_bulk_tensor_*_s2g(ptr_var, ...)`.
     TmaCopyS2G(usize),
     /// Bounds-checked peer CTA rank (`rank < clusterDimX`) on `cluster::map_shared_rank*`.
     ClusterRankCheck(usize),
-    /// Plain arrival `mbarrier_arrive*(&BAR[slot])` on `(bar_id, slot_var, is_release)`.
-    MbarArrive(usize, usize, bool),
-    /// Byte-counted `mbarrier_arrive_expect_tx(&BAR[slot], count, tx_bytes)` on `(bar_id, slot_var, tx_bytes)`.
-    MbarArriveExpectTx(usize, usize, u64),
-    /// Asynchronous TMA copy `cp_async_bulk_tensor_*_g2s(ptr_var, bar_id, slot_var, span_elems)`.
-    TmaCopyG2S(usize, usize, usize, u64),
-    /// Warp-collective `tcgen05_alloc(ptr_var, cols)`.
-    TmemAlloc(usize, u64),
-    /// Asynchronous `tcgen05` shared-memory descriptor read `(desc_var, tile_bytes)`.
-    SmemDescRead(usize, u64),
-    /// Blackwell `TMEM` access `(tmem_var, height_lanes, width_cols, warp_restricted)`.
-    TmemAccess(usize, u64, u64, bool),
+    /// Plain arrival `mbarrier_arrive*(&BAR[slot])` on `(bar_id, slot_var, is_release, is_cluster)`.
+    MbarArrive(usize, usize, bool, bool),
+    /// Byte-counted `mbarrier_arrive_expect_tx*(&BAR[slot], count, tx_bytes_var)` on `(bar_id, slot_var, tx_var, is_cluster)`.
+    MbarArriveExpectTx(usize, usize, usize, bool),
+    /// 1-to-1 TMA copy `cp_async_bulk_tensor_*_g2s(ptr_var, bar_id, slot_var, is_cg2, is_multicast)`.
+    TmaCopyG2S(usize, usize, usize, bool, bool),
+    /// 1-to-1 16-byte CLC `clc_try_cancel*(ptr_var, bar_id, slot_var, is_multicast)`.
+    ClcTryCancel(usize, usize, usize, bool),
+    /// Warp-collective `tcgen05_alloc*(ptr_var, cols_var, is_cg2)`.
+    TmemAlloc(usize, usize, bool),
+    /// Warp-collective `tcgen05_dealloc*(addr_var, cols_var, is_cg2)`.
+    TmemDealloc(usize, usize, bool),
+    /// Asynchronous `tcgen05_mma*(tmem_var, idesc_var, desc_vars, is_cg2)`.
+    Tcgen05Mma(usize, usize, Vec<usize>, bool),
+    /// Asynchronous `tcgen05_cp*(tmem_var, desc_var, height_lanes, width_cols, is_cg2)`.
+    Tcgen05Cp(usize, usize, u64, u64, bool),
+    /// Warp-restricted `tcgen05_ld*(ld_id, tmem_var, height_lanes, width_cols)`.
+    Tcgen05Ld(usize, usize, u64, u64),
+    /// Control-flow-only instruction (`mbarInit`, `proxyFence`, `tmemCommit`, `gridDep*`, etc.).
+    CfgNote(MirCfgNote),
 }
 
 /// Transcribed terminator ending a [`MirBlockData`].
@@ -212,21 +267,21 @@ pub struct MirBlockData {
     pub term: MirTerminator,
 }
 
-/// Complete line-by-line `MirFunc` transcription plus auxiliary CFG obligations.
+/// Complete 1-to-1 `MirFunc` transcription (`ControlFlowCfg` is derived inside Lean 4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirProgramData {
     /// Entry parameter kinds.
     pub params: Vec<MirParamKind>,
     /// Static `SharedArray` `(short_name, size, elem_bytes)` declarations.
     pub shared_decls: Vec<(String, u64, u64)>,
+    /// Static `Barrier` (`mbarrier`) declaration count.
+    pub num_barriers: usize,
     /// `SharedArray` IDs proved race-free (`no_data_race`).
     pub race_free_shared: Vec<usize>,
     /// RPO-ordered basic blocks (`0` is the entry block).
     pub blocks: Vec<MirBlockData>,
     /// `(assert_id, op_ptr)` pairs for `mir.assert` checks guarding verified `no_oob_idx` accesses.
     pub candidate_asserts: Vec<(usize, Ptr<Operation>)>,
-    /// Transcribed `ControlFlowCfg` for `uniform_barriers` and `tmem_lifecycle`.
-    pub control_flow_cfg: TranscribedControlFlowCfg,
     /// True when at least one `cluster::map_shared_rank*` (`Stmt.clusterRankCheck`) was emitted.
     pub has_cluster_rank_checks: bool,
 }
@@ -334,8 +389,8 @@ enum LocalTag {
     },
     /// `.shared::cta` byte offset or 64-bit `tcgen05` SMEM descriptor backed by `shared_id`.
     SmemDescSource(usize),
-    /// Allocated Blackwell `TMEM` address handle backed by `alloc_cols` columns.
-    TmemAddr(u64),
+    /// Allocated Blackwell `TMEM` address handle.
+    TmemAddr,
     /// Register returned by `nvvm.tcgen05_ld_*` awaiting `tcgen05_load_wait()`.
     TmemLoadedReg(usize),
     /// Single-field scalar wrapper parameter (`Uniform<u32>`, `ThreadIndex`) carrying `src_var`.
@@ -591,300 +646,12 @@ pub(super) fn translate_mir_program(
         }
     }
 
-    // 3. Track CTA-uniform vs. thread-divergent SSA values for `ControlFlowCfg`.
-    //    Reads from race-free `SharedArray`s (`spec.no_data_race`) at CTA-uniform indices
-    //    return the same shared-memory word across all 32 lanes of an active warp.
-    let mut race_free_shared_ptrs: HashSet<Value> = HashSet::new();
-    for _ in 0..4 {
-        for &old_idx in &rpo_old {
-            for op_ptr in graph.blocks[old_idx].deref(ctx).iter(ctx) {
-                let on = op_name(ctx, op_ptr);
-                let op = op_ptr.deref(ctx);
-                if op.get_num_results() != 1 {
-                    continue;
-                }
-                let res = op.get_result(0);
-                if on == "mir.shared_alloc" {
-                    let full = get_string_attr(&op.attributes, "source_name")
-                        .unwrap_or_else(|| "SHARED".into());
-                    let short = full.rsplit("::").next().unwrap_or(&full);
-                    if let Some(sid) = shared_decls.iter().position(|(n, _, _)| n == short)
-                        && spec.no_data_race.contains(&sid)
-                    {
-                        race_free_shared_ptrs.insert(res);
-                    }
-                } else if matches!(on.as_str(), "mir.cast" | "mir.copy" | "mir.ptr_offset")
-                    && op.get_num_operands() >= 1
-                    && race_free_shared_ptrs.contains(&op.get_operand(0))
-                {
-                    race_free_shared_ptrs.insert(res);
-                }
-            }
-        }
-    }
-    let mut divergent_vals: HashSet<Value> = HashSet::new();
-    for _ in 0..graph.len() + 2 {
-        let mut changed = false;
-        for &old_idx in &rpo_old {
-            let b_ptr = graph.blocks[old_idx];
-            let blk = b_ptr.deref(ctx);
-            if old_idx != 0 {
-                for (arg_pos, arg) in blk.arguments().enumerate() {
-                    if divergent_vals.contains(&arg) {
-                        continue;
-                    }
-                    let mut any_div = false;
-                    for &p_old in &rpo_old {
-                        for pop in graph.blocks[p_old].deref(ctx).iter(ctx) {
-                            let pn = op_name(ctx, pop);
-                            let po = pop.deref(ctx);
-                            if pn == "mir.goto"
-                                && po.get_num_successors() == 1
-                                && po.get_successor(0) == b_ptr
-                                && arg_pos < po.get_num_operands()
-                            {
-                                any_div |= divergent_vals.contains(&po.get_operand(arg_pos));
-                            } else if pn == "mir.cond_br" && po.get_num_successors() == 2 {
-                                let tl = po.get_successor(0).deref(ctx).get_num_arguments();
-                                if po.get_successor(0) == b_ptr
-                                    && 1 + arg_pos < po.get_num_operands()
-                                {
-                                    any_div |= divergent_vals
-                                        .contains(&po.get_operand(1 + arg_pos))
-                                        || divergent_vals.contains(&po.get_operand(0));
-                                }
-                                if po.get_successor(1) == b_ptr
-                                    && 1 + tl + arg_pos < po.get_num_operands()
-                                {
-                                    any_div |= divergent_vals
-                                        .contains(&po.get_operand(1 + tl + arg_pos))
-                                        || divergent_vals.contains(&po.get_operand(0));
-                                }
-                            }
-                        }
-                    }
-                    if any_div && divergent_vals.insert(arg) {
-                        changed = true;
-                    }
-                }
-            }
-            for op_ptr in blk.iter(ctx) {
-                let on = op_name(ctx, op_ptr);
-                let op = op_ptr.deref(ctx);
-                if op.get_num_results() != 1 || divergent_vals.contains(&op.get_result(0)) {
-                    continue;
-                }
-                let is_pure_uni_source = matches!(
-                    on.as_str(),
-                    "mir.constant"
-                        | "builtin.constant"
-                        | "mir.float_constant"
-                        | "nvvm.read_ptx_sreg_ctaid_x"
-                        | "nvvm.read_ptx_sreg_ctaid_y"
-                        | "nvvm.read_ptx_sreg_ntid_x"
-                        | "nvvm.read_ptx_sreg_ntid_y"
-                        | "nvvm.read_ptx_sreg_nctaid_x"
-                        | "nvvm.read_ptx_sreg_nctaid_y"
-                        | "nvvm.read_ptx_sreg_nctaid_z"
-                        | "nvvm.read_ptx_sreg_cluster_ctaid_x"
-                        | "nvvm.read_ptx_sreg_cluster_nctaid_x"
-                        | "nvvm.clc_query_is_canceled"
-                        | "nvvm.clc_query_get_first_ctaid_x"
-                        | "nvvm.clc_query_get_first_ctaid_y"
-                        | "nvvm.clc_query_get_first_ctaid_z"
-                );
-                let is_pure_comb = (on.starts_with("mir.")
-                    && !matches!(
-                        on.as_str(),
-                        "mir.load"
-                            | "mir.call"
-                            | "mir.alloca"
-                            | "mir.shared_alloc"
-                            | "mir.ptr_offset"
-                    ))
-                    || (is_pure_nvvm_value_op(&on)
-                        && op.get_num_operands() <= 2
-                        && (mir_uint_width(ctx, op.get_result(0).get_type(ctx)) <= 1
-                            || op.get_num_operands() == 1));
-                let is_div = if is_pure_uni_source
-                    || (on == "mir.shared_alloc"
-                        && race_free_shared_ptrs.contains(&op.get_result(0)))
-                {
-                    false
-                } else if is_pure_comb
-                    || (on == "mir.ptr_offset" && race_free_shared_ptrs.contains(&op.get_result(0)))
-                    || (on == "mir.load"
-                        && op.get_num_operands() >= 1
-                        && race_free_shared_ptrs.contains(&op.get_operand(0)))
-                {
-                    op.operands().any(|v| divergent_vals.contains(&v))
-                } else {
-                    true
-                };
-                if is_div && divergent_vals.insert(op.get_result(0)) {
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // 3b. Track intra-warp lane divergence (`lane_divergent_vals`): `tx / 32` (`warp_id`) in a 1D
-    //     block is constant across all 32 lanes of every warp, so warp-specialized branches and
-    //     warp-uniform `SharedArray` loads stay warp-convergent (`CfgBranchCond::WarpUniform`)
-    //     while any per-lane `tx`, `ty`, `lane_id`, or global load stays `lane_divergent_vals`.
-    let mut pure_tx_vals: HashSet<Value> = HashSet::new();
-    let mut early_const_u64: HashMap<Value, u64> = HashMap::new();
-    for _ in 0..3 {
-        for &old_idx in &rpo_old {
-            for op_ptr in graph.blocks[old_idx].deref(ctx).iter(ctx) {
-                let on = op_name(ctx, op_ptr);
-                let op = op_ptr.deref(ctx);
-                if op.get_num_results() != 1 {
-                    continue;
-                }
-                let res = op.get_result(0);
-                if matches!(on.as_str(), "mir.constant" | "builtin.constant")
-                    && let Some((_, val)) = decode_int_constant(&op, &on)
-                    && let Ok(v64) = u64::try_from(val)
-                {
-                    early_const_u64.insert(res, v64);
-                } else if on == "nvvm.read_ptx_sreg_tid_x"
-                    || (matches!(on.as_str(), "mir.cast" | "mir.copy")
-                        && op.get_num_operands() == 1
-                        && pure_tx_vals.contains(&op.get_operand(0)))
-                {
-                    pure_tx_vals.insert(res);
-                }
-            }
-        }
-    }
-    let mut lane_divergent_vals: HashSet<Value> = HashSet::new();
-    for _ in 0..graph.len() + 2 {
-        let mut changed = false;
-        for &old_idx in &rpo_old {
-            let b_ptr = graph.blocks[old_idx];
-            let blk = b_ptr.deref(ctx);
-            if old_idx != 0 {
-                for (arg_pos, arg) in blk.arguments().enumerate() {
-                    if lane_divergent_vals.contains(&arg) {
-                        continue;
-                    }
-                    let mut any_div = false;
-                    for &p_old in &rpo_old {
-                        for pop in graph.blocks[p_old].deref(ctx).iter(ctx) {
-                            let pn = op_name(ctx, pop);
-                            let po = pop.deref(ctx);
-                            if pn == "mir.goto"
-                                && po.get_num_successors() == 1
-                                && po.get_successor(0) == b_ptr
-                                && arg_pos < po.get_num_operands()
-                            {
-                                any_div |= lane_divergent_vals.contains(&po.get_operand(arg_pos));
-                            } else if pn == "mir.cond_br" && po.get_num_successors() == 2 {
-                                let tl = po.get_successor(0).deref(ctx).get_num_arguments();
-                                if po.get_successor(0) == b_ptr
-                                    && 1 + arg_pos < po.get_num_operands()
-                                {
-                                    any_div |= lane_divergent_vals
-                                        .contains(&po.get_operand(1 + arg_pos))
-                                        || lane_divergent_vals.contains(&po.get_operand(0));
-                                }
-                                if po.get_successor(1) == b_ptr
-                                    && 1 + tl + arg_pos < po.get_num_operands()
-                                {
-                                    any_div |= lane_divergent_vals
-                                        .contains(&po.get_operand(1 + tl + arg_pos))
-                                        || lane_divergent_vals.contains(&po.get_operand(0));
-                                }
-                            }
-                        }
-                    }
-                    if any_div && lane_divergent_vals.insert(arg) {
-                        changed = true;
-                    }
-                }
-            }
-            for op_ptr in blk.iter(ctx) {
-                let on = op_name(ctx, op_ptr);
-                let op = op_ptr.deref(ctx);
-                if op.get_num_results() != 1 || lane_divergent_vals.contains(&op.get_result(0)) {
-                    continue;
-                }
-                let res = op.get_result(0);
-                let is_pure_uni_source = matches!(
-                    on.as_str(),
-                    "mir.constant"
-                        | "builtin.constant"
-                        | "mir.float_constant"
-                        | "nvvm.read_ptx_sreg_ctaid_x"
-                        | "nvvm.read_ptx_sreg_ctaid_y"
-                        | "nvvm.read_ptx_sreg_ntid_x"
-                        | "nvvm.read_ptx_sreg_ntid_y"
-                        | "nvvm.read_ptx_sreg_nctaid_x"
-                        | "nvvm.read_ptx_sreg_nctaid_y"
-                        | "nvvm.read_ptx_sreg_nctaid_z"
-                        | "nvvm.read_ptx_sreg_cluster_ctaid_x"
-                        | "nvvm.read_ptx_sreg_cluster_nctaid_x"
-                        | "nvvm.clc_query_is_canceled"
-                        | "nvvm.clc_query_get_first_ctaid_x"
-                        | "nvvm.clc_query_get_first_ctaid_y"
-                        | "nvvm.clc_query_get_first_ctaid_z"
-                );
-                let is_warp_div_32 = spec.block_y == 1
-                    && op.get_num_operands() == 2
-                    && pure_tx_vals.contains(&op.get_operand(0))
-                    && early_const_u64.get(&op.get_operand(1)).is_some_and(|&c| {
-                        (on == "mir.div" && c >= 32 && c.is_power_of_two())
-                            || (on == "mir.shr" && (5..=16).contains(&c))
-                    });
-                let is_pure_comb = (on.starts_with("mir.")
-                    && !matches!(
-                        on.as_str(),
-                        "mir.load"
-                            | "mir.call"
-                            | "mir.alloca"
-                            | "mir.shared_alloc"
-                            | "mir.ptr_offset"
-                    ))
-                    || (is_pure_nvvm_value_op(&on)
-                        && op.get_num_operands() <= 2
-                        && (mir_uint_width(ctx, res.get_type(ctx)) <= 1
-                            || op.get_num_operands() == 1));
-                let is_div = if is_pure_uni_source
-                    || is_warp_div_32
-                    || (on == "mir.shared_alloc" && race_free_shared_ptrs.contains(&res))
-                {
-                    false
-                } else if is_pure_comb
-                    || (on == "mir.ptr_offset" && race_free_shared_ptrs.contains(&res))
-                    || (on == "mir.load"
-                        && op.get_num_operands() >= 1
-                        && race_free_shared_ptrs.contains(&op.get_operand(0)))
-                {
-                    op.operands().any(|v| lane_divergent_vals.contains(&v))
-                } else {
-                    true
-                };
-                if is_div && lane_divergent_vals.insert(res) {
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // 4. Pre-propagate integer constants, pointer/barrier/TMEM/descriptor tags, and `expect_tx` counts.
+    // 3. Pre-propagate syntactic pointer/barrier/TMEM/descriptor provenance tags (`tags`)
+    //    and immediate literal constants (`const_u64_vals` solely for `mir.assert` `< sz` pairing).
     let mut const_u128_vals: HashMap<Value, u128> = HashMap::new();
     let mut const_u64_vals: HashMap<Value, u64> = HashMap::new();
-    let mut max_u64_vals: HashMap<Value, u64> = HashMap::new();
-    let mut max_idesc_vals: HashMap<Value, u128> = HashMap::new();
     let mut enum_payload_tags: HashMap<Value, LocalTag> = HashMap::new();
-    let mut tmem_slot_cols: HashMap<usize, u64> = HashMap::new();
+    let mut tmem_slot_sids: HashSet<usize> = HashSet::new();
     let mut struct_field_tags: HashMap<Value, Vec<Option<LocalTag>>> = HashMap::new();
     let mut alloca_field_tags: HashMap<Value, Vec<Option<LocalTag>>> = HashMap::new();
     let mut stack_field_ptrs: HashMap<Value, (Value, usize)> = HashMap::new();
@@ -900,12 +667,8 @@ pub(super) fn translate_mir_program(
                 {
                     let res = op.get_result(0);
                     const_u128_vals.insert(res, val);
-                    if val >= 256 {
-                        max_idesc_vals.insert(res, val);
-                    }
                     if let Ok(v64) = u64::try_from(val) {
                         const_u64_vals.insert(res, v64);
-                        max_u64_vals.insert(res, v64);
                     }
                 } else if on == "mir.shl"
                     && op.get_num_operands() == 2
@@ -1147,13 +910,12 @@ pub(super) fn translate_mir_program(
                                 const_u128_vals.insert(op.get_result(0), masked);
                                 if let Ok(v64) = u64::try_from(masked) {
                                     const_u64_vals.insert(op.get_result(0), v64);
-                                    max_u64_vals.insert(op.get_result(0), v64);
                                 }
                             }
                         }
                         if let Some(
                             t @ (LocalTag::SmemDescSource(_)
-                            | LocalTag::TmemAddr(_)
+                            | LocalTag::TmemAddr
                             | LocalTag::TmemLoadedReg(_)),
                         ) = tags.get(&op.get_operand(0)).copied()
                         {
@@ -1206,11 +968,9 @@ pub(super) fn translate_mir_program(
                 } else if matches!(on.as_str(), "nvvm.tcgen05_alloc" | "nvvm.tcgen05_alloc_cg2")
                     && op.get_num_operands() >= 2
                 {
-                    if let (Some(LocalTag::SharedPtr(sid, _)), Some(&cols)) = (
-                        tags.get(&op.get_operand(0)).copied(),
-                        const_u64_vals.get(&op.get_operand(1)),
-                    ) {
-                        tmem_slot_cols.insert(sid, cols);
+                    if let Some(LocalTag::SharedPtr(sid, _)) = tags.get(&op.get_operand(0)).copied()
+                    {
+                        tmem_slot_sids.insert(sid);
                     }
                 } else if on.starts_with("nvvm.tcgen05_ld_") && op.get_num_results() >= 1 {
                     if let Some(&ld_id) = tmem_ld_id_map.get(&(old_b, op_idx)) {
@@ -1224,9 +984,9 @@ pub(super) fn translate_mir_program(
                 {
                     let (pv, res) = (op.get_operand(0), op.get_result(0));
                     if let Some(LocalTag::SharedPtr(sid, _)) = tags.get(&pv).copied()
-                        && let Some(&cols) = tmem_slot_cols.get(&sid)
+                        && tmem_slot_sids.contains(&sid)
                     {
-                        tags.insert(res, LocalTag::TmemAddr(cols));
+                        tags.insert(res, LocalTag::TmemAddr);
                     } else if let Some(&(alloca, fi)) = stack_field_ptrs.get(&pv)
                         && let Some(Some(ft)) = alloca_field_tags
                             .get(&alloca)
@@ -1254,10 +1014,8 @@ pub(super) fn translate_mir_program(
                     );
                     if let Some(LocalTag::SmemDescSource(sid)) = t0.or(t1) {
                         tags.insert(op.get_result(0), LocalTag::SmemDescSource(sid));
-                    } else if on == "mir.add"
-                        && let Some(LocalTag::TmemAddr(cols)) = t0.or(t1)
-                    {
-                        tags.insert(op.get_result(0), LocalTag::TmemAddr(cols));
+                    } else if on == "mir.add" && matches!(t0.or(t1), Some(LocalTag::TmemAddr)) {
+                        tags.insert(op.get_result(0), LocalTag::TmemAddr);
                     } else if on == "mir.bitand"
                         && let Some(btag @ LocalTag::BarrierPtr { .. }) = t0.or(t1)
                         && (const_u64_vals
@@ -1325,26 +1083,6 @@ pub(super) fn translate_mir_program(
                             if let Some(sft) = struct_field_tags.get(&v).cloned() {
                                 struct_field_tags.insert(darg, sft);
                             }
-                            if let Some(&mv) = max_u64_vals.get(&v) {
-                                max_u64_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| *cur = (*cur).max(mv))
-                                    .or_insert(mv);
-                            }
-                            if let Some(&mi) = max_idesc_vals.get(&v) {
-                                max_idesc_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| {
-                                        let s1 = decode_tcgen05_idesc_shape(*cur, false)
-                                            .unwrap_or((0, 0));
-                                        let s2 =
-                                            decode_tcgen05_idesc_shape(mi, false).unwrap_or((0, 0));
-                                        if (s2.0, s2.1) > (s1.0, s1.1) {
-                                            *cur = mi;
-                                        }
-                                    })
-                                    .or_insert(mi);
-                            }
                         }
                     }
                 } else if on == "mir.cond_br" && op.get_num_successors() == 2 {
@@ -1364,26 +1102,6 @@ pub(super) fn translate_mir_program(
                             if let Some(sft) = struct_field_tags.get(&sv).cloned() {
                                 struct_field_tags.insert(darg, sft);
                             }
-                            if let Some(&mv) = max_u64_vals.get(&sv) {
-                                max_u64_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| *cur = (*cur).max(mv))
-                                    .or_insert(mv);
-                            }
-                            if let Some(&mi) = max_idesc_vals.get(&sv) {
-                                max_idesc_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| {
-                                        let s1 = decode_tcgen05_idesc_shape(*cur, false)
-                                            .unwrap_or((0, 0));
-                                        let s2 =
-                                            decode_tcgen05_idesc_shape(mi, false).unwrap_or((0, 0));
-                                        if (s2.0, s2.1) > (s1.0, s1.1) {
-                                            *cur = mi;
-                                        }
-                                    })
-                                    .or_insert(mi);
-                            }
                         }
                     }
                     for i in 0..d1.deref(ctx).get_num_arguments() {
@@ -1398,26 +1116,6 @@ pub(super) fn translate_mir_program(
                             }
                             if let Some(sft) = struct_field_tags.get(&sv).cloned() {
                                 struct_field_tags.insert(darg, sft);
-                            }
-                            if let Some(&mv) = max_u64_vals.get(&sv) {
-                                max_u64_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| *cur = (*cur).max(mv))
-                                    .or_insert(mv);
-                            }
-                            if let Some(&mi) = max_idesc_vals.get(&sv) {
-                                max_idesc_vals
-                                    .entry(darg)
-                                    .and_modify(|cur| {
-                                        let s1 = decode_tcgen05_idesc_shape(*cur, false)
-                                            .unwrap_or((0, 0));
-                                        let s2 =
-                                            decode_tcgen05_idesc_shape(mi, false).unwrap_or((0, 0));
-                                        if (s2.0, s2.1) > (s1.0, s1.1) {
-                                            *cur = mi;
-                                        }
-                                    })
-                                    .or_insert(mi);
                             }
                         }
                     }
@@ -1500,7 +1198,17 @@ pub(super) fn translate_mir_program(
                         | "mir.construct_array"
                         | "mir.construct_enum"
                         | "mir.insert_field"
-                );
+                        | "nvvm.bar_warp_sync"
+                        | "nvvm.mapa_shared_cluster"
+                )
+                || name.starts_with("nvvm.mbarrier_")
+                || name.starts_with("nvvm.cp_async_bulk")
+                || name.starts_with("nvvm.clc_try_cancel")
+                || name.starts_with("nvvm.tcgen05_")
+                || name.starts_with("nvvm.vote_sync_")
+                || name.starts_with("nvvm.redux_sync_")
+                || name.starts_with("nvvm.match_any_sync_")
+                || name.starts_with("nvvm.match_all_sync_");
             let promotes_rhs_operand = name == "mir.store"
                 || (name == "mir.ptr_offset"
                     && op.get_num_operands() >= 2
@@ -1582,130 +1290,13 @@ pub(super) fn translate_mir_program(
     }
     next_var_id = max_local_vid;
 
-    // Compute tight worst-case `mbarrier_arrive_expect_tx` byte counts per `Barrier` ID across reachable blocks,
-    // and identify loop-header arguments initialized to `0` or `1` on forward entry edges.
-    let mut arrived_tx_bytes_per_bar: HashMap<usize, u64> = HashMap::new();
-    for &old_b in &rpo_old {
-        for op_ptr in graph.blocks[old_b].deref(ctx).iter(ctx) {
-            let on = op_name(ctx, op_ptr);
-            let op = op_ptr.deref(ctx);
-            if matches!(
-                on.as_str(),
-                "nvvm.mbarrier_arrive_expect_tx_shared" | "nvvm.mbarrier_arrive_expect_tx_cluster"
-            ) {
-                let (Some(LocalTag::BarrierPtr { bar_id, .. }), Some(&tx_bytes)) = (
-                    op.operands().next().and_then(|v| tags.get(&v).copied()),
-                    op.operands().nth(1).and_then(|v| max_u64_vals.get(&v)),
-                ) else {
-                    return Err(reject(
-                        &on,
-                        "mbarrier_arrive_expect_tx requires a static Barrier pointer and constant byte count",
-                    ));
-                };
-                if tx_bytes > 0 {
-                    arrived_tx_bytes_per_bar
-                        .entry(bar_id)
-                        .and_modify(|cur| *cur = (*cur).max(tx_bytes))
-                        .or_insert(tx_bytes);
-                }
-            }
-        }
-    }
-
-    let mut hdr_arg_entry_const: HashMap<Value, u64> = HashMap::new();
-    for &hdr_new in &loop_headers {
-        let hdr_old = rpo_old[hdr_new];
-        let hdr_ptr = graph.blocks[hdr_old];
-        for (arg_pos, arg) in hdr_ptr.deref(ctx).arguments().enumerate() {
-            let mut init_c: Option<u64> = None;
-            let mut consistent = true;
-            for (src_new, &src_old) in rpo_old.iter().enumerate() {
-                if src_new >= hdr_new {
-                    continue;
-                }
-                for op_ptr in graph.blocks[src_old].deref(ctx).iter(ctx) {
-                    let on = op_name(ctx, op_ptr);
-                    let op = op_ptr.deref(ctx);
-                    let passed_opt = if on == "mir.goto"
-                        && op.get_num_successors() == 1
-                        && op.get_successor(0) == hdr_ptr
-                        && arg_pos < op.get_num_operands()
-                    {
-                        Some(op.get_operand(arg_pos))
-                    } else if on == "mir.cond_br" && op.get_num_successors() == 2 {
-                        let tl = op.get_successor(0).deref(ctx).get_num_arguments();
-                        if op.get_successor(0) == hdr_ptr && 1 + arg_pos < op.get_num_operands() {
-                            Some(op.get_operand(1 + arg_pos))
-                        } else if op.get_successor(1) == hdr_ptr
-                            && 1 + tl + arg_pos < op.get_num_operands()
-                        {
-                            Some(op.get_operand(1 + tl + arg_pos))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(pv) = passed_opt {
-                        match (init_c, const_u64_vals.get(&pv).copied()) {
-                            (None, Some(c)) => init_c = Some(c),
-                            (Some(prev), Some(c)) if prev == c => {}
-                            _ => consistent = false,
-                        }
-                    }
-                }
-            }
-            if consistent && let Some(c) = init_c {
-                hdr_arg_entry_const.insert(arg, c);
-            }
-        }
-    }
-
-    // Precompute TMA destination pointers and constant `mir.ptr_offset` sub-panel steps per `bar_id`.
-    let mut tma_dests_per_bar: HashMap<usize, Vec<Value>> = HashMap::new();
-    let mut ptr_const_offset: HashMap<Value, (Value, u64)> = HashMap::new();
-    for &old_b in &rpo_old {
-        for op_ptr in graph.blocks[old_b].deref(ctx).iter(ctx) {
-            let on = op_name(ctx, op_ptr);
-            let op = op_ptr.deref(ctx);
-            if on == "mir.ptr_offset" && op.get_num_operands() == 2 && op.get_num_results() == 1 {
-                if let Some(&off) = const_u64_vals.get(&op.get_operand(1)) {
-                    ptr_const_offset.insert(op.get_result(0), (op.get_operand(0), off));
-                }
-            } else if matches!(on.as_str(), "mir.cast" | "mir.copy")
-                && op.get_num_operands() == 1
-                && op.get_num_results() == 1
-                && let Some(&po) = ptr_const_offset.get(&op.get_operand(0))
-            {
-                ptr_const_offset.insert(op.get_result(0), po);
-            } else if on.starts_with("nvvm.cp_async_bulk_tensor_g2s")
-                && op.get_num_operands() >= 2
-                && let Some(LocalTag::BarrierPtr { bar_id, .. }) =
-                    tags.get(&op.get_operand(1)).copied()
-            {
-                tma_dests_per_bar
-                    .entry(bar_id)
-                    .or_default()
-                    .push(op.get_operand(0));
-            }
-        }
-    }
-
     let mut bar_slot_vars: HashMap<Value, usize> = HashMap::new();
-    let mut pos_counted_lt: HashSet<Value> = HashSet::new();
-    let mut pos_counted_ge: HashSet<Value> = HashSet::new();
     let mut slice_len_vals: HashMap<Value, usize> = HashMap::new();
     let mut idx1d_vals: HashSet<Value> = HashSet::new();
     let mut lt_slice_len: HashMap<Value, usize> = HashMap::new();
     let mut ge_slice_len: HashMap<Value, usize> = HashMap::new();
     let mut lt_const_bound: HashMap<Value, (Value, u64)> = HashMap::new();
-    let mut coord_exprs: HashMap<Value, IdxExpr> = HashMap::new();
-    let mut coord_guards: HashMap<Value, GuardExpr> = HashMap::new();
-    let mut mbar_ready_bar: HashMap<Value, (usize, bool, CfgMbarWaitKind)> = HashMap::new();
-    let mut mbar_not_ready_bar: HashMap<Value, (usize, bool, CfgMbarWaitKind)> = HashMap::new();
     let mut mir_blocks: Vec<MirBlockData> = Vec::with_capacity(rpo_old.len());
-    let mut cfg_blocks: Vec<TranscribedCfgBlock> =
-        vec![TranscribedCfgBlock::default(); rpo_old.len()];
     let mut accessed_params: BTreeSet<usize> = BTreeSet::new();
     let mut written_params: BTreeSet<usize> = BTreeSet::new();
     let mut accessed_shared: BTreeSet<usize> = BTreeSet::new();
@@ -1805,7 +1396,7 @@ pub(super) fn translate_mir_program(
             {
                 for operand in op.operands() {
                     if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&operand).copied() {
-                        cfg_blocks[new_b].ops.push(CfgOpItem::TmemLoadUse { ld_id });
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
                     }
                 }
             }
@@ -1838,19 +1429,10 @@ pub(super) fn translate_mir_program(
                             "pointer handle cannot be passed to `nvvm.bar_warp_sync`",
                         ));
                     }
-                    let full_mask = const_u128_vals
-                        .get(&mask_v)
-                        .is_some_and(|&m| (m as u32) == u32::MAX);
-                    cfg_blocks[new_b]
-                        .ops
-                        .push(CfgOpItem::SyncWarp { full_mask });
-                    if full_mask {
-                        stmts.push(MirStmt::SyncWarp);
-                    }
+                    stmts.push(MirStmt::SyncWarp(val_ids[&mask_v]));
                 }
                 "mir.return" => {
                     term = MirTerminator::Ret;
-                    cfg_blocks[new_b].is_return = true;
                 }
                 "mir.unreachable" => {
                     term = MirTerminator::Unreachable;
@@ -1869,7 +1451,6 @@ pub(super) fn translate_mir_program(
                         expand_branch_args(&raw_ops, &val_ids, &enum_payload_ids)
                     };
                     term = MirTerminator::Goto(dst, args);
-                    cfg_blocks[new_b].succs.push((CfgBranchCond::Always, dst));
                 }
                 "mir.cond_br" if op.get_num_operands() >= 1 && op.get_num_successors() == 2 => {
                     let cond_v = op.get_operand(0);
@@ -1893,57 +1474,6 @@ pub(super) fn translate_mir_program(
                             } else if let Some(&gp) = ge_slice_len.get(&cond_v) {
                                 guard_entries_by_param.entry(gp).or_default().push(f_dst);
                             }
-                            let is_cyc =
-                                loop_headers.contains(&new_b) || t_dst <= new_b || f_dst <= new_b;
-                            let br_cond = if let Some(&(bar_id, init_free, wk)) =
-                                mbar_ready_bar.get(&cond_v)
-                            {
-                                (
-                                    CfgBranchCond::MbarReady(bar_id, init_free, wk),
-                                    CfgBranchCond::MbarSpin(bar_id),
-                                )
-                            } else if let Some(&(bar_id, init_free, wk)) =
-                                mbar_not_ready_bar.get(&cond_v)
-                            {
-                                (
-                                    CfgBranchCond::MbarSpin(bar_id),
-                                    CfgBranchCond::MbarReady(bar_id, init_free, wk),
-                                )
-                            } else if loop_headers.contains(&new_b)
-                                && pos_counted_lt.contains(&cond_v)
-                                && !divergent_vals.contains(&cond_v)
-                            {
-                                (CfgBranchCond::Uniform, CfgBranchCond::PosLoopExit(t_dst))
-                            } else if loop_headers.contains(&new_b)
-                                && pos_counted_ge.contains(&cond_v)
-                                && !divergent_vals.contains(&cond_v)
-                            {
-                                (CfgBranchCond::PosLoopExit(f_dst), CfgBranchCond::Uniform)
-                            } else if is_cyc
-                                && matches!(
-                                    op_name_of_def(ctx, &graph, cond_v).as_deref(),
-                                    Some("mir.lt" | "mir.ge" | "mir.not")
-                                )
-                                && !divergent_vals.contains(&cond_v)
-                            {
-                                (CfgBranchCond::Uniform, CfgBranchCond::Uniform)
-                            } else if let Some(g) = coord_guards.get(&cond_v) {
-                                (
-                                    CfgBranchCond::Coord(g.clone()),
-                                    CfgBranchCond::Coord(g.negate()),
-                                )
-                            } else if !divergent_vals.contains(&cond_v)
-                                && (!spec.tmem_lifecycle || is_cyc)
-                            {
-                                (CfgBranchCond::Uniform, CfgBranchCond::Uniform)
-                            } else if !lane_divergent_vals.contains(&cond_v) {
-                                (CfgBranchCond::WarpUniform, CfgBranchCond::WarpUniform)
-                            } else {
-                                (CfgBranchCond::Unknown, CfgBranchCond::Unknown)
-                            };
-                            cfg_blocks[new_b].succs.push((br_cond.0, t_dst));
-                            cfg_blocks[new_b].succs.push((br_cond.1, f_dst));
-                            cfg_blocks[new_b].cond_var = Some(val_ids[&cond_v]);
                             term = MirTerminator::CondBr(
                                 val_ids[&cond_v],
                                 t_dst,
@@ -1953,11 +1483,9 @@ pub(super) fn translate_mir_program(
                             );
                         }
                         (Some(&t_dst), None) => {
-                            cfg_blocks[new_b].succs.push((CfgBranchCond::Always, t_dst));
                             term = MirTerminator::Goto(t_dst, t_args);
                         }
                         (None, Some(&f_dst)) => {
-                            cfg_blocks[new_b].succs.push((CfgBranchCond::Always, f_dst));
                             term = MirTerminator::Goto(f_dst, f_args);
                         }
                         (None, None) => term = MirTerminator::Unreachable,
@@ -1965,11 +1493,9 @@ pub(super) fn translate_mir_program(
                 }
                 "nvvm.barrier0" => {
                     stmts.push(MirStmt::SyncThreads);
-                    cfg_blocks[new_b].ops.push(CfgOpItem::SyncThreads);
                 }
                 "nvvm.cluster_sync" | "nvvm.cluster_barrier" => {
-                    stmts.push(MirStmt::SyncThreads);
-                    cfg_blocks[new_b].ops.push(CfgOpItem::ClusterSync);
+                    stmts.push(MirStmt::ClusterSync);
                 }
                 "nvvm.grid_dependency_wait" => {
                     if !spec.uniform_barriers {
@@ -1978,7 +1504,7 @@ pub(super) fn translate_mir_program(
                             "`grid::dependency::wait` in a `#[verify]` kernel requires `uniform_barriers`",
                         ));
                     }
-                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepWait);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::GridDepWait));
                 }
                 "nvvm.grid_dependency_launch_dependents" => {
                     if !spec.uniform_barriers {
@@ -1987,7 +1513,7 @@ pub(super) fn translate_mir_program(
                             "`grid::dependency::trigger_dependents` in a `#[verify]` kernel requires `uniform_barriers`",
                         ));
                     }
-                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepTrigger);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::GridDepTrigger));
                 }
                 "nvvm.fence_proxy_async_shared_cta"
                 | "nvvm.fence_mbarrier_init_release_cluster"
@@ -1995,7 +1521,7 @@ pub(super) fn translate_mir_program(
                 | "nvvm.fence_proxy_async_generic_acquire_shared_cluster_cluster"
                 | "nvvm.fence_proxy_async_generic_release_shared_cta_cluster" => {
                     if opid == "nvvm.fence_proxy_async_shared_cta" {
-                        cfg_blocks[new_b].ops.push(CfgOpItem::ProxyFenceAsyncShared);
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::ProxyFenceAsyncShared));
                     }
                 }
                 "nvvm.mapa_shared_cluster"
@@ -2019,7 +1545,7 @@ pub(super) fn translate_mir_program(
                             }
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
-                                MirRhs::Copy(val_ids[&ptr_v]),
+                                MirRhs::MapSharedRank(val_ids[&ptr_v], val_ids[&rank_v]),
                             ));
                         }
                         Some(btag @ LocalTag::BarrierPtr { .. }) => {
@@ -2047,16 +1573,16 @@ pub(super) fn translate_mir_program(
                     let (
                         Some(bar_v),
                         Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
-                        Some(&count),
+                        Some(count_v),
                     ) = (
                         op.operands().next(),
                         op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1).and_then(|v| const_u64_vals.get(&v)),
+                        op.operands().nth(1),
                     )
                     else {
                         return Err(reject(
                             &opid,
-                            "mbarrier_init requires a static Barrier pointer and constant arrival count",
+                            "mbarrier_init requires a static Barrier pointer and arrival count operand",
                         ));
                     };
                     if let Some((sid, _)) = shared_opt {
@@ -2074,9 +1600,10 @@ pub(super) fn translate_mir_program(
                         }
                         stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
                     }
-                    cfg_blocks[new_b]
-                        .ops
-                        .push(CfgOpItem::MbarInit { bar_id, count });
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::MbarInit(
+                        bar_id,
+                        val_ids[&count_v],
+                    )));
                 }
                 "nvvm.mbarrier_inval_shared" => {
                     let (Some(bar_v), Some(LocalTag::BarrierPtr { bar_id, shared_opt })) = (
@@ -2103,7 +1630,7 @@ pub(super) fn translate_mir_program(
                         }
                         stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
                     }
-                    cfg_blocks[new_b].ops.push(CfgOpItem::MbarInval { bar_id });
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::MbarInval(bar_id)));
                 }
                 "nvvm.mbarrier_arrive_shared"
                 | "nvvm.mbarrier_arrive_cluster"
@@ -2158,12 +1685,12 @@ pub(super) fn translate_mir_program(
                     };
                     let is_cluster = opid != "nvvm.mbarrier_arrive_shared";
                     let is_relaxed = opid == "nvvm.mbarrier_arrive_cluster_relaxed";
-                    cfg_blocks[new_b].ops.push(CfgOpItem::MbarArrive {
+                    stmts.push(MirStmt::MbarArrive(
                         bar_id,
+                        slot_vid,
+                        !is_relaxed,
                         is_cluster,
-                        is_relaxed,
-                    });
-                    stmts.push(MirStmt::MbarArrive(bar_id, slot_vid, !is_relaxed));
+                    ));
                     if op.get_num_results() == 1 {
                         stmts.push(MirStmt::Assign(
                             val_ids[&op.get_result(0)],
@@ -2176,16 +1703,16 @@ pub(super) fn translate_mir_program(
                     let (
                         Some(bar_v),
                         Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
-                        Some(&tx_bytes),
+                        Some(tx_v),
                     ) = (
                         op.operands().next(),
                         op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1).and_then(|v| max_u64_vals.get(&v)),
+                        op.operands().nth(1),
                     )
                     else {
                         return Err(reject(
                             &opid,
-                            "mbarrier_arrive_expect_tx requires a static Barrier pointer and constant byte count",
+                            "mbarrier_arrive_expect_tx requires a static Barrier pointer and byte count operand",
                         ));
                     };
                     if let Some((sid, _)) = shared_opt {
@@ -2214,12 +1741,12 @@ pub(super) fn translate_mir_program(
                         zero_slot_vid
                     };
                     let is_cluster = opid == "nvvm.mbarrier_arrive_expect_tx_cluster";
-                    cfg_blocks[new_b].ops.push(CfgOpItem::MbarArriveExpectTx {
+                    stmts.push(MirStmt::MbarArriveExpectTx(
                         bar_id,
-                        tx_bytes,
+                        slot_vid,
+                        val_ids[&tx_v],
                         is_cluster,
-                    });
-                    stmts.push(MirStmt::MbarArriveExpectTx(bar_id, slot_vid, tx_bytes));
+                    ));
                     if op.get_num_results() == 1 {
                         stmts.push(MirStmt::Assign(
                             val_ids[&op.get_result(0)],
@@ -2268,43 +1795,35 @@ pub(super) fn translate_mir_program(
                     } else {
                         zero_slot_vid
                     };
-                    let init_free = op.operands().nth(1).is_some_and(|pv| {
-                        const_u64_vals.get(&pv) == Some(&1)
-                            || hdr_arg_entry_const.get(&pv) == Some(&1)
-                    });
+                    let parity_vid = op
+                        .operands()
+                        .nth(1)
+                        .map_or(zero_slot_vid, |pv| val_ids[&pv]);
                     let wait_kind = match opid.as_str() {
-                        "nvvm.mbarrier_try_wait_parity_cluster" => CfgMbarWaitKind::ClusterAcquire,
+                        "nvvm.mbarrier_try_wait_parity_cluster" => MirWaitKind::ClusterAcquire,
                         "nvvm.mbarrier_try_wait_parity_cluster_relaxed" => {
-                            CfgMbarWaitKind::ClusterRelaxed
+                            MirWaitKind::ClusterRelaxed
                         }
-                        _ => CfgMbarWaitKind::CtaAcquire,
+                        _ => MirWaitKind::CtaAcquire,
                     };
-                    let is_acquire = wait_kind != CfgMbarWaitKind::ClusterRelaxed;
                     let res = op.get_result(0);
-                    mbar_ready_bar.insert(res, (bar_id, init_free, wait_kind));
                     stmts.push(MirStmt::Assign(
                         val_ids[&res],
-                        MirRhs::MbarTryWait(bar_id, slot_vid, is_acquire),
+                        MirRhs::MbarTryWait(bar_id, slot_vid, parity_vid, wait_kind),
                     ));
                 }
                 _ if opid.starts_with("nvvm.cp_async_bulk") => {
                     if opid == "nvvm.cp_async_bulk_commit_group" && op.get_num_operands() == 0 {
-                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaBulkCommitGroup);
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::TmaCommitGroup));
                     } else if matches!(
                         opid.as_str(),
                         "nvvm.cp_async_bulk_wait_group_read" | "nvvm.cp_async_bulk_wait_group"
                     ) && op.get_num_operands() == 1
                     {
-                        let Some(max_pending) = const_u64_vals.get(&op.get_operand(0)).copied()
-                        else {
-                            return Err(reject(
-                                &opid,
-                                format!("`{opid}` requires a constant group count"),
-                            ));
-                        };
-                        cfg_blocks[new_b]
-                            .ops
-                            .push(CfgOpItem::TmaBulkWaitGroupRead { max_pending });
+                        let mp_v = op.get_operand(0);
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::TmaWaitGroupRead(
+                            val_ids[&mp_v],
+                        )));
                     } else if opid.starts_with("nvvm.cp_async_bulk_tensor_s2g") {
                         let (Some(smem_v), Some(LocalTag::SharedPtr(sid, _))) = (
                             op.operands().next(),
@@ -2327,9 +1846,6 @@ pub(super) fn translate_mir_program(
                         {
                             candidate_asserts.push(pair);
                         }
-                        cfg_blocks[new_b]
-                            .ops
-                            .push(CfgOpItem::TmaCopyS2G { shared_id: sid });
                         stmts.push(MirStmt::TmaCopyS2G(val_ids[&smem_v]));
                     } else if !opid.starts_with("nvvm.cp_async_bulk_tensor_g2s") {
                         return Err(reject(
@@ -2339,7 +1855,7 @@ pub(super) fn translate_mir_program(
                     } else {
                         let (
                             Some(smem_v),
-                            Some(LocalTag::SharedPtr(sid, sz)),
+                            Some(LocalTag::SharedPtr(sid, _)),
                             Some(bar_v),
                             Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
                         ) = (
@@ -2384,84 +1900,22 @@ pub(super) fn translate_mir_program(
                         }
                         let slot_vid = if shared_opt.is_some() {
                             bar_slot_vars.get(&bar_v).copied().ok_or_else(|| {
-                            reject(
-                                &opid,
-                                "`SharedArray<Barrier, ...>` pointer requires a resolved element slot index",
-                            )
-                        })?
+                                reject(
+                                    &opid,
+                                    "`SharedArray<Barrier, ...>` pointer requires a resolved element slot index",
+                                )
+                            })?
                         } else {
                             zero_slot_vid
                         };
                         let is_cg2 = opid.ends_with("_cg2");
                         let is_multicast = opid.contains("multicast");
-                        let bar_dests = tma_dests_per_bar.get(&bar_id);
-                        let total_sites = bar_dests.map_or(1, Vec::len);
-                        let sub_step_for = |dv: Value| -> Option<u64> {
-                            let ds = bar_dests?;
-                            let root_v = if let Some(&(pv, off)) = ptr_const_offset.get(&dv)
-                                && off > 0
-                                && ds.contains(&pv)
-                            {
-                                pv
-                            } else if ds.iter().any(|other| {
-                                ptr_const_offset
-                                    .get(other)
-                                    .is_some_and(|&(pv, o)| pv == dv && o > 0)
-                            }) {
-                                dv
-                            } else {
-                                return None;
-                            };
-                            ds.iter()
-                                .filter_map(|other| {
-                                    ptr_const_offset
-                                        .get(other)
-                                        .filter(|&&(pv, o)| pv == root_v && o > 0)
-                                        .map(|&(_, o)| o)
-                                })
-                                .min()
-                        };
-                        let sub_panel_step = sub_step_for(smem_v);
-                        let (sub_total_bytes, non_sub_sites) =
-                            bar_dests.map_or((0u64, 1u64), |ds| {
-                                let mut sub_bytes = 0u64;
-                                let mut non_sub = 0u64;
-                                for &dv in ds {
-                                    if let Some(st) = sub_step_for(dv) {
-                                        sub_bytes = sub_bytes.saturating_add(st * elem_bytes);
-                                    } else {
-                                        non_sub += 1;
-                                    }
-                                }
-                                (sub_bytes, non_sub.max(1))
-                            });
-                        let span_elems = arrived_tx_bytes_per_bar
-                            .get(&bar_id)
-                            .map_or(sz, |&tx| {
-                                let per_cta_tx = if is_cg2 { tx / 2 } else { tx };
-                                let per_call_tx = if let Some(step_elems) = sub_panel_step {
-                                    step_elems * elem_bytes
-                                } else if sub_total_bytes > 0 && sub_total_bytes < per_cta_tx {
-                                    (per_cta_tx - sub_total_bytes) / non_sub_sites
-                                } else if is_cg2 && total_sites >= 2 {
-                                    per_cta_tx / 2
-                                } else {
-                                    per_cta_tx
-                                };
-                                per_call_tx.div_ceil(elem_bytes)
-                            })
-                            .max(1);
-                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaCopyG2S {
-                            shared_id: sid,
-                            bar_id,
-                            is_cg2,
-                            is_multicast,
-                        });
                         stmts.push(MirStmt::TmaCopyG2S(
                             val_ids[&smem_v],
                             bar_id,
                             slot_vid,
-                            span_elems,
+                            is_cg2,
+                            is_multicast,
                         ));
                     }
                 }
@@ -2527,23 +1981,12 @@ pub(super) fn translate_mir_program(
                     } else {
                         zero_slot_vid
                     };
-                    let tx_bytes = arrived_tx_bytes_per_bar
-                        .get(&bar_id)
-                        .copied()
-                        .unwrap_or(16)
-                        .max(16);
-                    let span_elems = tx_bytes.div_ceil(elem_bytes).max(1);
                     let is_multicast = opid == "nvvm.clc_try_cancel_multicast";
-                    cfg_blocks[new_b].ops.push(CfgOpItem::ClcTryCancel {
-                        shared_id: sid,
-                        bar_id,
-                        is_multicast,
-                    });
-                    stmts.push(MirStmt::TmaCopyG2S(
+                    stmts.push(MirStmt::ClcTryCancel(
                         val_ids[&resp_v],
                         bar_id,
                         slot_vid,
-                        span_elems,
+                        is_multicast,
                     ));
                 }
                 "nvvm.clc_query_is_canceled"
@@ -2620,14 +2063,14 @@ pub(super) fn translate_mir_program(
                 }
                 "nvvm.tcgen05_alloc" | "nvvm.tcgen05_alloc_cg2" => {
                     let is_cg2 = opid.ends_with("_cg2");
-                    let (Some(ptr_v), Some(LocalTag::SharedPtr(sid, _)), Some(&cols)) = (
+                    let (Some(ptr_v), Some(LocalTag::SharedPtr(sid, _)), Some(cols_v)) = (
                         op.operands().next(),
                         op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1).and_then(|v| const_u64_vals.get(&v)),
+                        op.operands().nth(1),
                     ) else {
                         return Err(reject(
                             &opid,
-                            "`tcgen05_alloc` requires a verified `SharedArray<u32, ...>` slot and constant column count",
+                            "`tcgen05_alloc` requires a verified `SharedArray<u32, ...>` slot and column count operand",
                         ));
                     };
                     if !spec.no_oob_shared.contains(&sid) || !spec.no_data_race.contains(&sid) {
@@ -2642,36 +2085,34 @@ pub(super) fn translate_mir_program(
                     {
                         candidate_asserts.push(pair);
                     }
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemAlloc {
-                        shared_id: sid,
-                        cols,
+                    stmts.push(MirStmt::TmemAlloc(
+                        val_ids[&ptr_v],
+                        val_ids[&cols_v],
                         is_cg2,
-                    });
-                    stmts.push(MirStmt::TmemAlloc(val_ids[&ptr_v], cols));
+                    ));
                 }
                 "nvvm.tcgen05_dealloc" | "nvvm.tcgen05_dealloc_cg2" => {
                     let is_cg2 = opid.ends_with("_cg2");
-                    let (Some(addr_v), Some(LocalTag::TmemAddr(_)), Some(&cols)) = (
+                    let (Some(addr_v), Some(LocalTag::TmemAddr), Some(cols_v)) = (
                         op.operands().next(),
                         op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1).and_then(|v| const_u64_vals.get(&v)),
+                        op.operands().nth(1),
                     ) else {
                         return Err(reject(
                             &opid,
-                            "`tcgen05_dealloc` requires the base `TMEM` address loaded from `TMEM_ADDR` and a constant column count",
+                            "`tcgen05_dealloc` requires the base `TMEM` address loaded from `TMEM_ADDR` and column count operand",
                         ));
                     };
-                    cfg_blocks[new_b]
-                        .ops
-                        .push(CfgOpItem::TmemDealloc { cols, is_cg2 });
-                    stmts.push(MirStmt::TmemAccess(val_ids[&addr_v], 128, cols, false));
+                    stmts.push(MirStmt::TmemDealloc(
+                        val_ids[&addr_v],
+                        val_ids[&cols_v],
+                        is_cg2,
+                    ));
                 }
                 "nvvm.tcgen05_relinquish_alloc_permit"
                 | "nvvm.tcgen05_relinquish_alloc_permit_cg2" => {
                     let is_cg2 = opid.ends_with("_cg2");
-                    cfg_blocks[new_b]
-                        .ops
-                        .push(CfgOpItem::TmemRelinquishPermit { is_cg2 });
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemRelinquishPermit(is_cg2)));
                 }
                 _ if opid.starts_with("nvvm.tcgen05_mma")
                     || opid.starts_with("nvvm.tcgen05_cp") =>
@@ -2679,7 +2120,7 @@ pub(super) fn translate_mir_program(
                     let Some(tmem_v) = op.operands().next() else {
                         return Err(reject(&opid, "missing TMEM operand"));
                     };
-                    if !matches!(tags.get(&tmem_v), Some(LocalTag::TmemAddr(_))) {
+                    if !matches!(tags.get(&tmem_v), Some(LocalTag::TmemAddr)) {
                         return Err(reject(
                             &opid,
                             format!(
@@ -2688,39 +2129,7 @@ pub(super) fn translate_mir_program(
                         ));
                     }
                     let is_cg2 = opid.ends_with("_cg2");
-                    let (height_lanes, width_cols) = if opid.starts_with("nvvm.tcgen05_cp") {
-                        parse_tcgen05_cp_shape(&opid).ok_or_else(|| {
-                            reject(&opid, format!("unrecognized `tcgen05_cp` shape `{opid}`"))
-                        })?
-                    } else {
-                        let idesc_val = op
-                            .operands()
-                            .find_map(|v| {
-                                const_u128_vals
-                                    .get(&v)
-                                    .or_else(|| max_idesc_vals.get(&v))
-                                    .copied()
-                                    .filter(|&c| c >= 256)
-                            })
-                            .ok_or_else(|| {
-                                reject(
-                                    &opid,
-                                    format!(
-                                        "`{opid}` requires a compile-time constant `Tcgen05InstructionDescriptor`"
-                                    ),
-                                )
-                            })?;
-                        decode_tcgen05_idesc_shape(idesc_val, is_cg2).ok_or_else(|| {
-                            reject(
-                                &opid,
-                                format!(
-                                    "`{opid}` instruction descriptor encodes zero M or N dimension"
-                                ),
-                            )
-                        })?
-                    };
-                    let mut desc_rank = 0usize;
-                    let mut smem_ids = Vec::new();
+                    let mut desc_vars = Vec::new();
                     for (arg_pos, operand) in op.operands().enumerate().skip(1) {
                         if !operand
                             .get_type(ctx)
@@ -2747,28 +2156,43 @@ pub(super) fn translate_mir_program(
                             ));
                         }
                         accessed_shared.insert(sid);
-                        if !smem_ids.contains(&sid) {
-                            smem_ids.push(sid);
-                        }
-                        let tile_bytes = if opid.starts_with("nvvm.tcgen05_cp") {
-                            height_lanes * width_cols * 4
-                        } else if desc_rank == 0 {
-                            height_lanes * 32
-                        } else {
-                            (if is_cg2 { width_cols / 2 } else { width_cols }) * 32
-                        };
-                        desc_rank += 1;
-                        stmts.push(MirStmt::SmemDescRead(val_ids[&operand], tile_bytes));
+                        desc_vars.push(val_ids[&operand]);
                     }
-                    cfg_blocks[new_b]
-                        .ops
-                        .push(CfgOpItem::TmemAsyncIssue { smem_ids, is_cg2 });
-                    stmts.push(MirStmt::TmemAccess(
-                        val_ids[&tmem_v],
-                        height_lanes,
-                        width_cols,
-                        false,
-                    ));
+                    if opid.starts_with("nvvm.tcgen05_cp") {
+                        let (height_lanes, width_cols) =
+                            parse_tcgen05_cp_shape(&opid).ok_or_else(|| {
+                                reject(&opid, format!("unrecognized `tcgen05_cp` shape `{opid}`"))
+                            })?;
+                        let Some(&dv) = desc_vars.first() else {
+                            return Err(reject(&opid, "missing 64-bit SMEM descriptor operand"));
+                        };
+                        stmts.push(MirStmt::Tcgen05Cp(
+                            val_ids[&tmem_v],
+                            dv,
+                            height_lanes,
+                            width_cols,
+                            is_cg2,
+                        ));
+                    } else {
+                        let idesc_v = op
+                            .operands()
+                            .skip(1)
+                            .find(|v| {
+                                v.get_type(ctx)
+                                    .deref(ctx)
+                                    .downcast_ref::<IntegerType>()
+                                    .is_some_and(|i| i.width() == 32)
+                            })
+                            .ok_or_else(|| {
+                                reject(&opid, format!("`{opid}` missing 32-bit `idesc` operand"))
+                            })?;
+                        stmts.push(MirStmt::Tcgen05Mma(
+                            val_ids[&tmem_v],
+                            val_ids[&idesc_v],
+                            desc_vars,
+                            is_cg2,
+                        ));
+                    }
                 }
                 _ if opid.starts_with("nvvm.tcgen05_ld_") && op.get_num_results() >= 1 => {
                     let (height_lanes, width_cols) =
@@ -2778,19 +2202,18 @@ pub(super) fn translate_mir_program(
                     let Some(tmem_v) = op.operands().next() else {
                         return Err(reject(&opid, "missing TMEM address operand"));
                     };
-                    if !matches!(tags.get(&tmem_v), Some(LocalTag::TmemAddr(_))) {
+                    if !matches!(tags.get(&tmem_v), Some(LocalTag::TmemAddr)) {
                         return Err(reject(
                             &opid,
                             "`tcgen05_ld` operand must derive from an allocated `TMEM` base address",
                         ));
                     }
                     let ld_id = tmem_ld_id_map.get(&(old_b, op_idx)).copied().unwrap_or(0);
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemLoad { ld_id });
-                    stmts.push(MirStmt::TmemAccess(
+                    stmts.push(MirStmt::Tcgen05Ld(
+                        ld_id,
                         val_ids[&tmem_v],
                         height_lanes,
                         width_cols,
-                        true,
                     ));
                     for r_idx in 0..op.get_num_results() {
                         let res = op.get_result(r_idx);
@@ -2799,7 +2222,7 @@ pub(super) fn translate_mir_program(
                     }
                 }
                 "nvvm.tcgen05_load_wait" => {
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemLoadWait);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadWait));
                 }
                 _ if opid.starts_with("nvvm.tcgen05_commit") => {
                     let (Some(bar_v), Some(LocalTag::BarrierPtr { bar_id, shared_opt })) = (
@@ -2828,20 +2251,20 @@ pub(super) fn translate_mir_program(
                     }
                     let is_cg2 = opid.ends_with("_cg2");
                     let is_multicast = opid.contains("multicast");
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemCommit {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemCommit(
                         bar_id,
                         is_cg2,
                         is_multicast,
-                    });
+                    )));
                 }
                 "nvvm.tcgen05_store_wait" => {
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemStoreWait);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemStoreWait));
                 }
                 "nvvm.tcgen05_fence_before_thread_sync" => {
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemFenceBeforeSync);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemFenceBeforeSync));
                 }
                 "nvvm.tcgen05_fence_after_thread_sync" => {
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmemFenceAfterSync);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemFenceAfterSync));
                 }
                 "nvvm.tcgen05_smem_descriptor"
                     if op.get_num_operands() == 6 && op.get_num_results() == 1 =>
@@ -2936,10 +2359,9 @@ pub(super) fn translate_mir_program(
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::StackSlot) => {}
                         Some(LocalTag::UnverifiedPtr) => {
-                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                            stmts.push(MirStmt::CfgNote(MirCfgNote::UnverifiedGlobalAccess));
                         }
                         Some(LocalTag::GlobalPtr(p)) => {
-                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             if matches!(params.get(p), Some(MirParamKind::Slice(false))) {
                                 return Err(reject(
                                     "mir.store",
@@ -2988,9 +2410,6 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            cfg_blocks[new_b]
-                                .ops
-                                .push(CfgOpItem::SharedWrite { shared_id: sid });
                             stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v]));
                         }
                         Some(LocalTag::DsmemSharedPtr(sid, _)) => {
@@ -3010,9 +2429,6 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            cfg_blocks[new_b]
-                                .ops
-                                .push(CfgOpItem::DsmemAccess { shared_id: sid });
                             stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v]));
                         }
                         _ => {
@@ -3179,16 +2595,25 @@ pub(super) fn translate_mir_program(
                 "mir.constant" | "builtin.constant" if op.get_num_results() == 1 => {
                     let res = op.get_result(0);
                     let w = mir_uint_width(ctx, res.get_type(ctx));
-                    let raw_int_w = res
+                    let (raw_int_w, is_signless) = res
                         .get_type(ctx)
                         .deref(ctx)
                         .downcast_ref::<IntegerType>()
-                        .map_or(0, IntegerType::width);
+                        .map_or((0, false), |it| (it.width(), it.is_signless()));
                     if let Some((_, val)) = decode_int_constant(&op, &opid) {
                         if w == 1 {
                             stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::ConstBool(val != 0)));
-                        } else if w > 1 || (raw_int_w > 1 && val < 128) {
-                            let eff_w = if w > 1 { w } else { 64 };
+                        } else if w > 1
+                            || (is_signless && matches!(raw_int_w, 8 | 16 | 32 | 64))
+                            || (raw_int_w > 1 && val < 128)
+                        {
+                            let eff_w = if w > 1 {
+                                w
+                            } else if is_signless {
+                                raw_int_w
+                            } else {
+                                64
+                            };
                             stmts
                                 .push(MirStmt::Assign(val_ids[&res], MirRhs::ConstInt(eff_w, val)));
                         } else {
@@ -3219,14 +2644,8 @@ pub(super) fn translate_mir_program(
                 {
                     let res = op.get_result(0);
                     let reg = match opid.as_str() {
-                        "nvvm.read_ptx_sreg_tid_x" => {
-                            coord_exprs.insert(res, IdxExpr::Tx);
-                            "tidX"
-                        }
-                        "nvvm.read_ptx_sreg_tid_y" => {
-                            coord_exprs.insert(res, IdxExpr::Ty);
-                            "tidY"
-                        }
+                        "nvvm.read_ptx_sreg_tid_x" => "tidX",
+                        "nvvm.read_ptx_sreg_tid_y" => "tidY",
                         "nvvm.read_ptx_sreg_ctaid_x" => "ctaidX",
                         "nvvm.read_ptx_sreg_ctaid_y" => "ctaidY",
                         "nvvm.read_ptx_sreg_ntid_x" => "ntidX",
@@ -3234,28 +2653,8 @@ pub(super) fn translate_mir_program(
                         "nvvm.read_ptx_sreg_nctaid_x" => "nctaidX",
                         "nvvm.read_ptx_sreg_nctaid_y" => "nctaidY",
                         "nvvm.read_ptx_sreg_nctaid_z" => "nctaidZ",
-                        "nvvm.read_ptx_sreg_cluster_ctaid_x" => {
-                            coord_exprs.insert(res, IdxExpr::ClusterCtaidX);
-                            "clusterCtaidX"
-                        }
-                        _ => {
-                            let lane_ce = if spec.block_y == 1 {
-                                IdxExpr::Mod(Box::new(IdxExpr::Tx), 32)
-                            } else {
-                                IdxExpr::Mod(
-                                    Box::new(IdxExpr::Add(
-                                        Box::new(IdxExpr::Mul(
-                                            Box::new(IdxExpr::Ty),
-                                            Box::new(IdxExpr::Const(u64::from(spec.block_size))),
-                                        )),
-                                        Box::new(IdxExpr::Tx),
-                                    )),
-                                    32,
-                                )
-                            };
-                            coord_exprs.insert(res, lane_ce);
-                            "laneId"
-                        }
+                        "nvvm.read_ptx_sreg_cluster_ctaid_x" => "clusterCtaidX",
+                        _ => "laneId",
                     };
                     stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::Sreg(reg)));
                 }
@@ -3297,7 +2696,7 @@ pub(super) fn translate_mir_program(
                                         "verified mbarrier pointer cannot escape into unmodeled operation `mir.call`",
                                     ));
                                 }
-                                LocalTag::TmemAddr(_) if spec.tmem_lifecycle => {
+                                LocalTag::TmemAddr if spec.tmem_lifecycle => {
                                     return Err(reject(
                                         "mir.call",
                                         "verified TMEM address cannot escape into unmodeled operation `mir.call`",
@@ -3337,21 +2736,6 @@ pub(super) fn translate_mir_program(
                             stmts.push(MirStmt::Assign(res_vid, MirRhs::Coord2DU32));
                             struct_fields.insert(res, vec![(res_vid, None)]);
                         } else if is_cuda_dev && callee.contains("lane_id") {
-                            let lane_ce = if spec.block_y == 1 {
-                                IdxExpr::Mod(Box::new(IdxExpr::Tx), 32)
-                            } else {
-                                IdxExpr::Mod(
-                                    Box::new(IdxExpr::Add(
-                                        Box::new(IdxExpr::Mul(
-                                            Box::new(IdxExpr::Ty),
-                                            Box::new(IdxExpr::Const(u64::from(spec.block_size))),
-                                        )),
-                                        Box::new(IdxExpr::Tx),
-                                    )),
-                                    32,
-                                )
-                            };
-                            coord_exprs.insert(res, lane_ce);
                             stmts.push(MirStmt::Assign(res_vid, MirRhs::Sreg("laneId")));
                         } else if is_cuda_dev
                             && callee.contains("Tcgen05SmemDescriptor")
@@ -3651,19 +3035,6 @@ pub(super) fn translate_mir_program(
                             if smem_desc_ready.contains(&val_ids[&src]) && eff_dw >= 32 {
                                 smem_desc_ready.insert(val_ids[&res]);
                             }
-                            if let Some(ce) = coord_exprs.get(&src).cloned() {
-                                if eff_dw >= sw
-                                    || (eff_dw < 64
-                                        && ce
-                                            .exclusive_upper_bound(spec.block_size, spec.block_y)
-                                            .is_some_and(|ub| ub <= (1u64 << eff_dw)))
-                                {
-                                    coord_exprs.insert(res, ce);
-                                } else if eff_dw < 64 {
-                                    coord_exprs
-                                        .insert(res, IdxExpr::Mod(Box::new(ce), 1u64 << eff_dw));
-                                }
-                            }
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
                                 MirRhs::IntCast(eff_dw, val_ids[&src]),
@@ -3781,7 +3152,6 @@ pub(super) fn translate_mir_program(
                     let (ptr_v, res) = (op.get_operand(0), op.get_result(0));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
-                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             let actual_eb = ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx));
                             if expected_eb > 0 && actual_eb != expected_eb {
@@ -3827,14 +3197,11 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            cfg_blocks[new_b]
-                                .ops
-                                .push(CfgOpItem::SharedRead { shared_id: sid });
-                            if let Some(&cols) = tmem_slot_cols.get(&sid) {
-                                tags.insert(res, LocalTag::TmemAddr(cols));
+                            if tmem_slot_sids.contains(&sid) {
+                                tags.insert(res, LocalTag::TmemAddr);
                                 stmts.push(MirStmt::Assign(
                                     val_ids[&res],
-                                    MirRhs::LoadTmemBase(val_ids[&ptr_v], cols),
+                                    MirRhs::LoadTmemBase(val_ids[&ptr_v]),
                                 ));
                             } else {
                                 let lw = mir_uint_width(ctx, res.get_type(ctx));
@@ -3869,9 +3236,6 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            cfg_blocks[new_b]
-                                .ops
-                                .push(CfgOpItem::DsmemAccess { shared_id: sid });
                             let lw = mir_uint_width(ctx, res.get_type(ctx));
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
@@ -3930,7 +3294,8 @@ pub(super) fn translate_mir_program(
                                 Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr)
                             ) {
                                 if matches!(tags.get(&ptr_v), Some(LocalTag::UnverifiedPtr)) {
-                                    cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                                    stmts
+                                        .push(MirStmt::CfgNote(MirCfgNote::UnverifiedGlobalAccess));
                                 }
                                 tags.insert(res, LocalTag::UnverifiedPtr);
                                 stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
@@ -4031,71 +3396,6 @@ pub(super) fn translate_mir_program(
                         {
                             smem_desc_ready.insert(val_ids[&res]);
                         }
-                        let lc_opt = coord_exprs
-                            .get(&l)
-                            .cloned()
-                            .or_else(|| const_u64_vals.get(&l).copied().map(IdxExpr::Const));
-                        let rc_opt = coord_exprs
-                            .get(&r)
-                            .cloned()
-                            .or_else(|| const_u64_vals.get(&r).copied().map(IdxExpr::Const));
-                        let has_coord =
-                            coord_exprs.contains_key(&l) || coord_exprs.contains_key(&r);
-                        let derived_coord = match opid.as_str() {
-                            "mir.add" if has_coord => lc_opt
-                                .zip(rc_opt)
-                                .map(|(a, b)| IdxExpr::Add(Box::new(a), Box::new(b))),
-                            "mir.mul" if has_coord => lc_opt
-                                .zip(rc_opt)
-                                .map(|(a, b)| IdxExpr::Mul(Box::new(a), Box::new(b))),
-                            "mir.div" => coord_exprs
-                                .get(&l)
-                                .cloned()
-                                .zip(const_u64_vals.get(&r).copied())
-                                .filter(|&(_, d)| d > 0)
-                                .map(|(a, d)| IdxExpr::Div(Box::new(a), d)),
-                            "mir.rem" => coord_exprs
-                                .get(&l)
-                                .cloned()
-                                .zip(const_u64_vals.get(&r).copied())
-                                .filter(|&(_, d)| d > 0)
-                                .map(|(a, d)| IdxExpr::Mod(Box::new(a), d)),
-                            "mir.shr" => coord_exprs
-                                .get(&l)
-                                .cloned()
-                                .zip(const_u64_vals.get(&r).copied())
-                                .filter(|&(_, sh)| sh <= 32)
-                                .map(|(a, sh)| IdxExpr::Div(Box::new(a), 1u64 << sh)),
-                            "mir.shl" => coord_exprs
-                                .get(&l)
-                                .cloned()
-                                .zip(const_u64_vals.get(&r).copied())
-                                .filter(|&(_, sh)| sh <= 32)
-                                .map(|(a, sh)| {
-                                    IdxExpr::Mul(Box::new(a), Box::new(IdxExpr::Const(1u64 << sh)))
-                                }),
-                            "mir.bitand" => coord_exprs
-                                .get(&l)
-                                .cloned()
-                                .zip(const_u64_vals.get(&r).copied())
-                                .or_else(|| {
-                                    coord_exprs
-                                        .get(&r)
-                                        .cloned()
-                                        .zip(const_u64_vals.get(&l).copied())
-                                })
-                                .filter(|&(_, m)| m < u64::MAX && (m + 1).is_power_of_two())
-                                .map(|(a, m)| IdxExpr::Mod(Box::new(a), m + 1)),
-                            _ => None,
-                        };
-                        if let Some(ce) = derived_coord.filter(|expr| {
-                            w >= 64
-                                || expr
-                                    .exclusive_upper_bound(spec.block_size, spec.block_y)
-                                    .is_some_and(|ub| ub <= (1u64 << w))
-                        }) {
-                            coord_exprs.insert(res, ce);
-                        }
                         stmts.push(MirStmt::Assign(
                             val_ids[&res],
                             MirRhs::BinOp(lean_op, w, val_ids[&l], val_ids[&r]),
@@ -4137,11 +3437,6 @@ pub(super) fn translate_mir_program(
                             }
                             if let Some(&bnd) = const_u64_vals.get(&r) {
                                 lt_const_bound.insert(res, (l, bnd));
-                                if let Some(&c_init) = hdr_arg_entry_const.get(&l)
-                                    && c_init < bnd
-                                {
-                                    pos_counted_lt.insert(res);
-                                }
                             }
                         } else if opid == "mir.gt"
                             && let Some(&gp) = slice_len_vals.get(&l)
@@ -4172,27 +3467,6 @@ pub(super) fn translate_mir_program(
                                 opt_cond_false_param.insert(res, gp);
                             }
                         }
-                        let lc_opt = coord_exprs
-                            .get(&l)
-                            .cloned()
-                            .or_else(|| const_u64_vals.get(&l).copied().map(IdxExpr::Const));
-                        let rc_opt = coord_exprs
-                            .get(&r)
-                            .cloned()
-                            .or_else(|| const_u64_vals.get(&r).copied().map(IdxExpr::Const));
-                        if (coord_exprs.contains_key(&l) || coord_exprs.contains_key(&r))
-                            && let (Some(cl), Some(cr)) = (lc_opt, rc_opt)
-                        {
-                            let g = match opid.as_str() {
-                                "mir.lt" => GuardExpr::Lt(cl, cr),
-                                "mir.ge" => GuardExpr::Ge(cl, cr),
-                                "mir.gt" => GuardExpr::Lt(cr, cl),
-                                "mir.le" => GuardExpr::Ge(cr, cl),
-                                "mir.eq" => GuardExpr::Eq(cl, cr),
-                                _ => GuardExpr::Ne(cl, cr),
-                            };
-                            coord_guards.insert(res, g);
-                        }
                         stmts.push(MirStmt::Assign(
                             val_ids[&res],
                             MirRhs::CmpOp(lean_cmp, val_ids[&l], val_ids[&r]),
@@ -4207,19 +3481,6 @@ pub(super) fn translate_mir_program(
                 "mir.not" if op.get_num_operands() == 1 && op.get_num_results() == 1 => {
                     let (src, res) = (op.get_operand(0), op.get_result(0));
                     if mir_uint_width(ctx, src.get_type(ctx)) == 1 {
-                        if let Some(&bar_pair) = mbar_ready_bar.get(&src) {
-                            mbar_not_ready_bar.insert(res, bar_pair);
-                        } else if let Some(&bar_pair) = mbar_not_ready_bar.get(&src) {
-                            mbar_ready_bar.insert(res, bar_pair);
-                        }
-                        if pos_counted_lt.contains(&src) {
-                            pos_counted_ge.insert(res);
-                        } else if pos_counted_ge.contains(&src) {
-                            pos_counted_lt.insert(res);
-                        }
-                        if let Some(g) = coord_guards.get(&src) {
-                            coord_guards.insert(res, g.negate());
-                        }
                         if let Some(&gp) = lt_slice_len.get(&src) {
                             ge_slice_len.insert(res, gp);
                         } else if let Some(&gp) = ge_slice_len.get(&src) {
@@ -4338,7 +3599,7 @@ pub(super) fn translate_mir_program(
                                     | LocalTag::BarrierPtr { .. }
                                     | LocalTag::ClusterBarrierAddr { .. }
                                     | LocalTag::ConflictingPtr
-                                    | LocalTag::TmemAddr(_)
+                                    | LocalTag::TmemAddr
                             )
                         ) || v
                             .get_type(ctx)
@@ -4370,7 +3631,6 @@ pub(super) fn translate_mir_program(
                         .unwrap_or_else(|| ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx)));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
-                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             if expected_eb == 0 || actual_eb != expected_eb {
                                 return Err(reject(
@@ -4391,6 +3651,7 @@ pub(super) fn translate_mir_program(
                             }
                         }
                         Some(LocalTag::SharedPtr(sid, _)) => {
+                            let _ = also_reads;
                             let expected_eb = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
                             if expected_eb == 0 || actual_eb != expected_eb {
                                 return Err(reject(
@@ -4405,16 +3666,6 @@ pub(super) fn translate_mir_program(
                                 && !candidate_asserts.contains(&pair)
                             {
                                 candidate_asserts.push(pair);
-                            }
-                            if also_reads {
-                                cfg_blocks[new_b]
-                                    .ops
-                                    .push(CfgOpItem::SharedRead { shared_id: sid });
-                            }
-                            if is_write {
-                                cfg_blocks[new_b]
-                                    .ops
-                                    .push(CfgOpItem::SharedWrite { shared_id: sid });
                             }
                         }
                         _ => {
@@ -4499,7 +3750,7 @@ pub(super) fn translate_mir_program(
                                         ),
                                     ));
                                 }
-                                LocalTag::TmemAddr(_) if spec.tmem_lifecycle => {
+                                LocalTag::TmemAddr if spec.tmem_lifecycle => {
                                     return Err(reject(
                                         &opid,
                                         format!(
@@ -4512,10 +3763,8 @@ pub(super) fn translate_mir_program(
                         }
                     }
                     let mask_v = op.get_operand(0);
-                    if !opid.starts_with("nvvm.shfl_sync")
-                        && const_u64_vals.get(&mask_v) == Some(&0xFFFF_FFFF)
-                    {
-                        cfg_blocks[new_b].ops.push(CfgOpItem::WarpSyncFull);
+                    if !opid.starts_with("nvvm.shfl_sync") {
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::WarpVoteSync(val_ids[&mask_v])));
                     }
                     let res = op.get_result(0);
                     stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
@@ -4555,7 +3804,7 @@ pub(super) fn translate_mir_program(
                                         ),
                                     ));
                                 }
-                                LocalTag::TmemAddr(_) if spec.tmem_lifecycle => {
+                                LocalTag::TmemAddr if spec.tmem_lifecycle => {
                                     return Err(reject(
                                         &opid,
                                         format!(
@@ -4672,14 +3921,6 @@ pub(super) fn translate_mir_program(
         }
     }
 
-    let protected_cfg_blocks: BTreeSet<usize> = BTreeSet::new();
-    let mut control_flow_cfg = TranscribedControlFlowCfg {
-        num_shared: shared_decls.len(),
-        num_barriers: barrier_decls.len(),
-        blocks: cfg_blocks,
-    };
-    let _ = control_flow_cfg.compact(&protected_cfg_blocks);
-
     let proven_assert_ops: Vec<Ptr<Operation>> =
         candidate_asserts.iter().map(|&(_, op)| op).collect();
 
@@ -4692,10 +3933,10 @@ pub(super) fn translate_mir_program(
         program: Box::new(MirProgramData {
             params,
             shared_decls,
+            num_barriers: barrier_decls.len(),
             race_free_shared,
             blocks: mir_blocks,
             candidate_asserts,
-            control_flow_cfg,
             has_cluster_rank_checks,
         }),
         proven_assert_ops,
@@ -4712,19 +3953,20 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             | MirRhs::IntCast(_, src)
             | MirRhs::Load(src)
             | MirRhs::CvtaShared(src)
-            | MirRhs::LoadTmemBase(src, _)
+            | MirRhs::LoadTmemBase(src)
             | MirRhs::AtomicOp(_, _, src, _, _)
             | MirRhs::CtaUint1(_, _, src)
             | MirRhs::CtaUnary(src) => out.push(*src),
-            MirRhs::BinOp(_, _, l, r)
+            MirRhs::MapSharedRank(l, r)
+            | MirRhs::BinOp(_, _, l, r)
             | MirRhs::CheckedOvf(_, _, l, r)
             | MirRhs::CmpOp(_, l, r)
             | MirRhs::PtrOffset(l, r)
-            | MirRhs::CtaBin(l, r) => {
+            | MirRhs::CtaBin(l, r)
+            | MirRhs::MbarTryWait(_, l, r, _) => {
                 out.push(*l);
                 out.push(*r);
             }
-            MirRhs::MbarTryWait(_, slot, _) => out.push(*slot),
             MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
                 out.extend_from_slice(&[*a, *lbo, *sbo, *base, *mode, *swz]);
             }
@@ -4740,24 +3982,34 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             | MirRhs::CtaConst
             | MirRhs::OpaqueVal => {}
         },
-        MirStmt::Store(p, v) | MirStmt::AtomicStore(_, p, v) => {
+        MirStmt::Store(p, v)
+        | MirStmt::AtomicStore(_, p, v)
+        | MirStmt::MbarArriveExpectTx(_, p, v, _)
+        | MirStmt::TmaCopyG2S(p, _, v, _, _)
+        | MirStmt::ClcTryCancel(p, _, v, _)
+        | MirStmt::TmemAlloc(p, v, _)
+        | MirStmt::TmemDealloc(p, v, _)
+        | MirStmt::Tcgen05Cp(p, v, _, _, _) => {
             out.push(*p);
             out.push(*v);
         }
-        MirStmt::AssertCond(_, c) => out.push(*c),
+        MirStmt::Tcgen05Mma(tv, iv, dvs, _) => {
+            out.push(*tv);
+            out.push(*iv);
+            out.extend_from_slice(dvs);
+        }
+        MirStmt::AssertCond(_, c) | MirStmt::SyncWarp(c) => out.push(*c),
         MirStmt::BarrierSlotCheck(r)
         | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
-        | MirStmt::MbarArrive(_, r, _)
-        | MirStmt::MbarArriveExpectTx(_, r, _)
-        | MirStmt::TmemAlloc(r, _)
-        | MirStmt::SmemDescRead(r, _)
-        | MirStmt::TmemAccess(r, _, _, _) => out.push(*r),
-        MirStmt::TmaCopyG2S(p, _, s, _) => {
-            out.push(*p);
-            out.push(*s);
-        }
-        MirStmt::SyncThreads | MirStmt::SyncWarp => {}
+        | MirStmt::MbarArrive(_, r, _, _)
+        | MirStmt::Tcgen05Ld(_, r, _, _) => out.push(*r),
+        MirStmt::CfgNote(
+            MirCfgNote::MbarInit(_, r)
+            | MirCfgNote::TmaWaitGroupRead(r)
+            | MirCfgNote::WarpVoteSync(r),
+        ) => out.push(*r),
+        MirStmt::SyncThreads | MirStmt::ClusterSync | MirStmt::CfgNote(_) => {}
     }
 }
 
@@ -4821,19 +4073,4 @@ fn check_no_tier2_cross_block_escape(
         }
     }
     Ok(())
-}
-
-/// Find the defining operation name of `val` across `graph.blocks`, if any.
-fn op_name_of_def(ctx: &Context, graph: &BlockGraph, val: Value) -> Option<String> {
-    for &b_ptr in &graph.blocks {
-        for op_ptr in b_ptr.deref(ctx).iter(ctx) {
-            let op = op_ptr.deref(ctx);
-            for r_idx in 0..op.get_num_results() {
-                if op.get_result(r_idx) == val {
-                    return Some(op_name(ctx, op_ptr));
-                }
-            }
-        }
-    }
-    None
 }

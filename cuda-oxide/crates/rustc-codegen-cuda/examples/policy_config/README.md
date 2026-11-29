@@ -22,6 +22,7 @@ trait VectorPolicy: Policy {
     type BlockTile: TileSpec;
     type ElementAtom: AtomSpec;
     const MAX_THREADS: u32;
+    const MIN_BLOCKS: u32;
     const ITEMS_PER_THREAD: u32;
     const UNROLL: u32;
 }

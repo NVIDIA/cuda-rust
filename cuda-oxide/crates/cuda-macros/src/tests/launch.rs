@@ -266,7 +266,9 @@ fn bare_unroll_on_while_injects_factor_zero_marker() {
     let out = run_loop_unroll_visitor(func);
     // Bare #[unroll] => full unroll (factor 0).
     assert!(
-        out.contains("cuda_device::thread::__unroll_config(const{cuda_device::thread::__unroll_factor(0u32)})"),
+        out.contains(
+            "::cuda_device::thread::__unroll_config(const{::cuda_device::thread::__unroll_factor(0u32)})"
+        ),
         "expected factor-0 marker:\n{out}"
     );
     // The expression attribute must be stripped so rustc never sees it.
@@ -287,7 +289,7 @@ fn unroll_n_on_for_loop_injects_factor_n_marker() {
     let out = run_loop_unroll_visitor(func);
     assert!(
         out.contains(
-            "cuda_device::thread::__unroll_config(const{cuda_device::thread::__unroll_factor(4)})"
+            "::cuda_device::thread::__unroll_config(const{::cuda_device::thread::__unroll_factor(4)})"
         ),
         "expected factor-4 marker:\n{out}"
     );
@@ -334,7 +336,7 @@ fn unroll_on_bare_loop_injects_marker() {
     let out = run_loop_unroll_visitor(func);
     assert!(
         out.contains(
-            "cuda_device::thread::__unroll_config(const{cuda_device::thread::__unroll_factor(2)})"
+            "::cuda_device::thread::__unroll_config(const{::cuda_device::thread::__unroll_factor(2)})"
         ),
         "expected factor-2 marker on `loop`:\n{out}"
     );
@@ -355,7 +357,7 @@ fn nested_annotated_loop_is_handled() {
     let out = run_loop_unroll_visitor(func);
     assert!(
         out.contains(
-            "cuda_device::thread::__unroll_config(const{cuda_device::thread::__unroll_factor(3)})"
+            "::cuda_device::thread::__unroll_config(const{::cuda_device::thread::__unroll_factor(3)})"
         ),
         "expected marker injected into nested loop:\n{out}"
     );
@@ -418,7 +420,7 @@ fn nounroll_injects_marker_first_in_each_loop_kind() {
         }
     };
     let out = run_loop_unroll_visitor(func);
-    let marker = "cuda_device::thread::__nounroll_config();";
+    let marker = "::cuda_device::thread::__nounroll_config();";
     assert_eq!(
         out.matches(marker).count(),
         4,
@@ -541,7 +543,9 @@ fn policy_unroll_expression_gets_inline_const_marker() {
     let output = run_loop_unroll_visitor(func);
 
     assert!(
-        output.contains("__unroll_config(const{cuda_device::thread::__unroll_factor(P::UNROLL)})"),
+        output.contains(
+            "::cuda_device::thread::__unroll_config(const{::cuda_device::thread::__unroll_factor(P::UNROLL)})"
+        ),
         "{output}"
     );
     assert!(

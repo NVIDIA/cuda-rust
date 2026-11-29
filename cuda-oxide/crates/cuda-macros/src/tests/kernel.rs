@@ -453,6 +453,28 @@ fn generic_expansion_confines_grid_constant_marker_to_entry() {
 }
 
 #[test]
+fn generic_expansion_confines_launch_bounds_marker_to_entry() {
+    let kernel: ItemFn = parse_quote! {
+        pub fn tiled<T: Tile>(out: *mut u32, tag: T) {
+            ::cuda_device::thread::__launch_bounds_config(
+                const { ::cuda_device::thread::__launch_bounds_max_threads(T::MAX_THREADS) },
+                const { T::MIN_BLOCKS },
+            );
+            work(out, tag);
+        }
+    };
+    let expanded = generic_kernel_no_instantiation_tokens(kernel, None);
+
+    let helper = expansion_fn_source(&expanded, "tiled");
+    assert!(
+        !helper.contains("__launch_bounds_config"),
+        "helper leaked launch_bounds marker:\n{helper}"
+    );
+    let entry = expansion_fn_source(&expanded, &format!("{KERNEL_PREFIX}tiled"));
+    assert!(entry.contains("__launch_bounds_config"));
+}
+
+#[test]
 fn legacy_instantiation_confines_unchecked_marker_to_entry_and_hidden_twin() {
     // Legacy `#[kernel(Type, ...)]` instantiation supports by-value
     // parameters of the single type parameter (see

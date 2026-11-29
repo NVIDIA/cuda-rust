@@ -843,11 +843,16 @@ fn requires_operand_tokens(
     }
 }
 
+/// Parsed `#[launch_bounds]` maximum thread limit retained for generating a
+/// `#[cuda_module]` host launch contract.
 #[derive(Clone)]
 struct ContractLaunchBounds {
+    /// Maximum threads per block expression copied into the host contract.
     max_threads: ConstU32Expr,
 }
 
+/// Parse the single `#[launch_bounds]` attribute on a `#[cuda_module]` kernel,
+/// rejecting duplicate `launch_bounds` attributes.
 fn cuda_module_launch_bounds(
     attrs: &[syn::Attribute],
 ) -> syn::Result<Option<ContractLaunchBounds>> {

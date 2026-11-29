@@ -25,6 +25,8 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
+/// Expand `#[launch_bounds(...)]` on a kernel item by rejecting duplicate
+/// `launch_bounds` attributes and prepending [`launch_bounds_marker`].
 pub(crate) fn launch_bounds_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args: LaunchBoundsArgs = parse_macro_input!(attr as LaunchBoundsArgs);
     let mut input = parse_macro_input!(item as ItemFn);
@@ -97,6 +99,8 @@ pub(crate) fn launch_bounds_marker(args: &LaunchBoundsArgs) -> Stmt {
     }
 }
 
+/// Expand `#[launch_contract(...)]` on a kernel item, validating parameter
+/// `requires` clauses and injecting device contract markers.
 pub(crate) fn launch_contract_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as LaunchContractArgs);
     let mut input = parse_macro_input!(item as ItemFn);
@@ -213,6 +217,8 @@ pub(crate) fn validate_routed_launch_contract_requires(
     Ok(markers)
 }
 
+/// Inject the `#[launch_contract]` configuration markers at the start of
+/// `input`'s function body.
 pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &mut ItemFn) {
     let domain = args.domain;
     let u32_coordinates = args.u32_coordinates;
@@ -258,7 +264,9 @@ pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &
 /// Arguments for `#[launch_bounds(...)]` attribute.
 #[derive(Clone)]
 pub(crate) struct LaunchBoundsArgs {
+    /// Maximum threads per block (`.maxntid` in PTX).
     pub(crate) max_threads: ConstU32Expr,
+    /// Minimum blocks per SM (`.minnctapersm` in PTX), defaulting to `0`.
     pub(crate) min_blocks: ConstU32Expr,
 }
 
@@ -305,11 +313,16 @@ impl Parse for LaunchBoundsArgs {
 /// each monomorphized host launch contract.
 #[derive(Clone)]
 pub(crate) struct ConstU32Expr {
+    /// Original Rust expression forwarded into the inline `const` block.
     pub(crate) expr: Expr,
+    /// Parsed `u32` value when `expr` is an integer literal, or `None` for
+    /// symbolic expressions evaluated later by `rustc`.
     pub(crate) literal_value: Option<u32>,
 }
 
 impl ConstU32Expr {
+    /// Wrap `expr` as a `u32` constant expression, parsing integer literals
+    /// eagerly so out-of-range literals fail at macro expansion.
     pub(crate) fn new(expr: Expr) -> syn::Result<Self> {
         let literal_value = match &expr {
             Expr::Lit(expr_lit) => match &expr_lit.lit {
@@ -324,6 +337,7 @@ impl ConstU32Expr {
         })
     }
 
+    /// Construct a [`ConstU32Expr`] from a known `u32` literal value.
     pub(crate) fn literal(value: u32) -> Self {
         Self {
             expr: parse_quote! { #value },
@@ -332,6 +346,9 @@ impl ConstU32Expr {
     }
 }
 
+/// Reject a literal `0` maximum thread count at macro expansion; symbolic
+/// expressions are validated per monomorphized instance by
+/// `__launch_bounds_max_threads`.
 fn validate_literal_max_threads(value: &ConstU32Expr) -> syn::Result<()> {
     if value.literal_value == Some(0) {
         Err(syn::Error::new_spanned(
@@ -348,6 +365,8 @@ fn validate_literal_max_threads(value: &ConstU32Expr) -> syn::Result<()> {
 /// Bare `#[unroll]` parses to factor `0` (full unroll); `#[unroll(N)]` requires
 /// `N >= 2`.
 pub(crate) struct UnrollArgs {
+    /// Requested unroll factor (`0` = full, `2..=1024` = partial,
+    /// `u32::MAX - 1` = `#[unroll(never)]`).
     pub(crate) factor: ConstU32Expr,
 }
 
@@ -418,12 +437,12 @@ impl Parse for UnrollArgs {
 /// attribute, the visitor:
 ///
 /// 1. removes the `unroll` attribute from the loop expr's `attrs`, and
-/// 2. inserts `cuda_device::thread::__unroll_config(const { .. FACTOR .. });`
+/// 2. inserts `::cuda_device::thread::__unroll_config(const { .. FACTOR .. });`
 ///    as the FIRST statement of that loop's body block.
 ///
 /// `FACTOR` follows [`UnrollArgs`]: bare `#[unroll]` => `0` (full unroll),
 /// `#[unroll(N)]` => `N`. `#[nounroll]` inserts
-/// `cuda_device::thread::__nounroll_config();` instead. The importer reads the
+/// `::cuda_device::thread::__nounroll_config();` instead. The importer reads the
 /// marker from the block it lands in, so the request applies to that loop only.
 /// A loop may carry one of the two requests, not both.
 ///
@@ -514,12 +533,12 @@ impl LoopUnrollAttrVisitor {
             }
             (Some((factor, span)), None) if factor.literal_value == Some(u32::MAX - 1) => {
                 Some(syn::parse_quote_spanned! {span=>
-                    cuda_device::thread::__nounroll_config();
+                    ::cuda_device::thread::__nounroll_config();
                 })
             }
             (Some((factor, span)), None) => Some(Self::marker_stmt(&factor, span)),
             (None, Some(span)) => Some(syn::parse_quote_spanned! {span=>
-                cuda_device::thread::__nounroll_config();
+                ::cuda_device::thread::__nounroll_config();
             }),
             (None, None) => None,
         }
@@ -534,8 +553,8 @@ impl LoopUnrollAttrVisitor {
     fn marker_stmt(factor: &ConstU32Expr, span: proc_macro2::Span) -> Stmt {
         let expr = &factor.expr;
         syn::parse_quote_spanned! {span=>
-            cuda_device::thread::__unroll_config(
-                const { cuda_device::thread::__unroll_factor(#expr) }
+            ::cuda_device::thread::__unroll_config(
+                const { ::cuda_device::thread::__unroll_factor(#expr) }
             );
         }
     }
@@ -583,6 +602,8 @@ pub(crate) fn rewrite_loop_unroll_attrs(input: &mut ItemFn) -> syn::Result<()> {
     Ok(())
 }
 
+/// Expand `#[cluster_launch(x, y, z)]` by prepending the cluster dimension
+/// marker call to the kernel body.
 pub(crate) fn cluster_launch_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args: ClusterArgs = parse_macro_input!(attr as ClusterArgs);
     let mut input = parse_macro_input!(item as ItemFn);

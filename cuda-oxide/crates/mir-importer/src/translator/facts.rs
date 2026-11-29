@@ -622,8 +622,9 @@ pub(crate) fn eval_usize_const(
 /// configuration as arguments computed in inline `const` blocks. The
 /// instance body rustc hands the importer is monomorphized with its
 /// constants evaluated, so each such argument is a constant operand backed
-/// by bytes. Anything else (a local, an unevaluated or type-level constant)
-/// is a hard error naming `what`.
+/// by an evaluated `ConstantKind::Allocated` or `TyConstKind::Value`
+/// allocation. Anything else (a local, an unevaluated constant, or a
+/// non-value type-level constant) is a hard error naming `what`.
 pub(crate) fn u32_const_operand(operand: &mir::Operand, what: &str) -> Result<u32, String> {
     use rustc_public::ty::{RigidTy, TyConstKind, TyKind, UintTy};
 

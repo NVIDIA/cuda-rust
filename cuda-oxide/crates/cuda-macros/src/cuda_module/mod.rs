@@ -21,6 +21,7 @@ use crate::cuda_module::constants::{
 };
 use crate::cuda_module::contract::{
     cuda_module_cluster_dim, cuda_module_cooperative, cuda_module_launch_contract,
+    cuda_module_programmatic_dependent_launch,
 };
 use crate::cuda_module::launchers::{
     cuda_kernel_marker_name, cuda_module_function_field, generate_cuda_module_async_launch_method,
@@ -375,9 +376,11 @@ pub(crate) fn expand_cuda_module_inner(
     let async_launch_methods = if cfg!(feature = "async") {
         let async_launch_methods = direct_kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_async_launch_method);
         let owned_async_launch_methods = direct_kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_owned_async_launch_method);
         quote! {
             #(#async_launch_methods)*
@@ -626,6 +629,7 @@ fn cuda_module_kernel(
     }
     let cluster_dim = cuda_module_cluster_dim(&item_fn.attrs)?;
     let cooperative = cuda_module_cooperative(&item_fn.attrs)?;
+    let programmatic_dependent_launch = cuda_module_programmatic_dependent_launch(&item_fn.attrs)?;
     let params = cuda_module_params(item_fn)?;
     let launch_contract =
         cuda_module_launch_contract(&item_fn.attrs, &item_fn.sig.ident, &params, cluster_dim)?;
@@ -664,12 +668,24 @@ fn cuda_module_kernel(
     });
     let mut writes_all_elems_params = Vec::new();
     for attr in &item_fn.attrs {
-        if crate::common::attr_path_ends_with(attr, "verify")
-            && let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>()
-        {
-            for ident in v_args.writes_all_elems {
-                if !writes_all_elems_params.iter().any(|p| p == &ident) {
-                    writes_all_elems_params.push(ident);
+        if crate::common::attr_path_ends_with(attr, "verify") {
+            if let Some(unsafety) = &item_fn.sig.unsafety {
+                return Err(syn::Error::new_spanned(
+                    unsafety,
+                    "`#[verify]` kernels must be safe functions (`fn`, not `unsafe fn`)",
+                ));
+            }
+            if let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>() {
+                for ident in v_args.writes_all_elems {
+                    if launch_contract.as_ref().map(|c| c.domain) != Some(1) {
+                        return Err(syn::Error::new(
+                            ident.span(),
+                            "`writes_all_elems(...)` requires `#[launch_contract(domain = 1, ...)]`",
+                        ));
+                    }
+                    if !writes_all_elems_params.iter().any(|p| p == &ident) {
+                        writes_all_elems_params.push(ident);
+                    }
                 }
             }
         }
@@ -686,6 +702,7 @@ fn cuda_module_kernel(
         params,
         cluster_dim,
         cooperative,
+        programmatic_dependent_launch,
         launch_contract,
         writes_all_elems_params,
         is_generic,
@@ -725,9 +742,13 @@ fn generate_nested_cuda_module_support(
     });
     let launch_methods = kernels.iter().map(generate_cuda_module_launch_method);
     let async_launch_methods = if cfg!(feature = "async") {
-        let borrowed = kernels.iter().map(generate_cuda_module_async_launch_method);
+        let borrowed = kernels
+            .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
+            .map(generate_cuda_module_async_launch_method);
         let owned = kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_owned_async_launch_method);
         quote! {
             #(#borrowed)*

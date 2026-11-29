@@ -518,6 +518,52 @@ fn cooperative_launch_with_arguments_is_rejected() {
 }
 
 #[test]
+fn programmatic_dependent_launch_routes_plain_and_cluster_kernels() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch]
+            pub fn pdl_plain(mut out: DisjointSlice<u32>) {}
+
+            #[kernel]
+            #[cluster_launch(2, 1, 1)]
+            #[programmatic_dependent_launch]
+            pub fn pdl_cluster(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let expanded = expand_cuda_module(module)
+        .expect("expansion succeeded")
+        .to_string();
+    assert!(
+        expanded.contains("launch_kernel_pdl"),
+        "expected launch_kernel_pdl for plain #[programmatic_dependent_launch] kernel:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION")
+            && expanded.contains("CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION"),
+        "expected combined cluster + PDL attributes on cuLaunchKernelEx:\n{expanded}"
+    );
+}
+
+#[test]
+fn programmatic_dependent_launch_with_arguments_is_rejected() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch(1)]
+            pub fn pdl_bad(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let error = expand_cuda_module(module).expect_err("expected expansion to fail");
+    assert!(
+        error
+            .to_string()
+            .contains("programmatic_dependent_launch takes no arguments"),
+        "unexpected error message: {error}"
+    );
+}
+
+#[test]
 fn nested_inline_module_kernels_generate_namespace_local_launchers() {
     let module: ItemMod = parse_quote! {
         mod kernels {
@@ -887,6 +933,22 @@ fn writes_all_elems_generates_host_grid_coverage_check_in_checked_launchers() {
         "expected writes_all_elems grid coverage check in host launcher: {expanded}"
     );
     assert!(expanded.contains("saturating_mul"), "{expanded}");
+
+    let dom2_invalid: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 2, block = (16, 16, 1))]
+            #[verify(no_oob_idx(c), disjoint_writes(c), writes_all_elems(c))]
+            pub fn bad_dom2(c: &mut [f32]) {}
+        }
+    };
+    let err = expand_cuda_module(dom2_invalid)
+        .expect_err("writes_all_elems on domain = 2 must fail closed");
+    assert!(
+        err.to_string()
+            .contains("requires `#[launch_contract(domain = 1"),
+        "unexpected error: {err}"
+    );
 }
 
 #[cfg(feature = "async")]
@@ -1554,5 +1616,63 @@ fn non_generic_kernel_lookups_never_consult_the_divergence_diagnosis() {
     assert!(
         !expanded.contains("diagnose_generic_kernel_load_error"),
         "non-generic lookups must keep the ordinary error path: {expanded}"
+    );
+}
+
+#[test]
+fn an_explicit_constant_export_name_survives_the_module_rewrite() {
+    // OptiX looks its launch parameters up by name (`pipelineLaunchParamsVariableName`), so a
+    // user-chosen symbol must reach the PTX unchanged; unnamed constants keep the unique symbol.
+    let expanded = expand_to_compact_string(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "params",)]
+            static PARAMS: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[constant]
+            static OTHER: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    });
+    assert!(
+        expanded.contains(r#"#[constant(export_name="params")]"#),
+        "{expanded}"
+    );
+    assert!(expanded.contains(r#"get_global("params")"#), "{expanded}");
+    assert!(
+        !expanded.contains("_PARAMS\""),
+        "the generated symbol must not replace the explicit one"
+    );
+    assert!(
+        expanded.contains("_OTHER\""),
+        "unnamed constants keep their generated symbol"
+    );
+
+    let empty = expand_cuda_module(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "")]
+            static BAD: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(empty.contains("non-empty PTX identifier"), "{empty}");
+
+    let duplicate = expand_cuda_module(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "params")]
+            static A: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[constant(export_name = "params")]
+            static B: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        duplicate.contains("duplicate #[constant] PTX symbol"),
+        "{duplicate}"
     );
 }

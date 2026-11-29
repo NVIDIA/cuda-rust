@@ -23,7 +23,19 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// Monotonic per-process counter guaranteeing unique temp filenames when
+/// `verify_module_kernels` checks multiple kernels concurrently in one process.
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide lock serializing lazy `lake build` initialization when
+/// `CudaOxide.olean` is absent so concurrent kernel threads do not race.
+static LEAN_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 use dialect_mir::ops::MirFuncOp;
 use pliron::{
@@ -37,7 +49,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ExportError,
-    codegen::{proved_obligation_descriptions, render_lean_module},
+    codegen::{
+        proved_obligation_descriptions, render_lean_module, render_lean_verification_shards,
+    },
     reject,
     spec::has_verification_attributes,
     translate::{TranslatedFunction, translate_function},
@@ -158,9 +172,10 @@ pub fn default_lean_package_dir() -> PathBuf {
 /// Locate the `lake` build tool on `PATH` or inside `~/.elan/bin/lake`.
 /// Returns a fail-closed [`ExportError::Rejected`] error if Lean is not installed.
 fn find_lake_executable() -> Result<PathBuf, ExportError> {
+    let lake_name = if cfg!(windows) { "lake.exe" } else { "lake" };
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            let candidate = dir.join("lake");
+            let candidate = dir.join(lake_name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -168,14 +183,18 @@ fn find_lake_executable() -> Result<PathBuf, ExportError> {
     }
     let home = env::var_os("ELAN_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))
+        .or_else(|| {
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".elan"))
+        })
         .ok_or_else(|| {
             reject(
                 "lean verifier",
                 "could not locate `lake` on PATH or in ~/.elan/bin",
             )
         })?;
-    let candidate = home.join("bin").join("lake");
+    let candidate = home.join("bin").join(lake_name);
     if candidate.is_file() {
         Ok(candidate)
     } else {
@@ -187,6 +206,84 @@ fn find_lake_executable() -> Result<PathBuf, ExportError> {
             ),
         ))
     }
+}
+
+/// Return `true` when `CudaOxide.olean` is missing or older than `lean-toolchain`,
+/// `lakefile.*`, or any `.lean` source file under `CudaOxide/`.
+fn lean_library_needs_build(olean_file: &Path, lean_package_dir: &Path) -> bool {
+    let Ok(olean_mtime) = fs::metadata(olean_file).and_then(|m| m.modified()) else {
+        return true;
+    };
+    for root_file in ["lean-toolchain", "lakefile.toml", "lakefile.lean"] {
+        if let Ok(mtime) = fs::metadata(lean_package_dir.join(root_file)).and_then(|m| m.modified())
+            && mtime > olean_mtime
+        {
+            return true;
+        }
+    }
+    collect_files_sorted(&lean_package_dir.join("CudaOxide"), "lean")
+        .into_iter()
+        .any(|(_, path)| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime > olean_mtime)
+        })
+}
+
+/// Ensure `CudaOxide.olean` is compiled and up to date inside `lean_package_dir`
+/// before invoking Lean on a generated kernel module.
+///
+/// `lake env lean <file.lean>` only sets `LEAN_PATH` and does not build or
+/// refresh `CudaOxide` when `.lake/build/lib/lean/CudaOxide.olean` is missing
+/// or older than `CudaOxide/**/*.lean` (for example on a fresh clone, fresh
+/// Cargo git checkout, or right after `git pull`). Running `lake build` on
+/// miss or staleness keeps `.olean` artifacts synchronized automatically.
+pub fn ensure_lean_library_built(lean_package_dir: &Path) -> Result<(), ExportError> {
+    if !lean_package_dir.join("lakefile.toml").is_file()
+        && !lean_package_dir.join("lakefile.lean").is_file()
+    {
+        return Ok(());
+    }
+    let olean_file = lean_package_dir.join(".lake/build/lib/lean/CudaOxide.olean");
+    if !lean_library_needs_build(&olean_file, lean_package_dir) {
+        return Ok(());
+    }
+    let lake = find_lake_executable()?;
+    let _guard = LEAN_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !lean_library_needs_build(&olean_file, lean_package_dir) {
+        return Ok(());
+    }
+    let output = Command::new(&lake)
+        .arg("build")
+        .current_dir(lean_package_dir)
+        .output()
+        .map_err(|e| {
+            reject(
+                "lean verifier",
+                format!(
+                    "failed to execute `lake build` in {}: {e}",
+                    lean_package_dir.display()
+                ),
+            )
+        })?;
+    if !output.status.success() {
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Err(reject(
+            "lean verifier",
+            format!(
+                "`lake build` failed in {}:\n{}",
+                lean_package_dir.display(),
+                combined.trim()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Return `true` when `lake` is installed and the pinned toolchain in `lean_package_dir` resolves.
@@ -219,7 +316,8 @@ pub fn check_generated_lean_in_cache(
     cache_dir: Option<&Path>,
 ) -> Result<(), ExportError> {
     let lake = find_lake_executable()?;
-    let lean_bin = lake.with_file_name("lean");
+    ensure_lean_library_built(lean_package_dir)?;
+    let lean_bin = lake.with_file_name(if cfg!(windows) { "lean.exe" } else { "lean" });
     let olean_dir = lean_package_dir.join(".lake/build/lib/lean");
     let use_direct_lean = lean_bin.is_file() && olean_dir.join("CudaOxide.olean").is_file();
 
@@ -237,31 +335,38 @@ pub fn check_generated_lean_in_cache(
         return Ok(());
     }
 
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let temp_path = env::temp_dir().join(format!(
-        "cuda_oxide_verified_{}_{unique}.lean",
+        "cuda_oxide_verified_{}_{seq}_{unique}.lean",
         std::process::id()
     ));
-    fs::write(&temp_path, lean_source).map_err(|e| {
-        reject(
-            "lean verifier",
-            format!("cannot write temporary Lean file: {e}"),
-        )
-    })?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut f| f.write_all(lean_source.as_bytes()))
+        .map_err(|e| {
+            reject(
+                "lean verifier",
+                format!("cannot write temporary Lean file: {e}"),
+            )
+        })?;
 
     let output = if use_direct_lean {
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
+            .args(["-j", "2"])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean"])
+            .args(["env", "lean", "-j", "2"])
             .arg(&temp_path)
             .output()
     };
@@ -305,7 +410,7 @@ pub fn check_generated_lean_in_cache(
         }
     }
     if let Some(marker) = cache_marker {
-        let tmp = marker.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = marker.with_extension(format!("tmp.{}_{seq}", std::process::id()));
         if fs::write(&tmp, b"ok\n").is_ok() {
             let _ = fs::rename(&tmp, &marker);
         }
@@ -386,15 +491,17 @@ pub fn verify_module_kernels(
             None
         };
         let translated = translate_function(ctx, func)?;
-        let lean_code = render_lean_module(&translated)?;
         if let (Some(out_path), Some(mir_src)) = (&export_file, mir_snapshot)
             && export_fn_filter
                 .as_deref()
                 .is_none_or(|wanted| wanted == name)
         {
+            let lean_code = render_lean_module(&translated)?;
             append_inspection_bundle(out_path, &mir_src, &lean_code)?;
         }
-        lean_modules.push(lean_code);
+        if !export_only {
+            lean_modules.extend(render_lean_verification_shards(&translated)?);
+        }
         prepared.push((name, translated));
     }
 
@@ -402,24 +509,13 @@ pub fn verify_module_kernels(
         return Ok(());
     }
 
-    if lean_modules.len() == 1 {
-        check_generated_lean(&lean_modules[0], &lean_dir)?;
-    } else {
-        std::thread::scope(|s| -> Result<(), ExportError> {
-            let handles: Vec<_> = lean_modules
-                .iter()
-                .map(|src| {
-                    let lean_dir_ref = &lean_dir;
-                    s.spawn(move || check_generated_lean(src, lean_dir_ref))
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| reject("lean verifier", "parallel Lean worker panicked"))??;
-            }
-            Ok(())
-        })?;
+    // Verify each kernel module sequentially: a single `lean` invocation already
+    // parallelizes all `theorem` proofs inside the module across available CPU
+    // cores, whereas spawning `K` concurrent `lean` processes multiplies peak RSS
+    // by `K` (~2-5 GB per large Blackwell kernel) and starves 4-vCPU CI runners.
+    ensure_lean_library_built(&lean_dir)?;
+    for src in &lean_modules {
+        check_generated_lean(src, &lean_dir)?;
     }
 
     for (name, translated) in &prepared {
@@ -433,12 +529,12 @@ pub fn verify_module_kernels(
                 for &assert_op in proven_assert_ops {
                     Operation::erase(assert_op, ctx);
                 }
-                let requires_list = if spec.requires_len_ge.is_empty() {
+                let requires_list = if spec.requires.is_empty() {
                     "none".to_string()
                 } else {
-                    spec.requires_len_ge
+                    spec.requires
                         .iter()
-                        .map(|(lhs, rhs)| format!("param[{lhs}].len() >= param[{rhs}].len()"))
+                        .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };

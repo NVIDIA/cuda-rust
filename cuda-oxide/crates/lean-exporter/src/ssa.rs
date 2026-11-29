@@ -116,6 +116,22 @@ impl GuardExpr {
     }
 }
 
+/// Memory-consistency scope and ordering qualifier on an `mbarrier_try_wait*` edge.
+/// Transcribed 1-to-1 into `CudaOxide.Mir.ControlFlow.MbarWaitKind` so Lean 4 checks
+/// that cross-CTA barriers use `.cluster` waits and data visibility uses `.acquire`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CfgMbarWaitKind {
+    /// `.acquire.cta` (`mbarrier_try_wait_parity`, `mbarrier_try_wait`, `mbarrier_test_wait`).
+    /// Synchronizes memory and barrier phases within the executing CTA only.
+    CtaAcquire,
+    /// `.acquire.cluster` (`mbarrier_try_wait_parity_cluster`).
+    /// Synchronizes memory and barrier phases across all CTAs in the cluster.
+    ClusterAcquire,
+    /// `.relaxed.cluster` (`mbarrier_try_wait_parity_cluster_relaxed`).
+    /// Orders barrier completion at cluster scope without memory visibility guarantees.
+    ClusterRelaxed,
+}
+
 /// Outgoing basic-block terminator branch condition transcribed into
 /// `CudaOxide.Mir.ControlFlow.BranchCond`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,8 +140,8 @@ pub enum CfgBranchCond {
     Always,
     /// Thread-coordinate predicate (`tid == 0`, `warp_id == 0`, `tid < 64`, `lane == 0`).
     Coord(GuardExpr),
-    /// `mbarrier_try_wait*` ready branch (`ready == true`, `init_free` for parity-1 empty rings).
-    MbarReady(usize, bool),
+    /// `mbarrier_try_wait*` ready branch (`ready == true`, `init_free`, `wait_kind`).
+    MbarReady(usize, bool, CfgMbarWaitKind),
     /// `mbarrier_try_wait*` spin branch (`ready == false`).
     MbarSpin(usize),
     /// Exit edge of a positive-trip counted loop (`0 < bound`) whose body starts at `body_blk`.
@@ -144,6 +160,11 @@ pub enum CfgBranchCond {
 pub enum CfgOpItem {
     /// Block-wide `thread::sync_threads()` (`nvvm.barrier0`).
     SyncThreads,
+    /// Intra-warp `warp::sync_mask(mask)` (`nvvm.bar_warp_sync`).
+    SyncWarp {
+        /// True when `mask` is the full 32-lane mask (`0xffff_ffff`).
+        full_mask: bool,
+    },
     /// Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync` / `nvvm.cluster_barrier`).
     ClusterSync,
     /// Generic-proxy shared-memory load on `shared_id`.
@@ -175,17 +196,23 @@ pub enum CfgOpItem {
     },
     /// `fence_proxy_async_shared_cta()` flushing generic writes to the async proxy.
     ProxyFenceAsyncShared,
-    /// Plain arrival `mbarrier_arrive(&BAR)`.
+    /// Plain arrival `mbarrier_arrive*(&BAR)`.
     MbarArrive {
         /// Index of the `Barrier` static (`0..num_barriers`).
         bar_id: usize,
+        /// True for remote `.cluster` arrivals (`mbarrier_arrive_cluster*`).
+        is_cluster: bool,
+        /// True for `.relaxed` arrivals without release ordering (`mbarrier_arrive_cluster_relaxed`).
+        is_relaxed: bool,
     },
-    /// Byte-counted arrival `mbarrier_arrive_expect_tx(&BAR, count, tx_bytes)`.
+    /// Byte-counted arrival `mbarrier_arrive_expect_tx*(&BAR, count, tx_bytes)`.
     MbarArriveExpectTx {
         /// Index of the `Barrier` static (`0..num_barriers`).
         bar_id: usize,
         /// Expected asynchronous byte transfer count.
         tx_bytes: u64,
+        /// True for `.cluster`-scoped `mbarrier_arrive_expect_tx_cluster`.
+        is_cluster: bool,
     },
     /// Asynchronous TMA copy `cp_async_bulk_tensor_*_g2s(SMEM, BAR, ...)`.
     TmaCopyG2S {
@@ -195,6 +222,20 @@ pub enum CfgOpItem {
         bar_id: usize,
         /// True for `.cta_group::2` (`_cg2`) multicast TMA.
         is_cg2: bool,
+        /// True when the TMA instruction carries `.multicast::cluster`.
+        is_multicast: bool,
+    },
+    /// Asynchronous TMA store `cp_async_bulk_tensor_*_s2g(SMEM, TMAP, ...)`.
+    TmaCopyS2G {
+        /// Source `SharedArray` static index (`0..num_shared`).
+        shared_id: usize,
+    },
+    /// `cp_async_bulk_commit_group()` committing prior async bulk operations as one group.
+    TmaBulkCommitGroup,
+    /// `cp_async_bulk_wait_group_read(max_pending)` / `cp_async_bulk_wait_group(max_pending)`.
+    TmaBulkWaitGroupRead {
+        /// Maximum bulk-copy groups allowed to remain in flight (`0` drains all pending groups).
+        max_pending: u64,
     },
     /// Asynchronous Blackwell CLC `clc_try_cancel*` writing `shared_id` on `bar_id`.
     ClcTryCancel {
@@ -202,6 +243,8 @@ pub enum CfgOpItem {
         shared_id: usize,
         /// Completion `CLC_BAR` `Barrier` index (`0..num_barriers`).
         bar_id: usize,
+        /// True for `.multicast::cluster::all` (`clc_try_cancel_multicast`).
+        is_multicast: bool,
     },
     /// Warp-collective `tcgen05_alloc(&TMEM_ADDR[0], cols)`.
     TmemAlloc {
@@ -237,6 +280,8 @@ pub enum CfgOpItem {
         bar_id: usize,
         /// True for `.cta_group::2` (`_cg2`) commit.
         is_cg2: bool,
+        /// True when the commit multicasts across the cluster (`_multicast*`).
+        is_multicast: bool,
     },
     /// Warp-restricted async `tcgen05_ld_*` producing register token `ld_id`.
     TmemLoad {
@@ -256,6 +301,14 @@ pub enum CfgOpItem {
     TmemFenceBeforeSync,
     /// `tcgen05_fence_after_thread_sync()` ordering `tcgen05` after thread synchronization.
     TmemFenceAfterSync,
+    /// Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`).
+    WarpSyncFull,
+    /// Programmatic Dependent Launch wait (`grid::dependency::wait`, PTX `griddepcontrol.wait`).
+    GridDepWait,
+    /// Programmatic Dependent Launch trigger (`grid::dependency::trigger_dependents`, PTX `griddepcontrol.launch_dependents`).
+    GridDepTrigger,
+    /// Global-memory read, write, or atomic operation (`MirMemSpace.global`).
+    GlobalMemAccess,
 }
 
 /// One basic block transcribed into `CudaOxide.Mir.ControlFlow.CfgBlock`.
@@ -265,6 +318,8 @@ pub struct TranscribedCfgBlock {
     pub ops: Vec<CfgOpItem>,
     /// Outgoing `(condition, target_block_idx)` edges.
     pub succs: Vec<(CfgBranchCond, usize)>,
+    /// Optional `MirFunc` SSA condition variable ID when ending in `mir.cond_br`.
+    pub cond_var: Option<usize>,
     /// True when this basic block ends with `mir.return`.
     pub is_return: bool,
 }
@@ -334,19 +389,20 @@ impl TranscribedControlFlowCfg {
                     && d0 == d1
                     && !matches!(
                         c0,
-                        CfgBranchCond::MbarReady(_, _)
+                        CfgBranchCond::MbarReady(_, _, _)
                             | CfgBranchCond::MbarSpin(_)
                             | CfgBranchCond::PosLoopExit(_)
                     )
                     && !matches!(
                         c1,
-                        CfgBranchCond::MbarReady(_, _)
+                        CfgBranchCond::MbarReady(_, _, _)
                             | CfgBranchCond::MbarSpin(_)
                             | CfgBranchCond::PosLoopExit(_)
                     )
                 {
                     let target = *d0;
                     blk.succs = vec![(CfgBranchCond::Always, target)];
+                    blk.cond_var = None;
                     changed = true;
                 }
             }

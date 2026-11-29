@@ -232,6 +232,22 @@ pub fn register_nvvm_cluster_pack(
     Ok(())
 }
 
+/// Register diagnostic-only `cuda_device` cluster/barrier operations (`nvvm.barrier0`).
+pub(crate) fn register_diag_cluster_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry.register_operation::<Barrier0Op>(Recipe {
+        marker: "v1:i0034",
+        kind: Kind::NoOperands("nvvm.barrier"),
+        verify: |ctx, source| {
+            Barrier0Op::new(source)
+                .verify(ctx)
+                .map_err(|e| e.to_string())
+        },
+    })?;
+    Ok(())
+}
+
 /// Select one reviewed cluster instruction contract and its structural selectors.
 enum Kind {
     /// Read the named cluster special register.
@@ -1023,6 +1039,26 @@ mod tests {
                 })
                 .map_err(|error| error.to_string())
         }
+
+        /// Terminate, export under `CudaDeviceDiagMlir22`, and render the fixture without its GPU envelope.
+        fn render_diag(mut self) -> Result<String, String> {
+            let ret = Operation::new(
+                &mut self.ctx,
+                MirReturnOp::get_concrete_op_info(),
+                vec![],
+                vec![],
+                vec![],
+                0,
+            );
+            ret.insert_at_back(self.entry, &self.ctx);
+            let profile = crate::CudaDeviceDiagMlir22::new("sm_100a").unwrap();
+            profile
+                .translate_module(&self.ctx, &self.module)
+                .map(|target| {
+                    render_mapping_module_without_cutlass_envelope(&target, "cluster_test")
+                })
+                .map_err(|error| error.to_string())
+        }
     }
 
     /// Check native descriptor prefetch accepts generic storage and rejects a shared descriptor pointer.
@@ -1103,6 +1139,25 @@ mod tests {
         {
             assert!(line.contains("(%v8, %v9)"), "{line}");
         }
+    }
+
+    /// Check `thread::sync_threads()` becomes the plain CTA barrier under `CudaDeviceDiagMlir22` and keeps its catalog identity.
+    #[test]
+    fn sync_threads_becomes_the_plain_cta_barrier() {
+        let mut fixture = Fixture::new();
+        fixture.append::<Barrier0Op>("v1:i0034", vec![], vec![]);
+        let text = fixture.render_diag().unwrap();
+        assert_eq!(text.matches("\"nvvm.barrier\"()").count(), 1, "{text}");
+        assert!(!text.contains("\"nvvm.barrier.cta."), "{text}");
+
+        let mut wrong_identity = Fixture::new();
+        wrong_identity.append::<Barrier0Op>("v1:i0883", vec![], vec![]);
+        assert!(
+            wrong_identity
+                .render_diag()
+                .unwrap_err()
+                .contains("expected intrinsic marker v1:i0034")
+        );
     }
 
     /// Check cluster synchronization modes and catalog identities are validated and preserved.

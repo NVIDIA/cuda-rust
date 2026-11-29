@@ -197,6 +197,8 @@ pub struct PipelineConfig {
     /// The export observes the prepared semantic module before the selected
     /// backend continuation; failures are compilation errors.
     pub mlir_output: Option<std::path::PathBuf>,
+    /// Optional explicit MLIR consumer profile (`CUDA_OXIDE_MLIR_PROFILE`) used when exporting MLIR.
+    pub mlir_profile: Option<String>,
     /// Device artifact backend. The ordinary backend remains the default.
     pub device_backend: DeviceBackend,
     /// Print progress messages to stdout.
@@ -274,6 +276,7 @@ impl Default for PipelineConfig {
             output_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: true,
             show_mir_dialect: false,
@@ -695,7 +698,8 @@ pub fn run_pipeline(
             dump_llvm: config.show_llvm_dialect,
             sink: Some(stderr_pipeline_trace),
         },
-    );
+    )
+    .with_mlir_profile(config.mlir_profile.as_deref());
     let generated = compile_translated_module(&mut ctx, module_op_ptr, &request)?;
 
     match generated.artifact_kind {
@@ -1433,6 +1437,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: root.clone(),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,
@@ -1489,6 +1494,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: output_dir.clone(),
             output_name: "empty".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,
@@ -1583,6 +1589,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: root.clone(),
             output_name: "extern_only".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,

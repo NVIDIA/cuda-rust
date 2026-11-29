@@ -26,8 +26,14 @@ private partial def stripOfNatExpr (e : Expr) : Expr :=
   | _ => e
 
 open Lean Elab Tactic Meta in
-/-- Precomputes `symTable`, `symMemEvents`, `symAssertEvents`, `symTmemEvents`, `symRankEvents`,
-    and chunked `mirValidWitness` (`16` blocks per kernel `type_checker` arena) ONCE per module. -/
+/-- Precomputes `symTable`, `symSummary`, `symMemEvents`, `symAssertEvents`, `symTmemEvents`,
+    `symRankEvents`, `mirSummary_eq`, and chunked `mirValidWitness` (`16` blocks per kernel
+    `type_checker` arena) ONCE per module.
+
+    **Complexity guardrail for future maintainers**: Keep expensive fixed-point / summary searches
+    in compiled `MetaM` (`evalExpr`) and verify them in the Lean kernel via linear `O(blocks)`
+    zip passes, `Assoc16` / `NatSet16` buckets, and `16`-block `rfl` chunks so `350+`-block
+    Blackwell kernels stay fast (`< 10m` cold) and under CI's `16 GB` RAM budget. -/
 elab "mir_def_sym_table " f:ident : command => do
   Command.liftTermElabM do                                -- Enter Lean's term-elaboration environment
     let ns ← getCurrNamespace                             -- Read current namespace (`CudaOxide.Generated`)
@@ -48,18 +54,22 @@ elab "mir_def_sym_table " f:ident : command => do
     addDecl <| Declaration.defnDecl {                     -- Register `symTable` in the Lean environment
       name := symTblName, levelParams := [], type := tblTy, value := tblSpine,
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
+    let sumVal := computeMirStaticSummary fVal            -- Compute `MirStaticSummary` ONCE in compiled native code
+    let sumName := ns ++ `symSummary
+    addDecl <| Declaration.defnDecl {
+      name := sumName, levelParams := [], type := mkConst ``MirStaticSummary,
+      value := stripOfNatExpr (toExpr sumVal),
+      hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
+    let (memVal, assVal, tmemVal) := collectSymAllEventsWith fVal sumVal tblVal
     let memTy ← Meta.mkAppM ``List #[mkConst ``SymMemEvent]
-    let memVal := collectSymMemEvents fVal tblVal         -- Pre-collect global and shared memory access events
     addAndCompile <| Declaration.defnDecl {
       name := ns ++ `symMemEvents, levelParams := [], type := memTy, value := stripOfNatExpr (toExpr memVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let assTy ← Meta.mkAppM ``List #[mkConst ``SymAssertEvent]
-    let assVal := collectSymAssertEvents fVal tblVal      -- Pre-collect `mir.assert` candidate events
     addAndCompile <| Declaration.defnDecl {
       name := ns ++ `symAssertEvents, levelParams := [], type := assTy, value := stripOfNatExpr (toExpr assVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let tmemTy ← Meta.mkAppM ``List #[mkConst ``SymTmemEvent]
-    let tmemVal := collectSymTmemEvents fVal tblVal       -- Pre-collect Blackwell `TMEM` access events
     addAndCompile <| Declaration.defnDecl {
       name := ns ++ `symTmemEvents, levelParams := [], type := tmemTy, value := stripOfNatExpr (toExpr tmemVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
@@ -68,8 +78,15 @@ elab "mir_def_sym_table " f:ident : command => do
     addAndCompile <| Declaration.defnDecl {
       name := ns ++ `symRankEvents, levelParams := [], type := rankTy, value := stripOfNatExpr (toExpr rankVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
+    let sumExpr := mkConst sumName
+    let sumEqLhs ← Meta.mkAppM ``computeMirStaticSummary #[fExpr]
+    let sumEqTy ← Meta.mkEq sumEqLhs sumExpr
+    let sumEqName := ns ++ `mirSummary_eq
+    let reflSum ← Meta.mkEqRefl sumExpr
+    addDecl <| Declaration.thmDecl {
+      name := sumEqName, levelParams := [], type := sumEqTy, value := reflSum }
     if validSymFuncHeader fVal tblVal then                -- When `validSymFuncHeader` holds, check `16`-block `rfl` chunks
-      let tblExpr := mkConst symTblName                   -- so each chunk frees its C++ kernel `m_whnf_cache` immediately
+      let tblExpr := mkConst symTblName                   -- using pre-bound `symSummary` (`ZERO` repeated summary scans!)
       let trueExpr := mkConst ``Bool.true
       let reflTrue ← Meta.mkEqRefl trueExpr
       let hdrLhs ← Meta.mkAppM ``validSymFuncHeader #[fExpr, tblExpr]
@@ -82,7 +99,7 @@ elab "mir_def_sym_table " f:ident : command => do
       let mut accBound : Nat := 0
       let mut accPf ← do
         let zExpr := mkRawNatLit 0
-        let lhs0 ← Meta.mkAppM ``validSymBlockRange #[fExpr, tblExpr, zExpr, zExpr]
+        let lhs0 ← Meta.mkAppM ``validSymBlockRangeWith #[fExpr, sumExpr, tblExpr, zExpr, zExpr]
         let ty0 ← Meta.mkEq lhs0 trueExpr
         let nm0 := ns ++ `mirValidChkBase
         addDecl <| Declaration.thmDecl { name := nm0, levelParams := [], type := ty0, value := reflTrue }
@@ -91,16 +108,16 @@ elab "mir_def_sym_table " f:ident : command => do
       for c in [0 : numChunks] do
         if allOk then
           let start := c * chunkSz
-          if validSymBlockRange fVal tblVal start chunkSz then
+          if validSymBlockRangeWith fVal sumVal tblVal start chunkSz then
             let sExpr := mkRawNatLit start
             let cExpr := mkRawNatLit chunkSz
-            let chkLhs ← Meta.mkAppM ``validSymBlockRange #[fExpr, tblExpr, sExpr, cExpr]
+            let chkLhs ← Meta.mkAppM ``validSymBlockRangeWith #[fExpr, sumExpr, tblExpr, sExpr, cExpr]
             let chkTy ← Meta.mkEq chkLhs trueExpr
             let chkName := ns ++ Name.mkSimple s!"mirValidChk_{c}"
             addDecl <| Declaration.thmDecl {
               name := chkName, levelParams := [], type := chkTy, value := reflTrue }
-            accPf ← Meta.mkAppOptM ``validSymBlockRange_append #[
-              some fExpr, some tblExpr, some (mkRawNatLit accBound), some cExpr,
+            accPf ← Meta.mkAppOptM ``validSymBlockRangeWith_append #[
+              some fExpr, some sumExpr, some tblExpr, some (mkRawNatLit accBound), some cExpr,
               some accPf, some (mkConst chkName)]
             accBound := accBound + chunkSz
           else
@@ -109,9 +126,9 @@ elab "mir_def_sym_table " f:ident : command => do
         let lenLhs ← Meta.mkAppM ``List.length #[← Meta.mkAppM ``MirFunc.blocks #[fExpr]]
         let leGoal ← Meta.mkAppM ``LE.le #[lenLhs, mkRawNatLit accBound]
         let lePf ← Meta.mkDecideProof leGoal
-        let fullPf ← Meta.mkAppOptM ``validSymFunc_of_range #[
-          some fExpr, some tblExpr, some (mkRawNatLit accBound),
-          some (mkConst hdrName), some lePf, some accPf]
+        let fullPf ← Meta.mkAppOptM ``validSymFunc_of_range_with #[
+          some fExpr, some sumExpr, some tblExpr, some (mkRawNatLit accBound),
+          some (mkConst sumEqName), some (mkConst hdrName), some lePf, some accPf]
         let fullLhs ← Meta.mkAppM ``validSymFunc #[fExpr, tblExpr]
         let fullTy ← Meta.mkEq fullLhs trueExpr
         addDecl <| Declaration.thmDecl {

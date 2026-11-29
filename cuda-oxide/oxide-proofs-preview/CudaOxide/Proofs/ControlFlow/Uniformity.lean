@@ -317,7 +317,7 @@ theorem checkSplitsRec_at {numBlocks : Nat} {succChunks : List (List (List Nat))
 
 /-- Linear recursion verifying `checkExecUniStmtsWith` on every block against `(su.exitUni, su.exitRf)`. -/
 def verifyBlockExits (allowWarpDiv : Bool) (f : MirFunc)
-    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (seedTx : List Nat) (seedC : Assoc16 Nat)
     (uniVars rfPtrs : List Nat) :
     List BasicBlock → List BlockUniSummary → Bool
   | [], [] => true
@@ -332,7 +332,7 @@ def verifyBlockExits (allowWarpDiv : Bool) (f : MirFunc)
 
 /-- Pointwise extraction from `verifyBlockExits`. -/
 theorem verifyBlockExits_at {allowWarpDiv : Bool} {f : MirFunc}
-    {seedTx : List Nat} {seedC : List (Nat × Nat)}
+    {seedTx : List Nat} {seedC : Assoc16 Nat}
     {uniVars rfPtrs : List Nat} {sums : List BlockUniSummary}
     (hv : verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs f.blocks sums = true) :
     sums.length = f.blocks.length ∧
@@ -450,12 +450,13 @@ def checkMirValidUniSetWith (allowWarpDiv : Bool) (f : MirFunc) (uniVars rfPtrs 
     (sums : List BlockUniSummary) (succChunks : List (List (List Nat))) (rets : List Nat)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat))
     (uniConds : List Nat) : Bool :=
-  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], [])
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], Assoc16.empty)
   let uniEdges := allEdges.filter fun e => uniVars.contains e.2.2.1
+  let sumChunks := chunk16 sums.length sums
   (((f.blockAt 0).args.map BlockArg.varId).all fun v => !rfPtrs.contains v) &&
   verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs f.blocks sums &&
   (allEdges.all fun e =>
-    let ss := sums.getD e.2.2.2.1 {}
+    let ss := lookupChunk16 {} sumChunks e.2.2.2.1
     (!uniVars.contains e.2.2.1 || ss.exitUni.contains e.2.2.2.2.2) &&
     (!rfPtrs.contains e.2.2.1 || ss.exitRf.contains e.2.2.2.2.2)) &&
   (sums.all fun su =>
@@ -497,6 +498,8 @@ theorem mirValidUniSetWith_of_check {allowWarpDiv : Bool} {f : MirFunc} {uniVars
   · intro e he
     have heOk := List.all_eq_true.mp hedges e he
     have hsrcLt : e.2.2.2.1 < f.blocks.length := collectAllArgEdges_src_lt he
+    have hsLe : sums.length ≤ 16 * sums.length := by omega
+    rw [lookupChunk16_eq_getD {} sums.length sums e.2.2.2.1 hsLe] at heOk
     have ⟨_, hsubU, _, hsubR⟩ := hexAt e.2.2.2.1 hsrcLt
     rcases Bool.and_eq_true_iff.mp heOk with ⟨huni, hrf⟩
     refine ⟨?_, ?_⟩
@@ -750,13 +753,14 @@ def inferSplitCertFor (f : MirFunc) (mcfg : ControlFlowCfg) (pdomLists : List (L
 
 /-- Simulate one block without failing early (for fixed-point shrinking in `MetaM`). -/
 def simBlockUni (allowWarpDiv : Bool) (f : MirFunc)
-    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (seedTx : List Nat) (seedC : Assoc16 Nat)
     (curU curR : List Nat) (stmts : List Stmt) :
     List Nat × List Nat × List Nat × List Nat :=
-  let (_, _, bu, br, nu, nr) := stmts.foldl (fun (txs, cm, badU, badR, uSet, rSet) st =>
+  let (_, _, bu, br, nu, nr) := stmts.foldl (fun (txs, lConst, badU, badR, uSet, rSet) st =>
     match st with
     | .assign dst rhs =>
-        let uOk := rhs.isUniWith allowWarpDiv f txs.contains (assocLookup · cm) uSet.contains rSet.contains
+        let lkC := fun k => (assocLookup k lConst).orElse fun _ => seedC.lookup k
+        let uOk := rhs.isUniWith allowWarpDiv f txs.contains lkC uSet.contains rSet.contains
         let rOk := rhs.isRfSmemPtr f rSet.contains
         let tOk := match rhs with
           | .sreg .tidX => true
@@ -764,23 +768,23 @@ def simBlockUni (allowWarpDiv : Bool) (f : MirFunc)
           | .intCast dw s => decide (16 ≤ dw) && txs.contains s
           | _ => false
         let cOpt := match rhs with
-          | .constInt w v => some (wordMod w v)
-          | .copy s => assocLookup s cm
-          | .intCast dw s => (assocLookup s cm).map (wordMod dw)
+          | .constInt w v => some (fastWordMod w v)
+          | .copy s => lkC s
+          | .intCast dw s => (lkC s).map (fastWordMod dw)
           | _ => none
-        let txs' := if tOk then (if txs.contains dst then txs else dst :: txs) else txs.filter (· != dst)
-        let cm' := match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm
+        let txs' := if tOk then txs.insert dst else txs.erase dst
+        let cm' := match cOpt with | some c => assocSet dst c lConst | none => assocErase dst lConst
         let bu := if !uOk && !badU.contains dst then dst :: badU else badU
         let br := if !rOk && !badR.contains dst then dst :: badR else badR
-        let nu := if uOk then (if uSet.contains dst then uSet else dst :: uSet) else uSet.filter (· != dst)
-        let nr := if rOk then (if rSet.contains dst then rSet else dst :: rSet) else rSet.filter (· != dst)
+        let nu := if uOk then uSet.insert dst else uSet.erase dst
+        let nr := if rOk then rSet.insert dst else rSet.erase dst
         (txs', cm', bu, br, nu, nr)
-    | _ => (txs, cm, badU, badR, uSet, rSet)) (seedTx, seedC, [], [], curU, curR)
-  (bu, br, nu, nr)
+    | _ => (txs, lConst, badU, badR, uSet, rSet)) (NatSet16.ofList seedTx, [], [], [], NatSet16.ofList curU, NatSet16.ofList curR)
+  (bu, br, nu.toList, nr.toList)
 
 /-- Monotonic shrink computing `(uniVars, rfPtrs, splitCerts)` over cross-block variables only! -/
 def inferGlobalUniLoop (allowWarpDiv : Bool) (f : MirFunc)
-    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (seedTx : List Nat) (seedC : Assoc16 Nat)
     (mcfg : ControlFlowCfg) (pdomLists : List (List Nat))
     (rets indices : List Nat)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)) :
@@ -837,7 +841,7 @@ def inferUniLayer (allowWarpDiv : Bool) (f : MirFunc)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat))
     (queriedExitAt : List (List Nat)) (allConds : List Nat) :
     List Nat × List Nat × List BlockUniSummary × List Nat :=
-  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], [])
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], Assoc16.empty)
   let initSc := indices.map fun _ => (none : Option SplitCert)
   let (uniVars, rfPtrs, splitCerts) :=
     inferGlobalUniLoop allowWarpDiv f seedTx seedC mcfg pdomLists rets indices allEdges (crossVars.length + 3) crossVars initR initSc

@@ -749,17 +749,20 @@ def validSymBlockAtWith (f : MirFunc) (sum : MirStaticSummary) (tbl : List SymBl
 def validSymBlockAt (f : MirFunc) (tbl : List SymBlockInv) (b : Nat) : Bool :=
   validSymBlockAtWith f (computeMirStaticSummary f) tbl b
 
-/-- Check `validSymBlockAt` over the half-open block interval `[start, start + count)`. -/
-def validSymBlockRange (f : MirFunc) (tbl : List SymBlockInv) (start count : Nat) : Bool :=
-  let sum := computeMirStaticSummary f
+/-- Check `validSymBlockAtWith` over `[start, start + count)` using precomputed `sum` (`O(1)` summary cost per chunk!). -/
+def validSymBlockRangeWith (f : MirFunc) (sum : MirStaticSummary) (tbl : List SymBlockInv) (start count : Nat) : Bool :=
   (List.range count).all fun k => validSymBlockAtWith f sum tbl (start + k)
 
-/-- Inductive step combining `validSymBlockRange f tbl 0 start` with `validSymBlockRange f tbl start count`. -/
-theorem validSymBlockRange_append {f : MirFunc} {tbl : List SymBlockInv} {start count : Nat}
-    (h1 : validSymBlockRange f tbl 0 start = true)
-    (h2 : validSymBlockRange f tbl start count = true) :
-    validSymBlockRange f tbl 0 (start + count) = true := by
-  unfold validSymBlockRange at *                            -- Unpack `List.range` universal quantifiers
+/-- Check `validSymBlockAt` over the half-open block interval `[start, start + count)`. -/
+def validSymBlockRange (f : MirFunc) (tbl : List SymBlockInv) (start count : Nat) : Bool :=
+  validSymBlockRangeWith f (computeMirStaticSummary f) tbl start count
+
+/-- Inductive step combining `validSymBlockRangeWith` on `[0, start)` and `[start, start + count)`. -/
+theorem validSymBlockRangeWith_append {f : MirFunc} {sum : MirStaticSummary} {tbl : List SymBlockInv} {start count : Nat}
+    (h1 : validSymBlockRangeWith f sum tbl 0 start = true)
+    (h2 : validSymBlockRangeWith f sum tbl start count = true) :
+    validSymBlockRangeWith f sum tbl 0 (start + count) = true := by
+  unfold validSymBlockRangeWith at *                        -- Unpack `List.range` universal quantifiers
   rw [List.all_eq_true] at *
   intro k hk
   rw [List.mem_range, Nat.zero_add] at *
@@ -770,14 +773,24 @@ theorem validSymBlockRange_append {f : MirFunc} {tbl : List SymBlockInv} {start 
     have heq : start + (k - start) = k := by omega
     rwa [heq] at h
 
-/-- Assemble `validSymFunc f tbl = true` from `validSymFuncHeader` and a full `[0, bound)` block range. -/
-theorem validSymFunc_of_range {f : MirFunc} {tbl : List SymBlockInv} {bound : Nat}
+/-- Backward-compatible `validSymBlockRange_append`. -/
+theorem validSymBlockRange_append {f : MirFunc} {tbl : List SymBlockInv} {start count : Nat}
+    (h1 : validSymBlockRange f tbl 0 start = true)
+    (h2 : validSymBlockRange f tbl start count = true) :
+    validSymBlockRange f tbl 0 (start + count) = true :=
+  validSymBlockRangeWith_append h1 h2
+
+/-- Assemble `validSymFunc f tbl = true` from `validSymFuncHeader`, `hsum : computeMirStaticSummary f = sum`,
+    and a full `[0, bound)` `validSymBlockRangeWith` check. -/
+theorem validSymFunc_of_range_with {f : MirFunc} {sum : MirStaticSummary} {tbl : List SymBlockInv} {bound : Nat}
+    (hsum : computeMirStaticSummary f = sum)
     (hhdr : validSymFuncHeader f tbl = true)
     (hge : f.blocks.length ≤ bound)
-    (hrng : validSymBlockRange f tbl 0 bound = true) :
+    (hrng : validSymBlockRangeWith f sum tbl 0 bound = true) :
     validSymFunc f tbl = true := by
+  subst hsum
   unfold validSymFuncHeader at hhdr
-  unfold validSymBlockRange at hrng
+  unfold validSymBlockRangeWith at hrng
   unfold validSymFunc
   dsimp only at hhdr ⊢
   have hall : ((List.range f.blocks.length).all fun b => validSymBlockAtWith f (computeMirStaticSummary f) tbl b) = true := by
@@ -789,6 +802,14 @@ theorem validSymFunc_of_range {f : MirFunc} {tbl : List SymBlockInv} {bound : Na
   unfold validSymBlockAtWith at hall
   rw [hall, Bool.and_true]
   exact hhdr
+
+/-- Assemble `validSymFunc f tbl = true` from `validSymFuncHeader` and `validSymBlockRange`. -/
+theorem validSymFunc_of_range {f : MirFunc} {tbl : List SymBlockInv} {bound : Nat}
+    (hhdr : validSymFuncHeader f tbl = true)
+    (hge : f.blocks.length ≤ bound)
+    (hrng : validSymBlockRange f tbl 0 bound = true) :
+    validSymFunc f tbl = true :=
+  validSymFunc_of_range_with rfl hhdr hge hrng
 
 /-- Extract the `Nat` payload of a concrete `Val` (`0` otherwise). -/
 def Val.asInt : Val → Nat
@@ -1055,29 +1076,101 @@ theorem symReachable_sound {f : MirFunc} {tbl : List SymBlockInv}
       | int _ | ptr _ _ _ | condPtr _ _ _ _ | smemOff _ _ | smemDesc _ _ | tmemPtr _ _ =>
           rw [hget] at hbrOk; contradiction
 
+/-- Linear `O(blocks)` lockstep pass collecting `(memEvs, assertEvs, tmemEvs)` across `(bs, invs)`
+    with zero `List.getD` indexing and a single `symExecStmtsWith` pass per reachable block. -/
+def collectSymAllEventsGo (f : MirFunc) (sum : MirStaticSummary) :
+    List BasicBlock → List SymBlockInv →
+    List SymMemEvent × List SymAssertEvent × List SymTmemEvent
+  | [], _ | _, [] => ([], [], [])
+  | blk :: bs, inv :: invs =>
+      let (ms, as_, ts) := collectSymAllEventsGo f sum bs invs
+      if !inv.reachable then (ms, as_, ts)
+      else
+        let (_, _, mevs, aevs, tevs) :=
+          symExecStmtsWith f sum inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
+        (mevs ++ ms, aevs ++ as_, tevs ++ ts)
+
+/-- Collect `(memEvs, assertEvs, tmemEvs)` across reachable blocks using precomputed `sum`. -/
+def collectSymAllEventsWith (f : MirFunc) (sum : MirStaticSummary) (tbl : List SymBlockInv) :
+    List SymMemEvent × List SymAssertEvent × List SymTmemEvent :=
+  collectSymAllEventsGo f sum f.blocks tbl
+
+/-- Collect `(memEvs, assertEvs, tmemEvs)` across reachable blocks in `f`. -/
+def collectSymAllEvents (f : MirFunc) (tbl : List SymBlockInv) :
+    List SymMemEvent × List SymAssertEvent × List SymTmemEvent :=
+  collectSymAllEventsWith f (computeMirStaticSummary f) tbl
+
 /-- Collect all `SymMemEvent`s emitted across reachable blocks in `tbl`. -/
 def collectSymMemEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymMemEvent :=
-  let sum := computeMirStaticSummary f
-  (List.range f.blocks.length).flatMap fun b =>
-    let inv := tbl.getD b {}
-    if !inv.reachable then []
-    else (symExecStmtsWith f sum inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.1
+  (collectSymAllEvents f tbl).1
 
 /-- Collect all `SymAssertEvent`s emitted across reachable blocks in `tbl`. -/
 def collectSymAssertEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymAssertEvent :=
-  let sum := computeMirStaticSummary f
-  (List.range f.blocks.length).flatMap fun b =>
-    let inv := tbl.getD b {}
-    if !inv.reachable then []
-    else (symExecStmtsWith f sum inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.2.1
+  (collectSymAllEvents f tbl).2.1
 
 /-- Collect all `SymTmemEvent`s emitted across reachable blocks in `tbl`. -/
 def collectSymTmemEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymTmemEvent :=
-  let sum := computeMirStaticSummary f
-  (List.range f.blocks.length).flatMap fun b =>
-    let inv := tbl.getD b {}
-    if !inv.reachable then []
-    else (symExecStmtsWith f sum inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.2.2
+  (collectSymAllEvents f tbl).2.2
+
+/-- Instant `O(1)` projection of `collectSymMemEvents` from pre-bound `(symSummary, mirAllEvents_eq)`. -/
+theorem collectSymMemEvents_of_all {f : MirFunc} {sum : MirStaticSummary} {tbl : List SymBlockInv}
+    {ms : List SymMemEvent} {as_ : List SymAssertEvent} {ts : List SymTmemEvent}
+    (hsum : computeMirStaticSummary f = sum)
+    (hall : collectSymAllEventsWith f sum tbl = (ms, as_, ts)) :
+    collectSymMemEvents f tbl = ms := by
+  unfold collectSymMemEvents collectSymAllEvents
+  rw [hsum, hall]
+
+/-- Instant `O(1)` projection of `collectSymAssertEvents` from pre-bound `(symSummary, mirAllEvents_eq)`. -/
+theorem collectSymAssertEvents_of_all {f : MirFunc} {sum : MirStaticSummary} {tbl : List SymBlockInv}
+    {ms : List SymMemEvent} {as_ : List SymAssertEvent} {ts : List SymTmemEvent}
+    (hsum : computeMirStaticSummary f = sum)
+    (hall : collectSymAllEventsWith f sum tbl = (ms, as_, ts)) :
+    collectSymAssertEvents f tbl = as_ := by
+  unfold collectSymAssertEvents collectSymAllEvents
+  rw [hsum, hall]
+
+/-- Instant `O(1)` projection of `collectSymTmemEvents` from pre-bound `(symSummary, mirAllEvents_eq)`. -/
+theorem collectSymTmemEvents_of_all {f : MirFunc} {sum : MirStaticSummary} {tbl : List SymBlockInv}
+    {ms : List SymMemEvent} {as_ : List SymAssertEvent} {ts : List SymTmemEvent}
+    (hsum : computeMirStaticSummary f = sum)
+    (hall : collectSymAllEventsWith f sum tbl = (ms, as_, ts)) :
+    collectSymTmemEvents f tbl = ts := by
+  unfold collectSymTmemEvents collectSymAllEvents
+  rw [hsum, hall]
+
+/-- Pointwise membership in `collectSymAllEventsGo` for any reachable block `b < bs.length` (`invs.length = bs.length`). -/
+theorem mem_collectSymAllEventsGo {f : MirFunc} {sum : MirStaticSummary} :
+    ∀ (bs : List BasicBlock) (invs : List SymBlockInv) (b : Nat),
+      invs.length = bs.length → b < bs.length → (invs.getD b {}).reachable = true →
+      let blk := bs.getD b { term := .unreachable }
+      let inv := invs.getD b {}
+      let out := symExecStmtsWith f sum inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
+      let all := collectSymAllEventsGo f sum bs invs
+      (∀ mev ∈ out.2.2.1, mev ∈ all.1) ∧
+      (∀ aev ∈ out.2.2.2.1, aev ∈ all.2.1) ∧
+      (∀ tev ∈ out.2.2.2.2, tev ∈ all.2.2)
+  | [], _, b, _, hb, _ => nomatch hb
+  | _ :: _, [], _, hlen, _, _ => by simp at hlen
+  | blk :: bs, inv :: invs, 0, _, _, hr => by
+      simp only [List.getD_cons_zero] at hr ⊢
+      simp only [collectSymAllEventsGo, hr, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨fun _ hm => List.mem_append_left _ hm,
+             fun _ ha => List.mem_append_left _ ha,
+             fun _ ht => List.mem_append_left _ ht⟩
+  | blk :: bs, inv :: invs, b + 1, hlen, hb, hr => by
+      simp only [List.getD_cons_succ] at hr ⊢
+      have hlen' : invs.length = bs.length := by simp at hlen; exact hlen
+      have hb' : b < bs.length := Nat.lt_of_succ_lt_succ hb
+      obtain ⟨hM, hA, hT⟩ := mem_collectSymAllEventsGo bs invs b hlen' hb' hr
+      unfold collectSymAllEventsGo
+      by_cases h0 : inv.reachable
+      · simp only [h0, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨fun x hx => List.mem_append_right _ (hM x hx),
+               fun x hx => List.mem_append_right _ (hA x hx),
+               fun x hx => List.mem_append_right _ (hT x hx)⟩
+      · simp only [h0, Bool.not_false, ↓reduceIte]
+        exact ⟨hM, hA, hT⟩
 
 /-- Lemma: every concrete `EmitsEvent` corresponds to a `SymMemEvent` in `collectSymMemEvents`. -/
 theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
@@ -1098,17 +1191,18 @@ theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
   have hvf := hvalid
   unfold validSymFunc at hvf; dsimp only at hvf
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvf
-  obtain ⟨_, _, hallB⟩ := hvf
+  obtain ⟨⟨_, hlenEq⟩, _, hallB⟩ := hvf
+  have hlen : tbl.length = f.blocks.length := beq_iff_eq.mp hlenEq
   have hbOk := List.all_eq_true.mp hallB b (List.mem_range.mpr hb)
   rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, symExecStmtsWith_eq] at hbOk
   obtain ⟨_, _, hmE, _, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b {}).effCond hpc (f.blockAt b).term
     (f.blockAt b).stmts regs (tbl.getD b {}).regs phases ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) hm hps hbOk.1.1.1 hbOk.1.2
   obtain ⟨sev, hsev, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse, hwpse⟩ := hmE ev hevMem
   refine ⟨havoc, sev, ?_, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse, hwpse⟩
-  unfold collectSymMemEvents
-  rw [List.mem_flatMap]
-  refine ⟨b, List.mem_range.mpr hb, ?_⟩
-  dsimp only; rw [hr]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, symExecStmtsWith_eq]; exact hsev
+  have hsevW : sev ∈ (symExecStmtsWith f (computeMirStaticSummary f) (tbl.getD b {}).effCond (tbl.getD b {}).regs
+      ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.1 := by
+    rwa [symExecStmtsWith_eq]
+  exact (mem_collectSymAllEventsGo f.blocks tbl b hlen hb hr).1 sev hsevW
 
 /-- Lemma: every concrete `EmitsTmemEvent` corresponds to a `SymTmemEvent` in `collectSymTmemEvents`. -/
 theorem emitsTmemEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
@@ -1125,17 +1219,18 @@ theorem emitsTmemEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
   have hvf := hvalid
   unfold validSymFunc at hvf; dsimp only at hvf
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvf
-  obtain ⟨_, _, hallB⟩ := hvf
+  obtain ⟨⟨_, hlenEq⟩, _, hallB⟩ := hvf
+  have hlen : tbl.length = f.blocks.length := beq_iff_eq.mp hlenEq
   have hbOk := List.all_eq_true.mp hallB b (List.mem_range.mpr hb)
   rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, symExecStmtsWith_eq] at hbOk
   obtain ⟨_, _, _, _, hmT⟩ := symExecStmts_correct f env t havoc (tbl.getD b {}).effCond hpc (f.blockAt b).term
     (f.blockAt b).stmts regs (tbl.getD b {}).regs phases ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) hm hps hbOk.1.1.1 hbOk.1.2
   obtain ⟨stev, hstev, relS, hac, hhl, hwc, hwr, hro, hre, hpce⟩ := hmT tev htevMem
   refine ⟨havoc, stev, ?_, relS, hac, hhl, hwc, hwr, hro, hre, ?_⟩
-  · unfold collectSymTmemEvents
-    rw [List.mem_flatMap]
-    refine ⟨b, List.mem_range.mpr hb, ?_⟩
-    dsimp only; rw [hr]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, symExecStmtsWith_eq]; exact hstev
+  · have hstevW : stev ∈ (symExecStmtsWith f (computeMirStaticSummary f) (tbl.getD b {}).effCond (tbl.getD b {}).regs
+        ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.2.2 := by
+      rwa [symExecStmtsWith_eq]
+    exact (mem_collectSymAllEventsGo f.blocks tbl b hlen hb hr).2.2 stev hstevW
   · rw [hpce]; exact hpc
 
 

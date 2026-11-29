@@ -436,16 +436,19 @@ fn render_mir_program_module(
          theorem mirFunc_valid :\n    \
          CudaOxide.Proofs.Program.validSymFunc mirFunc symTable = true :=\n  \
          by first | exact mirValidWitness | rfl\n\n\
+         theorem mirAllEvents_eq :\n    \
+         CudaOxide.Proofs.Program.collectSymAllEventsWith mirFunc symSummary symTable = (symMemEvents, symAssertEvents, symTmemEvents) :=\n  \
+         rfl\n\n\
          theorem mirEvents_eq :\n    \
          CudaOxide.Proofs.Program.collectSymMemEvents mirFunc symTable = symMemEvents :=\n  \
-         rfl"
-        .to_string(),
+         CudaOxide.Proofs.Program.collectSymMemEvents_of_all mirSummary_eq mirAllEvents_eq"
+            .to_string(),
     ];
     if !program.candidate_asserts.is_empty() {
         theorems.push(
             "theorem mirAsserts_eq :\n    \
              CudaOxide.Proofs.Program.collectSymAssertEvents mirFunc symTable = symAssertEvents :=\n  \
-             rfl"
+             CudaOxide.Proofs.Program.collectSymAssertEvents_of_all mirSummary_eq mirAllEvents_eq"
                 .to_string(),
         );
     }
@@ -453,8 +456,8 @@ fn render_mir_program_module(
         theorems.push(
             "theorem mirTmem_eq :\n    \
              CudaOxide.Proofs.Program.collectSymTmemEvents mirFunc symTable = symTmemEvents :=\n  \
-             rfl"
-            .to_string(),
+             CudaOxide.Proofs.Program.collectSymTmemEvents_of_all mirSummary_eq mirAllEvents_eq"
+                .to_string(),
         );
     }
     if program.has_cluster_rank_checks {

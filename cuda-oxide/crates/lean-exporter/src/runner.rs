@@ -360,13 +360,13 @@ pub fn check_generated_lean_in_cache(
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
-            .args(["-j", "2"])
+            .args(["-j", "3"])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean", "-j", "2"])
+            .args(["env", "lean", "-j", "3"])
             .arg(&temp_path)
             .output()
     };

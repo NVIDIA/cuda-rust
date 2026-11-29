@@ -167,7 +167,7 @@ def armReachesEdge (cfg : ControlFlowCfg) (u armBlk armIdx : Nat) (avoid : List 
 def MirValidUniSetWith (allowWarpDiv : Bool) (f : MirFunc) (uniVars rfPtrs uniConds : List Nat) : Prop :=
   let mcfg := mirToCfg f
   let allEdges := collectAllArgEdges f
-  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], [])
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], Assoc16.empty)
   let exitAt := fun b => checkExecUniStmtsWith allowWarpDiv f uniVars rfPtrs seedTx seedC uniVars rfPtrs (f.blockAt b).stmts
   (∀ v : Nat, v ∈ (f.blockAt 0).args.map BlockArg.varId → v ∉ rfPtrs) ∧ -- (1) Entry params are not SMEM pointers,
   (∀ b : Nat, b < f.blocks.length → (exitAt b).1 = true) ∧  -- (2) Every assignment to `uniVars`/`rfPtrs` is valid,

@@ -40,6 +40,7 @@ mod launch_attrs;
 mod printf;
 mod ptx_asm;
 mod tile_export;
+mod verify;
 
 #[cfg(test)]
 mod tests;
@@ -746,6 +747,49 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
     launch_attrs::launch_contract_entry(attr, item)
 }
 
+/// Declares preview formal verification obligations for a kernel, checked by
+/// Lean 4 (`cuda-oxide/oxide-proofs-preview`) at the `PostMem2Reg` `dialect-mir` stage.
+///
+/// **Preview:** `#[verify(...)]` covers a validated subset of `PostMem2Reg`
+/// integer, shared-memory, barrier, cluster, and `tcgen05` / `TMEM` MIR.
+/// Kernels outside that subset fail closed at compile time, and clause syntax
+/// may evolve between releases.
+///
+/// Supported clauses name the kernel's slice parameters, `SharedArray`s, and
+/// hardware contracts:
+/// - `no_oob_idx(a, TILE)`: every indexed read or write stays in bounds
+/// - `no_data_race(TILE)`: no two CTA threads conflict on shared memory in one phase
+///   (requires `uniform_barriers` on `SharedArray` statics)
+/// - `disjoint_writes(c)`: distinct launched threads never write the same slot
+/// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
+/// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe
+/// - `tmem_lifecycle`: Blackwell `TMEM` bounds, warpgroup slices, and async order
+///
+/// ```ignore
+/// #[launch_contract(
+///     domain = 1,
+///     block = (256, 1, 1),
+///     requires = (a.len() >= c.len(), b.len() >= c.len()),
+/// )]
+/// #[verify(
+///     no_oob_idx(a, b, c),
+///     disjoint_writes(c),
+///     writes_all_elems(c),
+/// )]
+/// #[kernel]
+/// pub fn vecadd(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
+///     let idx = thread::index_1d();
+///     let idx_raw = idx.get();
+///     if let Some(c_elem) = c.get_mut(idx) {
+///         *c_elem = a[idx_raw] + b[idx_raw];
+///     }
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn verify(attr: TokenStream, item: TokenStream) -> TokenStream {
+    verify::verify_entry(attr, item)
+}
+
 /// Specifies compile-time cluster dimensions for a kernel.
 ///
 /// This attribute sets the thread block cluster size at compile time by emitting
@@ -857,6 +901,20 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
     launch_attrs::cooperative_launch_entry(attr, item)
 }
 
+/// Marks a kernel inside `#[cuda_module]` for Programmatic Dependent Launch
+/// (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`).
+///
+/// Enabling programmatic dependent launch lets a successor kernel launch onto
+/// idle SMs as soon as the predecessor kernel executes
+/// `cuda_device::grid::dependency::trigger_dependents()`, and requires the
+/// successor kernel to call `cuda_device::grid::dependency::wait()` before
+/// accessing dependent global memory. May be combined with
+/// `#[cluster_launch(x, y, z)]`.
+#[proc_macro_attribute]
+pub fn programmatic_dependent_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
+    launch_attrs::programmatic_dependent_launch_entry(attr, item)
+}
+
 /// Marks a function as a CUDA device function.
 ///
 /// Device functions run on the GPU and can be called from kernels or other device functions,
@@ -930,9 +988,28 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     let result = unsafe { cub_block_reduce_sum_f32(*data, temp_ptr) };
 /// }
 /// ```
+/// # Exporting Uncalled `.func` Roots Alongside Kernels
+///
+/// When a crate also contains `#[kernel]` entry points, plain `#[device]`
+/// functions are collected transitively from those kernels. Use
+/// `#[device(export)]` (or `#[device(export_name = "...")]`) to keep a concrete
+/// `.visible .func` rooted for external callers such as C++ LTOIR linkers,
+/// dynamic parallelism, or OptiX Shader Binding Table callables:
+///
+/// ```ignore
+/// use cuda_device::{device, kernel};
+///
+/// #[device(export_name = "__direct_callable__shade")]
+/// pub fn shade(x: f32) -> f32 {
+///     x * 2.0 + 1.0
+/// }
+///
+/// #[kernel]
+/// pub fn raygen() {}
+/// ```
 #[proc_macro_attribute]
-pub fn device(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    device::device_entry(_attr, item)
+pub fn device(attr: TokenStream, item: TokenStream) -> TokenStream {
+    device::device_entry(attr, item)
 }
 
 /// Exports a device function to cuTile programs through a tile library.

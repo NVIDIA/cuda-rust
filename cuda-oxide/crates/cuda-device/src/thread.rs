@@ -1455,6 +1455,86 @@ pub fn __nounroll_config() {
     // No runtime code is generated.
 }
 
+/// Internal compiler marker recording one postfix step `(TAG, VAL)` of a
+/// `#[launch_contract(requires = (...))]` relation for `mir-importer`:
+/// - `TAG = 0`: push `u64` integer literal `VAL`
+/// - `TAG = 1`: push unsigned scalar parameter `param[VAL]`
+/// - `TAG = 2`: push slice element length `param[VAL].len()`
+/// - `TAG = 3`: apply binary arithmetic operator (`0 = +`, `1 = -`, `2 = *`)
+/// - `TAG = 4`: emit comparison relation (`0 = >=`, `1 = >`, `2 = <=`, `3 = <`, `4 = ==`, `5 = !=`)
+///
+/// Consumed and stripped during MIR import so `lean-exporter` can supply every
+/// host-checked `requires` precondition as a hypothesis to Lean proofs.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __launch_contract_requires_step_config<const TAG: u8, const VAL: u64>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `no_oob_idx(param)` obligation from
+/// `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_no_oob_idx_config<const PARAM: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `disjoint_writes(param)` obligation
+/// from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_disjoint_writes_config<const PARAM: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `writes_all_elems(param)` obligation
+/// from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_writes_all_elems_config<const PARAM: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `no_oob_idx(SHARED)` obligation on a
+/// static `SharedArray` item from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_no_oob_shared_config<const SHARED_IDX: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `no_data_race(SHARED)` obligation on a
+/// static `SharedArray` item from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_no_data_race_config<const SHARED_IDX: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `no_data_race(slice_param)` obligation
+/// on a global slice parameter from `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_no_global_race_config<const PARAM_IDX: usize>() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `uniform_barriers` obligation from
+/// `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_uniform_barriers_config() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
+/// Internal compiler marker recording a `tmem_lifecycle` obligation from
+/// `#[verify(...)]`.
+#[doc(hidden)]
+#[inline(never)]
+pub fn __verify_tmem_lifecycle_config() {
+    // Compiler marker: deliberately empty and removed during MIR import.
+}
+
 #[cfg(test)]
 mod tests {
     use super::block_linear_thread_id;

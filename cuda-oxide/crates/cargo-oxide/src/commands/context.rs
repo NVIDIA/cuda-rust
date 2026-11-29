@@ -4,6 +4,8 @@
  */
 
 use crate::backend;
+use reserved_oxide_symbols::NO_SHORT_PTR_ENV;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -17,6 +19,10 @@ pub struct OxideConfig {
     pub default_arch: Option<String>,
     /// Additional rustflags appended after cuda-oxide's required flags.
     pub extra_rustflags: Vec<String>,
+    /// `[target.<triple>]` `extra-rustflags`, keyed by triple. A build adds
+    /// the list of the triple it builds for after `extra_rustflags` (see
+    /// `target_rustflags`). Empty means every build gets the top-level list.
+    pub target_rustflags: BTreeMap<String, Vec<String>>,
     /// Environment variables applied to child Cargo invocations.
     pub env: Vec<(String, String)>,
 }
@@ -73,6 +79,18 @@ impl Context {
 pub fn resolve_context() -> Context {
     resolve_from_cwd(|cwd| {
         resolve_context_in(cwd, load_oxide_config, backend::find_or_build_backend)
+    })
+}
+
+/// Same as [`resolve_context`], keeping `stdout` completely clean for commands
+/// whose stdout is the exported artifact stream (`lean-export`).
+pub fn resolve_context_quiet_stdout() -> Context {
+    resolve_from_cwd(|cwd| {
+        resolve_context_in(
+            cwd,
+            load_oxide_config,
+            backend::find_or_build_backend_quiet_stdout,
+        )
     })
 }
 
@@ -342,6 +360,13 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             Vec::new()
         }
     };
+    let target_rustflags = match table.get("target") {
+        None => BTreeMap::new(),
+        Some(value) => parse_config_targets(value, &config_path).unwrap_or_else(|target_errors| {
+            errors.extend(target_errors);
+            BTreeMap::new()
+        }),
+    };
     let env = match table.get("env") {
         None => Vec::new(),
         Some(value) => match parse_config_env(value, &config_path) {
@@ -363,6 +388,26 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             }
         },
     };
+    let mut env = env;
+    // `short-pointers = false` is sugar for `[env] CUDA_OXIDE_NO_SHORT_PTR`
+    // (64-bit pointers in every address space, needed by OptiX programs), so
+    // it reaches the backend and the codegen fingerprint like `cubin-archs`.
+    // `true` states the default; either spelling next to the `[env]` key is
+    // a conflict rather than a silent precedence rule.
+    match optional_config_bool(table, "short-pointers", &config_path) {
+        Ok(None) => {}
+        Ok(Some(short)) => {
+            if env.iter().any(|(key, _)| key == NO_SHORT_PTR_ENV) {
+                errors.push(format!(
+                    "cuda-oxide config {} sets both `short-pointers` and `[env] {NO_SHORT_PTR_ENV}`; keep one",
+                    config_path.display()
+                ));
+            } else if !short {
+                env.push((NO_SHORT_PTR_ENV.to_string(), "1".to_string()));
+            }
+        }
+        Err(error) => errors.push(error),
+    }
 
     if !errors.is_empty() {
         return OxideConfigInspection::Invalid { errors, warnings };
@@ -373,6 +418,7 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             backend,
             default_arch,
             extra_rustflags,
+            target_rustflags,
             env,
         },
         warnings,
@@ -454,6 +500,22 @@ fn optional_config_string(
         Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
             format!(
                 "cuda-oxide config {} field `{key}` must be a string",
+                config_path.display()
+            )
+        }),
+    }
+}
+
+fn optional_config_bool(
+    table: &toml::Table,
+    key: &str,
+    config_path: &Path,
+) -> Result<Option<bool>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| {
+            format!(
+                "cuda-oxide config {} field `{key}` must be a boolean",
                 config_path.display()
             )
         }),

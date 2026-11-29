@@ -92,7 +92,7 @@ pub(crate) fn standalone_requires_params(item_fn: &ItemFn) -> Option<Vec<CudaMod
 /// Shared core of [`standalone_requires_params`], usable with a saved copy
 /// of a kernel's original inputs before scope parameters are appended or
 /// wrapper signatures are synthesized.
-fn requires_params_from_inputs(
+pub(crate) fn requires_params_from_inputs(
     inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
 ) -> Option<Vec<CudaModuleParam>> {
     let mut params = Vec::new();
@@ -129,7 +129,8 @@ fn requires_params_from_inputs(
 
 /// Validate the `requires` relations of any `#[launch_contract]` attribute
 /// that `#[kernel]` is about to route onto a generated generic entry
-/// wrapper.
+/// wrapper, and return `__launch_contract_requires_step_config` markers
+/// resolved against the original parameter names.
 ///
 /// The wrapper's parameters carry synthetic `__cuda_oxide_arg_*` names, so
 /// when the attribute macro finally expands there it cannot resolve
@@ -141,7 +142,8 @@ fn requires_params_from_inputs(
 pub(crate) fn validate_routed_launch_contract_requires(
     attrs: &[syn::Attribute],
     source_inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
-) -> syn::Result<()> {
+) -> syn::Result<Vec<syn::Stmt>> {
+    let mut markers = Vec::new();
     for attr in attrs {
         if !attr_path_ends_with(attr, "launch_contract") {
             continue;
@@ -154,9 +156,14 @@ pub(crate) fn validate_routed_launch_contract_requires(
         }
         if let Some(params) = requires_params_from_inputs(source_inputs) {
             validate_requires_relations(&args.requires, &params)?;
+            for (tag, val) in crate::verify::encode_requires_step_markers(&args.requires, &params) {
+                markers.push(parse_quote! {
+                    ::cuda_device::thread::__launch_contract_requires_step_config::<#tag, #val>();
+                });
+            }
         }
     }
-    Ok(())
+    Ok(markers)
 }
 
 pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &mut ItemFn) {
@@ -187,6 +194,17 @@ pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &
             ::cuda_device::shared::__dynamic_shared_alignment::<#alignment>();
         };
         input.block.stmts.insert(next, alignment_marker);
+        next += 1;
+    }
+
+    if let Some(params) = standalone_requires_params(input) {
+        for (tag, val) in crate::verify::encode_requires_step_markers(&args.requires, &params) {
+            let req_marker: syn::Stmt = parse_quote! {
+                ::cuda_device::thread::__launch_contract_requires_step_config::<#tag, #val>();
+            };
+            input.block.stmts.insert(next, req_marker);
+            next += 1;
+        }
     }
 }
 
@@ -692,6 +710,26 @@ pub(crate) fn cooperative_launch_entry(attr: TokenStream, item: TokenStream) -> 
     // Launch-time only: the marker is consumed by #[cuda_module]; the kernel
     // body and PTX are unchanged. Parse as a function so misuse on other
     // items is rejected with a clear error.
+    let input = parse_macro_input!(item as ItemFn);
+    quote! {
+        #input
+    }
+    .into()
+}
+
+pub(crate) fn programmatic_dependent_launch_entry(
+    attr: TokenStream,
+    item: TokenStream,
+) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     let input = parse_macro_input!(item as ItemFn);
     quote! {
         #input

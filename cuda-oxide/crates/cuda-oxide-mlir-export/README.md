@@ -62,6 +62,19 @@ convert named pointers to generic addresses first. See the
 See [`hoist_enum_scratch`](src/mir/checked.rs) for why enum scratch allocations
 move to the function entry while their loads and stores stay in place.
 
+## Quarantined diagnostic profile (`cuda-device-diag-mlir22`)
+
+Native `cuda_device` SIMT kernels always compile through `cuda-oxide`'s native
+LLVM/PTX pipeline; both `cutlass-full-cute-mlir22` and `cutlass-primitives-mlir22`
+reject raw `cuda_device` operations such as `nvvm.barrier0`, `cp_async_cg_16`,
+`cp_async_wait_all`, raw `tcgen05_mma_f16`, `tcgen05_commit_shared_cluster`, and
+non-CG2 multicast TMA loads.
+
+Select `CUDA_OXIDE_MLIR_PROFILE=cuda-device-diag-mlir22` **only** when exporting
+MLIR for offline static-analysis passes (such as `cutlass-opt --nvvm-diag`) or
+internal cross-checking. Never use it as a production or benchmark compilation
+path for `cuda_device` kernels.
+
 ## Scalar code and control flow
 
 These mappings handle the ordinary scalar code around a CuTe kernel:

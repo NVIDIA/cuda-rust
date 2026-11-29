@@ -26,6 +26,7 @@
 //! `gpu.module` required to produce a cubin. Registering mapping packs alone
 //! does not perform those steps. Exporting text needs no GPU or CUTLASS library.
 
+mod cuda_device_diag;
 mod cute;
 mod grid_constant;
 mod interop;
@@ -36,6 +37,7 @@ mod primitives;
 mod profile;
 mod translation;
 
+pub use cuda_device_diag::{CudaDeviceDiagMlir22, register_cuda_device_diag_pack};
 pub use interop::{INTEROP_REVISION, render_module};
 pub use translation::*;
 

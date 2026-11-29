@@ -33,8 +33,6 @@ pub fn register_nvvm_sm120_pack(
     registry.register_operation::<LdmatrixOp>(LoadTranslation)?;
     registry.register_operation::<StmatrixM8n8X2Op>(StoreTranslation)?;
     registry.register_operation::<CpAsyncBulkTensorG2sTile2dOp>(TmaTranslation)?;
-    registry
-        .register_operation::<CpAsyncBulkTensorG2sTile2dMulticastOp>(TmaMulticastTranslation)?;
     registry.register_operation::<CpAsyncBulkTensorG2sCtaTile2dOp>(TmaCtaTranslation)?;
     registry.register_attribute::<RegisterMmaShapeAttr>(DropAttribute)?;
     registry.register_attribute::<RegisterMmaOperationAttr>(DropAttribute)?;
@@ -44,6 +42,15 @@ pub fn register_nvvm_sm120_pack(
     registry.register_attribute::<RegisterMmaLayoutAttr>(DropAttribute)?;
     registry.register_attribute::<RegisterMmaOverflowAttr>(DropAttribute)?;
     registry.register_operation::<RegisterMmaOp>(MmaTranslation)?;
+    Ok(())
+}
+
+/// Register diagnostic-only `cuda_device` 2D multicast TMA operations (`nvvm.cp_async_bulk_tensor_g2s_tile_2d_multicast`).
+pub(crate) fn register_diag_sm120_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry
+        .register_operation::<CpAsyncBulkTensorG2sTile2dMulticastOp>(TmaMulticastTranslation)?;
     Ok(())
 }
 
@@ -379,6 +386,7 @@ impl OperationTranslation for TmaTranslation {
 /// `.multicast::cluster`): the ordinary load plus its 16-bit CTA mask.
 struct TmaMulticastTranslation;
 impl OperationTranslation for TmaMulticastTranslation {
+    /// Lower 1-CTA multicast 2D TMA loads into `nvvm.cp.async.bulk.tensor.shared.cluster.global` with `cta_mask`.
     fn translate(
         &self,
         ctx: &Context,

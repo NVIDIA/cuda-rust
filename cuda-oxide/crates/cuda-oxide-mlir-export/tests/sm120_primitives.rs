@@ -146,6 +146,14 @@ impl Fixture {
             .and_then(|m| render_module(&m).map_err(Into::into))
             .map_err(|e| e.to_string())
     }
+    /// Export the fixture with `CudaDeviceDiagMlir22` for quarantined raw `cuda_device` operations.
+    fn translate_diag(&self) -> Result<String, String> {
+        cuda_oxide_mlir_export::CudaDeviceDiagMlir22::new("sm_120a")
+            .unwrap()
+            .translate_module(&self.ctx, &self.module)
+            .and_then(|m| render_module(&m).map_err(Into::into))
+            .map_err(|e| e.to_string())
+    }
     /// Append the canonical reviewed shared matrix-load operation for mutation tests.
     fn load(&mut self) -> Ptr<Operation> {
         let address = self.arg(0);
@@ -617,7 +625,7 @@ fn sm120_tma_rejects_nonzero_multicast_mask_or_cache_hint() {
     }
 }
 
-/// Check the multicast TMA load keeps its CTA mask and does not become a CTA-only load.
+/// Check the multicast TMA load keeps its CTA mask under `CudaDeviceDiagMlir22` and stays rejected by `CutlassPrimitivesMlir22`.
 #[test]
 fn multicast_tma_keeps_its_cta_mask() {
     let mut f = Fixture::new();
@@ -629,7 +637,8 @@ fn multicast_tma_keeps_its_cta_mask() {
         vec![],
     );
     f.finish();
-    let text = f.translate().unwrap();
+    assert!(f.translate().is_err());
+    let text = f.translate_diag().unwrap();
     assert!(
         text.contains("\"nvvm.cp.async.bulk.tensor.shared.cluster.global\""),
         "{text}"
@@ -653,7 +662,7 @@ fn multicast_tma_rejects_cache_hint_and_foreign_identity() {
         vec![],
     );
     f.finish();
-    assert!(f.translate().unwrap_err().contains("zero cache hint"));
+    assert!(f.translate_diag().unwrap_err().contains("zero cache hint"));
 
     let mut f = Fixture::new();
     let mask = f.constant(16, 3);
@@ -665,7 +674,7 @@ fn multicast_tma_rejects_cache_hint_and_foreign_identity() {
     );
     f.finish();
     assert!(
-        f.translate()
+        f.translate_diag()
             .unwrap_err()
             .contains("expected intrinsic marker v1:i0330")
     );

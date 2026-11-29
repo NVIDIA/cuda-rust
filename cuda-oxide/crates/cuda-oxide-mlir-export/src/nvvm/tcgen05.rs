@@ -40,25 +40,6 @@ pub fn register_nvvm_tcgen05_pack(
     registry.register_attribute::<Tcgen05MmaBBufferAttr>(DropAttribute)?;
     registry.register_attribute::<Tcgen05MmaBUsageAttr>(DropAttribute)?;
     registry.register_operation::<Tcgen05MmaOp>(MmaTranslation)?;
-    // The raw `tcgen05_mma_f16` intrinsic is the dense shared-A FP16 MMA with a discarded collector.
-    registry.register_operation::<Tcgen05MmaF16Op>(RawMmaF16Translation {
-        marker: "v1:i0351",
-        group: 1,
-        verify: |ctx, source| {
-            Tcgen05MmaF16Op::new(source)
-                .verify(ctx)
-                .map_err(|error| error.to_string())
-        },
-    })?;
-    registry.register_operation::<Tcgen05MmaF16Cg2Op>(RawMmaF16Translation {
-        marker: "v1:i0362",
-        group: 2,
-        verify: |ctx, source| {
-            Tcgen05MmaF16Cg2Op::new(source)
-                .verify(ctx)
-                .map_err(|error| error.to_string())
-        },
-    })?;
     registry.register_operation::<CvtaGenericToSharedOffsetOp>(SharedOffsetTranslation(false))?;
     registry
         .register_operation::<CvtaGenericToClusterSharedOffsetOp>(SharedOffsetTranslation(true))?;
@@ -84,21 +65,6 @@ pub fn register_nvvm_tcgen05_pack(
     primitive!(Tcgen05DeallocCg2Op, "v1:i0360", Primitive::Dealloc, 2, 2);
     primitive!(Tcgen05CommitOp, "v1:i0348", Primitive::Commit, 1, 1);
     primitive!(Tcgen05CommitCg2Op, "v1:i0363", Primitive::Commit, 2, 1);
-    // The `.shared::cluster` commit takes one shared mbarrier address, like the plain form.
-    primitive!(
-        Tcgen05CommitSharedClusterOp,
-        "v1:i0349",
-        Primitive::Commit,
-        1,
-        1
-    );
-    primitive!(
-        Tcgen05CommitSharedClusterCg2Op,
-        "v1:i0364",
-        Primitive::Commit,
-        2,
-        1
-    );
     primitive!(
         Tcgen05CommitMulticastOp,
         "v1:i0760",
@@ -489,6 +455,7 @@ struct RawMmaF16Translation {
 }
 
 impl OperationTranslation for RawMmaF16Translation {
+    /// Lower raw `tcgen05_mma_f16` / `_cg2` into dense shared-A FP16 `nvvm.tcgen05.mma`.
     fn translate(
         &self,
         ctx: &Context,
@@ -835,7 +802,7 @@ fn tmem_pointer(
     ))
 }
 
-/// Convert the source address to CTA shared space before forming its native offset.
+/// Convert a shared, generic, or cluster-peer (`AS7`) barrier address to `AS3` while keeping peer-rank bits.
 fn shared_pointer(
     session: &mut TranslationSession<'_>,
     operations: &mut Vec<MlirOperation>,
@@ -846,8 +813,26 @@ fn shared_pointer(
     if pointer.ty == shared {
         return Ok(pointer);
     }
+    let cluster = MlirType::dialect("!llvm.ptr<7>")?;
+    if pointer.ty == cluster {
+        let (addr_res, addr_val) = fresh(session, MlirType::Integer(32));
+        operations.push(operation(
+            "llvm.ptrtoint",
+            vec![pointer],
+            vec![addr_res],
+            location,
+        )?);
+        let (ptr_res, ptr_val) = fresh(session, shared);
+        operations.push(operation(
+            "llvm.inttoptr",
+            vec![addr_val],
+            vec![ptr_res],
+            location,
+        )?);
+        return Ok(ptr_val);
+    }
     if pointer.ty != MlirType::dialect("!llvm.ptr")? {
-        return Err("TCGen05 allocation/commit needs a shared or generic pointer".into());
+        return Err("TCGen05 allocation/commit needs a shared, cluster, or generic pointer".into());
     }
     let (result, converted) = fresh(session, shared);
     operations.push(operation(
@@ -857,6 +842,53 @@ fn shared_pointer(
         location,
     )?);
     Ok(converted)
+}
+
+/// Register diagnostic-only raw `cuda_device` `tcgen05` MMA and `.shared::cluster` commit operations.
+pub(crate) fn register_diag_tcgen05_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry.register_operation::<Tcgen05MmaF16Op>(RawMmaF16Translation {
+        marker: "v1:i0351",
+        group: 1,
+        verify: |ctx, source| {
+            Tcgen05MmaF16Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05MmaF16Cg2Op>(RawMmaF16Translation {
+        marker: "v1:i0362",
+        group: 2,
+        verify: |ctx, source| {
+            Tcgen05MmaF16Cg2Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05CommitSharedClusterOp>(PrimitiveTranslation {
+        marker: "v1:i0349",
+        kind: Primitive::Commit,
+        group: 1,
+        operands: 1,
+        verify: |ctx, source| {
+            Tcgen05CommitSharedClusterOp::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05CommitSharedClusterCg2Op>(PrimitiveTranslation {
+        marker: "v1:i0364",
+        kind: Primitive::Commit,
+        group: 2,
+        operands: 1,
+        verify: |ctx, source| {
+            Tcgen05CommitSharedClusterCg2Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    Ok(())
 }
 
 /// Allocate one SSA identifier and return matching result and operand handles.
@@ -1017,6 +1049,15 @@ mod tests {
         render_module(&target).map_err(|error| error.to_string())
     }
 
+    /// Export the source fixture under `CudaDeviceDiagMlir22` for quarantined raw `cuda_device` ops.
+    fn translate_diag(ctx: &Context, module: &ModuleOp) -> Result<String, String> {
+        let profile = crate::CudaDeviceDiagMlir22::new("sm_100a").unwrap();
+        let target = profile
+            .translate_module(ctx, module)
+            .map_err(|error| error.to_string())?;
+        render_module(&target).map_err(|error| error.to_string())
+    }
+
     /// Check paired MMA retains collector fill/reuse/last-use order and TMEM scalar register order.
     #[test]
     fn split_n_collector_chain_and_tmem_register_order_survive_export() {
@@ -1077,7 +1118,8 @@ mod tests {
             StringAttr::new("v1:i0362".into()),
         );
         raw.insert_before(&ctx, first);
-        let text = translate(&ctx, &module).unwrap();
+        assert!(translate(&ctx, &module).is_err());
+        let text = translate_diag(&ctx, &module).unwrap();
         assert_eq!(text.matches("\"nvvm.tcgen05.mma\"").count(), 3, "{text}");
         assert_eq!(
             text.matches("#nvvm.tcgen05_mma_collectorop<discard>")
@@ -1098,7 +1140,7 @@ mod tests {
             StringAttr::new("v1:i0351".into()),
         );
         assert!(
-            translate(&ctx, &module)
+            translate_diag(&ctx, &module)
                 .unwrap_err()
                 .contains("expected intrinsic marker v1:i0362")
         );
@@ -1123,7 +1165,8 @@ mod tests {
             StringAttr::new("v1:i0364".into()),
         );
         commit.insert_before(&ctx, first);
-        let text = translate(&ctx, &module).unwrap();
+        assert!(translate(&ctx, &module).is_err());
+        let text = translate_diag(&ctx, &module).unwrap();
         // The fixture already holds one multicast commit.
         assert_eq!(text.matches("\"nvvm.tcgen05.commit\"").count(), 2, "{text}");
         assert!(!text.contains("cta_1"), "{text}");
@@ -1133,7 +1176,7 @@ mod tests {
             StringAttr::new("v1:i0349".into()),
         );
         assert!(
-            translate(&ctx, &module)
+            translate_diag(&ctx, &module)
                 .unwrap_err()
                 .contains("expected intrinsic marker v1:i0364")
         );

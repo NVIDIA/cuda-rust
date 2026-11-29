@@ -170,13 +170,16 @@ pub(crate) fn compile_to_cubin(
 ) -> Result<CutlassRunOutput, PipelineError> {
     if !matches!(
         config.profile.as_str(),
-        CUTLASS_FULL_CUTE_MLIR22_PROFILE | cuda_oxide_mlir_export::CutlassPrimitivesMlir22::NAME
+        CUTLASS_FULL_CUTE_MLIR22_PROFILE
+            | cuda_oxide_mlir_export::CutlassPrimitivesMlir22::NAME
+            | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME
     ) {
         return Err(backend_error(format!(
-            "unsupported MLIR profile {:?}; expected {:?} or {:?}",
+            "unsupported MLIR profile {:?}; expected {:?}, {:?}, or {:?}",
             config.profile,
             CUTLASS_FULL_CUTE_MLIR22_PROFILE,
-            cuda_oxide_mlir_export::CutlassPrimitivesMlir22::NAME
+            cuda_oxide_mlir_export::CutlassPrimitivesMlir22::NAME,
+            cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME,
         )));
     }
     if expected_kernels.is_empty() {

@@ -98,7 +98,6 @@ fn register_nvvm_numeric_common_pack(
     }
     registry.register_operation::<ReduxSyncFmaxOp>(SyncTranslation(0))?;
     registry.register_operation::<CpAsyncCa4Op>(SyncTranslation(1))?;
-    registry.register_operation::<CpAsyncCg16Op>(SyncTranslation(5))?;
     registry.register_operation::<CpAsyncMbarrierArriveNoIncOp>(SyncTranslation(2))?;
     registry.register_operation::<VoteSyncAllOp>(SyncTranslation(3))?;
     registry.register_operation::<BarWarpSyncOp>(SyncTranslation(4))?;
@@ -149,6 +148,14 @@ fn register_nvvm_numeric_common_pack(
     registry.register_operation::<PackedAtomicAddOp>(PackedAtomicAddTranslation)?;
     registry.register_operation::<NvvmAtomAddF16x2Op>(CompatPackedAtomicAddTranslation(false))?;
     registry.register_operation::<NvvmAtomAddBf16x2Op>(CompatPackedAtomicAddTranslation(true))?;
+    Ok(())
+}
+
+/// Register diagnostic-only `cuda_device` async-copy operations (`nvvm.cp_async_cg_16`).
+pub(crate) fn register_diag_numeric_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry.register_operation::<CpAsyncCg16Op>(SyncTranslation(5))?;
     Ok(())
 }
 

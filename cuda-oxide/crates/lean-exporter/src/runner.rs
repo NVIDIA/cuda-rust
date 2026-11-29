@@ -360,13 +360,13 @@ pub fn check_generated_lean_in_cache(
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
-            .args(["-j", "3"])
+            .args(["-j", "2"])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean", "-j", "3"])
+            .args(["env", "lean", "-j", "2"])
             .arg(&temp_path)
             .output()
     };
@@ -475,7 +475,7 @@ pub fn verify_module_kernels(
 
     let lean_dir = default_lean_package_dir();
     let mut prepared = Vec::with_capacity(functions.len());
-    let mut lean_modules = Vec::with_capacity(functions.len());
+    let mut lean_shard_groups: Vec<Vec<String>> = Vec::with_capacity(functions.len());
     for func in functions {
         let name = MirFuncOp::wrap(ctx, func)
             .map(|f| f.get_symbol_name(ctx).to_string())
@@ -500,7 +500,7 @@ pub fn verify_module_kernels(
             append_inspection_bundle(out_path, &mir_src, &lean_code)?;
         }
         if !export_only {
-            lean_modules.extend(render_lean_verification_shards(&translated)?);
+            lean_shard_groups.push(render_lean_verification_shards(&translated)?);
         }
         prepared.push((name, translated));
     }
@@ -509,13 +509,29 @@ pub fn verify_module_kernels(
         return Ok(());
     }
 
-    // Verify each kernel module sequentially: a single `lean` invocation already
-    // parallelizes all `theorem` proofs inside the module across available CPU
-    // cores, whereas spawning `K` concurrent `lean` processes multiplies peak RSS
-    // by `K` (~2-5 GB per large Blackwell kernel) and starves 4-vCPU CI runners.
+    // Verify kernels one by one (so multi-kernel crates never multiply peak RSS across K kernels),
+    // while overlapping a single kernel's `[ControlFlowOnly, ProgramOnly]` 2-shard pair in parallel
+    // (`2 x lean -j 2` = 4 threads saturating 4-vCPU CI, combined peak RSS ~11 GB < 16 GB).
     ensure_lean_library_built(&lean_dir)?;
-    for src in &lean_modules {
-        check_generated_lean(src, &lean_dir)?;
+    for shards in &lean_shard_groups {
+        if shards.len() <= 1 {
+            for src in shards {
+                check_generated_lean(src, &lean_dir)?;
+            }
+        } else {
+            std::thread::scope(|scope| -> Result<(), ExportError> {
+                let handles: Vec<_> = shards
+                    .iter()
+                    .map(|src| scope.spawn(|| check_generated_lean(src, &lean_dir)))
+                    .collect();
+                for handle in handles {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(reject("lean verifier", "worker thread panicked"))
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
     }
 
     for (name, translated) in &prepared {

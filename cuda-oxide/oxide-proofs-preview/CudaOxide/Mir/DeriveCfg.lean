@@ -448,24 +448,81 @@ def compactControlFlowCfg (cfg : ControlFlowCfg) : ControlFlowCfg :=
       { blk with succs := succs' }
     { cfg with blocks := newBlocks }
 
+/-- Lightweight 2-pass constant & upper-bound scan for `deriveControlFlowCfg`
+    (skips `idesc` / `ptr` / `tma` decoding that `stepBlockStatic16` performs for `MirStaticSummary`). -/
+def computeCfgConstMax (f : MirFunc) (isLocal : Nat → Bool)
+    (nonEntryArgs : List Nat) (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)) :
+    List (List (Nat × Nat)) × Assoc16 Nat × Assoc16 Nat :=
+  let stepCM := fun (stmts : List Stmt) ((gc, gm) : Assoc16 Nat × Assoc16 Nat) =>
+    stmts.foldl (fun ((cm, mm), (gC, gM)) (st : Stmt) =>
+      match st with
+      | .assign dst rhs =>
+          let lkC := fun k => (assocLookup k cm).orElse fun _ => gC.lookup k
+          let lkM := fun k => (assocLookup k mm).orElse fun _ => gM.lookup k
+          let cOpt : Option Nat := match rhs with
+            | .constInt w v => some (fastWordMod w v)
+            | .copy s => lkC s
+            | .intCast dw s => (lkC s).map (fastWordMod dw)
+            | .binOp op w l r => match lkC l, lkC r with | some cl, some cr => some (fastEvalBinOp op w cl cr) | _, _ => none
+            | _ => none
+          let mOpt : Option Nat := match cOpt with
+            | some c => some c
+            | none => match rhs with
+              | .copy s => lkM s
+              | .intCast dw s => match lkM s with | some ub => let lim := fastPow2 dw; if dw == 0 || ub < lim then some ub else some (lim - 1) | none => none
+              | _ => none
+          if isLocal dst then
+            ((match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm,
+              match mOpt with | some m => assocSet dst m mm | none => assocErase dst mm), (gC, gM))
+          else
+            ((cm, mm), (match cOpt with | some c => gC.insert dst c | none => gC,
+                        match mOpt with | some m => gM.insert dst m | none => gM))
+      | _ => ((cm, mm), (gC, gM))) ((([] : List (Nat × Nat)), ([] : List (Nat × Nat))), (gc, gm))
+  let runCM := fun (seed : Assoc16 Nat × Assoc16 Nat) =>
+    let (locsRev, gf) := f.blocks.foldl (fun (ls, gCur) blk =>
+      let ((lc, lm), gNext) := stepCM blk.stmts gCur
+      ((lc, lm) :: ls, gNext)) (([] : List (List (Nat × Nat) × List (Nat × Nat))), seed)
+    (locsRev.reverse, gf)
+  let (locs0, g0) := runCM (Assoc16.empty, Assoc16.empty)
+  if nonEntryArgs.isEmpty then (locs0.map Prod.fst, g0.1, g0.2)
+  else
+    let locMap0 : Assoc16 (List (Nat × Nat) × List (Nat × Nat)) :=
+      locs0.zipIdx.foldl (fun acc (lm, b) => acc.insert b lm) Assoc16.empty
+    let lkCAt := fun b v => (assocLookup v ((locMap0.lookup b).getD ([], [])).1).orElse fun _ => g0.1.lookup v
+    let lkMAt := fun b v => (assocLookup v ((locMap0.lookup b).getD ([], [])).2).orElse fun _ => g0.2.lookup v
+    let argC := nonEntryArgs.filterMap fun aid =>
+      let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+      match inEdges with
+      | [] => none
+      | e0 :: rest => match lkCAt e0.2.2.2.1 e0.2.2.2.2.2 with
+        | none => none
+        | some c0 => if rest.all (fun e => lkCAt e.2.2.2.1 e.2.2.2.2.2 == some c0) then some (aid, c0) else none
+    let argM := nonEntryArgs.filterMap fun aid =>
+      let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+      if inEdges.isEmpty then none
+      else
+        let vals := inEdges.filterMap fun e => lkMAt e.2.2.2.1 e.2.2.2.2.2
+        if vals.length == inEdges.length then some (aid, vals.foldl max 0) else none
+    if argC.isEmpty && argM.isEmpty then (locs0.map Prod.fst, g0.1, g0.2)
+    else
+      let (locs1, g1) := runCM (Assoc16.ofList argC, Assoc16.ofList argM)
+      (locs1.map Prod.fst, g1.1, g1.2)
+
 /-- Derive a kernel's compacted `ControlFlowCfg` purely inside Lean 4 from `f : MirFunc`
     and certified `(uniConds, warpUniConds)` condition lists (`zero` exporter hints). -/
 def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : ControlFlowCfg :=
-  let sum := computeMirStaticSummaryWith true f
   let (argSet, mLoc) := collectArgAndMultiSets f
   let isLocal := fun dst => mLoc.contains dst || argSet.contains dst
   let nonEntryArgs := (f.blocks.drop 1).flatMap fun blk => blk.args.map BlockArg.varId
   let hasLoopHdr := f.blocks.any BasicBlock.isLoopHeader
   let allEdges := if nonEntryArgs.isEmpty && !hasLoopHdr then [] else collectAllArgEdges f
+  let (locCs, gConstMap, gMaxMap) := computeCfgConstMax f isLocal nonEntryArgs allEdges
   let hdrEntryConsts : Assoc16 Nat :=
     if !hasLoopHdr then Assoc16.empty
     else
-      let (locCsRev, _) := f.blocks.foldl (fun (acc, gCur) blk =>
-        let (loc, gNext) := stepBlockStatic16 isLocal blk.stmts gCur
-        (loc.1 :: acc, gNext)) ([], (sum.constMap, sum.maxMap, sum.id1Map, sum.id2Map, Assoc16.empty))
       let locCMap : Assoc16 (List (Nat × Nat)) :=
-        locCsRev.reverse.zipIdx.foldl (fun acc (lc, b) => acc.insert b lc) Assoc16.empty
-      let lkExitC := fun b v => (assocLookup v ((locCMap.lookup b).getD [])).orElse fun _ => sum.constMap.lookup v
+        locCs.zipIdx.foldl (fun acc (lc, b) => acc.insert b lc) Assoc16.empty
+      let lkExitC := fun b v => (assocLookup v ((locCMap.lookup b).getD [])).orElse fun _ => gConstMap.lookup v
       let pairs := f.blocks.zipIdx.flatMap fun (blk, hdr) =>
         if !blk.isLoopHeader then []
         else
@@ -492,7 +549,7 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
     let gCE0 := Assoc16.ofList argCE
     let (resRev, gFinal) := f.blocks.foldl (fun (outs, (gp, gce, gcg, gmb, gpm, gcv)) blk =>
       let (locOut, gNext, ops) :=
-        stepBlockCfgMaps16 f hasPdl isLocal hdrEntryConsts sum.constMap sum.maxMap gp gce gcg gmb gpm gcv blk.stmts
+        stepBlockCfgMaps16 f hasPdl isLocal hdrEntryConsts gConstMap gMaxMap gp gce gcg gmb gpm gcv blk.stmts
       ((locOut, ops) :: outs, gNext))
       ([], (gPO0, gCE0, Assoc16.empty, Assoc16.empty, Assoc16.empty, NatSet16.empty))
     (resRev.reverse, gFinal)

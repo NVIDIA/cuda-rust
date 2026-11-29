@@ -356,15 +356,30 @@ fn render_mir_program_module(
              CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith false mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
              rfl\n\n\
              theorem mirWarpUni_valid :\n    \
-             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith true mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
-             rfl\n\n\
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith cfgWarpAllowDiv mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
+             by mir_prove_warp_uni mirUni_valid\n\n\
              theorem cfgDerived_eq :\n    \
              CudaOxide.Mir.ControlFlow.deriveControlFlowCfg mirFunc cfgUniConds cfgWarpUniConds = cfgDerived :=\n  \
              rfl"
                 .to_string(),
         ];
         let mut cf_axioms = Vec::new();
-        if need_uniform_barriers {
+        if need_uniform_barriers && spec.tmem_lifecycle {
+            cf_theorems.push(
+                "theorem cfgBoth_valid :\n    \
+                 CudaOxide.Proofs.ControlFlow.checkBothControlFlowWith cfgDerived cfgStateMap = true :=\n  \
+                 rfl\n\n\
+                 theorem verify_uniform_barriers :\n    \
+                 CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc := by\n  \
+                 exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs mirUni_valid mirWarpUni_valid (CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith_of_both cfgBoth_valid) rfl rfl rfl rfl rfl cfgDerived_eq rfl\n\n\
+                 theorem verify_tmem_lifecycle :\n    \
+                 CudaOxide.Contracts.ControlFlow.TmemLifecycleMir mirFunc := by\n  \
+                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_mir_of_certs mirUni_valid mirWarpUni_valid (CudaOxide.Proofs.ControlFlow.checkTmemLifecycleWith_of_both cfgBoth_valid) rfl rfl rfl rfl rfl cfgDerived_eq rfl"
+                    .to_string(),
+            );
+            cf_axioms.push("#print axioms verify_uniform_barriers".to_string());
+            cf_axioms.push("#print axioms verify_tmem_lifecycle".to_string());
+        } else if need_uniform_barriers {
             cf_theorems.push(
                 "theorem cfgBarriers_valid :\n    \
                  CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgDerived cfgStateMap = true :=\n  \
@@ -375,8 +390,7 @@ fn render_mir_program_module(
                     .to_string(),
             );
             cf_axioms.push("#print axioms verify_uniform_barriers".to_string());
-        }
-        if spec.tmem_lifecycle {
+        } else if spec.tmem_lifecycle {
             cf_theorems.push(
                 "theorem cfgTmem_valid :\n    \
                  CudaOxide.Proofs.ControlFlow.checkTmemLifecycleWith cfgDerived cfgStateMap = true :=\n  \
@@ -526,8 +540,8 @@ fn render_mir_program_module(
              CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith false mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
              rfl\n\n\
              theorem mirWarpUni_valid :\n    \
-             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith true mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
-             rfl\n\n\
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith cfgWarpAllowDiv mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
+             by mir_prove_warp_uni mirUni_valid\n\n\
              theorem cfgDerived_eq :\n    \
              CudaOxide.Mir.ControlFlow.deriveControlFlowCfg mirFunc cfgUniConds cfgWarpUniConds = cfgDerived :=\n  \
              rfl"

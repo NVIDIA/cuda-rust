@@ -55,15 +55,13 @@ def Rhs.isRfSmemPtr (f : MirFunc) (isRfPtr : Nat → Bool) : Rhs → Bool
   | _ => false
 
 /-- Step `(ok, curUni, curRf)` sequentially across `stmts` under `allowWarpDiv` (`false` = CTA-uniform,
-    `true` = warp-uniform on 1D blocks) using 16-bucket `NatSet16` / `Assoc16` maps (`20x` faster in WHNF). -/
-def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalRf : List Nat)
-    (initPureTx : List Nat) (initConsts : Assoc16 Nat)
-    (curUni0 curRf0 : List Nat) (stmts : List Stmt) : Bool × List Nat × List Nat :=
-  let gUni := NatSet16.ofList globalUni
-  let gRf := NatSet16.ofList globalRf
+    `true` = warp-uniform on 1D blocks), returning `NatSet16` directly with zero `.toList` allocation! -/
+def checkExecUniStmtsSet (allowWarpDiv : Bool) (f : MirFunc) (gUni gRf : NatSet16)
+    (initTx : NatSet16) (initConsts : Assoc16 Nat)
+    (curUni0 curRf0 : NatSet16) (stmts : List Stmt) : Bool × NatSet16 × NatSet16 :=
   let rec go (curTx : NatSet16) (lConst : List (Nat × Nat)) (curUni curRf : NatSet16) :
-      List Stmt → Bool × List Nat × List Nat
-    | [] => (true, curUni.toList, curRf.toList)
+      List Stmt → Bool × NatSet16 × NatSet16
+    | [] => (true, curUni, curRf)
     | stmt :: rest =>
         match stmt with
         | .assign dst rhs =>
@@ -71,7 +69,7 @@ def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalR
             let uOk := rhs.isUniWith allowWarpDiv f curTx.contains lkC curUni.contains curRf.contains
             let rOk := rhs.isRfSmemPtr f curRf.contains
             if (gUni.contains dst && !uOk) || (gRf.contains dst && !rOk) then
-              (false, [], [])
+              (false, NatSet16.empty, NatSet16.empty)
             else
               let nextTx :=
                 if !allowWarpDiv then curTx
@@ -95,8 +93,17 @@ def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalR
               let nextRf := if rOk then curRf.insert dst else curRf.erase dst
               go nextTx nextC nextUni nextRf rest
         | _ => go curTx lConst curUni curRf rest
-  go (if allowWarpDiv then NatSet16.ofList initPureTx else NatSet16.empty) []
-     (NatSet16.ofList curUni0) (NatSet16.ofList curRf0) stmts
+  go initTx [] curUni0 curRf0 stmts
+
+/-- List-level wrapper around `checkExecUniStmtsSet`. -/
+def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalRf : List Nat)
+    (initPureTx : List Nat) (initConsts : Assoc16 Nat)
+    (curUni0 curRf0 : List Nat) (stmts : List Stmt) : Bool × List Nat × List Nat :=
+  let (ok, uSet, rSet) := checkExecUniStmtsSet allowWarpDiv f
+    (NatSet16.ofList globalUni) (NatSet16.ofList globalRf)
+    (if allowWarpDiv then NatSet16.ofList initPureTx else NatSet16.empty) initConsts
+    (NatSet16.ofList curUni0) (NatSet16.ofList curRf0) stmts
+  (ok, uSet.toList, rSet.toList)
 
 /-- Collect single-definition cross-block pure-`tidX` variables and integer constants in `f`
     in a single linear `O(stmts)` RPO pass using `NatSet16` / `Assoc16`. -/

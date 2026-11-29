@@ -204,9 +204,8 @@ def bfsCanReachChunks (n : Nat) (chunks : List (List (List Nat))) (avoid : List 
         if nextFrontier.contains dst then true
         else bfsCanReachChunks n chunks avoid dst fuel nextFrontier visited'
 
-/-- Computable reachability check: can `src` reach `dst` without touching `avoid`? -/
-def canReachAvoiding (cfg : ControlFlowCfg) (src dst : Nat) (avoid : List Nat) : Bool :=
-  let tbl := cfgSuccTable cfg
+/-- Computable reachability check using a precomputed `tbl = cfgSuccTable cfg`. -/
+def canReachAvoidingWith (tbl : Nat × List (List (List Nat))) (src dst : Nat) (avoid : List Nat) : Bool :=
   if avoid.contains src || Nat.ble tbl.1 src || Nat.ble tbl.1 dst then
     false
   else if src == dst then
@@ -214,21 +213,27 @@ def canReachAvoiding (cfg : ControlFlowCfg) (src dst : Nat) (avoid : List Nat) :
   else
     bfsCanReachChunks tbl.1 tbl.2 avoid dst (tbl.1 + 1) [src] []
 
+/-- Computable reachability check: can `src` reach `dst` without touching `avoid`? -/
+def canReachAvoiding (cfg : ControlFlowCfg) (src dst : Nat) (avoid : List Nat) : Bool :=
+  canReachAvoidingWith (cfgSuccTable cfg) src dst avoid
+
 /-- Computable dominance test: every path from entry `0` to `b` visits `dom`. -/
 def dominatesBool (cfg : ControlFlowCfg) (dom b : Nat) : Bool :=
-  canReachAvoiding cfg 0 b [] && !canReachAvoiding cfg 0 b [dom]
+  let tbl := cfgSuccTable cfg
+  canReachAvoidingWith tbl 0 b [] && !canReachAvoidingWith tbl 0 b [dom]
 
 /-- True when basic block `b` lies on a directed cycle (`b ->+ b`). -/
 def isCyclicBlockBool (cfg : ControlFlowCfg) (b : Nat) : Bool :=
   let tbl := cfgSuccTable cfg
-  (lookupSuccChunk tbl.2 b).any (fun s => canReachAvoiding cfg s b [])
+  (lookupSuccChunk tbl.2 b).any (fun s => canReachAvoidingWith tbl s b [])
 
 /-- True when every path from `src` to any `isReturn` block passes through `post`. -/
 def postDominatesFromBool (cfg : ControlFlowCfg) (src post : Nat) : Bool :=
-  let indices := List.range cfg.blocks.length
+  let tbl := cfgSuccTable cfg
+  let indices := List.range tbl.1
   indices.all fun ret =>
-    if (cfg.blockAt ret).isReturn && canReachAvoiding cfg src ret [] then
-      !canReachAvoiding cfg src ret [post]
+    if (cfg.blockAt ret).isReturn && canReachAvoidingWith tbl src ret [] then
+      !canReachAvoidingWith tbl src ret [post]
     else
       true
 
@@ -240,12 +245,16 @@ def BranchCond.toGuardExpr (c : BranchCond) : GuardExpr :=
   | .unknown => .unknown
   | .always | .mbarReady _ _ _ | .mbarSpin _ | .posLoopExit _ | .uniform => .tr
 
-/-- Memoizable 1-argument pre-extracted `(reach0, nonTrivial2WayBranches)` table for `activeGuardAt`
-    (evaluated once per `cfg` in Lean's WHNF cache instead of re-scanning all `cfg.blocks` per block `b`). -/
+/-- Memoizable 1-argument pre-extracted `(tbl, reach0, branchReachSets)` summary for `activeGuardAt`. -/
 def cfgGuardSummary (cfg : ControlFlowCfg) :
-    List Nat × List (Nat × GuardExpr × Nat × GuardExpr × Nat × Bool) :=
-  let reach0 := reachableNodesAvoiding cfg 0 []
-  let branches := (List.range cfg.blocks.length).filterMap fun brBlk =>
+    (Nat × List (List (List Nat))) × List Nat ×
+    List (Nat × GuardExpr × GuardExpr × Bool × List Nat × List Nat × List Nat × List Nat × List Nat) :=
+  let tbl := cfgSuccTable cfg
+  let n := tbl.1
+  let reach0 := if n == 0 then [] else bfsWaveChunks n tbl.2 [] (n + 1) [0] []
+  let mkReach := fun (src : Nat) (av : List Nat) =>
+    if av.contains src || Nat.ble n src then [] else bfsWaveChunks n tbl.2 av (n + 1) [src] []
+  let brInfos := (List.range n).filterMap fun brBlk =>
     if !reach0.contains brBlk then none
     else
       match (cfg.blockAt brBlk).succs with
@@ -253,34 +262,42 @@ def cfgGuardSummary (cfg : ControlFlowCfg) :
           let g0e := c0.toGuardExpr
           let g1e := c1.toGuardExpr
           if d0 == d1 || (g0e == .tr && g1e == .tr) then none
-          else some (brBlk, g0e, d0, g1e, d1, c0 == .unknown || c1 == .unknown)
+          else
+            let r0Av := mkReach 0 [brBlk]
+            let rD0Av := mkReach d0 [brBlk]
+            let rD1Av := mkReach d1 [brBlk]
+            let hasUnk := c0 == .unknown || c1 == .unknown
+            let rD0All := if hasUnk then mkReach d0 [] else []
+            let rD1All := if hasUnk then mkReach d1 [] else []
+            some (brBlk, g0e, g1e, hasUnk, r0Av, rD0Av, rD1Av, rD0All, rD1All)
       | _ => none
-  (reach0, branches)
+  (tbl, reach0, brInfos)
 
-/-- Compute the active dominating `GuardExpr` at basic block `b` across all 2-way branches.
-    Any nested `.unknown` branch (`1..N` levels deep) attaches `.unknown` until reconvergence.
-    Pre-barrier loops (`!canReachAvoiding cfg b brBlk []`) reconverge at loop exit (`avoidArm := []`). -/
-def activeGuardAt (cfg : ControlFlowCfg) (b : Nat) : GuardExpr :=
-  let sum := cfgGuardSummary cfg
-  if !sum.1.contains b then .tr
+/-- Compute `activeGuardAt` for block `b` from a precomputed `sum = cfgGuardSummary cfg` (`O(branches)`). -/
+def activeGuardAtWith (sum : (Nat × List (List (List Nat))) × List Nat ×
+    List (Nat × GuardExpr × GuardExpr × Bool × List Nat × List Nat × List Nat × List Nat × List Nat))
+    (b : Nat) : GuardExpr :=
+  let (tbl, reach0, brInfos) := sum
+  if !reach0.contains b then .tr
   else
-    sum.2.foldl (fun acc (brBlk, g0e, d0, g1e, d1, hasUnk) =>
-      if brBlk == b || canReachAvoiding cfg 0 b [brBlk] then
+    brInfos.foldl (fun acc (brBlk, g0e, g1e, hasUnk, r0Av, rD0Av, rD1Av, rD0All, rD1All) =>
+      if brBlk == b || r0Av.contains b then
         acc
       else
+        let bReachesBr := if hasUnk then canReachAvoidingWith tbl b brBlk [] else true
         let g0 :=
-          if canReachAvoiding cfg d1 b [brBlk] then .tr
-          else if hasUnk
-              && !canReachAvoiding cfg b brBlk []
-              && canReachAvoiding cfg d1 b [] then .tr
+          if rD1Av.contains b then .tr
+          else if hasUnk && !bReachesBr && rD1All.contains b then .tr
           else g0e
         let g1 :=
-          if canReachAvoiding cfg d0 b [brBlk] then .tr
-          else if hasUnk
-              && !canReachAvoiding cfg b brBlk []
-              && canReachAvoiding cfg d0 b [] then .tr
+          if rD0Av.contains b then .tr
+          else if hasUnk && !bReachesBr && rD0All.contains b then .tr
           else g1e
         acc.conj (g0.conj g1)) .tr
+
+/-- Active dominating `GuardExpr` at basic block `b`. -/
+def activeGuardAt (cfg : ControlFlowCfg) (b : Nat) : GuardExpr :=
+  activeGuardAtWith (cfgGuardSummary cfg) b
 
 /-- True when at least one valid thread `(tx < blockDimX, ty < blockDimY)` satisfies `g`
     (checks lanes `0..31` plus warp leaders `w * 32` to keep WHNF reduction compact). -/

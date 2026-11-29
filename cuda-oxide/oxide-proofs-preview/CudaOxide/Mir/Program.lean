@@ -193,6 +193,9 @@ inductive Rhs where
   | mbarTryWait (barId slotVar : Nat) (isAcquire : Bool := true)
   /-- `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr)` (`nvvm.cvta_generic_to_shared_offset`). -/
   | cvtaShared (ptr : Nat)
+  /-- 64-bit `tcgen05` shared-memory matrix descriptor `nvvm.tcgen05_smem_descriptor`
+      packing `(addr, lbo, sbo, base, mode, swizzle)` SSA variables 1-to-1. -/
+  | tcgen05SmemDesc (addr lbo sbo base mode swizzle : Nat)
   /-- Load the base `TMEM` handle of `cols` columns from shared-memory slot `ptr` (`TMEM_ADDR[0]`). -/
   | loadTmemBase (ptr cols : Nat)
   /-- Result-producing atomic memory access (`atomic_load`, `atomic_rmw`, `atomic_cmpxchg`, `packed_atomic_add`). -/
@@ -461,6 +464,16 @@ inductive Val where
   | unk
   deriving Repr, DecidableEq
 
+/-- True when `(lbo, sbo, base, mode, swizzle)` is a valid PTX ISA Table 49 relative-mode
+    `tcgen05` shared-memory descriptor layout within `SharedArray` `sid` (`O(1)` bitwise/`Nat.ble`). -/
+def MirFunc.validTcgen05Desc (f : MirFunc) (sid lbo sbo base : Nat) (mode : Bool) (swizzle : Nat) : Bool :=
+  let decl := f.sharedDecls.getD sid { size := 0 }
+  let capBytes := decl.size * max 1 decl.elemBytes
+  (lbo &&& 15) == 0 && (lbo >>> 18) == 0 && Nat.ble lbo capBytes &&
+  !(sbo == 0) && (sbo &&& 15) == 0 && (sbo >>> 18) == 0 && Nat.ble sbo capBytes &&
+  base == 0 && !mode &&
+  (swizzle == 0 || swizzle == 1 || swizzle == 2 || swizzle == 4 || swizzle == 6)
+
 /-- Wrap `n` modulo `2 ^ width` for fixed-width unsigned MIR arithmetic (`width = 0` means unbounded `Nat`). -/
 def wordMod : Nat → Nat → Nat
   | 0, n => n
@@ -596,6 +609,13 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
           let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
           .smemOff sid (off * eb)
       | _ => .unk
+  | .tcgen05SmemDesc addr lbo sbo base mode swizzle =>
+      match regs addr, regs lbo, regs sbo, regs base, regs mode, regs swizzle with
+      | .smemOff sid byteOff, .int lboV, .int sboV, .int baseV, .bool modeB, .int swzV =>
+          if f.validTcgen05Desc sid lboV sboV baseV modeB swzV then
+            .smemDesc sid byteOff
+          else .unk
+      | _, _, _, _, _, _ => .unk
   | .loadTmemBase _ _ => .unk
   | .atomicOp _ _ _ id w => if 1 < w then .int (wordMod w (env.opaqueUint t id)) else .unk
   | .opaqueUint id w | .ctaUint1 id w _ => .int (wordMod w (env.opaqueUint t id))
@@ -926,6 +946,8 @@ def Rhs.isCtaUni (_f : MirFunc) (isUni isRfPtr : Nat → Bool) : Rhs → Bool
       | .ctaidX | .ctaidY | .ntidX | .ntidY | .nctaidX | .nctaidY | .nctaidZ | .clusterCtaidX => true
       | .tidX | .tidY | .laneId => false
   | .binOp _ _ l r | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => isUni l && isUni r
+  | .tcgen05SmemDesc a lbo sbo base mode swz =>
+      isUni a && isUni lbo && isUni sbo && isUni base && isUni mode && isUni swz
   | .load ptr => isRfPtr ptr && isUni ptr
   | .index1D | .coord2DU32 | .mbarTryWait _ _ _ | .loadTmemBase _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .opaqueVal => false
 

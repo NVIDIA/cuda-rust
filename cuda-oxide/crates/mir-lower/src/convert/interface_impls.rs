@@ -1046,6 +1046,7 @@ impl MirToLlvmConversion for CvtaGenericToSharedOffsetOp {
 
 #[op_interface_impl]
 impl MirToLlvmConversion for Tcgen05SmemDescriptorOp {
+    /// Lower `nvvm.tcgen05_smem_descriptor` into LLVM integer shifts, masks, and bitwise ORs.
     fn convert(
         &self,
         ctx: &mut Context,

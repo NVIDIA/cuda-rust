@@ -1229,7 +1229,7 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
               exact ⟨rev, hmem, hp, hrEq⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
           | sliceLen _ | sharedBase _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
               obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
                 rest tl sfx _ _ phases rv r hnextGen htl (by simpa [execStmts, evalRhs] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
@@ -1384,7 +1384,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               exact ⟨ev, List.mem_append_right _ (by simpa [evalRhs] using hev), hprops⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
           | sliceLen _ | sharedBase _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
               exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest _ _ phases hnextGen
       | assertCond aid cond =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite f paramId pCond sregs rest |> fun _ =>

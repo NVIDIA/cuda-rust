@@ -215,6 +215,15 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
           let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
           .smemOff sid (.binOp .mul 0 off (.const eb))
       | _ => .unk
+  | .tcgen05SmemDesc addr lbo sbo base mode swizzle =>
+      match sregs.getVar addr, sregs.getVar lbo, sregs.getVar sbo,
+            sregs.getVar base, sregs.getVar mode, sregs.getVar swizzle with
+      | .smemOff sid byteOff, .int (.const lboV), .int (.const sboV),
+        .int (.const baseV), .bool (.lit modeB), .int (.const swzV) =>
+          if f.validTcgen05Desc sid lboV sboV baseV modeB swzV then
+            .smemDesc sid byteOff
+          else .unk
+      | _, _, _, _, _, _ => .unk
   | .atomicOp _ _ _ id w => if 1 < w then .int (.opaqueUint id w) else .unk
   | .opaqueUint id w | .ctaUint1 id w _ => .int (.opaqueUint id w)
   | .ctaConst | .ctaUnary _ | .ctaBin _ _ | .opaqueVal => .unk
@@ -253,6 +262,53 @@ theorem symEvalRhs_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       | ptr sp bid off =>
           cases sp <;> simp [hsp, SymVal.matchesVal] at hp ⊢
           simp [evalRhs, hp, SymInt.eval, evalBinOp, wordMod]
+      | _ => simp [SymVal.matchesVal]
+  | tcgen05SmemDesc addr lbo sbo base mode swizzle =>       -- 1-to-1 `nvvm.tcgen05_smem_descriptor` check:
+      have ha := hmatch addr; have hlbo := hmatch lbo; have hsbo := hmatch sbo
+      have hbase := hmatch base; have hmode := hmatch mode; have hswz := hmatch swizzle
+      dsimp only [symEvalRhsRaw]
+      cases hsa : sregs.getVar addr with                    --   Step 1: `addr` must be a byte-offset `.smemOff` (never `.smemDesc`)
+      | smemOff sid byteOff =>
+          cases hsl : sregs.getVar lbo with                 --   Step 2: unpack constant `lbo`, `sbo`, `base`, `mode`, `swizzle`
+          | int el =>
+              cases el with
+              | const lboV =>
+                  cases hss : sregs.getVar sbo with
+                  | int es =>
+                      cases es with
+                      | const sboV =>
+                          cases hsb : sregs.getVar base with
+                          | int eb =>
+                              cases eb with
+                              | const baseV =>
+                                  cases hsm : sregs.getVar mode with
+                                  | bool bm =>
+                                      cases bm with
+                                      | lit modeB =>
+                                          cases hsw : sregs.getVar swizzle with
+                                          | int ew =>
+                                              cases ew with
+                                              | const swzV =>
+                                                  rw [hsa, SymVal.matchesVal] at ha
+                                                  rw [hsl, SymVal.matchesVal] at hlbo
+                                                  rw [hss, SymVal.matchesVal] at hsbo
+                                                  rw [hsb, SymVal.matchesVal] at hbase
+                                                  rw [hsm, SymVal.matchesVal] at hmode
+                                                  rw [hsw, SymVal.matchesVal] at hswz
+                                                  dsimp only [SymInt.eval, SymBool.eval] at hlbo hsbo hbase hmode hswz
+                                                  by_cases hcfg : f.validTcgen05Desc sid lboV sboV baseV modeB swzV = true
+                                                  · simp [hcfg, evalRhs, ha, hlbo, hsbo, hbase, hmode, hswz, SymVal.matchesVal]
+                                                  · simp [hcfg, SymVal.matchesVal]
+                                              | _ => simp [SymVal.matchesVal]
+                                          | _ => simp [SymVal.matchesVal]
+                                      | _ => simp [SymVal.matchesVal]
+                                  | _ => simp [SymVal.matchesVal]
+                              | _ => simp [SymVal.matchesVal]
+                          | _ => simp [SymVal.matchesVal]
+                      | _ => simp [SymVal.matchesVal]
+                  | _ => simp [SymVal.matchesVal]
+              | _ => simp [SymVal.matchesVal]
+          | _ => simp [SymVal.matchesVal]
       | _ => simp [SymVal.matchesVal]
   | binOp op w l r =>
       have hl := hmatch l; have hr := hmatch r

@@ -130,6 +130,9 @@ pub enum MirRhs {
     MbarTryWait(usize, usize, bool),
     /// `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr_var)`.
     CvtaShared(usize),
+    /// 64-bit `tcgen05` shared-memory matrix descriptor `nvvm.tcgen05_smem_descriptor`
+    /// packing `(addr_var, lbo_var, sbo_var, base_var, mode_var, swizzle_var)` 1-to-1.
+    Tcgen05SmemDesc(usize, usize, usize, usize, usize, usize),
     /// Load base `TMEM` handle of `cols` columns from shared-memory slot `ptr_var`.
     LoadTmemBase(usize, u64),
     /// Result-producing atomic memory access `(is_write, scope, ptr_var, opaque_id, uint_width)`.
@@ -2843,30 +2846,29 @@ pub(super) fn translate_mir_program(
                 "nvvm.tcgen05_smem_descriptor"
                     if op.get_num_operands() == 6 && op.get_num_results() == 1 =>
                 {
-                    // Model the descriptor as its start address in 16-byte units,
-                    // like a call to a `Tcgen05SmemDescriptor` constructor.
-                    let (src, res) = (op.get_operand(0), op.get_result(0));
+                    let src = op.get_operand(0);
+                    let res = op.get_result(0);
+                    let src_vid = val_ids[&src];
                     let res_vid = val_ids[&res];
-                    if let Some(LocalTag::SmemDescSource(sid)) = tags.get(&src).copied() {
-                        let src_vid = val_ids[&src];
-                        if smem_desc_ready.contains(&src_vid) {
-                            stmts.push(MirStmt::Assign(res_vid, MirRhs::Copy(src_vid)));
-                        } else {
-                            let c4_vid = next_var_id;
-                            next_var_id += 1;
-                            stmts.push(MirStmt::Assign(c4_vid, MirRhs::ConstInt(64, 4)));
-                            stmts.push(MirStmt::Assign(
-                                res_vid,
-                                MirRhs::BinOp("shr", 64, src_vid, c4_vid),
-                            ));
-                        }
+                    if let Some(LocalTag::SmemDescSource(sid)) = tags.get(&src).copied()
+                        && !smem_desc_ready.contains(&src_vid)
+                    {
                         smem_desc_ready.insert(res_vid);
                         tags.insert(res, LocalTag::SmemDescSource(sid));
                     } else {
-                        // Not derived from a verified `SharedArray`. A `tcgen05`
-                        // instruction that reads this descriptor is rejected.
-                        stmts.push(MirStmt::Assign(res_vid, fallback_rhs_for(res, &opaque_ids)));
+                        tags.remove(&res);
                     }
+                    stmts.push(MirStmt::Assign(
+                        res_vid,
+                        MirRhs::Tcgen05SmemDesc(
+                            src_vid,
+                            val_ids[&op.get_operand(1)],
+                            val_ids[&op.get_operand(2)],
+                            val_ids[&op.get_operand(3)],
+                            val_ids[&op.get_operand(4)],
+                            val_ids[&op.get_operand(5)],
+                        ),
+                    ));
                 }
                 _ if opid.starts_with("nvvm.tcgen05") => {
                     return Err(reject(
@@ -4723,6 +4725,9 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
                 out.push(*r);
             }
             MirRhs::MbarTryWait(_, slot, _) => out.push(*slot),
+            MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
+                out.extend_from_slice(&[*a, *lbo, *sbo, *base, *mode, *swz]);
+            }
             MirRhs::ConstInt(_, _)
             | MirRhs::ConstBool(_)
             | MirRhs::Sreg(_)

@@ -277,6 +277,8 @@ impl OperationTranslation for SharedOffsetTranslation {
 struct SmemDescriptorTranslation;
 
 impl OperationTranslation for SmemDescriptorTranslation {
+    /// Convert byte-unit `nvvm.tcgen05_smem_descriptor` operands into 16-byte-unit
+    /// `nvvm.tcgen05_mma_smem_desc_v2` MLIR operations.
     fn translate(
         &self,
         ctx: &Context,

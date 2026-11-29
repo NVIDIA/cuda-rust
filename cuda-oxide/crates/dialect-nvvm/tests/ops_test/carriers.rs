@@ -936,6 +936,8 @@ fn handwritten_ffi_and_wgmma_carriers_verify_exact_shapes() {
     );
 }
 
+/// Check that `Tcgen05SmemDescriptorOp` accepts `(u64, u32, u32, u8, bool, u8) -> u64`
+/// and rejects wrong operand/result widths or operand counts.
 #[test]
 fn tcgen05_smem_descriptor_verifies_its_field_types() {
     let mut ctx = Context::new();

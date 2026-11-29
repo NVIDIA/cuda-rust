@@ -124,8 +124,9 @@ def mirBindGoal (α : Type) [ToExpr α] : TacticM Unit := withMainContext do
   let tgt ← instantiateMVars (← getMainTarget)            -- Read the current proof goal (`lhs = ?rhs`)
   let some (ty, lhs, rhs) := tgt.eq? | throwError "mir_bind: expected equality goal"
   let v ← unsafe evalExpr α ty lhs                        -- Compute the concrete list/number `v` in compiled code
-  let _ ← isDefEq rhs (toExpr v)                          -- Fill the `?rhs` placeholder with `v`
-  evalTactic (← `(tactic| rfl))                           -- Have Lean's trusted kernel verify `lhs = v` by `rfl`
+  let vExpr := stripOfNatExpr (toExpr v)                  -- Strip `OfNat.ofNat` wrappers for compact proof terms
+  let _ ← isDefEq rhs vExpr                               -- Assign `?rhs := vExpr` in O(1)
+  closeMainGoal `mir_bind (← Meta.mkEqRefl vExpr)         -- Hand `Eq.refl` straight to Lean's C++ kernel (skipping Meta WHNF)
 
 elab "mir_bind_nat"          : tactic => mirBindGoal Nat
 elab "mir_bind_events"       : tactic => mirBindGoal (List SymMemEvent)
@@ -135,6 +136,15 @@ elab "mir_bind_asserts"      : tactic => mirBindGoal (List SymAssertEvent)
 elab "mir_bind_tmem"         : tactic => mirBindGoal (List SymTmemEvent)
 elab "mir_bind_ranks"        : tactic => mirBindGoal (List SymRankEvent)
 elab "mir_bind_writes"       : tactic => mirBindGoal (Option (List SymWriteLeaf))
+
+open Lean Elab Tactic Meta in
+/-- Close a ground equality goal `lhs = rhs` by constructing `@Eq.refl _ rhs` in `O(1)`
+    so Lean's C++ kernel checks `lhs ≡ rhs` asynchronously on a parallel worker thread
+    without running a duplicate interpreted `MetaM` `isDefEq` pass during elaboration. -/
+elab "mir_refl_rhs" : tactic => withMainContext do
+  let tgt ← instantiateMVars (← getMainTarget)
+  let some (_, _, rhs) := tgt.eq? | throwError "mir_refl_rhs: expected equality goal"
+  closeMainGoal `mir_refl_rhs (← Meta.mkEqRefl rhs)
 
 theorem pow2_8       : (2 : Nat) ^ 8        = 256 := rfl
 theorem pow2_16      : (2 : Nat) ^ 16       = 65536 := rfl

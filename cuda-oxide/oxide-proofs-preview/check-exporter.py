@@ -518,6 +518,44 @@ def main():
         require_success("env", "lean", str(tcgen05_valid))
         print("PASS: exported tcgen05_matmul_verified MIR proves TMEM lifecycle, TMEM/SMEM bounds, warpgroup slices, and token ordering.", flush=True)
 
+        # Stage 6b: 1-to-1 `nvvm.tcgen05_smem_descriptor` operation positive & negative checks
+        written_a = (
+            "        a_shr = mir.shr (a_off, sh4) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n"
+            "        a_m = mir.bitand (a_shr, mask_desc) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n"
+            "        a_desc = mir.bitor (a_m, desc_flags) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;"
+        )
+        desc_op_a_valid = (
+            "        a_lbo = mir.constant () [] [value: builtin.integer <2048: ui32>]: <() -> (builtin.integer ui32)>;\n"
+            "        a_sbo = mir.constant () [] [value: builtin.integer <128: ui32>]: <() -> (builtin.integer ui32)>;\n"
+            "        a_base = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n"
+            "        a_abs = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;\n"
+            "        a_swz = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n"
+            "        a_desc = nvvm.tcgen05_smem_descriptor (a_off, a_lbo, a_sbo, a_base, a_abs, a_swz) [] []: <(builtin.integer ui64, builtin.integer ui32, builtin.integer ui32, builtin.integer ui8, builtin.integer i1, builtin.integer ui8) -> (builtin.integer ui64)>;"
+        )
+        desc_op_mir = temporary / "tcgen05_desc_op_valid.mir"
+        desc_op_mir.write_text(tcgen05_source.replace(written_a, desc_op_a_valid, 1))
+        desc_op_lean = require_export(desc_op_mir, "tcgen05_matmul_verified")
+        if "(.tcgen05SmemDesc" not in desc_op_lean:
+            raise RuntimeError("Expected 1-to-1 `.tcgen05SmemDesc` constructor in exported Lean")
+        desc_op_file = temporary / "Tcgen05DescOpValid.lean"
+        desc_op_file.write_text(desc_op_lean)
+        require_success("env", "lean", str(desc_op_file))
+        print("PASS: 1-to-1 `nvvm.tcgen05_smem_descriptor` exports `.tcgen05SmemDesc` and proves all obligations.", flush=True)
+
+        desc_bad_stride_mir = temporary / "tcgen05_desc_op_bad_stride.mir"
+        desc_bad_stride_mir.write_text(
+            tcgen05_source.replace(written_a, desc_op_a_valid.replace("<128: ui32>", "<8192: ui32>"), 1)
+        )
+        desc_bad_stride_lean = require_export(desc_bad_stride_mir, "tcgen05_matmul_verified")
+        desc_bad_stride_file = temporary / "Tcgen05DescOpBadStride.lean"
+        desc_bad_stride_file.write_text(
+            "\n".join(line for line in desc_bad_stride_lean.splitlines() if not line.startswith("#print axioms"))
+        )
+        res_bad_stride = run_lake("env", "lean", str(desc_bad_stride_file))
+        if res_bad_stride.returncode == 0:
+            raise RuntimeError(f"Expected sbo=8192 on 4096-byte SMEM_A to fail in Lean:\n{res_bad_stride.stdout}")
+        print("REJECTED as expected: `nvvm.tcgen05_smem_descriptor` with out-of-bounds stride fails in Lean 4.", flush=True)
+
         # Stage 6 negative check 1: Missing `fence_proxy_async_shared_cta()` after `mbarrier_init` fails in Lean 4:
         no_proxy_mir = temporary / "tcgen05_no_proxy_fence.mir"
         no_proxy_mir.write_text(

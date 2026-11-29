@@ -185,12 +185,13 @@ fn is_descriptor_field(ctx: &Context, ty: pliron::r#type::TypeHandle, width: u32
 }
 
 impl Verify for Tcgen05SmemDescriptorOp {
+    /// Check that the descriptor op has the six expected integer/boolean operand widths and a `u64` result.
     fn verify(&self, ctx: &Context) -> Result<(), Error> {
         let op = self.get_operation().deref(ctx);
         if op.get_num_operands() != 6 || op.get_num_results() != 1 {
             return verify_err!(
                 op.loc(),
-                "nvvm.tcgen05_smem_descriptor requires exactly [address, leading_dim_bytes, stride_bytes, base_offset, leading_dim_absolute, swizzle] and one result"
+                "nvvm.tcgen05_smem_descriptor requires 6 operands [address, leading_dim_bytes, stride_bytes, base_offset, leading_dim_absolute, swizzle] and 1 result"
             );
         }
         for (index, width) in Self::OPERAND_WIDTHS.into_iter().enumerate() {

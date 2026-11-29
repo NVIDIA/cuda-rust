@@ -1687,6 +1687,8 @@ mod tests {
         raw
     }
 
+    /// Check that `Tcgen05SmemDescriptorBuilder::build` matches the bit-packed 64-bit layout
+    /// across in-range values, field boundaries, and oversized inputs that get masked.
     #[test]
     fn smem_descriptor_builder_keeps_its_encoding() {
         let swizzles = [
@@ -1733,6 +1735,8 @@ mod tests {
         }
     }
 
+    /// Check that `for_k_major`, `for_mn_major`, `from_bytes`, and `const` evaluation
+    /// produce the expected 64-bit descriptor bit patterns.
     #[test]
     fn smem_descriptor_constructors_match_known_bits() {
         // 128x16 f16 K-major tile at shared offset 0x1000: LBO 2048, SBO 128.
@@ -1745,8 +1749,10 @@ mod tests {
         let from_bytes =
             Tcgen05SmemDescriptor::from_bytes(0x1000, 16, 1024, Tcgen05SwizzleMode::Swizzle128B);
         assert_eq!(from_bytes.raw(), 0x4000_4040_0001_0100);
-        // The encoding is still usable in constant evaluation.
-        const DESCRIPTOR: u64 = tcgen05_smem_descriptor(0x1000, 16, 1024, 0, false, 2);
+        /// Compile-time descriptor built through the full `const fn` builder chain.
+        const DESCRIPTOR: u64 =
+            Tcgen05SmemDescriptor::from_bytes(0x1000, 16, 1024, Tcgen05SwizzleMode::Swizzle128B)
+                .raw();
         assert_eq!(DESCRIPTOR, from_bytes.raw());
     }
 }

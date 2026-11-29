@@ -312,6 +312,8 @@ mod tests {
         evaluate(&ctx, returned[0].get_operation().deref(&ctx).get_operand(0))
     }
 
+    /// Check that `nvvm.tcgen05_smem_descriptor` lowers to the same 64-bit value
+    /// as the reference bit-packing formula across boundary and oversized field inputs.
     #[test]
     fn tcgen05_smem_descriptor_lowers_to_the_written_out_encoding() {
         // The two descriptors of the canonical tests in cutlass-primitives.

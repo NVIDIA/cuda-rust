@@ -760,6 +760,7 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// hardware contracts:
 /// - `no_oob_idx(a, TILE)`: every indexed read or write stays in bounds
 /// - `no_data_race(TILE)`: no two CTA threads conflict on shared memory in one phase
+///   (requires `uniform_barriers` on `SharedArray` statics)
 /// - `disjoint_writes(c)`: distinct launched threads never write the same slot
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
 /// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe
@@ -901,6 +902,20 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
     launch_attrs::cooperative_launch_entry(attr, item)
 }
 
+/// Marks a kernel inside `#[cuda_module]` for Programmatic Dependent Launch
+/// (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`).
+///
+/// Enabling programmatic dependent launch lets a successor kernel launch onto
+/// idle SMs as soon as the predecessor kernel executes
+/// `cuda_device::grid::dependency::trigger_dependents()`, and requires the
+/// successor kernel to call `cuda_device::grid::dependency::wait()` before
+/// accessing dependent global memory. May be combined with
+/// `#[cluster_launch(x, y, z)]`.
+#[proc_macro_attribute]
+pub fn programmatic_dependent_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
+    launch_attrs::programmatic_dependent_launch_entry(attr, item)
+}
+
 /// Marks a function as a CUDA device function.
 ///
 /// Device functions run on the GPU and can be called from kernels or other device functions,
@@ -974,9 +989,28 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     let result = unsafe { cub_block_reduce_sum_f32(*data, temp_ptr) };
 /// }
 /// ```
+/// # Exporting Uncalled `.func` Roots Alongside Kernels
+///
+/// When a crate also contains `#[kernel]` entry points, plain `#[device]`
+/// functions are collected transitively from those kernels. Use
+/// `#[device(export)]` (or `#[device(export_name = "...")]`) to keep a concrete
+/// `.visible .func` rooted for external callers such as C++ LTOIR linkers,
+/// dynamic parallelism, or OptiX Shader Binding Table callables:
+///
+/// ```ignore
+/// use cuda_device::{device, kernel};
+///
+/// #[device(export_name = "__direct_callable__shade")]
+/// pub fn shade(x: f32) -> f32 {
+///     x * 2.0 + 1.0
+/// }
+///
+/// #[kernel]
+/// pub fn raygen() {}
+/// ```
 #[proc_macro_attribute]
-pub fn device(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    device::device_entry(_attr, item)
+pub fn device(attr: TokenStream, item: TokenStream) -> TokenStream {
+    device::device_entry(attr, item)
 }
 
 /// Exports a device function to cuTile programs through a tile library.

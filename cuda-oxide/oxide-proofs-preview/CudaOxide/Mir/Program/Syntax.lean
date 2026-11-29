@@ -246,6 +246,9 @@ inductive Rhs where
   | mbarTryWait (barId slotVar : Nat) (parityVar : Nat := 0) (waitKind : MirWaitKind := .ctaAcquire)
   /-- `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr)` (`nvvm.cvta_generic_to_shared_offset`). -/
   | cvtaShared (ptr : Nat)
+  /-- 64-bit `tcgen05` shared-memory matrix descriptor `nvvm.tcgen05_smem_descriptor`
+      packing `(addr, lbo, sbo, base, mode, swizzle)` SSA variables 1-to-1. -/
+  | tcgen05SmemDesc (addr lbo sbo base mode swizzle : Nat)
   /-- Load the base `TMEM` handle from shared-memory slot `ptr` (`TMEM_ADDR[0]`, `colsHint = 0` resolves from `tmemAlloc`). -/
   | loadTmemBase (ptr : Nat) (colsHint : Nat := 0)
   /-- Result-producing atomic memory access (`atomic_load`, `atomic_rmw`, `atomic_cmpxchg`, `packed_atomic_add`). -/

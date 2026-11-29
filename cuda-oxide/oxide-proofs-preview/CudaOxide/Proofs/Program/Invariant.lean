@@ -269,6 +269,7 @@ def initialSymRegs (f : MirFunc) : SymRegList :=
 def rhsUsedVars : Rhs → List Nat
   | .copy s | .notBool s | .intCast _ s | .load s | .cvtaShared s | .loadTmemBase s _ | .atomicOp _ _ s _ _ | .ctaUint1 _ _ s | .ctaUnary s => [s]
   | .mapSharedRank p r | .binOp _ _ p r | .checkedOvf _ _ p r | .cmpOp _ p r | .ptrOffset p r | .ctaBin p r => [p, r]
+  | .tcgen05SmemDesc a lbo sbo base mode swz => [a, lbo, sbo, base, mode, swz]
   | .mbarTryWait _ sv pv _ => [sv, pv]
   | _ => []
 

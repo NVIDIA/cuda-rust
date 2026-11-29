@@ -174,7 +174,7 @@ On first run, `cargo-oxide` will automatically fetch and build the codegen backe
 
 #### Nix (alternative)
 
-If you have Nix with flakes enabled, `nix develop` from `cuda-oxide/` gives you a reproducible shell with CUDA 13, LLVM 22, Clang, and the pinned Rust toolchain - no manual apt installs. The shellHook auto-discovers host NVIDIA drivers on NixOS and non-NixOS systems.
+If you have Nix with flakes enabled, `nix develop` from `cuda-oxide/` gives you a reproducible shell with CUDA 13, LLVM 22, Clang, Lean 4, and the pinned Rust toolchain - no manual apt installs. The shellHook auto-discovers host NVIDIA drivers on NixOS and non-NixOS systems.
 
 ```bash
 # From the repository root:
@@ -240,10 +240,20 @@ sudo apt install clang-21   # or libclang-common-21-dev
 `cargo oxide doctor` catches this up front; the symptom otherwise is a cryptic
 `'stddef.h' file not found` during the host build.
 
+#### Lean 4 (optional)
+
+Kernels annotated with `#[verify(...)]` (`safe_*` examples, preview) run compile-time proofs in Lean 4 (`leanprover/lean4:v4.33.1`). `nix develop` and `.devcontainer/` include it out of the box; for manual setup, install [Elan](https://github.com/leanprover/elan):
+
+```bash
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain leanprover/lean4:v4.33.1
+export PATH="$HOME/.elan/bin:$PATH"
+```
+
 #### Dev Container
 
 The repository includes a devcontainer setup in `.devcontainer/` for a
-reproducible CUDA, LLVM, Clang, and Rust environment. See the
+reproducible CUDA, LLVM, Clang, Lean 4, and Rust environment. See the
 [installation chapter](cuda-oxide-book/getting-started/installation.md#dev-container)
 for editor and CLI usage.
 

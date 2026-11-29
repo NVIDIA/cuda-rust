@@ -1604,6 +1604,100 @@ fn verifies_stage6_tcgen05_tmem_proxy_and_mbarrier_lifecycle() {
     );
 }
 
+/// Build a `tcgen05_matmul` MIR fixture variant where both `a_desc` and `b_desc`
+/// use `nvvm.tcgen05_smem_descriptor` with configurable operand A parameters.
+fn tcgen05_matmul_with_descriptor_op(
+    prefix: &str,
+    address: &str,
+    sbo: u32,
+    abs_mode: u8,
+) -> String {
+    let written_a = "        a_shr = mir.shr (a_off, sh4) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n        a_m = mir.bitand (a_shr, mask_desc) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n        a_desc = mir.bitor (a_m, desc_flags) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;";
+    let written_b = "        b_shr = mir.shr (b_off, sh4) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n        b_m = mir.bitand (b_shr, mask_desc) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n        b_desc = mir.bitor (b_m, desc_flags) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;";
+    assert!(TCGEN05_MATMUL_FIXTURE.contains(written_a));
+    assert!(TCGEN05_MATMUL_FIXTURE.contains(written_b));
+    let op_a = format!(
+        "{prefix}        a_lbo = mir.constant () [] [value: builtin.integer <2048: ui32>]: <() -> (builtin.integer ui32)>;\n        a_sbo = mir.constant () [] [value: builtin.integer <{sbo}: ui32>]: <() -> (builtin.integer ui32)>;\n        a_base = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n        a_abs = mir.constant () [] [value: builtin.integer <{abs_mode}: i1>]: <() -> (builtin.integer i1)>;\n        a_swizzle = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n        a_desc = nvvm.tcgen05_smem_descriptor ({address}, a_lbo, a_sbo, a_base, a_abs, a_swizzle) [] []: <(builtin.integer ui64, builtin.integer ui32, builtin.integer ui32, builtin.integer ui8, builtin.integer i1, builtin.integer ui8) -> (builtin.integer ui64)>;"
+    );
+    let op_b = "        b_lbo = mir.constant () [] [value: builtin.integer <2048: ui32>]: <() -> (builtin.integer ui32)>;\n        b_sbo = mir.constant () [] [value: builtin.integer <128: ui32>]: <() -> (builtin.integer ui32)>;\n        b_base = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n        b_abs = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;\n        b_swizzle = mir.constant () [] [value: builtin.integer <0: ui8>]: <() -> (builtin.integer ui8)>;\n        b_desc = nvvm.tcgen05_smem_descriptor (b_off, b_lbo, b_sbo, b_base, b_abs, b_swizzle) [] []: <(builtin.integer ui64, builtin.integer ui32, builtin.integer ui32, builtin.integer ui8, builtin.integer i1, builtin.integer ui8) -> (builtin.integer ui64)>;";
+    TCGEN05_MATMUL_FIXTURE
+        .replacen(written_a, &op_a, 1)
+        .replacen(written_b, op_b, 1)
+}
+
+/// Check 1-to-1 Lean transcription and proof rejection on `nvvm.tcgen05_smem_descriptor`:
+/// valid A/B descriptors pass, while OOB byte offsets, OOB strides, absolute LBO mode,
+/// double-encoded descriptors, and untracked addresses fail closed.
+#[test]
+fn verifies_tcgen05_smem_descriptor_operation_like_the_written_out_encoding() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    // 1. Positive: both A and B descriptors emit `.tcgen05SmemDesc` 1-to-1 and pass Lean 4.
+    let with_operation = tcgen05_matmul_with_descriptor_op("", "a_off", 128, 0);
+    let valid_lean = export_named_source(&with_operation, "tcgen05_matmul_verified")
+        .expect("the descriptor operation must export cleanly");
+    assert!(valid_lean.contains("(.tcgen05SmemDesc"));
+    assert!(valid_lean.contains("(.tcgen05Mma"));
+    assert!(valid_lean.contains("theorem verify_tmem_lifecycle"));
+    lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
+        .expect("the descriptor operation must pass Lean 4 verification");
+
+    // 2. Negative: `smem_a_off + 2048` overflows the 4096-byte `SMEM_A`.
+    let byte_oob = tcgen05_matmul_with_descriptor_op(
+        "        c2048_off = mir.constant () [] [value: builtin.integer <2048: ui64>]: <() -> (builtin.integer ui64)>;\n        a_off_shifted = mir.add (a_off, c2048_off) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n",
+        "a_off_shifted",
+        128,
+        0,
+    );
+    let oob_lean = export_named_source(&byte_oob, "tcgen05_matmul_verified")
+        .expect("exports byte_offset + tile_bytes = 6144 against 4096-byte SMEM_A");
+    let err = lean_exporter::runner::check_generated_lean(&oob_lean, &lean_dir)
+        .expect_err("Lean 4 must reject `smem_a_off + 2048` through the descriptor operation");
+    assert!(
+        err.to_string().contains("omega could not prove the goal"),
+        "unexpected Lean error for SMEM descriptor byte offset overflow: {err}"
+    );
+
+    // 3. Negative: `sbo = 8192` exceeds the 4096-byte `SMEM_A` allocation in Lean 4.
+    let stride_oob = tcgen05_matmul_with_descriptor_op("", "a_off", 8192, 0);
+    let stride_oob_lean = export_named_source(&stride_oob, "tcgen05_matmul_verified")
+        .expect("exports descriptor with sbo = 8192");
+    lean_exporter::runner::check_generated_lean(&stride_oob_lean, &lean_dir)
+        .expect_err("Lean 4 must reject `sbo = 8192` on a 4096-byte SharedArray");
+
+    // 4. Negative: `leading_dim_absolute = true` (`a_abs = 1`) is rejected in Lean 4.
+    let abs_mode_mir = tcgen05_matmul_with_descriptor_op("", "a_off", 128, 1);
+    let abs_mode_lean = export_named_source(&abs_mode_mir, "tcgen05_matmul_verified")
+        .expect("exports descriptor with a_abs = 1");
+    lean_exporter::runner::check_generated_lean(&abs_mode_lean, &lean_dir)
+        .expect_err("Lean 4 must reject absolute LBO mode (`a_abs = 1`)");
+
+    // 5. Negative: passing an already-shifted descriptor (`a_off >> 4`) as the byte-address
+    //    operand must fail closed instead of reusing the unshifted allocation tag.
+    let double_encoded = tcgen05_matmul_with_descriptor_op(
+        "        a_pre_shr = mir.shr (a_off, sh4) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n",
+        "a_pre_shr",
+        128,
+        0,
+    );
+    assert!(
+        export_named_source(&double_encoded, "tcgen05_matmul_verified").is_err(),
+        "passing an already-shifted descriptor value as byte address must fail closed"
+    );
+
+    // 6. Negative: an untracked integer address is rejected.
+    let untracked = tcgen05_matmul_with_descriptor_op("", "sh4", 128, 0);
+    let err = export_named_source(&untracked, "tcgen05_matmul_verified")
+        .expect_err("an untracked descriptor address must be rejected");
+    assert!(
+        err.to_string()
+            .contains("must derive from `cvta_generic_to_shared_offset`"),
+        "unexpected error for an untracked descriptor address: {err}"
+    );
+}
+
 #[test]
 fn verifies_plain_mut_slice_and_rejects_unverified_wraparound_and_cross_thread_races() {
     let Some(lean_dir) = lean_package_dir_if_available() else {
@@ -3209,6 +3303,9 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             | MirRhs::PtrOffset(l, r)
             | MirRhs::CtaBin(l, r)
             | MirRhs::MbarTryWait(_, l, r, _) => vec![*l, *r],
+            MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
+                vec![*a, *lbo, *sbo, *base, *mode, *swz]
+            }
             MirRhs::ConstInt(_, _)
             | MirRhs::ConstBool(_)
             | MirRhs::Sreg(_)

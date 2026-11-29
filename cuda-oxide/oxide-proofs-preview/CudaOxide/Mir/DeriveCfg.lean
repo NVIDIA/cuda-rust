@@ -152,7 +152,7 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                 match lkPO s with
                 | some (.shared sid) | some (.dsmem sid) => some (.dsmem sid)
                 | _ => none
-            | .cvtaShared s => lkPO s
+            | .cvtaShared s | .tcgen05SmemDesc s _ _ _ _ _ => lkPO s
             | .binOp op _ l r =>
                 match op with
                 | .add | .bitOr | .bitAnd | .shl | .shr => (lkPO l).orElse fun _ => lkPO r

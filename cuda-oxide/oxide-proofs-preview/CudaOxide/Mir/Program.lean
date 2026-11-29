@@ -125,6 +125,16 @@ inductive Val where
   | unk
   deriving Repr, DecidableEq
 
+/-- True when `(lbo, sbo, base, mode, swizzle)` is a valid PTX ISA Table 49 relative-mode
+    `tcgen05` shared-memory descriptor layout within `SharedArray` `sid` (`O(1)` bitwise/`Nat.ble`). -/
+def MirFunc.validTcgen05Desc (f : MirFunc) (sid lbo sbo base : Nat) (mode : Bool) (swizzle : Nat) : Bool :=
+  let decl := f.sharedDecls.getD sid { size := 0 }
+  let capBytes := decl.size * max 1 decl.elemBytes
+  (lbo &&& 15) == 0 && (lbo >>> 18) == 0 && Nat.ble lbo capBytes &&
+  !(sbo == 0) && (sbo &&& 15) == 0 && (sbo >>> 18) == 0 && Nat.ble sbo capBytes &&
+  base == 0 && !mode &&
+  (swizzle == 0 || swizzle == 1 || swizzle == 2 || swizzle == 4 || swizzle == 6)
+
 /-- Concrete register map from SSA variable ID to its runtime `Val`. -/
 abbrev RegFile := Nat → Val
 
@@ -230,6 +240,13 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
           let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
           .smemOff sid (off * eb)
       | _ => .unk
+  | .tcgen05SmemDesc addr lbo sbo base mode swizzle =>
+      match regs addr, regs lbo, regs sbo, regs base, regs mode, regs swizzle with
+      | .smemOff sid byteOff, .int lboV, .int sboV, .int baseV, .bool modeB, .int swzV =>
+          if f.validTcgen05Desc sid lboV sboV baseV modeB swzV then
+            .smemDesc sid byteOff
+          else .unk
+      | _, _, _, _, _, _ => .unk
   | .loadTmemBase _ _ => .unk
   | .atomicOp _ _ _ id w => if 1 < w then .int (wordMod w (env.opaqueUint t id)) else .unk
   | .opaqueUint id w | .ctaUint1 id w _ => .int (wordMod w (env.opaqueUint t id))

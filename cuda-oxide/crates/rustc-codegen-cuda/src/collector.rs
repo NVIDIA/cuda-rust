@@ -822,7 +822,7 @@ fn is_ptx_asm_marker_path(fn_path: &str) -> bool {
         || has_arity_suffix(fn_path, "cuda_device::ptx::__ptx_asm_void_")
 }
 
-/// Returns true for the hidden `__unroll_config::<FACTOR>` and
+/// Returns true for the hidden `__unroll_config(factor)` and
 /// `__nounroll_config` marker functions.
 ///
 /// `#[unroll]` / `#[unroll(N)]` / `#[nounroll]` on a loop makes the `#[kernel]`
@@ -882,9 +882,7 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
             | "cuda_device::__unchecked_indexing_config"
             | "cuda_device::thread::__unchecked_indexing_config"
     ) || fn_path.strip_prefix("cuda_device::").is_some_and(|path| {
-        path.starts_with("__launch_bounds_config::<")
-            || path.starts_with("thread::__launch_bounds_config::<")
-            || path.starts_with("__launch_contract_config::<")
+        path.starts_with("__launch_contract_config::<")
             || path.starts_with("thread::__launch_contract_config::<")
             || path.starts_with("__launch_contract_block_config::<")
             || path.starts_with("thread::__launch_contract_block_config::<")
@@ -2505,6 +2503,13 @@ impl<'tcx> DeviceCollector<'tcx> {
         // Filter out problematic modules (intentional skip, not an error)
         let path = self.tcx.def_path_str(def_id);
 
+        // `tcgen05_smem_descriptor` has a real body for host code and constant
+        // evaluation. mir-importer replaces every device call to it with the
+        // descriptor operation, so the body never enters device codegen.
+        if path == "cuda_device::tcgen05::tcgen05_smem_descriptor" {
+            return CollectDecision::SkipIntentional;
+        }
+
         // Skip formatting and panic machinery (uses FnPtr types we can't translate)
         if path.contains("::fmt::") || path.contains("::panicking::") {
             return CollectDecision::SkipIntentional;
@@ -3309,7 +3314,8 @@ mod tests {
     #[test]
     fn unroll_markers_match_only_cuda_device_marker_names() {
         for path in [
-            "cuda_device::__unroll_config::<4>",
+            "cuda_device::__unroll_config",
+            "cuda_device::thread::__unroll_config",
             "cuda_device::thread::__unroll_config::<0>",
             "cuda_device::__nounroll_config",
             "cuda_device::thread::__nounroll_config",
@@ -3320,6 +3326,7 @@ mod tests {
             "cuda_device::thread::__nounroll_config_helper",
             "cuda_device::__unroll_configure::<4>",
             "my_kernels::__nounroll_config",
+            "my_kernels::cuda_device::__unroll_config",
             "my_kernels::cuda_device::__unroll_config::<4>",
             "cuda_device::thread::inner::__nounroll_config",
         ] {

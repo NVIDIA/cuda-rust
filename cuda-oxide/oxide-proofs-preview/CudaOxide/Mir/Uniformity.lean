@@ -41,6 +41,8 @@ def Rhs.isUniWith (allowWarpDiv : Bool) (f : MirFunc)
         | .shr, some sh => decide (5 ≤ sh && sh ≤ 31)
         | _, _ => false)
   | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => isUni l && isUni r
+  | .tcgen05SmemDesc a lbo sbo base mode swz =>
+      isUni a && isUni lbo && isUni sbo && isUni base && isUni mode && isUni swz
   | .load ptr => isRfPtr ptr && isUni ptr
   | .index1D | .coord2DU32 | .mbarTryWait _ _ _ _ | .loadTmemBase _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .opaqueVal => false
 

@@ -684,6 +684,7 @@ theorem uniform_barriers_of_stateMap {f : MirFunc} {cfgDerived : ControlFlowCfg}
 def uniRhsVars : Rhs → List Nat
   | .copy s | .notBool s | .intCast _ s | .load s | .cvtaShared s | .loadTmemBase s _ | .atomicOp _ _ s _ _ | .ctaUint1 _ _ s | .ctaUnary s => [s]
   | .mapSharedRank l r | .binOp _ _ l r | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => [l, r]
+  | .tcgen05SmemDesc a lbo sbo base mode swz => [a, lbo, sbo, base, mode, swz]
   | .mbarTryWait _ sv pv _ => [sv, pv]
   | _ => []
 

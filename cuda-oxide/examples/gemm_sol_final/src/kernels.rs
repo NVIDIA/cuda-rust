@@ -170,6 +170,10 @@ mod kernels {
         clippy::collapsible_if,
         reason = "keep warp-uniform branch separate from lane-0 elect to avoid MIR short-circuit join block and preserve 65-register PTX"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU kernel entry passes flat #[grid_constant] TMA descriptors and problem dimensions"
+    )]
     #[kernel(unchecked_indexing)]
     #[cluster_launch(2, 1, 1)]
     #[programmatic_dependent_launch]
@@ -786,6 +790,10 @@ mod kernels {
     #[expect(
         clippy::collapsible_if,
         reason = "keep warp-uniform branch separate from lane-0 elect to avoid MIR short-circuit join block and preserve 65-register PTX"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU kernel entry shares the uniform KernelFamily launcher signature"
     )]
     #[kernel(unchecked_indexing)]
     #[cluster_launch(2, 1, 1)]
@@ -1463,6 +1471,10 @@ mod kernels {
     /// Requires `sm_100a` (`grid = (148, 1, 1)`, `block = (192, 1, 1)`), `128B`-swizzled TMA descriptors
     /// (`A`: `64x128`, `B`: `64x256` and `64x192`, `C`: `64x32`), and `M >= 256`, `N >= 256`,
     /// `K >= 64` aligned to `(256, 256, 64)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU kernel entry passes flat #[grid_constant] TMA descriptors and problem dimensions"
+    )]
     #[kernel(unchecked_indexing)]
     #[programmatic_dependent_launch]
     #[cuda_device::launch_bounds(192)]

@@ -47,8 +47,45 @@ pub fn render_lean_module(translated: &TranslatedFunction) -> Result<String, Exp
             let_lines.join("\n"),
         )),
         TranslatedFunction::MirProgram { spec, program, .. } => {
-            render_mir_program_module(spec, program)
+            render_mir_program_module(spec, program, true)
         }
+    }
+}
+
+/// Render a [`TranslatedFunction`] into one or more Lean 4 proof shards so large kernels can
+/// check `TmemLifecycle` (`ControlFlowCfg`) and `MirFunc` obligations in separate `lean` OS
+/// processes without accumulating both `mimalloc` heaps in one process on 16 GB CI runners.
+pub fn render_lean_verification_shards(
+    translated: &TranslatedFunction,
+) -> Result<Vec<String>, ExportError> {
+    match translated {
+        TranslatedFunction::MirProgram { spec, program, .. }
+            if spec.tmem_lifecycle && program.blocks.len() > 64 =>
+        {
+            let bx = u64::from(spec.block_size);
+            let by = u64::from(spec.block_y);
+            let cdx = u64::from(spec.cluster_dim_x);
+            let tmem_shard = format!(
+                "-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n\
+                 -- SPDX-License-Identifier: Apache-2.0\n\
+                 import CudaOxide\n\n\
+                 set_option maxRecDepth 65536\n\
+                 set_option maxHeartbeats 20000000\n\n\
+                 namespace CudaOxide.Generated\n\
+                 open CudaOxide.Proofs.ControlFlow\n\n\
+                 {}\n\n\
+                 cfg_def_state_map controlFlowCfg\n\n\
+                 theorem verify_tmem_lifecycle :\n    \
+                 CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \
+                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) rfl\n\n\
+                 #print axioms verify_tmem_lifecycle\n\n\
+                 end CudaOxide.Generated\n",
+                format_control_flow_cfg(bx, by, cdx, &program.control_flow_cfg)
+            );
+            let main_shard = render_mir_program_module(spec, program, false)?;
+            Ok(vec![tmem_shard, main_shard])
+        }
+        _ => Ok(vec![render_lean_module(translated)?]),
     }
 }
 
@@ -352,6 +389,7 @@ fn format_req_rel(rel: &ReqRel) -> String {
 fn render_mir_program_module(
     spec: &KernelVerificationSpec,
     program: &MirProgramData,
+    include_tmem_lifecycle: bool,
 ) -> Result<String, ExportError> {
     let bx = u64::from(spec.block_size);
     let by = u64::from(spec.block_y);
@@ -443,7 +481,7 @@ fn render_mir_program_module(
 
     let need_uniform_barriers = spec.uniform_barriers
         || (program.control_flow_cfg.num_barriers > 0 && !spec.tmem_lifecycle);
-    let need_cfg = need_uniform_barriers || spec.tmem_lifecycle;
+    let need_cfg = need_uniform_barriers || (spec.tmem_lifecycle && include_tmem_lifecycle);
     let cfg_section = if need_cfg {
         let mut s = format!(
             "{}\n\n",
@@ -463,7 +501,7 @@ fn render_mir_program_module(
         "mir_def_sym_table mirFunc\n\n\
          theorem mirFunc_valid :\n    \
          CudaOxide.Proofs.Program.validSymFunc mirFunc symTable = true :=\n  \
-         rfl\n\n\
+         by first | exact mirValidWitness | rfl\n\n\
          theorem mirEvents_eq :\n    \
          CudaOxide.Proofs.Program.collectSymMemEvents mirFunc symTable = symMemEvents :=\n  \
          rfl"
@@ -580,7 +618,7 @@ fn render_mir_program_module(
         );
         axiom_prints.push("#print axioms verify_no_oob_tmem".to_string());
     }
-    if spec.tmem_lifecycle {
+    if spec.tmem_lifecycle && include_tmem_lifecycle {
         theorems.push(
             "theorem verify_tmem_lifecycle :\n    \
              CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \

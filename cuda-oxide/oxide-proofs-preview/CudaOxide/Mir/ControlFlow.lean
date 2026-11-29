@@ -49,7 +49,7 @@ inductive IdxExpr where
   | div (a : IdxExpr) (d : Nat)
   /-- Euclidean remainder `a % d`. -/
   | mod (a : IdxExpr) (d : Nat)
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Evaluate an `IdxExpr` on concrete `(tx, ty, i, cr)`. -/
 def IdxExpr.eval (e : IdxExpr) (tx ty i : Nat) (cr : Nat := 0) : Nat :=
@@ -85,7 +85,7 @@ inductive GuardExpr where
   /-- Per-lane data-dependent or unmodeled branch condition (`if data[tid] > 0.0`).
       Poisons both warp-collective and block-uniformity checks until reconvergence. -/
   | unknown
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Logical negation of a `GuardExpr` across a `cond_br` false arm. -/
 def GuardExpr.negate (g : GuardExpr) : GuardExpr :=
@@ -260,7 +260,7 @@ inductive MbarWaitKind where
   | clusterAcquire
   /-- `.relaxed.cluster` (`mbarrier_try_wait_parity_cluster_relaxed`, execution-only). -/
   | clusterRelaxed
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Branch label on an outgoing basic-block terminator edge in `PostMem2Reg` MIR. -/
 inductive BranchCond where
@@ -280,7 +280,7 @@ inductive BranchCond where
   | warpUniform
   /-- Per-thread data-dependent or unmodeled runtime branch (`data[tid] > 0.0`). -/
   | unknown
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Control-flow-sensitive GPU or shared-memory operation inside a basic block,
     transcribed in exact program order from `PostMem2Reg` `dialect-mir`. -/
@@ -347,7 +347,7 @@ inductive CfgOp where
   | gridDepTrigger
   /-- Global-memory read, write, or atomic operation (`MirMemSpace.global`). -/
   | globalMemAccess
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- One basic block in the kernel's transcribed `PostMem2Reg` control-flow graph. -/
 structure CfgBlock where
@@ -359,7 +359,7 @@ structure CfgBlock where
   condVarOpt : Option Nat := none
   /-- True when this block terminates in `mir.return`. -/
   isReturn : Bool := false
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Compact kernel control-flow graph transcribed from `PostMem2Reg` `dialect-mir`. -/
 structure ControlFlowCfg where
@@ -375,7 +375,7 @@ structure ControlFlowCfg where
   numBarriers : Nat
   /-- Basic blocks indexed `0 .. blocks.length - 1` (`0` is the entry block). -/
   blocks : List CfgBlock
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Look up basic block `b` in `cfg`, returning an empty block if out of range. -/
 def ControlFlowCfg.blockAt (cfg : ControlFlowCfg) (b : Nat) : CfgBlock :=
@@ -393,7 +393,11 @@ inductive ProxyState where
   | needsFence
   /-- Written across multiple threads; requires `sync_threads()` then `fence_proxy_async_shared_cta()`. -/
   | needsSyncAndFence
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq ProxyState where
+  rfl := by intro a; cases a <;> rfl
+  eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
 /-- Join (worst-case dirty state) of two `ProxyState` values. -/
 def ProxyState.merge (a b : ProxyState) : ProxyState :=
@@ -420,7 +424,11 @@ inductive S2GProxyState where
   | syncedNeedFence
   /-- Unfenced, unsynchronized multi-lane generic write. -/
   | dirty
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq S2GProxyState where
+  rfl := by intro a; cases a <;> rfl
+  eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
 /-- Join (worst-case dirty state) of two `S2GProxyState` values. -/
 def S2GProxyState.merge (a b : S2GProxyState) : S2GProxyState :=
@@ -455,7 +463,11 @@ inductive S2GWaitState where
   | waitedNeedSync
   /-- TMA `S2G` read is in flight; overwriting this `SharedArray` without `wait_group_read` + sync is a race. -/
   | inFlight
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq S2GWaitState where
+  rfl := by intro a; cases a <;> rfl
+  eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
 /-- Join (worst-case read hazard) of two `S2GWaitState` values. -/
 def S2GWaitState.merge (a b : S2GWaitState) : S2GWaitState :=
@@ -496,7 +508,11 @@ inductive MbarState where
   | armedTx
   /-- Awaited along an `mbarrier_try_wait*` ready edge. -/
   | completed
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq MbarState where
+  rfl := by intro a; cases a <;> rfl
+  eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
 /-- Abstract join of two `MbarState` values across reconverging CFG branches. -/
 def MbarState.join (a b : MbarState) : MbarState :=
@@ -528,7 +544,14 @@ inductive TmemPhase where
   | freed (cols : Nat) (isCg2 : Bool)
   /-- Incompatible `TMEM` phases joined across divergent CFG paths (rejected on use/return). -/
   | conflict
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq TmemPhase where
+  rfl := by
+    intro a; cases a <;> simp [BEq.beq, instBEqTmemPhase.beq]
+  eq_of_beq := by
+    intro a b h
+    cases a <;> cases b <;> simp [BEq.beq, instBEqTmemPhase.beq] at h <;> simp_all
 
 /-- Abstract join of two `TmemPhase` values. -/
 def TmemPhase.join (a b : TmemPhase) : TmemPhase :=
@@ -616,7 +639,7 @@ structure CtaState where
   s2gNeedsCommit : Bool := false
   /-- True when any committed TMA `S2G` group has not yet been drained to `0` (`wait_group_read(0)`). -/
   s2gPendingDrain : Bool := false
-  deriving Repr, DecidableEq, Lean.ToExpr
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Initial CTA state at kernel entry (`block 0`). -/
 def CtaState.initial (cfg : ControlFlowCfg) : CtaState :=
@@ -685,34 +708,83 @@ def CtaState.subsumes (abs conc : CtaState) : Bool :=
   (!conc.s2gNeedsCommit || abs.s2gNeedsCommit) &&
   (!conc.s2gPendingDrain || abs.s2gPendingDrain)
 
-/-- Wave-by-wave breadth-first search avoiding `avoid` (recursion depth ≤ `cfg.blocks.length`,
-    using non-dependent `List.contains` so `whnf` never constructs `DecidableEq` proof terms). -/
-def bfsWaveAvoiding (cfg : ControlFlowCfg) (avoid : List Nat) :
+/-- Partition `xs` into chunks of 16 elements for `O(n / 16 + 16)` 2-level indexed lookup in `whnf`. -/
+def cfgChunk16 {α : Type} : Nat → List α → List (List α)
+  | 0, _ => []
+  | _, [] => []
+  | fuel + 1, xs => xs.take 16 :: cfgChunk16 fuel (xs.drop 16)
+
+/-- Memoizable 1-argument `16`-way chunked successor table `(chunks, numBlocks)` for `cfg`
+    (evaluated once per `cfg` in Lean's WHNF cache with zero `CfgOp` / `BranchCond` AST retention). -/
+def cfgSuccTable (cfg : ControlFlowCfg) : Nat × List (List (List Nat)) :=
+  let n := cfg.blocks.length
+  let raw := cfg.blocks.map fun blk => blk.succs.map Prod.snd
+  (n, cfgChunk16 n raw)
+
+/-- Look up outgoing neighbor block IDs of `u` in `chunks` (`≤ 16` list steps). -/
+@[inline] def lookupSuccChunk (chunks : List (List (List Nat))) (u : Nat) : List Nat :=
+  (chunks.getD (u / 16) []).getD (u % 16) []
+
+/-- Wave-by-wave BFS over `cfgSuccTable cfg` avoiding `avoid`. -/
+def bfsWaveChunks (n : Nat) (chunks : List (List (List Nat))) (avoid : List Nat) :
     Nat → List Nat → List Nat → List Nat
   | 0, _, visited => visited
   | _ + 1, [], visited => visited
   | fuel + 1, frontier, visited =>
       let valid := frontier.foldl (fun acc u =>
-        if avoid.contains u || visited.contains u || acc.contains u || u ≥ cfg.blocks.length then acc else u :: acc) []
+        if avoid.contains u || visited.contains u || acc.contains u || Nat.ble n u then acc else u :: acc) []
       if valid.isEmpty then
         visited
       else
         let visited' := valid ++ visited
         let nextFrontier := valid.foldl (fun acc u =>
-          ((cfg.blockAt u).succs.map Prod.snd).foldl (fun acc2 v =>
+          (lookupSuccChunk chunks u).foldl (fun acc2 v =>
             if avoid.contains v || visited'.contains v || acc2.contains v then acc2 else v :: acc2) acc) []
-        bfsWaveAvoiding cfg avoid fuel nextFrontier visited'
+        bfsWaveChunks n chunks avoid fuel nextFrontier visited'
+
+/-- Wave-by-wave BFS kept on `ControlFlowCfg` for callers passing `revCfg`. -/
+def bfsWaveAvoiding (cfg : ControlFlowCfg) (avoid : List Nat)
+    (fuel : Nat) (frontier visited : List Nat) : List Nat :=
+  let tbl := cfgSuccTable cfg
+  bfsWaveChunks tbl.1 tbl.2 avoid fuel frontier visited
 
 /-- Compute all reachable block indices from `src` without stepping on any block in `avoid`. -/
 def reachableNodesAvoiding (cfg : ControlFlowCfg) (src : Nat) (avoid : List Nat) : List Nat :=
-  if avoid.contains src || src ≥ cfg.blocks.length then
+  let tbl := cfgSuccTable cfg
+  if avoid.contains src || Nat.ble tbl.1 src then
     []
   else
-    bfsWaveAvoiding cfg avoid (cfg.blocks.length + 1) [src] []
+    bfsWaveChunks tbl.1 tbl.2 avoid (tbl.1 + 1) [src] []
+
+/-- Early-exit wave BFS returning `true` as soon as `dst` is reached without stepping on `avoid`. -/
+def bfsCanReachChunks (n : Nat) (chunks : List (List (List Nat))) (avoid : List Nat) (dst : Nat) :
+    Nat → List Nat → List Nat → Bool
+  | 0, _, _ => false
+  | _ + 1, [], _ => false
+  | fuel + 1, frontier, visited =>
+      let valid := frontier.foldl (fun acc u =>
+        if avoid.contains u || visited.contains u || acc.contains u || Nat.ble n u then acc else u :: acc) []
+      if valid.contains dst then
+        true
+      else if valid.isEmpty then
+        false
+      else
+        let visited' := valid ++ visited
+        let nextFrontier := valid.foldl (fun acc u =>
+          (lookupSuccChunk chunks u).foldl (fun acc2 v =>
+            if avoid.contains v || visited'.contains v || acc2.contains v then acc2 else v :: acc2) acc) []
+        if nextFrontier.contains dst then true
+        else bfsCanReachChunks n chunks avoid dst fuel nextFrontier visited'
 
 /-- Computable reachability check: can `src` reach `dst` without touching `avoid`? -/
 def canReachAvoiding (cfg : ControlFlowCfg) (src dst : Nat) (avoid : List Nat) : Bool :=
-  (reachableNodesAvoiding cfg src avoid).contains dst
+  let tbl := cfgSuccTable cfg
+  if avoid.contains src || Nat.ble tbl.1 src || Nat.ble tbl.1 dst then
+    false
+  else if src == dst then
+    true
+  else
+    bfsCanReachChunks tbl.1 tbl.2 avoid dst (tbl.1 + 1) [src] []
 
 /-- Computable dominance test: every path from entry `0` to `b` visits `dom`. -/
 def dominatesBool (cfg : ControlFlowCfg) (dom b : Nat) : Bool :=
@@ -720,7 +792,8 @@ def dominatesBool (cfg : ControlFlowCfg) (dom b : Nat) : Bool :=
 
 /-- True when basic block `b` lies on a directed cycle (`b ->+ b`). -/
 def isCyclicBlockBool (cfg : ControlFlowCfg) (b : Nat) : Bool :=
-  (cfg.blockAt b).succs.any (fun (_, s) => canReachAvoiding cfg s b [])
+  let tbl := cfgSuccTable cfg
+  (lookupSuccChunk tbl.2 b).any (fun s => canReachAvoiding cfg s b [])
 
 /-- True when every path from `src` to any `isReturn` block passes through `post`. -/
 def postDominatesFromBool (cfg : ControlFlowCfg) (src post : Nat) : Bool :=
@@ -739,39 +812,47 @@ def BranchCond.toGuardExpr (c : BranchCond) : GuardExpr :=
   | .unknown => .unknown
   | .always | .mbarReady _ _ _ | .mbarSpin _ | .posLoopExit _ | .uniform => .tr
 
-/-- Compute the active dominating `GuardExpr` at basic block `b` across all 2-way branches.
-    Any nested `.unknown` branch (`1..N` levels deep) attaches `.unknown` until reconvergence.
-    Pre-barrier loops (`!canReachAvoiding cfg b brBlk []`) reconverge at loop exit (`avoidArm := []`). -/
-def activeGuardAt (cfg : ControlFlowCfg) (b : Nat) : GuardExpr :=
+/-- Memoizable 1-argument pre-extracted `(reach0, nonTrivial2WayBranches)` table for `activeGuardAt`
+    (evaluated once per `cfg` in Lean's WHNF cache instead of re-scanning all `cfg.blocks` per block `b`). -/
+def cfgGuardSummary (cfg : ControlFlowCfg) :
+    List Nat × List (Nat × GuardExpr × Nat × GuardExpr × Nat × Bool) :=
   let reach0 := reachableNodesAvoiding cfg 0 []
-  if !(b ∈ reach0) then .tr
-  else
-    let indices := List.range cfg.blocks.length
-    indices.foldl (fun acc brBlk =>
+  let branches := (List.range cfg.blocks.length).filterMap fun brBlk =>
+    if !reach0.contains brBlk then none
+    else
       match (cfg.blockAt brBlk).succs with
       | [(c0, d0), (c1, d1)] =>
           let g0e := c0.toGuardExpr
           let g1e := c1.toGuardExpr
-          if brBlk == b || d0 == d1
-              || (g0e == .tr && g1e == .tr)
-              || !(brBlk ∈ reach0)
-              || canReachAvoiding cfg 0 b [brBlk] then
-            acc
-          else
-            let g0 :=
-              if canReachAvoiding cfg d1 b [brBlk] then .tr
-              else if (c0 == .unknown || c1 == .unknown)
-                  && !canReachAvoiding cfg b brBlk []
-                  && canReachAvoiding cfg d1 b [] then .tr
-              else g0e
-            let g1 :=
-              if canReachAvoiding cfg d0 b [brBlk] then .tr
-              else if (c0 == .unknown || c1 == .unknown)
-                  && !canReachAvoiding cfg b brBlk []
-                  && canReachAvoiding cfg d0 b [] then .tr
-              else g1e
-            acc.conj (g0.conj g1)
-      | _ => acc) .tr
+          if d0 == d1 || (g0e == .tr && g1e == .tr) then none
+          else some (brBlk, g0e, d0, g1e, d1, c0 == .unknown || c1 == .unknown)
+      | _ => none
+  (reach0, branches)
+
+/-- Compute the active dominating `GuardExpr` at basic block `b` across all 2-way branches.
+    Any nested `.unknown` branch (`1..N` levels deep) attaches `.unknown` until reconvergence.
+    Pre-barrier loops (`!canReachAvoiding cfg b brBlk []`) reconverge at loop exit (`avoidArm := []`). -/
+def activeGuardAt (cfg : ControlFlowCfg) (b : Nat) : GuardExpr :=
+  let sum := cfgGuardSummary cfg
+  if !sum.1.contains b then .tr
+  else
+    sum.2.foldl (fun acc (brBlk, g0e, d0, g1e, d1, hasUnk) =>
+      if brBlk == b || canReachAvoiding cfg 0 b [brBlk] then
+        acc
+      else
+        let g0 :=
+          if canReachAvoiding cfg d1 b [brBlk] then .tr
+          else if hasUnk
+              && !canReachAvoiding cfg b brBlk []
+              && canReachAvoiding cfg d1 b [] then .tr
+          else g0e
+        let g1 :=
+          if canReachAvoiding cfg d0 b [brBlk] then .tr
+          else if hasUnk
+              && !canReachAvoiding cfg b brBlk []
+              && canReachAvoiding cfg d0 b [] then .tr
+          else g1e
+        acc.conj (g0.conj g1)) .tr
 
 /-- True when at least one valid thread `(tx < blockDimX, ty < blockDimY)` satisfies `g`
     (checks lanes `0..31` plus warp leaders `w * 32` to keep WHNF reduction compact). -/

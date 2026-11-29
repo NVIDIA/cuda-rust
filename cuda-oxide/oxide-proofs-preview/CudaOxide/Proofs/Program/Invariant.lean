@@ -701,6 +701,85 @@ def validSymFunc (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
               validSymEdge f tbl effC outRegs outPss fBlk fArgs
           | _ => false
 
+/-- Entry-block (`block 0`) header check of `validSymFunc`. -/
+def validSymFuncHeader (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
+  decide (0 < f.blocks.length) &&
+  decide (tbl.length == f.blocks.length) &&
+  let inv0 := tbl.getD 0 {}
+  let initSR := initialSymRegs f
+  inv0.reachable &&
+  decide (inv0.pathCond == .lit true) &&
+  decide (inv0.loopBounds == []) &&
+  decide (inv0.phaseSpec == .exact 0) &&
+  decide (inv0.warpPhaseSpec == .exact 0) &&
+  decide (inv0.regs == initSR)
+
+/-- Single-block step of `validSymFunc` at basic block `b`. -/
+def validSymBlockAt (f : MirFunc) (tbl : List SymBlockInv) (b : Nat) : Bool :=
+  let inv := tbl.getD b {}
+  if !inv.reachable then true
+  else
+    let blk := f.blockAt b
+    let effC := inv.effCond
+    let (outRegs, outPss, mevs, aevs, tevs) :=
+      symExecStmts f effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
+    mevs.all (fun mev => mev.indexOpt.isSome) &&
+    aevs.all (fun aev => aev.condOpt.isSome) &&
+    tevs.all (fun tev => tev.relAddrOpt.isSome) &&
+    match blk.term with
+    | .ret | .unreachable => true
+    | .goto dst args =>
+        validSymEdge f tbl effC outRegs outPss dst args
+    | .condBr cv tBlk tArgs fBlk fArgs =>
+        match outRegs.getVar cv with
+        | .bool cSym =>
+            validSymEdge f tbl (SymBool.conj effC cSym) outRegs outPss tBlk tArgs &&
+            validSymEdge f tbl (SymBool.conj effC (.not cSym)) outRegs outPss fBlk fArgs
+        | .unk =>
+            validSymEdge f tbl effC outRegs outPss tBlk tArgs &&
+            validSymEdge f tbl effC outRegs outPss fBlk fArgs
+        | _ => false
+
+/-- Check `validSymBlockAt` over the half-open block interval `[start, start + count)`. -/
+def validSymBlockRange (f : MirFunc) (tbl : List SymBlockInv) (start count : Nat) : Bool :=
+  (List.range count).all fun k => validSymBlockAt f tbl (start + k)
+
+/-- Inductive step combining `validSymBlockRange f tbl 0 start` with `validSymBlockRange f tbl start count`. -/
+theorem validSymBlockRange_append {f : MirFunc} {tbl : List SymBlockInv} {start count : Nat}
+    (h1 : validSymBlockRange f tbl 0 start = true)
+    (h2 : validSymBlockRange f tbl start count = true) :
+    validSymBlockRange f tbl 0 (start + count) = true := by
+  unfold validSymBlockRange at *                            -- Unpack `List.range` universal quantifiers
+  rw [List.all_eq_true] at *
+  intro k hk
+  rw [List.mem_range, Nat.zero_add] at *
+  by_cases hlt : k < start                                  -- Split `[0, start)` vs `[start, start + count)`
+  · have h := h1 k (List.mem_range.mpr hlt)
+    simpa [Nat.zero_add] using h
+  · have h := h2 (k - start) (List.mem_range.mpr (by omega))
+    have heq : start + (k - start) = k := by omega
+    rwa [heq] at h
+
+/-- Assemble `validSymFunc f tbl = true` from `validSymFuncHeader` and a full `[0, bound)` block range. -/
+theorem validSymFunc_of_range {f : MirFunc} {tbl : List SymBlockInv} {bound : Nat}
+    (hhdr : validSymFuncHeader f tbl = true)
+    (hge : f.blocks.length ≤ bound)
+    (hrng : validSymBlockRange f tbl 0 bound = true) :
+    validSymFunc f tbl = true := by
+  unfold validSymFuncHeader at hhdr
+  unfold validSymBlockRange at hrng
+  unfold validSymFunc
+  dsimp only at hhdr ⊢
+  have hall : ((List.range f.blocks.length).all fun b => validSymBlockAt f tbl b) = true := by
+    rw [List.all_eq_true] at hrng ⊢
+    intro b hb
+    have hb' : b < bound := Nat.lt_of_lt_of_le (List.mem_range.mp hb) hge
+    have h := hrng b (List.mem_range.mpr hb')
+    simpa [Nat.zero_add] using h
+  unfold validSymBlockAt at hall
+  rw [hall, Bool.and_true]
+  exact hhdr
+
 /-- Extract the `Nat` payload of a concrete `Val` (`0` otherwise). -/
 def Val.asInt : Val → Nat
   | .int n => n

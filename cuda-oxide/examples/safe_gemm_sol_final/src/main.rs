@@ -419,30 +419,68 @@ fn validate_4096_walsh(
         "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline 4096x4096x4096 (all 16,777,216 BF16 elements exact!)"
     );
 
-    let b_tma_large = encode_tma_2d_f16_swizzled(&dev_b, M as u64, M as u64, 64, 32)?;
-    let dev_out_large = DeviceBuffer::<u32>::zeroed(stream, M * M / 2)?;
-    let c_tma_large = encode_tma_2d_bf16_out(&dev_out_large, M as u64, M as u64, 16, 16)?;
-    let prep_large = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline_large(cfg)?;
+    // Validate `gemm_sol_clc_multicast_4_stage_pipeline_large` (`tiles_m >= 32`, `N224` wave tail) on `8192 x 4096 x 64`.
+    const M_LARGE: usize = 8192;
+    const N_LARGE: usize = 4096;
+    const K_LARGE: usize = 64;
+    let k6 = |kk: usize| -> u32 { ((kk as u32).wrapping_mul(37).wrapping_add(11)) & 0x3F };
+    let r6 = |r: usize| -> u32 { ((r as u32).wrapping_mul(29).wrapping_add(19)) & 0x3F };
+    let c6 = |c: usize| -> u32 { ((c as u32).wrapping_mul(43).wrapping_add(53)) & 0x3F };
+    let fp6 = |pos: u32, kk: usize| -> f32 { (7 - 2 * (pos ^ k6(kk)).count_ones() as i32) as f32 };
+    let host_a_lg: Vec<u16> = (0..M_LARGE)
+        .flat_map(|i| (0..K_LARGE).map(move |kk| f16::from_f32(fp6(r6(i), kk)).to_bits()))
+        .collect();
+    let host_b_lg: Vec<u16> = (0..N_LARGE)
+        .flat_map(|j| (0..K_LARGE).map(move |kk| f16::from_f32(fp6(c6(j), kk)).to_bits()))
+        .collect();
+    let exp_lg: Vec<u16> = (0..64)
+        .map(|d| {
+            bf16::from_f32((K_LARGE as i64 * (7 - 2 * (d as u32).count_ones() as i64)) as f32)
+                .to_bits()
+        })
+        .collect();
+    let dev_a_lg = DeviceBuffer::from_host(stream, &host_a_lg)?;
+    let dev_b_lg = DeviceBuffer::from_host(stream, &host_b_lg)?;
+    let a_tma_lg = encode_tma_2d_f16_swizzled(&dev_a_lg, K_LARGE as u64, M_LARGE as u64, 64, 128)?;
+    let b_tma_lg = encode_tma_2d_f16_swizzled(&dev_b_lg, K_LARGE as u64, N_LARGE as u64, 64, 128)?;
+    let dev_out_lg = DeviceBuffer::<u32>::zeroed(stream, M_LARGE * N_LARGE / 2)?;
+    let c_tma_lg = encode_tma_2d_bf16_out(&dev_out_lg, N_LARGE as u64, M_LARGE as u64, 16, 16)?;
+    let tm_lg = (M_LARGE / 256) as u32;
+    let tn_lg = (N_LARGE / 128) as u32;
+    let tot_lg = (tm_lg * (tn_lg / 2)).div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
+    let prep_large = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline_large(
+        LaunchConfig1D::new(tot_lg * 2, 192, 0),
+    )?;
     unsafe {
         module.gemm_sol_clc_multicast_4_stage_pipeline_large(
             stream,
             &prep_large,
-            a_tma,
-            b_tma_large,
-            c_tma_large,
-            M as u32,
-            M as u32,
-            tiles_m,
-            tiles_n,
+            a_tma_lg,
+            b_tma_lg,
+            c_tma_lg,
+            N_LARGE as u32,
+            K_LARGE as u32,
+            tm_lg,
+            tn_lg,
         )?;
     }
     stream.synchronize()?;
-    let host_out_large = dev_out_large.to_host_vec(stream)?;
-    if host_out_large != host_out {
-        return Err("gemm_sol_clc_multicast_4_stage_pipeline_large 4096^3 output mismatch".into());
+    let host_out_lg = dev_out_lg.to_host_vec(stream)?;
+    for row in 0..M_LARGE {
+        for col in 0..N_LARGE {
+            let word = host_out_lg[(row * N_LARGE + col) / 2];
+            let got = if col % 2 == 0 {
+                (word & 0xFFFF) as u16
+            } else {
+                (word >> 16) as u16
+            };
+            if got != exp_lg[(r6(row) ^ c6(col)) as usize] {
+                return Err(format!("_large mismatch at C[{row},{col}]").into());
+            }
+        }
     }
     println!(
-        "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline_large 4096x4096x4096 (all 16,777,216 BF16 elements exact!)"
+        "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline_large 8192x4096x64 (all 33,554,432 BF16 elements exact!)"
     );
     Ok(())
 }

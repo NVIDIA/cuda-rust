@@ -13,8 +13,21 @@ open CudaOxide.Mir.Program
 open CudaOxide.Contracts.Program
 
 open Lean Elab Tactic Meta in
-/-- Precomputes `symTable`, `symMemEvents`, `symAssertEvents`, `symTmemEvents`, and `symRankEvents`
-    ONCE per module using a single native `evalExpr MirFunc` call. -/
+/-- Collapse `@OfNat.ofNat Nat (lit n) _` wrappers into 1-node raw `Literal.natVal n` literals (`8x` smaller AST). -/
+private partial def stripOfNatExpr (e : Expr) : Expr :=
+  match e with
+  | .app (.app (.app (.const ``OfNat.ofNat _) (.const ``Nat _)) lit@(.lit (.natVal _))) _ => lit
+  | .app f a => .app (stripOfNatExpr f) (stripOfNatExpr a)
+  | .lam n t b bi => .lam n (stripOfNatExpr t) (stripOfNatExpr b) bi
+  | .forallE n t b bi => .forallE n (stripOfNatExpr t) (stripOfNatExpr b) bi
+  | .letE n t v b nd => .letE n (stripOfNatExpr t) (stripOfNatExpr v) (stripOfNatExpr b) nd
+  | .mdata m b => .mdata m (stripOfNatExpr b)
+  | .proj s i b => .proj s i (stripOfNatExpr b)
+  | _ => e
+
+open Lean Elab Tactic Meta in
+/-- Precomputes `symTable`, `symMemEvents`, `symAssertEvents`, `symTmemEvents`, `symRankEvents`,
+    and chunked `mirValidWitness` (`16` blocks per kernel `type_checker` arena) ONCE per module. -/
 elab "mir_def_sym_table " f:ident : command => do
   Command.liftTermElabM do                                -- Enter Lean's term-elaboration environment
     let ns ← getCurrNamespace                             -- Read current namespace (`CudaOxide.Generated`)
@@ -26,34 +39,83 @@ elab "mir_def_sym_table " f:ident : command => do
     for h : i in [0 : tblVal.length] do                   -- Emit one small `symInv_i` constant per basic block
       let invName := ns ++ Name.mkSimple s!"symInv_{i}"   -- so `symTable.getD b` unfolds only block `b` in `whnf`
       addDecl <| Declaration.defnDecl {
-        name := invName, levelParams := [], type := invTy, value := toExpr tblVal[i],
+        name := invName, levelParams := [], type := invTy, value := stripOfNatExpr (toExpr tblVal[i]),
         hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
       invConsts := invConsts.push (mkConst invName)
     let tblTy ← Meta.mkAppM ``List #[invTy]
     let tblSpine ← Meta.mkListLit invTy invConsts.toList  -- Build `[symInv_0, symInv_1, ...]` list spine
+    let symTblName := ns ++ `symTable
     addDecl <| Declaration.defnDecl {                     -- Register `symTable` in the Lean environment
-      name := ns ++ `symTable, levelParams := [], type := tblTy, value := tblSpine,
+      name := symTblName, levelParams := [], type := tblTy, value := tblSpine,
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let memTy ← Meta.mkAppM ``List #[mkConst ``SymMemEvent]
     let memVal := collectSymMemEvents fVal tblVal         -- Pre-collect global and shared memory access events
     addAndCompile <| Declaration.defnDecl {
-      name := ns ++ `symMemEvents, levelParams := [], type := memTy, value := toExpr memVal,
+      name := ns ++ `symMemEvents, levelParams := [], type := memTy, value := stripOfNatExpr (toExpr memVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let assTy ← Meta.mkAppM ``List #[mkConst ``SymAssertEvent]
     let assVal := collectSymAssertEvents fVal tblVal      -- Pre-collect `mir.assert` candidate events
     addAndCompile <| Declaration.defnDecl {
-      name := ns ++ `symAssertEvents, levelParams := [], type := assTy, value := toExpr assVal,
+      name := ns ++ `symAssertEvents, levelParams := [], type := assTy, value := stripOfNatExpr (toExpr assVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let tmemTy ← Meta.mkAppM ``List #[mkConst ``SymTmemEvent]
     let tmemVal := collectSymTmemEvents fVal tblVal       -- Pre-collect Blackwell `TMEM` access events
     addAndCompile <| Declaration.defnDecl {
-      name := ns ++ `symTmemEvents, levelParams := [], type := tmemTy, value := toExpr tmemVal,
+      name := ns ++ `symTmemEvents, levelParams := [], type := tmemTy, value := stripOfNatExpr (toExpr tmemVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
     let rankTy ← Meta.mkAppM ``List #[mkConst ``SymRankEvent]
     let rankVal := collectSymRankEvents fVal tblVal       -- Pre-collect 2-CTA `map_shared_rank` peer-rank events
     addAndCompile <| Declaration.defnDecl {
-      name := ns ++ `symRankEvents, levelParams := [], type := rankTy, value := toExpr rankVal,
+      name := ns ++ `symRankEvents, levelParams := [], type := rankTy, value := stripOfNatExpr (toExpr rankVal),
       hints := ReducibilityHints.abbrev, safety := DefinitionSafety.safe }
+    if validSymFuncHeader fVal tblVal then                -- When `validSymFuncHeader` holds, check `16`-block `rfl` chunks
+      let tblExpr := mkConst symTblName                   -- so each chunk frees its C++ kernel `m_whnf_cache` immediately
+      let trueExpr := mkConst ``Bool.true
+      let reflTrue ← Meta.mkEqRefl trueExpr
+      let hdrLhs ← Meta.mkAppM ``validSymFuncHeader #[fExpr, tblExpr]
+      let hdrTy ← Meta.mkEq hdrLhs trueExpr
+      let hdrName := ns ++ `mirValidHdr
+      addDecl <| Declaration.thmDecl {
+        name := hdrName, levelParams := [], type := hdrTy, value := reflTrue }
+      let chunkSz : Nat := 16
+      let numChunks := (fVal.blocks.length + chunkSz - 1) / chunkSz
+      let mut accBound : Nat := 0
+      let mut accPf ← do
+        let zExpr := mkRawNatLit 0
+        let lhs0 ← Meta.mkAppM ``validSymBlockRange #[fExpr, tblExpr, zExpr, zExpr]
+        let ty0 ← Meta.mkEq lhs0 trueExpr
+        let nm0 := ns ++ `mirValidChkBase
+        addDecl <| Declaration.thmDecl { name := nm0, levelParams := [], type := ty0, value := reflTrue }
+        pure (mkConst nm0)
+      let mut allOk := true
+      for c in [0 : numChunks] do
+        if allOk then
+          let start := c * chunkSz
+          if validSymBlockRange fVal tblVal start chunkSz then
+            let sExpr := mkRawNatLit start
+            let cExpr := mkRawNatLit chunkSz
+            let chkLhs ← Meta.mkAppM ``validSymBlockRange #[fExpr, tblExpr, sExpr, cExpr]
+            let chkTy ← Meta.mkEq chkLhs trueExpr
+            let chkName := ns ++ Name.mkSimple s!"mirValidChk_{c}"
+            addDecl <| Declaration.thmDecl {
+              name := chkName, levelParams := [], type := chkTy, value := reflTrue }
+            accPf ← Meta.mkAppOptM ``validSymBlockRange_append #[
+              some fExpr, some tblExpr, some (mkRawNatLit accBound), some cExpr,
+              some accPf, some (mkConst chkName)]
+            accBound := accBound + chunkSz
+          else
+            allOk := false
+      if allOk then
+        let lenLhs ← Meta.mkAppM ``List.length #[← Meta.mkAppM ``MirFunc.blocks #[fExpr]]
+        let leGoal ← Meta.mkAppM ``LE.le #[lenLhs, mkRawNatLit accBound]
+        let lePf ← Meta.mkDecideProof leGoal
+        let fullPf ← Meta.mkAppOptM ``validSymFunc_of_range #[
+          some fExpr, some tblExpr, some (mkRawNatLit accBound),
+          some (mkConst hdrName), some lePf, some accPf]
+        let fullLhs ← Meta.mkAppM ``validSymFunc #[fExpr, tblExpr]
+        let fullTy ← Meta.mkEq fullLhs trueExpr
+        addDecl <| Declaration.thmDecl {
+          name := ns ++ `mirValidWitness, levelParams := [], type := fullTy, value := fullPf }
 
 open Lean Elab Tactic Meta in
 /-- Generic `MetaM` witness binder: evaluates closed `lhs` to native value of type `α`,
@@ -510,8 +572,17 @@ open Lean Elab Tactic Meta in
 partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
   if fuel == 0 then return
   if (← getGoals).isEmpty then return
-  if (← try evalTactic (← `(tactic| trivial)); pure true catch _ => pure false) then return
-  let tgt ← withMainContext do whnfR (← instantiateMVars (← getMainTarget))
+  let rawTgt ← withMainContext do instantiateMVars (← getMainTarget)
+  if rawTgt.isConstOf ``True then
+    evalTactic (← `(tactic| exact True.intro))
+    return
+  for d in (← withMainContext getLCtx) do
+    if !d.isImplementationDetail && (← withMainContext do instantiateMVars d.type).isConstOf ``False then
+      let pf ← withMainContext do mkAppOptM ``False.elim #[some rawTgt, some d.toExpr]
+      (← getMainGoal).assign pf
+      replaceMainGoal []
+      return
+  let tgt ← withMainContext do whnfR rawTgt
   if tgt.isAppOfArity ``And 2 then                        -- Step 1: Split `P ∧ Q` goals first so each event is solved in isolation
     evalTactic (← `(tactic| constructor))
     let gs ← getGoals
@@ -557,6 +628,7 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
                land_mask_65535_rev,
                and_true, true_and, and_false, false_and,
                or_true, true_or, or_false, false_or, not_true_eq_false, not_false_eq_true,
+               false_implies, true_implies, Bool.false_eq_true, Bool.true_eq_false,
                not_or, prop_not_not,
                List.mem_cons, List.not_mem_nil, forall_eq_or_imp, forall_eq,
                Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
@@ -707,7 +779,7 @@ elab "mir_solve_vc" : tactic => solveVcGoals 512 16
 macro "mir_vc" f:ident : tactic =>
   `(tactic| (
       unfold CudaOxide.Mir.Program.MirFunc.validInput CudaOxide.Mir.Program.MirFunc.validThread
-      dsimp only [$f:ident, CudaOxide.Mir.Program.reqRelsHold, CudaOxide.Mir.Program.ReqRel.holds, CudaOxide.Mir.Program.ReqExpr.checkedOk, CudaOxide.Mir.Program.ReqExpr.eval, List.foldr, List.all, Option.isNone, buildWriteWitnessSym, symSlotGuardOpt, symPairRaceOblig, Option.getD, eq_self, Bool.false_eq_true, ↓reduceIte]
+      dsimp only [$f:ident, CudaOxide.Mir.Program.reqRelsHold, CudaOxide.Mir.Program.ReqRel.holds, CudaOxide.Mir.Program.ReqExpr.checkedOk, CudaOxide.Mir.Program.ReqExpr.eval, List.foldr, List.all, Option.isNone, buildWriteWitnessSym, symSlotGuardOpt, symPairRaceOblig, Option.getD, eq_self, Bool.false_eq_true, Bool.true_eq_false, false_implies, true_implies, and_true, true_and, ↓reduceIte]
       mir_solve_vc))
 
 end CudaOxide.Proofs.Program

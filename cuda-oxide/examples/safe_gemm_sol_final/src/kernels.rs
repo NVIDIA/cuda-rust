@@ -29,10 +29,6 @@ const MED_SMEM_TOTAL_BYTES: usize = 2 * MED_B_SMEM_OFFSET;
 /// Across the 2-CTA cluster (`cta_group::2`), the pair loads a `256 x 64` `A` slice per K-step.
 const A_TILE_BYTES: u32 = 128 * 64 * 2;
 
-/// Byte size of one `32 x 64` `f16` `B` sub-panel (`4,096` bytes) used on `N192` wave-tail tiles in `_large`.
-/// Allows 2D TMA box transfers in multiples of `32` N-columns (`3 x 32 = 96` per CTA for `N192`).
-const B_PANEL32_BYTES: usize = 32 * 64 * 2;
-
 /// Byte size of one per-CTA `128 x 64` `f16` `B` tile for full `N = 256` output tiles (`16,384` bytes).
 /// Across the 2-CTA cluster, both CTAs together receive `256 x 64` `f16` elements (`32 KiB`).
 const B_TILE_BYTES_256: u32 = 128 * 64 * 2;
@@ -196,6 +192,10 @@ mod kernels {
     #[expect(
         clippy::collapsible_if,
         reason = "keep warp-uniform branch separate from lane-0 elect to avoid MIR short-circuit join block and preserve PTX register layout"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "verified GPU kernel entry passes flat #[grid_constant] TMA descriptors and scalar dimensions"
     )]
     #[kernel(launch_context = lc)]
     #[cluster_launch(2, 1, 1)]
@@ -748,8 +748,8 @@ mod kernels {
         requires = (
             k >= 64,
             n == _tiles_n * 128,
-            tiles_m >= 1,
-            _tiles_n >= 2,
+            tiles_m >= 32,
+            _tiles_n >= 16,
         ),
     )]
     #[verify(
@@ -831,7 +831,7 @@ mod kernels {
         let _ = lc;
         let num_stages: usize = NUM_SMEM_STAGES;
         let b_smem_offset: usize = B_SMEM_OFFSET;
-        let swizzle_g: u32 = if tiles_m == 16 { 2 } else { 8 };
+        let swizzle_g: u32 = 8;
 
         let tid = thread::threadIdx_x();
         let warp_id = warp::warp_id();
@@ -887,19 +887,8 @@ mod kernels {
                 let num_waves = (wide_total + (B200_CLUSTER_PAIRS - 1)) / B200_CLUSTER_PAIRS;
                 let work_total = num_waves * B200_CLUSTER_PAIRS;
                 let num_convert = work_total - wide_total;
-                let use_n224 = tiles_m >= 32;
-                let full_tiles = if use_n224 {
-                    wide_total - 7 * num_convert
-                } else {
-                    wide_total - 3 * num_convert
-                };
-                let head_cols = if use_n224 {
-                    wide_tiles_n - 7
-                } else if tiles_m == 16 {
-                    wide_tiles_n - 9
-                } else {
-                    wide_tiles_n - 3
-                };
+                let full_tiles = wide_total - 7 * num_convert;
+                let head_cols = wide_tiles_n - 7;
                 let head_tiles = tiles_m * head_cols;
                 let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
@@ -927,34 +916,16 @@ mod kernels {
                             };
                             let tn = n_start + in_group % band_w;
                             (tm, tn * 256, TILE_KIND_N256)
-                        } else if use_n224 {
-                            if raw_tile_idx < full_tiles {
-                                let rem = raw_tile_idx - head_tiles;
-                                let t = rem / 7;
-                                let sub = rem % 7;
-                                (t, (head_cols + sub) * 256, TILE_KIND_N256)
-                            } else {
-                                let tail = raw_tile_idx - full_tiles;
-                                let t = (full_tiles - head_tiles) / 7 + (tail / 8);
-                                let sub = tail & 7;
-                                (t, head_cols * 256 + sub * 224, TILE_KIND_N224)
-                            }
                         } else if raw_tile_idx < full_tiles {
                             let rem = raw_tile_idx - head_tiles;
-                            let t = rem / 3;
-                            let sub = rem % 3;
-                            let band = t / tiles_m;
-                            let tm = t % tiles_m;
-                            let tn = head_cols + band * 3 + sub;
-                            (tm, tn * 256, TILE_KIND_N256)
+                            let t = rem / 7;
+                            let sub = rem % 7;
+                            (t, (head_cols + sub) * 256, TILE_KIND_N256)
                         } else {
                             let tail = raw_tile_idx - full_tiles;
-                            let t = (full_tiles - head_tiles) / 3 + (tail / 4);
-                            let sub = tail & 3;
-                            let band = t / tiles_m;
-                            let tm = t % tiles_m;
-                            let tn_base = head_cols + band * 3;
-                            (tm, tn_base * 256 + sub * 192, TILE_KIND_N192)
+                            let t = (full_tiles - head_tiles) / 7 + (tail / 8);
+                            let sub = tail & 7;
+                            (t, head_cols * 256 + sub * 224, TILE_KIND_N224)
                         };
 
                         let packed_col = (col_bf16_base >> 5) | (tile_kind << 30);
@@ -966,18 +937,12 @@ mod kernels {
                         tile_seq += 1;
 
                         let m_offset = (tile_m * 256 + my_rank * 128) as i32;
-                        let b_n_offset = if tile_kind == TILE_KIND_N192 {
-                            (col_bf16_base + my_rank * 96) as i32
-                        } else if tile_kind == TILE_KIND_N224 {
+                        let b_n_offset = if tile_kind == TILE_KIND_N224 {
                             (col_bf16_base + my_rank * 112) as i32
                         } else {
                             (col_bf16_base + my_rank * 128) as i32
                         };
-                        let tx_bytes = if tile_kind == TILE_KIND_N192 {
-                            (A_TILE_BYTES + B_TILE_BYTES_192) * 2
-                        } else {
-                            (A_TILE_BYTES + B_TILE_BYTES_256) * 2
-                        };
+                        let tx_bytes = (A_TILE_BYTES + B_TILE_BYTES_256) * 2;
 
                         let clc_prefetch_k = k_iters.saturating_sub(4);
                         let mut k_idx: u32 = 0;
@@ -1012,49 +977,6 @@ mod kernels {
                                 aliased_bar,
                                 self_mask,
                             );
-                            if tile_kind == TILE_KIND_N192 {
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr.add(B_PANEL32_BYTES),
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset + 32,
-                                    aliased_bar,
-                                    self_mask,
-                                );
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr.add(B_PANEL32_BYTES * 2),
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset + 64,
-                                    aliased_bar,
-                                    self_mask,
-                                );
-                            } else if tiles_m == 16 {
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr.add(B_PANEL32_BYTES),
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset + 32,
-                                    aliased_bar,
-                                    self_mask,
-                                );
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr.add(B_PANEL32_BYTES * 2),
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset + 64,
-                                    aliased_bar,
-                                    self_mask,
-                                );
-                                cp_async_bulk_tensor_2d_g2s_multicast_cg2(
-                                    smem_b_ptr.add(B_PANEL32_BYTES * 3),
-                                    b_tma,
-                                    k_base,
-                                    b_n_offset + 96,
-                                    aliased_bar,
-                                    self_mask,
-                                );
-                            }
                             if k_idx == clc_prefetch_k {
                                 let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR, 1, 16);
                                 if elect_one_cta {
@@ -1122,9 +1044,7 @@ mod kernels {
                     }
                     let packed_col = TILE_INFO[t_slot * 4 + 1];
                     let tile_kind = packed_col >> 30;
-                    let idesc = if tile_kind == TILE_KIND_N192 {
-                        IDESC_192
-                    } else if tile_kind == TILE_KIND_N224 {
+                    let idesc = if tile_kind == TILE_KIND_N224 {
                         IDESC_224
                     } else {
                         IDESC_256
@@ -1241,7 +1161,6 @@ mod kernels {
                 tcgen05_fence_after_thread_sync();
 
                 let tile_row_base = tile_m * 256 + my_rank * 128 + warp_id * 32;
-                let col_chunks: u32 = if tile_kind == TILE_KIND_N192 { 3 } else { 4 };
 
                 let mut tmem_row_block = 0u32;
                 while tmem_row_block < 2 {
@@ -1250,7 +1169,7 @@ mod kernels {
 
                     let mut col_chunk = 0u32;
                     #[unroll(never)]
-                    while col_chunk < col_chunks {
+                    while col_chunk < 4 {
                         let col_offset = col_chunk * 64;
 
                         let regs = tcgen05_ld_16x256b_x8_pure(
@@ -1354,6 +1273,10 @@ mod kernels {
     #[expect(
         clippy::collapsible_if,
         reason = "keep warp-uniform branch separate from lane-0 elect to avoid MIR short-circuit join block and preserve PTX register layout"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "verified GPU kernel entry passes flat #[grid_constant] TMA descriptors and scalar dimensions"
     )]
     #[kernel(launch_context = lc)]
     #[programmatic_dependent_launch]

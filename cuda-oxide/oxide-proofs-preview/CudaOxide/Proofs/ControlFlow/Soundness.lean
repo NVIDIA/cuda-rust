@@ -109,13 +109,12 @@ theorem execBlockOpsCached_eq (cfg : ControlFlowCfg) (b : Nat) (st : CtaState) (
 
 
 /-- Propagate one sweep across all blocks joining `if/else` diamonds per `visitedPosBodies` phase. -/
-def propagateOnce (cfg : ControlFlowCfg) (sig commitBars : List Nat)
-    (metaList : List (Nat × Bool × GuardExpr × Bool × List (BranchCond × Nat)))
+def propagateOnce (cfg : ControlFlowCfg) (clusterBars commitBars : List Nat)
+    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List (BranchCond × Nat)))
     (inv : StateMap) : StateMap :=
-  metaList.foldl (fun acc (b, isPosBody, blkGuard, inCycle, succEdges) =>
+  metaList.foldl (fun acc (b, isPosBody, blkGuard, inCycle, warpSigBars, succEdges) =>
     let cur := acc.getD b []
     let ops := (cfg.blockAt b).ops
-    let hasWarp := blkGuard.hasWarpFilter
     cur.foldl (fun acc2 st =>
       match execBlockOpsCached cfg b isPosBody blkGuard inCycle st ops with
       | none => acc2
@@ -126,18 +125,18 @@ def propagateOnce (cfg : ControlFlowCfg) (sig commitBars : List Nat)
               | _ => true
             if !enabled then acc3
             else
-              match stepEdgeWith sig commitBars hasWarp outSt cond with
+              match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
               | none => acc3
               | some nextSt => joinStateAt acc3 dst nextSt) acc2) acc) inv
 
 /-- Iterate `propagateOnce` `fuel` times until the abstract `StateMap` fixpoint stabilizes. -/
-def propagateLoop (cfg : ControlFlowCfg) (sig commitBars : List Nat)
-    (metaList : List (Nat × Bool × GuardExpr × Bool × List (BranchCond × Nat))) :
+def propagateLoop (cfg : ControlFlowCfg) (clusterBars commitBars : List Nat)
+    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List (BranchCond × Nat))) :
     Nat → StateMap → StateMap
   | 0, inv => inv
   | fuel + 1, inv =>
-      let next := propagateOnce cfg sig commitBars metaList inv
-      if next == inv then inv else propagateLoop cfg sig commitBars metaList fuel next
+      let next := propagateOnce cfg clusterBars commitBars metaList inv
+      if next == inv then inv else propagateLoop cfg clusterBars commitBars metaList fuel next
 
 /-- Infer the abstract inductive `StateMap` for `cfg` (`O(blocks)` space & time). -/
 def inferStateMap (cfg : ControlFlowCfg) : StateMap :=
@@ -145,19 +144,20 @@ def inferStateMap (cfg : ControlFlowCfg) : StateMap :=
   | 0 => []
   | n + 1 =>
       let posBodies := posLoopExitBodies cfg
-      let sig := signaledBarrierIds cfg
+      let clusterBars := clusterSignaledBarrierIds cfg
       let commitBars := committedTmemBarrierIds cfg
       let metaList := (List.range (n + 1)).map fun b =>
-        (b, decide (b ∈ posBodies), activeGuardAt cfg b, isCyclicBlockBool cfg b, ctaSuccs cfg b)
+        (b, decide (b ∈ posBodies), activeGuardAt cfg b, isCyclicBlockBool cfg b,
+         warpWaitSignaledBarsAt cfg b, ctaSuccs cfg b)
       let init : StateMap := [CtaState.initial cfg] :: List.replicate n []
-      propagateLoop cfg sig commitBars metaList (4 * (n + 2)) init
+      propagateLoop cfg clusterBars commitBars metaList (4 * (n + 2)) init
 
 /-- Verify in `O(blocks)` time that `inv` is an inductive abstract certificate for `cfg`. -/
 def validStateMap (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   decide (0 < cfg.blocks.length) &&
   ((inv.getD 0 []).any fun s0 => s0.subsumes (CtaState.initial cfg)) &&
   let posBodies := posLoopExitBodies cfg
-  let sig := signaledBarrierIds cfg
+  let clusterBars := clusterSignaledBarrierIds cfg
   let commitBars := committedTmemBarrierIds cfg
   (List.range cfg.blocks.length).all fun b =>
     let cur := inv.getD b []
@@ -166,7 +166,7 @@ def validStateMap (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap) :
       let blkGuard := activeGuardAt cfg b
       let inCycle := isCyclicBlockBool cfg b
       let isPos := decide (b ∈ posBodies)
-      let hasWarp := blkGuard.hasWarpFilter
+      let warpSigBars := warpWaitSignaledBarsAt cfg b
       let blk := cfg.blockAt b
       cur.all fun st =>
         match execBlockOpsCached cfg b isPos blkGuard inCycle st blk.ops with
@@ -175,9 +175,85 @@ def validStateMap (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap) :
             (!blk.isReturn || validReturnState requireTmem outSt) &&
             ((enabledCtaSuccs cfg b outSt).all fun (cond, dst) =>
               decide (dst < cfg.blocks.length) &&
-              match stepEdgeWith sig commitBars hasWarp outSt cond with
+              match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
               | none => false
               | some nextSt => (inv.getD dst []).any fun dstSt => dstSt.subsumes nextSt)
+
+/-- Entry-block (`block 0`) header check of `validStateMap`. -/
+def validStateMapHeader (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
+  decide (0 < cfg.blocks.length) &&
+  ((inv.getD 0 []).any fun s0 => s0.subsumes (CtaState.initial cfg))
+
+/-- Single-block step of `validStateMap` at basic block `b`. -/
+def validStateBlockAt (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap)
+    (posBodies clusterBars commitBars : List Nat) (b : Nat) : Bool :=
+  let cur := inv.getD b []
+  if cur.isEmpty then true
+  else
+    let blkGuard := activeGuardAt cfg b
+    let inCycle := isCyclicBlockBool cfg b
+    let isPos := decide (b ∈ posBodies)
+    let warpSigBars := warpWaitSignaledBarsAt cfg b
+    let blk := cfg.blockAt b
+    cur.all fun st =>
+      match execBlockOpsCached cfg b isPos blkGuard inCycle st blk.ops with
+      | none => false
+      | some outSt =>
+          (!blk.isReturn || validReturnState requireTmem outSt) &&
+          ((enabledCtaSuccs cfg b outSt).all fun (cond, dst) =>
+            decide (dst < cfg.blocks.length) &&
+            match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
+            | none => false
+            | some nextSt => (inv.getD dst []).any fun dstSt => dstSt.subsumes nextSt)
+
+/-- Check `validStateBlockAt` over the half-open block interval `[start, start + count)`. -/
+def validStateBlockRange (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap)
+    (posBodies clusterBars commitBars : List Nat) (start count : Nat) : Bool :=
+  (List.range count).all fun k =>
+    validStateBlockAt requireTmem cfg inv posBodies clusterBars commitBars (start + k)
+
+/-- Inductive step combining `validStateBlockRange ... 0 start` with `validStateBlockRange ... start count`. -/
+theorem validStateBlockRange_append {requireTmem : Bool} {cfg : ControlFlowCfg} {inv : StateMap}
+    {posBodies clusterBars commitBars : List Nat} {start count : Nat}
+    (h1 : validStateBlockRange requireTmem cfg inv posBodies clusterBars commitBars 0 start = true)
+    (h2 : validStateBlockRange requireTmem cfg inv posBodies clusterBars commitBars start count = true) :
+    validStateBlockRange requireTmem cfg inv posBodies clusterBars commitBars 0 (start + count) = true := by
+  unfold validStateBlockRange at *
+  rw [List.all_eq_true] at *
+  intro k hk
+  rw [List.mem_range, Nat.zero_add] at *
+  by_cases hlt : k < start
+  · have h := h1 k (List.mem_range.mpr hlt)
+    simpa [Nat.zero_add] using h
+  · have h := h2 (k - start) (List.mem_range.mpr (by omega))
+    have heq : start + (k - start) = k := by omega
+    rwa [heq] at h
+
+/-- Assemble `validStateMap requireTmem cfg inv = true` from `validStateMapHeader` and a full `[0, bound)` block range. -/
+theorem validStateMap_of_range {requireTmem : Bool} {cfg : ControlFlowCfg} {inv : StateMap}
+    {posBodies clusterBars commitBars : List Nat} {bound : Nat}
+    (hpb : posLoopExitBodies cfg = posBodies)
+    (hcb : clusterSignaledBarrierIds cfg = clusterBars)
+    (hcm : committedTmemBarrierIds cfg = commitBars)
+    (hhdr : validStateMapHeader cfg inv = true)
+    (hge : cfg.blocks.length ≤ bound)
+    (hrng : validStateBlockRange requireTmem cfg inv posBodies clusterBars commitBars 0 bound = true) :
+    validStateMap requireTmem cfg inv = true := by
+  subst hpb; subst hcb; subst hcm
+  unfold validStateMapHeader at hhdr
+  unfold validStateBlockRange at hrng
+  unfold validStateMap
+  dsimp only at hhdr ⊢
+  have hall : ((List.range cfg.blocks.length).all fun b =>
+      validStateBlockAt requireTmem cfg inv (posLoopExitBodies cfg) (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg) b) = true := by
+    rw [List.all_eq_true] at hrng ⊢
+    intro b hb
+    have hb' : b < bound := Nat.lt_of_lt_of_le (List.mem_range.mp hb) hge
+    have h := hrng b (List.mem_range.mpr hb')
+    simpa [Nat.zero_add] using h
+  unfold validStateBlockAt at hall
+  rw [hall, Bool.and_true]
+  exact hhdr
 
 /-- Inductive simulation theorem: every concrete reachable state `(b, st)` (`CtaReachable cfg b st`)
     is subsumed by an abstract summary `abs ∈ inv.getD b []`. -/
@@ -211,8 +287,8 @@ theorem ctaReachable_subsumed {requireTmem : Bool} {cfg : ControlFlowCfg} {inv :
           have hedgeA := enabledCtaSuccs_mono hsubOut hedge
           have hedge_ok := List.all_eq_true.mp hedges (cond, dst) hedgeA
           rcases Bool.and_eq_true_iff.mp hedge_ok with ⟨_, hstep_ok⟩
-          have hse : stepEdgeWith (signaledBarrierIds cfg) (committedTmemBarrierIds cfg)
-              (activeGuardAt cfg blk).hasWarpFilter outAbs cond = stepEdge cfg blk outAbs cond := rfl
+          have hse : stepEdgeWith (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg)
+              (warpWaitSignaledBarsAt cfg blk) outAbs cond = stepEdge cfg blk outAbs cond := rfl
           rw [hse] at hstep_ok
           cases htrA : stepEdge cfg blk outAbs cond with
           | none => rw [htrA] at hstep_ok; contradiction
@@ -264,8 +340,8 @@ theorem safeCtaExecution_of_stateMap {requireTmem : Bool} {cfg : ControlFlowCfg}
         have he := List.all_eq_true.mp hedges_ok (cond, dst) hedgeA
         rcases Bool.and_eq_true_iff.mp he with ⟨hdst, hstep⟩
         refine ⟨of_decide_eq_true hdst, ?_⟩
-        have hse : stepEdgeWith (signaledBarrierIds cfg) (committedTmemBarrierIds cfg)
-            (activeGuardAt cfg b).hasWarpFilter outAbs cond = stepEdge cfg b outAbs cond := rfl
+        have hse : stepEdgeWith (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg)
+            (warpWaitSignaledBarsAt cfg b) outAbs cond = stepEdge cfg b outAbs cond := rfl
         rw [hse] at hstep
         cases hsA : stepEdge cfg b outAbs cond with
         | none => rw [hsA] at hstep; contradiction
@@ -289,51 +365,163 @@ theorem noUnbackpressuredLoop_of_check {cfg : ControlFlowCfg}
   have hcert := List.all_eq_true.mp hcheck (prod, cons, bp) hmem -- Extract its unreachability certificate
   exact not_pathAvoiding_of_certify hcert                   -- Apply `not_pathAvoiding_of_certify`
 
+/-- Verify in `O(V + E)` that `vis` is a forward-closed superset of all blocks reachable from `0`. -/
+def validForwardSuperset (cfg : ControlFlowCfg) (vis : List Nat) : Bool :=
+  (decide (0 ≥ cfg.blocks.length) || vis.contains 0) &&
+  ((List.range cfg.blocks.length).all fun x =>
+    !vis.contains x ||
+    ((cfg.blockAt x).succs.all fun (_, w) => decide (w ≥ cfg.blocks.length) || vis.contains w))
+
+/-- Helper: forward edge-closure of `vis` propagates `vis.contains` along `PathAvoiding cfg []`. -/
+theorem mem_forwardSuperset_step {cfg : ControlFlowCfg} {vis : List Nat}
+    (hclosed : ((List.range cfg.blocks.length).all fun x =>
+      !vis.contains x ||
+      ((cfg.blockAt x).succs.all fun (_, w) => decide (w ≥ cfg.blocks.length) || vis.contains w)) = true)
+    {u v : Nat} (hp : PathAvoiding cfg [] u v) (hu : vis.contains u = true) :
+    vis.contains v = true := by
+  induction hp with
+  | refl _ _ => exact hu
+  | @step x w _ cond hbx _ hedge hrest ih =>
+      have hx := List.all_eq_true.mp hclosed x (List.mem_range.mpr hbx)
+      rw [hu] at hx; simp only [Bool.not_true, Bool.false_or] at hx
+      have hw := List.all_eq_true.mp hx (cond, w) hedge
+      have hwlt : w < cfg.blocks.length := by cases hrest with | refl hb _ => exact hb | step hb _ _ _ => exact hb
+      rcases Bool.or_eq_true_iff.mp hw with hge | hmem
+      · have hge' : w ≥ cfg.blocks.length := of_decide_eq_true hge; omega
+      · exact ih hmem
+
+/-- Soundness of `validForwardSuperset`: every block `u` with `PathAvoiding cfg [] 0 u` satisfies `vis.contains u`. -/
+theorem mem_forwardSuperset_of_pathAvoiding {cfg : ControlFlowCfg} {vis : List Nat} {u : Nat}
+    (hfwd : validForwardSuperset cfg vis = true)
+    (hp : PathAvoiding cfg [] 0 u) :
+    vis.contains u = true := by
+  rcases Bool.and_eq_true_iff.mp hfwd with ⟨h0, hclosed⟩
+  have h0lt : 0 < cfg.blocks.length := by cases hp with | refl hb _ => exact hb | step hb _ _ _ => exact hb
+  have h0mem : vis.contains 0 = true := by
+    rcases Bool.or_eq_true_iff.mp h0 with hge | hm
+    · have hge' : 0 ≥ cfg.blocks.length := of_decide_eq_true hge; omega
+    · exact hm
+  exact mem_forwardSuperset_step hclosed hp h0mem
+
+/-- Verify in `O(V + E)` that `vis` is a backward-closed superset of all blocks with an `avoid`-free path into `dsts`. -/
+def validBackwardSuperset (cfg : ControlFlowCfg) (avoid dsts vis : List Nat) : Bool :=
+  (dsts.all fun d => avoid.contains d || decide (d ≥ cfg.blocks.length) || vis.contains d) &&
+  ((List.range cfg.blocks.length).all fun x =>
+    avoid.contains x ||
+    ((cfg.blockAt x).succs.all fun (_, w) => !vis.contains w || vis.contains x))
+
+/-- Soundness of `validBackwardSuperset`: any `PathAvoiding cfg avoid u dst` with `dst ∈ dsts` forces `vis.contains u`. -/
+theorem mem_backwardSuperset_of_pathAvoiding {cfg : ControlFlowCfg} {avoid dsts vis : List Nat} {u dst : Nat}
+    (hbwd : validBackwardSuperset cfg avoid dsts vis = true)
+    (hp : PathAvoiding cfg avoid u dst)
+    (hdst : dst ∈ dsts) :
+    vis.contains u = true := by
+  rcases Bool.and_eq_true_iff.mp hbwd with ⟨hdsts, hclosed⟩
+  induction hp with
+  | @refl d hbd havd =>
+      have hd := List.all_eq_true.mp hdsts d hdst
+      rcases Bool.or_eq_true_iff.mp hd with hleft | hmem
+      · rcases Bool.or_eq_true_iff.mp hleft with hav | hge
+        · exact False.elim (havd (List.contains_iff_mem.mp hav))
+        · have hge' : d ≥ cfg.blocks.length := of_decide_eq_true hge; omega
+      · exact hmem
+  | @step x w _ cond hbx havx hedge _ ih =>
+      have hwVis := ih hdst
+      have hx := List.all_eq_true.mp hclosed x (List.mem_range.mpr hbx)
+      rcases Bool.or_eq_true_iff.mp hx with hav | hsuccs
+      · exact False.elim (havx (List.contains_iff_mem.mp hav))
+      · have hw := List.all_eq_true.mp hsuccs (cond, w) hedge
+        dsimp only at hw; rw [hwVis] at hw; simpa using hw
+
+/-- Two-backward-walk `O(V + E)` checker for `NoDivergentBypass`:
+    1. Walk backward once from `[target]` (`reachesTarget`),
+    2. Walk backward once from `rets` avoiding `[target]` (`reachesRetAvoid`),
+    3. Check that no reachable non-CTA-uniform split `u ∈ reach0` lies in both sets. -/
+def checkNoDivergentBypassWith (cfg revCfg : ControlFlowCfg) (reach0 rets : List Nat) (target : Nat) : Bool :=
+  let fuel := cfg.blocks.length + 1
+  let reachesTarget := bfsWaveAvoiding revCfg [] fuel [target] []
+  let reachesRetAvoid := bfsWaveAvoiding revCfg [target] fuel rets []
+  validBackwardSuperset cfg [] [target] reachesTarget &&
+  validBackwardSuperset cfg [target] rets reachesRetAvoid &&
+  (reach0.all fun u =>
+    isCtaUniformSplit cfg u || !reachesTarget.contains u || !reachesRetAvoid.contains u)
+
+/-- Soundness of the 2-backward-walk `checkNoDivergentBypassWith` checker. -/
+theorem noDivergentBypass_of_checkWith {cfg revCfg : ControlFlowCfg} {reach0 : List Nat} {target : Nat}
+    (hfwd0 : validForwardSuperset cfg reach0 = true)
+    (h : checkNoDivergentBypassWith cfg revCfg reach0 (returnBlocks cfg) target = true) :
+    NoDivergentBypass cfg target := by
+  unfold checkNoDivergentBypassWith at h
+  dsimp only at h
+  rcases Bool.and_eq_true_iff.mp h with ⟨hb12, hdisj⟩
+  rcases Bool.and_eq_true_iff.mp hb12 with ⟨hbTgt, hbRet⟩
+  intro u hp0u hnotUni hpuTgt ret hret hpAvoid
+  have huReach0 : reach0.contains u = true := mem_forwardSuperset_of_pathAvoiding hfwd0 hp0u
+  have huTgt := mem_backwardSuperset_of_pathAvoiding hbTgt hpuTgt (List.Mem.head _)
+  have huRet := mem_backwardSuperset_of_pathAvoiding hbRet hpAvoid hret
+  have huCheck := List.all_eq_true.mp hdisj u (List.contains_iff_mem.mp huReach0)
+  rw [hnotUni, huTgt, huRet] at huCheck
+  contradiction
+
 /-- Check `UniformBarriers cfg` against a precomputed `inv : StateMap` in `O(blocks)` time. -/
 def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
+  let revCfg := reverseCfg cfg
+  let reach0 := reachableNodesAvoiding cfg 0 []
+  let rets := returnBlocks cfg
   decide (0 < countEffectiveBarriers cfg) &&
+  validForwardSuperset cfg reach0 &&
   ((syncBarrierBlocks cfg).all fun b =>
     decide (activeGuardAt cfg b = .tr) &&
-    (isCyclicBlockBool cfg b ||
-      (returnBlocks cfg).all fun ret => certifyUnreachable cfg [b] 0 ret)) &&
+    (isCyclicBlockBool cfg b || checkNoDivergentBypassWith cfg revCfg reach0 rets b)) &&
   ((decide (cyclicBarrierBlocks cfg = []) || decide (cyclicBarrierLoopBodyStarts cfg ≠ [])) &&
    (cyclicBarrierLoopBodyStarts cfg).all fun (hdr, body) =>
-    ((returnBlocks cfg).all fun ret => certifyUnreachable cfg [hdr] 0 ret) &&
+    checkNoDivergentBypassWith cfg revCfg reach0 rets hdr &&
     ((cyclicBarrierBlocks cfg).all fun cb => certifyUnreachable cfg [cb] body hdr) &&
-    ((returnBlocks cfg).all fun ret => certifyUnreachable cfg [hdr] body ret)) &&
-  ((signaledMbarReadyBlocks cfg).all fun rBlk =>
-    (returnBlocks cfg).all fun ret => certifyUnreachable cfg [rBlk] 0 ret) &&
+    (rets.all fun ret => certifyUnreachable cfg [hdr] body ret)) &&
+  ((signaledMbarReadyBlocks cfg).all fun rBlk => checkNoDivergentBypassWith cfg revCfg reach0 rets rBlk) &&
   ((unsyncedDsmemBlocks cfg).all fun dBlk =>
     let postSyncs := (clusterSyncBlocks cfg).filter (· != dBlk)
-    (returnBlocks cfg).all fun ret => certifyUnreachable cfg postSyncs dBlk ret) &&
-  ((sharedReadSites cfg).all fun (s, rBlk) =>
-    certifyUnreachable cfg (sharedInitDominators cfg s) 0 rBlk) &&
+    rets.all fun ret => certifyUnreachable cfg postSyncs dBlk ret) &&
+  ((List.range cfg.numShared).all fun s =>
+    let rBlks := exposedSharedReadBlocks cfg s
+    rBlks.isEmpty ||
+    let doms := sharedInitDominators cfg s
+    rBlks.all fun rBlk => certifyUnreachable cfg doms 0 rBlk) &&
+  ((warpSyncBlocks cfg).all fun wBlk =>
+    ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) &&
+    (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY) &&
+  ((exposedPdlDepBlocks cfg).all fun pBlk =>
+    certifyUnreachable cfg (pdlWaitBlocks cfg) 0 pBlk) &&
   validMbarArrivalCounts cfg &&
-  (!(decide (0 < cfg.numBarriers) && decide (tmemAllocSites cfg = [])) ||
+  (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))
 
-/-- Reusable soundness theorem for `uniform_barriers` using a precomputed `inv : StateMap`. -/
-theorem uniform_barriers_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
+/-- Reusable soundness theorem for `UniformBarriersCfg` using a precomputed `inv : StateMap`. -/
+theorem uniform_barriers_cfg_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     (hcheck : checkUniformBarriersWith cfg inv = true) :
-    UniformBarriers cfg := by
+    UniformBarriersCfg cfg := by
   unfold checkUniformBarriersWith at hcheck
-  rcases Bool.and_eq_true_iff.mp hcheck with ⟨h0123456, hasync⟩
-  rcases Bool.and_eq_true_iff.mp h0123456 with ⟨h012345, hmbarCnt⟩
+  dsimp only at hcheck
+  rcases Bool.and_eq_true_iff.mp hcheck with ⟨h012345678, hasync⟩
+  rcases Bool.and_eq_true_iff.mp h012345678 with ⟨h01234567, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp h01234567 with ⟨h0123456, hpdl⟩
+  rcases Bool.and_eq_true_iff.mp h0123456 with ⟨h012345, hwsync⟩
   rcases Bool.and_eq_true_iff.mp h012345 with ⟨h01234, hsinit⟩
   rcases Bool.and_eq_true_iff.mp h01234 with ⟨h0123, hdsmem⟩
   rcases Bool.and_eq_true_iff.mp h0123 with ⟨h012, hmbar⟩
   rcases Bool.and_eq_true_iff.mp h012 with ⟨h01, hcyc⟩
-  rcases Bool.and_eq_true_iff.mp h01 with ⟨hcnt, hsync⟩
+  rcases Bool.and_eq_true_iff.mp h01 with ⟨hcntFwd, hsync⟩
+  rcases Bool.and_eq_true_iff.mp hcntFwd with ⟨hcnt, hfwd0⟩
   rcases Bool.and_eq_true_iff.mp hcyc with ⟨hhasHdr, hloops⟩
-  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, hmbarCnt, ?_⟩
+  refine ⟨of_decide_eq_true hcnt, ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, hmbarCnt, ?_⟩
   · intro b hb
     have hb_ok := List.all_eq_true.mp hsync b hb
     rcases Bool.and_eq_true_iff.mp hb_ok with ⟨htr, hacyc⟩
     refine ⟨of_decide_eq_true htr, ?_⟩
-    intro hnotcyc ret hret
-    rcases Bool.or_eq_true_iff.mp hacyc with hcyc_true | hall_ret
+    intro hnotcyc
+    rcases Bool.or_eq_true_iff.mp hacyc with hcyc_true | hndb
     · rw [hnotcyc] at hcyc_true; contradiction
-    · exact not_pathAvoiding_of_certify (List.all_eq_true.mp hall_ret ret hret)
+    · exact noDivergentBypass_of_checkWith hfwd0 hndb
   · intro hne
     rcases Bool.or_eq_true_iff.mp hhasHdr with hemp | hnonemp
     · exact False.elim (hne (of_decide_eq_true hemp))
@@ -342,21 +530,34 @@ theorem uniform_barriers_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     have hp_ok := List.all_eq_true.mp hloops (hdr, body) hpair
     rcases Bool.and_eq_true_iff.mp hp_ok with ⟨h12, hmid⟩
     rcases Bool.and_eq_true_iff.mp h12 with ⟨hentry, hcb⟩
-    refine ⟨?_, ?_, ?_⟩
-    · intro ret hret; exact not_pathAvoiding_of_certify (List.all_eq_true.mp hentry ret hret)
+    refine ⟨noDivergentBypass_of_checkWith hfwd0 hentry, ?_, ?_⟩
     · intro cb hcb_mem; exact not_pathAvoiding_of_certify (List.all_eq_true.mp hcb cb hcb_mem)
     · intro ret hret; exact not_pathAvoiding_of_certify (List.all_eq_true.mp hmid ret hret)
-  · intro rBlk hrBlk ret hret
-    have hr := List.all_eq_true.mp hmbar rBlk hrBlk
-    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hr ret hret)
+  · intro rBlk hrBlk
+    exact noDivergentBypass_of_checkWith hfwd0 (List.all_eq_true.mp hmbar rBlk hrBlk)
   · intro dBlk hdBlk ret hret
     have hd := List.all_eq_true.mp hdsmem dBlk hdBlk
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hd ret hret)
   · intro s rBlk hsite
-    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hsinit (s, rBlk) hsite)
-  · intro ⟨hbars, hnotmem⟩
-    have hcond : (decide (0 < cfg.numBarriers) && decide (tmemAllocSites cfg = [])) = true := by
-      simp [hbars, hnotmem]
+    unfold sharedReadSites at hsite
+    rcases List.mem_flatMap.mp hsite with ⟨s', hs', hmap⟩
+    rcases List.mem_map.mp hmap with ⟨rBlk', hrBlk', hpair⟩
+    injection hpair with hsEq hrEq; subst hsEq hrEq
+    have hsOk := List.all_eq_true.mp hsinit s' hs'
+    rcases Bool.or_eq_true_iff.mp hsOk with hemp | hallR
+    · rw [List.isEmpty_iff] at hemp; rw [hemp] at hrBlk'; contradiction
+    · exact not_pathAvoiding_of_certify (List.all_eq_true.mp hallR rBlk' hrBlk')
+  · intro wBlk hwBlk
+    exact Bool.and_eq_true_iff.mp (List.all_eq_true.mp hwsync wBlk hwBlk)
+  · intro pBlk hpBlk
+    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hpdl pBlk hpBlk)
+  · intro ⟨hbarsOrS2g, hnotmem⟩
+    have hor : (decide (0 < cfg.numBarriers) || hasTmaS2G cfg) = true := by
+      rcases hbarsOrS2g with hbars | hs2g
+      · simp [hbars]
+      · simp [hs2g]
+    have hcond : ((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) = true := by
+      simp [hor, hnotmem]
     rcases Bool.or_eq_true_iff.mp hasync with hneg | hboth
     · rw [hcond] at hneg; contradiction
     · rcases Bool.and_eq_true_iff.mp hboth with ⟨hvalid, hloop⟩
@@ -376,6 +577,28 @@ theorem tmemValidCols_of_bool {cols : Nat}
   · exact Or.inr (Or.inr (Or.inr (Or.inl h256)))
   · exact Or.inr (Or.inr (Or.inr (Or.inr h512)))
 
+/-- Check all non-`validStateMap` clauses of `TmemLifecycle cfg` in `O(blocks)` time. -/
+def checkTmemLifecycleRest (cfg : ControlFlowCfg) : Bool :=
+  let allocOk := match tmemAllocSites cfg with
+    | [cols] =>
+        validTmemColsBool cols &&
+        decide (tmemDeallocSites cfg ≠ []) &&
+        (tmemDeallocSites cfg).all (· == cols)
+    | _ => false
+  let cg2LaunchOk := (unlaunchedCg2AllocBlocks cfg).all fun aBlk =>
+    certifyUnreachable cfg ((clusterSyncBlocks cfg).filter (· != aBlk)) 0 aBlk
+  let cg2EntryOk := (cg2PreAllocInitPairs cfg).all fun (iBlk, aBlk) =>
+    certifyUnreachable cfg ((clusterSyncBlocks cfg).filter (· != iBlk)) iBlk aBlk
+  let cg2ExitOk := (unsyncedCg2DeallocBlocks cfg).all fun dBlk =>
+    let postSyncs := (clusterSyncBlocks cfg).filter (· != dBlk)
+    (returnBlocks cfg).all fun ret => certifyUnreachable cfg postSyncs dBlk ret
+  let sinitOk := (List.range cfg.numShared).all fun s =>
+    let rBlks := exposedSharedReadBlocks cfg s
+    rBlks.isEmpty ||
+    let doms := sharedInitDominators cfg s
+    rBlks.all fun rBlk => certifyUnreachable cfg doms 0 rBlk
+  allocOk && cg2LaunchOk && cg2EntryOk && cg2ExitOk && sinitOk && validMbarArrivalCounts cfg && checkLoopBackpressure cfg
+
 /-- Check `TmemLifecycle cfg` against a precomputed `inv : StateMap` in `O(blocks)` time. -/
 def checkTmemLifecycleWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
   let allocOk := match tmemAllocSites cfg with
@@ -384,27 +607,33 @@ def checkTmemLifecycleWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
         decide (tmemDeallocSites cfg ≠ []) &&
         (tmemDeallocSites cfg).all (· == cols)
     | _ => false
+  let cg2LaunchOk := (unlaunchedCg2AllocBlocks cfg).all fun aBlk =>
+    certifyUnreachable cfg ((clusterSyncBlocks cfg).filter (· != aBlk)) 0 aBlk
   let cg2EntryOk := (cg2PreAllocInitPairs cfg).all fun (iBlk, aBlk) =>
     certifyUnreachable cfg ((clusterSyncBlocks cfg).filter (· != iBlk)) iBlk aBlk
   let cg2ExitOk := (unsyncedCg2DeallocBlocks cfg).all fun dBlk =>
     let postSyncs := (clusterSyncBlocks cfg).filter (· != dBlk)
     (returnBlocks cfg).all fun ret => certifyUnreachable cfg postSyncs dBlk ret
-  let sinitOk := (sharedReadSites cfg).all fun (s, rBlk) =>
-    certifyUnreachable cfg (sharedInitDominators cfg s) 0 rBlk
-  allocOk && cg2EntryOk && cg2ExitOk && sinitOk && validMbarArrivalCounts cfg && validStateMap true cfg inv && checkLoopBackpressure cfg
+  let sinitOk := (List.range cfg.numShared).all fun s =>
+    let rBlks := exposedSharedReadBlocks cfg s
+    rBlks.isEmpty ||
+    let doms := sharedInitDominators cfg s
+    rBlks.all fun rBlk => certifyUnreachable cfg doms 0 rBlk
+  allocOk && cg2LaunchOk && cg2EntryOk && cg2ExitOk && sinitOk && validMbarArrivalCounts cfg && validStateMap true cfg inv && checkLoopBackpressure cfg
 
 /-- Reusable soundness theorem for `tmem_lifecycle` using a precomputed `inv : StateMap`. -/
 theorem tmem_lifecycle_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
     (hcheck : checkTmemLifecycleWith cfg inv = true) :
     TmemLifecycle cfg := by
   unfold checkTmemLifecycleWith at hcheck
-  rcases Bool.and_eq_true_iff.mp hcheck with ⟨ha12345, hloop⟩
-  rcases Bool.and_eq_true_iff.mp ha12345 with ⟨ha1234, hvalid⟩
-  rcases Bool.and_eq_true_iff.mp ha1234 with ⟨ha123, hmbarCnt⟩
-  rcases Bool.and_eq_true_iff.mp ha123 with ⟨ha12, hsinit⟩
-  rcases Bool.and_eq_true_iff.mp ha12 with ⟨ha1, hexit⟩
-  rcases Bool.and_eq_true_iff.mp ha1 with ⟨halloc, hentry⟩
-  refine ⟨?_, ?_, ?_, ?_, hmbarCnt, safeCtaExecution_of_stateMap hvalid, noUnbackpressuredLoop_of_check hloop⟩
+  rcases Bool.and_eq_true_iff.mp hcheck with ⟨ha123456, hloop⟩
+  rcases Bool.and_eq_true_iff.mp ha123456 with ⟨ha12345, hvalid⟩
+  rcases Bool.and_eq_true_iff.mp ha12345 with ⟨ha1234, hmbarCnt⟩
+  rcases Bool.and_eq_true_iff.mp ha1234 with ⟨ha123, hsinit⟩
+  rcases Bool.and_eq_true_iff.mp ha123 with ⟨ha12, hexit⟩
+  rcases Bool.and_eq_true_iff.mp ha12 with ⟨ha1, hentry⟩
+  rcases Bool.and_eq_true_iff.mp ha1 with ⟨halloc, hlaunch⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, hmbarCnt, safeCtaExecution_of_stateMap hvalid, noUnbackpressuredLoop_of_check hloop⟩
   · cases hs : tmemAllocSites cfg with
     | nil => rw [hs] at halloc; contradiction
     | cons cols rest =>
@@ -417,13 +646,36 @@ theorem tmem_lifecycle_of_stateMap {cfg : ControlFlowCfg} {inv : StateMap}
             refine ⟨cols, tmemValidCols_of_bool hcols, rfl, of_decide_eq_true hnonempty, ?_⟩
             intro d hd
             exact beq_iff_eq.mp (List.all_eq_true.mp hallDealloc d hd)
+  · intro aBlk haBlk
+    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hlaunch aBlk haBlk)
   · intro iBlk aBlk hpair
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hentry (iBlk, aBlk) hpair)
   · intro dBlk hdBlk ret hret
     have hd := List.all_eq_true.mp hexit dBlk hdBlk
     exact not_pathAvoiding_of_certify (List.all_eq_true.mp hd ret hret)
   · intro s rBlk hsite
-    exact not_pathAvoiding_of_certify (List.all_eq_true.mp hsinit (s, rBlk) hsite)
+    unfold sharedReadSites at hsite
+    rcases List.mem_flatMap.mp hsite with ⟨s', hs', hmap⟩
+    rcases List.mem_map.mp hmap with ⟨rBlk', hrBlk', hpair⟩
+    injection hpair with hsEq hrEq; subst hsEq hrEq
+    have hsOk := List.all_eq_true.mp hsinit s' hs'
+    rcases Bool.or_eq_true_iff.mp hsOk with hemp | hallR
+    · rw [List.isEmpty_iff] at hemp; rw [hemp] at hrBlk'; contradiction
+    · exact not_pathAvoiding_of_certify (List.all_eq_true.mp hallR rBlk' hrBlk')
+
+/-- Reusable soundness theorem for `tmem_lifecycle` from a chunked `validStateMap` proof and `checkTmemLifecycleRest`. -/
+theorem tmem_lifecycle_of_certs {cfg : ControlFlowCfg} {inv : StateMap}
+    (hvalid : validStateMap true cfg inv = true)
+    (hrest : checkTmemLifecycleRest cfg = true) :
+    TmemLifecycle cfg := by
+  have hcheck : checkTmemLifecycleWith cfg inv = true := by
+    unfold checkTmemLifecycleRest at hrest
+    unfold checkTmemLifecycleWith
+    dsimp only at hrest ⊢
+    simp only [Bool.and_eq_true] at hrest ⊢
+    rcases hrest with ⟨h123456, hloop⟩
+    exact ⟨⟨h123456, hvalid⟩, hloop⟩
+  exact tmem_lifecycle_of_stateMap hcheck
 
 open Lean Elab Command Meta in
 /-- Precomputes `cfgStateMap : StateMap` in compiled `MetaM` bytecode (`addDecl` certificate

@@ -2364,6 +2364,52 @@ fn inspect_oxide_config_rejects_bad_toml_and_arch() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `short-pointers = false` becomes `[env] CUDA_OXIDE_NO_SHORT_PTR=1`;
+/// `true` (the default) adds nothing; a non-boolean or a second spelling
+/// through `[env]` is rejected.
+#[test]
+fn short_pointers_config_becomes_the_backend_env() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "cargo_oxide_config_short_pointers_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let cargo_dir = root.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).unwrap();
+    let config = cargo_dir.join("cuda-oxide.toml");
+    let env_of = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        match inspect_oxide_config(&root) {
+            OxideConfigInspection::Valid { config, .. } => Ok(config.env),
+            OxideConfigInspection::Invalid { errors, .. } => Err(errors),
+            OxideConfigInspection::Missing => panic!("config was written"),
+        }
+    };
+
+    assert_eq!(
+        env_of("short-pointers = false\n").unwrap(),
+        [("CUDA_OXIDE_NO_SHORT_PTR".to_string(), "1".to_string())]
+    );
+    assert!(env_of("short-pointers = true\n").unwrap().is_empty());
+    let errors = env_of("short-pointers = \"no\"\n").unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.contains("must be a boolean")),
+        "{errors:?}"
+    );
+    for value in ["false", "true"] {
+        let errors = env_of(&format!(
+            "short-pointers = {value}\n[env]\nCUDA_OXIDE_NO_SHORT_PTR = \"1\"\n"
+        ))
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("sets both")), "{errors:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `default-arch` load-time validation must be exactly as permissive as
 /// the consumers: `parse_nvvm_arch` (NVVM path) accepts `sm_XX`,
 /// `compute_XX`, and bare `XX`, so none of those may fail the load.
@@ -4486,7 +4532,7 @@ fn setup_outside_the_workspace_refreshes_from_the_dependency_after_a_build_free_
         "backend = \"missing/librustc_codegen_cuda.so\"\n",
     )
     .unwrap();
-    let pinned = root.join(".cargo/missing/librustc_codegen_cuda.so");
+    let pinned = root.join(".cargo").join("missing/librustc_codegen_cuda.so");
 
     let mut ctx = setup_context_in(&root).expect("fixture is a standalone project");
     assert!(!ctx.is_workspace);
@@ -6739,13 +6785,22 @@ fn tilelib_paths_and_the_tileiras_invocation_follow_the_crate_stem() {
     assert_eq!(
         create_tile_lib_command(Path::new("/opt/cuda/bin/tileiras"), &custom),
         [
-            "/opt/cuda/bin/tileiras",
-            "--preview-create-tile-lib",
-            "--preview-interface=/tmp/cargo-oxide-tilelib/my_lib.iface.tilebc",
-            "--preview-implementation=/tmp/cargo-oxide-tilelib/my_lib.impl.tilebc",
-            "--preview-implementation=/tmp/cargo-oxide-tilelib/my_lib.ltoir",
-            "-o",
-            "out/lib.tilelib",
+            "/opt/cuda/bin/tileiras".to_string(),
+            "--preview-create-tile-lib".to_string(),
+            format!(
+                "--preview-interface={}",
+                dir.join("my_lib.iface.tilebc").display()
+            ),
+            format!(
+                "--preview-implementation={}",
+                dir.join("my_lib.impl.tilebc").display()
+            ),
+            format!(
+                "--preview-implementation={}",
+                dir.join("my_lib.ltoir").display()
+            ),
+            "-o".to_string(),
+            "out/lib.tilelib".to_string(),
         ]
     );
     // tileiras resolves like every other toolkit tool.
@@ -7004,11 +7059,17 @@ fn the_generated_provider_crate_names_everything_it_needs() {
         vec![
             "/opt/cuda/bin/tileiras".to_string(),
             "--preview-create-tile-lib".to_string(),
-            "--preview-interface=/crate/my_lib.iface.tilebc".to_string(),
+            format!(
+                "--preview-interface={}",
+                Path::new("/crate").join("my_lib.iface.tilebc").display()
+            ),
             "--preview-implementation=/crate/target/oxide-provider/my_lib/target/release/libmy_lib_provider.so"
                 .to_string(),
             "-o".to_string(),
-            "/crate/my_lib.tilelib".to_string(),
+            Path::new("/crate")
+                .join("my_lib.tilelib")
+                .display()
+                .to_string(),
         ]
     );
 }
@@ -7552,5 +7613,82 @@ fn host_probe_reads_a_fake_compilers_host_line() {
     cmd.env("RUSTC", &failing).env_remove("CARGO_BUILD_TARGET");
     let error = configured_rustflags_for_command(&per_target_config(), &cmd).unwrap_err();
     assert!(error.contains("-vV` failed"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_prebuilds_lean_proof_library_when_lake_is_available_and_warns_on_failure() {
+    use crate::backend;
+    let root = unique_temp_dir("cargo_oxide_lean_prebuild");
+    let codegen_crate = root.join("crates/rustc-codegen-cuda");
+    let lean_dir = root.join("oxide-proofs-preview");
+    let bin_dir = root.join("bin");
+    let elan_home = root.join("elan");
+    fs::create_dir_all(&codegen_crate).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(elan_home.join("bin")).unwrap();
+
+    // Without `oxide-proofs-preview/lakefile.toml`, prebuild skips cleanly.
+    assert_eq!(
+        backend::lean_package_dir_for_codegen_crate(&codegen_crate),
+        None
+    );
+
+    fs::create_dir_all(&lean_dir).unwrap();
+    fs::write(lean_dir.join("lakefile.toml"), "name = \"CudaOxide\"\n").unwrap();
+    assert_eq!(
+        backend::lean_package_dir_for_codegen_crate(&codegen_crate).as_deref(),
+        Some(lean_dir.as_path())
+    );
+
+    // Without `lake`, prebuild skips cleanly rather than failing non-verify setups.
+    assert_eq!(
+        backend::find_lake_executable_with_env(Some(bin_dir.as_os_str()), None, None),
+        None
+    );
+    assert_eq!(
+        backend::prebuild_lean_proofs_with_lake(&codegen_crate, None),
+        backend::LeanPrebuildOutcome::Skipped
+    );
+
+    // `ELAN_HOME/bin/lake` fallback resolves when `PATH` has no `lake`.
+    let elan_lake = elan_home.join("bin/lake");
+    write_tool(
+        &elan_lake,
+        "#!/bin/sh\n[ \"$1\" = build ] || exit 2\nprintf ok > built.marker\n",
+    );
+    assert_eq!(
+        backend::find_lake_executable_with_env(
+            Some(bin_dir.as_os_str()),
+            Some(elan_home.as_os_str()),
+            None,
+        )
+        .as_deref(),
+        Some(elan_lake.as_path())
+    );
+    assert_eq!(
+        backend::prebuild_lean_proofs_with_lake(&codegen_crate, Some(&elan_lake)),
+        backend::LeanPrebuildOutcome::Built(lean_dir.clone())
+    );
+    assert!(lean_dir.join("built.marker").is_file());
+
+    // A failing `lake build` reports `Failed` (non-fatal warning during setup/update).
+    let failing_lake = bin_dir.join("lake");
+    write_tool(
+        &failing_lake,
+        "#!/bin/sh\necho 'toolchain download failed' >&2\nexit 1\n",
+    );
+    match backend::prebuild_lean_proofs_with_lake(&codegen_crate, Some(&failing_lake)) {
+        backend::LeanPrebuildOutcome::Failed {
+            lean_dir: reported,
+            reason,
+        } => {
+            assert_eq!(reported, lean_dir);
+            assert!(reason.contains("toolchain download failed"), "{reason}");
+        }
+        other => panic!("expected Failed outcome, got {other:?}"),
+    }
+
     fs::remove_dir_all(root).unwrap();
 }

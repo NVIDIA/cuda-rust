@@ -22,7 +22,25 @@ REJECTED = (
     ("RejectedTmemWarpSlice.lean", "TMEM warpgroup lane-slice violation"),
     ("RejectedMutSliceRace.lean", "cross-thread &mut [T] read-write race"),
     ("RejectedTrappingWrite.lean", "trapping mir.assert before writes_all_elems store"),
+    ("RejectedInsufficientRequiresScale.lean", "insufficient scaled requires precondition"),
     ("RejectedDivergentSharedRace.lean", "shared-memory race masked by divergent sync_threads"),
+    ("tests/program/RejectedUnknownGuard.lean", "branch pruned on an untracked guard"),
+    ("tests/program/RejectedUnknownWriteCoverage.lean", "write coverage claimed across an untracked guard"),
+    ("tests/program/RejectedDivergentLoopUniformity.lean", "barrier loop bounded by a split-thread join"),
+    ("RejectedMixedAtomicRace.lean", "mixed atomic and non-atomic access on global slice"),
+    ("RejectedCrossBlockCtaAtomic.lean", "CTA-scoped BlockAtomic on global slice across blocks"),
+    ("tests/program/RejectedCrossWarpSyncMaskRace.lean", "cross-warp shared-memory race across sync_mask alone"),
+    ("tests/program/Rejected2DNon32RowSyncMaskRace.lean", "2D non-multiple-of-32 row cross-warp sync_mask race"),
+)
+# Refused by the CTA state machine: `decide` evaluates `checkUniformBarriersWith` to `false`.
+REJECTED_BARRIERS = (
+    ("RejectedTmaReadAfterSync.lean", "TMA destination read after sync_threads without an mbarrier wait"),
+    ("RejectedDivergentEarlyReturn.lean", "thread-divergent early return before sync_threads"),
+    ("RejectedConditionalUniformInit.lean", "conditional uniform diamond leaving shared memory uninitialized"),
+    ("RejectedDivergentWarpVote.lean", "full-warp vote collective inside sub-warp divergent guard"),
+    ("RejectedSubwarpSyncMask.lean", "sub-warp divergent warp::sync_mask"),
+    ("RejectedTmaS2GMissingFence.lean", "TMA S2G store without fence_proxy_async_shared_cta"),
+    ("RejectedPdlMissingWait.lean", "PDL trigger_dependents / global access without grid::dependency::wait"),
 )
 
 
@@ -76,13 +94,25 @@ def main():
     require_success("env", "lean", "tests/exporter/Scalar.lean")
     require_success("env", "lean", "tests/vecadd/Accepted.lean")
     require_success("env", "lean", "tests/vecadd/Counterexamples.lean")
+    require_success("env", "lean", "tests/program/UnknownGuard.lean")
+    require_success("env", "lean", "tests/program/OrSplitAfterIteFuel.lean")
     print("PASS: scalar semantics, vecadd access model, typed indices, and counterexamples.", flush=True)
     for filename, label in REJECTED:
-        result = run_lake("env", "lean", f"tests/vecadd/{filename}")
+        rel_path = filename if "/" in filename else f"tests/vecadd/{filename}"
+        result = run_lake("env", "lean", rel_path)
         if result.returncode == 0:
             raise RuntimeError(f"The false obligation unexpectedly passed: {filename}")
         # Require a failed proof obligation, not an import or tool error.
         if "error: omega could not prove the goal:" not in result.stdout:
+            raise RuntimeError(f"Unexpected failure in {filename}:\n{result.stdout}")
+        print(f"REJECTED as expected: {label}.", flush=True)
+    for filename, label in REJECTED_BARRIERS:
+        result = run_lake("env", "lean", f"tests/vecadd/{filename}")
+        if result.returncode == 0:
+            raise RuntimeError(f"The false obligation unexpectedly passed: {filename}")
+        # Require the barrier check itself to evaluate to `false`, not an import or tool error.
+        if ("error: Tactic `decide` proved that the proposition" not in result.stdout
+                or "checkUniformBarriersWith" not in result.stdout):
             raise RuntimeError(f"Unexpected failure in {filename}:\n{result.stdout}")
         print(f"REJECTED as expected: {label}.", flush=True)
     print("Model checks passed. Rust/MIR extraction is not implemented by this checker.")

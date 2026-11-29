@@ -368,8 +368,10 @@ while i < n {
 ```
 
 An annotated loop may contain other loops. Only the loop carrying the
-annotation is unrolled; each inner loop is copied intact and remains a loop.
-Add a separate annotation to an inner loop if you want to unroll it too.
+annotation is unrolled; each inner loop is copied intact and remains a loop
+unless it carries its own `#[unroll]` or qualifies for automatic small
+local-array unrolling (`<= 512` B local array, `<= 64` constant trips; opt out
+per loop with `#[nounroll]`).
 
 Loops with several `continue` paths are supported. Full `#[unroll]` also
 preserves `break` paths and loops with more than one exit target.

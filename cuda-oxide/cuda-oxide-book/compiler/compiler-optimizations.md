@@ -298,6 +298,7 @@ compiler warns and does not unroll the loop.
 | Range `for` loop (`for i in a..b` and `(a..b).rev()`) | Supported, over any integer counter including `isize`, when the requirements above hold |
 | Other iterator `for` loops (`a..=b`, `.step_by(k)`, `.iter()`) | Not yet recognized; warns |
 | Constant trip count with `#[unroll]` | Fully unrolled |
+| Unannotated constant-trip loop over a small local array | Automatically fully unrolled |
 | Runtime, loop-invariant limit with `#[unroll(N)]` | Partially unrolled |
 | Block-stride loop (`i = threadIdx_x(); while i < n { ..; i += blockDim_x() }`) with `#[unroll(N)]` | Partially unrolled |
 | Several `continue` paths with the same counter step | Joined and unrolled |
@@ -355,10 +356,14 @@ depth or another small natural group—and benchmark the result. Removing
 
 ## Keeping a loop rolled with `#[nounroll]`
 
-The unroll pass only acts on `#[unroll]` requests, but LLVM, libNVVM, and ptxas
+Besides explicit `#[unroll]` requests, the MIR unroll pass automatically unrolls
+small constant-trip loops whose unrolling turns every access to a local numeric
+array (`<= 512` bytes) into a constant index, and LLVM, libNVVM, and ptxas also
 have their own unrollers. ptxas in particular fully unrolls small
 constant-trip-count loops even when the PTX keeps them rolled. `#[nounroll]`
-asks all three to leave a loop alone. It does not go through the unroll pass:
+asks all of them to leave a loop alone (and `CUDA_OXIDE_NO_AUTO_UNROLL=1`
+disables the automatic MIR local-array rule for a whole build). `#[nounroll]`
+does not go through the unroll pass:
 
 1. The macro inserts a different marker, and `mir-importer` emits a
    `mir.nounroll_hint` operation inside the loop.

@@ -315,35 +315,39 @@ theorem checkSplitsRec_at {numBlocks : Nat} {succChunks : List (List (List Nat))
           rw [hk] at hih
           simpa using hih
 
-/-- Linear recursion verifying `checkExecUniStmts` on every block against `(su.exitUni, su.exitRf)` (subset!). -/
-def verifyBlockExits (f : MirFunc) (uniVars rfPtrs : List Nat) :
+/-- Linear recursion verifying `checkExecUniStmtsWith` on every block against `(su.exitUni, su.exitRf)`. -/
+def verifyBlockExits (allowWarpDiv : Bool) (f : MirFunc)
+    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (uniVars rfPtrs : List Nat) :
     List BasicBlock → List BlockUniSummary → Bool
   | [], [] => true
   | blk :: bs, su :: ss =>
-      let (ok, exU, exR) := checkExecUniStmts f uniVars rfPtrs uniVars rfPtrs blk.stmts
+      let (ok, exU, exR) := checkExecUniStmtsWith allowWarpDiv f uniVars rfPtrs seedTx seedC uniVars rfPtrs blk.stmts
       ok &&
       (su.exitUni.all exU.contains) &&
       (match su.condBrOpt with | some (c, _, _) => !exU.contains c || su.exitUni.contains c | none => true) &&
       (su.exitRf.all exR.contains) &&
-      verifyBlockExits f uniVars rfPtrs bs ss
+      verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs bs ss
   | _, _ => false
 
 /-- Pointwise extraction from `verifyBlockExits`. -/
-theorem verifyBlockExits_at {f : MirFunc} {uniVars rfPtrs : List Nat} {sums : List BlockUniSummary}
-    (hv : verifyBlockExits f uniVars rfPtrs f.blocks sums = true) :
+theorem verifyBlockExits_at {allowWarpDiv : Bool} {f : MirFunc}
+    {seedTx : List Nat} {seedC : List (Nat × Nat)}
+    {uniVars rfPtrs : List Nat} {sums : List BlockUniSummary}
+    (hv : verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs f.blocks sums = true) :
     sums.length = f.blocks.length ∧
     ∀ b < f.blocks.length,
-      let (ok, exU, exR) := checkExecUniStmts f uniVars rfPtrs uniVars rfPtrs (f.blockAt b).stmts
+      let (ok, exU, exR) := checkExecUniStmtsWith allowWarpDiv f uniVars rfPtrs seedTx seedC uniVars rfPtrs (f.blockAt b).stmts
       ok = true ∧
       (∀ x ∈ (sums.getD b {}).exitUni, x ∈ exU) ∧
       (∀ c t fb, (sums.getD b {}).condBrOpt = some (c, t, fb) → c ∈ exU → c ∈ (sums.getD b {}).exitUni) ∧
       (∀ x ∈ (sums.getD b {}).exitRf, x ∈ exR) := by
   unfold MirFunc.blockAt
   suffices ∀ (bs : List BasicBlock) (ss : List BlockUniSummary),
-      verifyBlockExits f uniVars rfPtrs bs ss = true →
+      verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs bs ss = true →
       ss.length = bs.length ∧
       ∀ b < bs.length,
-        let (ok, exU, exR) := checkExecUniStmts f uniVars rfPtrs uniVars rfPtrs (bs.getD b { term := .unreachable }).stmts
+        let (ok, exU, exR) := checkExecUniStmtsWith allowWarpDiv f uniVars rfPtrs seedTx seedC uniVars rfPtrs (bs.getD b { term := .unreachable }).stmts
         ok = true ∧
         (∀ x ∈ (ss.getD b {}).exitUni, x ∈ exU) ∧
         (∀ c t fb, (ss.getD b {}).condBrOpt = some (c, t, fb) → c ∈ exU → c ∈ (ss.getD b {}).exitUni) ∧
@@ -441,14 +445,15 @@ theorem collectAllArgEdges_src_lt {f : MirFunc} {e : Nat × Nat × Nat × Nat ×
           · simp [hsrc]
           · have ⟨_, h2⟩ := ih (p + 1) hrest; simp only [List.length_cons]; omega
 
-/-- Ultra-compact kernel validator for `MirValidUniSet f uniVars rfPtrs uniConds` using 16-way `succChunks`. -/
-def checkMirValidUniSetFast (f : MirFunc) (uniVars rfPtrs : List Nat)
+/-- Ultra-compact kernel validator for `MirValidUniSetWith allowWarpDiv f uniVars rfPtrs uniConds` using 16-way `succChunks`. -/
+def checkMirValidUniSetWith (allowWarpDiv : Bool) (f : MirFunc) (uniVars rfPtrs : List Nat)
     (sums : List BlockUniSummary) (succChunks : List (List (List Nat))) (rets : List Nat)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat))
     (uniConds : List Nat) : Bool :=
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], [])
   let uniEdges := allEdges.filter fun e => uniVars.contains e.2.2.1
   (((f.blockAt 0).args.map BlockArg.varId).all fun v => !rfPtrs.contains v) &&
-  verifyBlockExits f uniVars rfPtrs f.blocks sums &&
+  verifyBlockExits allowWarpDiv f seedTx seedC uniVars rfPtrs f.blocks sums &&
   (allEdges.all fun e =>
     let ss := sums.getD e.2.2.2.1 {}
     (!uniVars.contains e.2.2.1 || ss.exitUni.contains e.2.2.2.2.2) &&
@@ -459,18 +464,19 @@ def checkMirValidUniSetFast (f : MirFunc) (uniVars rfPtrs : List Nat)
     | none => true) &&
   checkSplitsRec sums.length succChunks rets uniEdges allEdges 0 sums
 
-/-- Soundness of `checkMirValidUniSetFast`: establishes `MirValidUniSet`. -/
-theorem mirValidUniSet_of_check {f : MirFunc} {uniVars rfPtrs : List Nat}
+/-- Soundness of `checkMirValidUniSetWith`: establishes `MirValidUniSetWith allowWarpDiv`. -/
+theorem mirValidUniSetWith_of_check {allowWarpDiv : Bool} {f : MirFunc} {uniVars rfPtrs : List Nat}
     {sums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
     {allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)} {uniConds : List Nat}
     (hsk : sums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
     (hch : chunk16 sums.length (sums.map BlockUniSummary.succDsts) = succChunks)
     (hrets : returnBlocks (mirToCfg f) = rets)
     (hae : collectAllArgEdges f = allEdges)
-    (hchk : checkMirValidUniSetFast f uniVars rfPtrs sums succChunks rets allEdges uniConds = true) :
-    MirValidUniSet f uniVars rfPtrs uniConds := by
+    (hchk : checkMirValidUniSetWith allowWarpDiv f uniVars rfPtrs sums succChunks rets allEdges uniConds = true) :
+    MirValidUniSetWith allowWarpDiv f uniVars rfPtrs uniConds := by
   subst hrets; subst hae
-  unfold checkMirValidUniSetFast at hchk
+  unfold checkMirValidUniSetWith at hchk
+  dsimp only at hchk
   rcases Bool.and_eq_true_iff.mp hchk with ⟨h0_3, hsplits⟩
   rcases Bool.and_eq_true_iff.mp h0_3 with ⟨h0_2, hconds⟩
   rcases Bool.and_eq_true_iff.mp h0_2 with ⟨h0_1, hedges⟩
@@ -480,6 +486,8 @@ theorem mirValidUniSet_of_check {f : MirFunc} {uniVars rfPtrs : List Nat}
       ((sums.getD i {}).succDsts, (sums.getD i {}).condBrOpt) =
         (extractTermSkeleton f).getD i ([], none) := by
     intro i; rw [← hsk]; exact (getD_map_eq sums (fun s => (s.succDsts, s.condBrOpt)) {} i).symm
+  unfold MirValidUniSetWith
+  dsimp only
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro v hv hmem
     have hnv := List.all_eq_true.mp hrf0 v hv
@@ -543,8 +551,7 @@ theorem mirValidUniSet_of_check {f : MirFunc} {uniVars rfPtrs : List Nat}
       refine ⟨bne_iff_ne.mp hne, ?_⟩
       intro ret hret
       exact not_pathAvoiding_of_succs hlen hsk hch hclU hsrcU (List.all_eq_true.mp hallRet ret hret)
-    · intro avoid
-      refine ⟨?_, ?_⟩
+    · refine ⟨?_, ?_⟩
       · intro e0 e1 he0 he1 hbEq hkEq hargUni hr0 hr1
         have he0U : e0 ∈ (collectAllArgEdges f).filter (fun e => uniVars.contains e.2.2.1) :=
           List.mem_filter.mpr ⟨he0, List.contains_iff_mem.mpr hargUni⟩
@@ -570,56 +577,91 @@ theorem mirValidUniSet_of_check {f : MirFunc} {uniVars rfPtrs : List Nat}
           · exact False.elim (not_armReachesEdge_of_succs hlen hsk hch hclT hsrcT hc0 hr0)
           · exact False.elim (not_armReachesEdge_of_succs hlen hsk hch hclF hsrcF hc1 hr1)
 
-/-- Reusable soundness theorem combining separate `MirValidUniSet` and `UniformBarriersCfg` proofs
-    (allowing Lean 4's parallel theorem checker to verify them concurrently in separate WHNF arenas). -/
-theorem uniform_barriers_of_certs {f : MirFunc} {cfg cfgRefined : ControlFlowCfg}
-    {uniVars rfPtrs : List Nat}
-    {sums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
+/-- Reusable soundness theorem proving `UniformBarriers f` from certified CTA-uniform,
+    warp-uniform, and Lean-derived `ControlFlowCfg` certificates (`zero` exporter hints).
+    Note: `huni`, `hwarp`, and `hcfg` come BEFORE the `rfl` structural equalities so all
+    metavariables (`uniConds`, `warpUniConds`, `cfgDerived`) are instantiated before WHNF! -/
+theorem uniform_barriers_of_certs {f : MirFunc} {cfgDerived : ControlFlowCfg}
+    {uniVars rfPtrs warpVars warpRfPtrs : List Nat}
+    {uniSums warpSums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
     {allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)}
-    {uniConds : List Nat} {inv : StateMap}
-    (hsk : sums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
-    (hch : chunk16 sums.length (sums.map BlockUniSummary.succDsts) = succChunks)
+    {uniConds warpUniConds : List Nat} {inv : StateMap}
+    (huni : checkMirValidUniSetWith false f uniVars rfPtrs uniSums succChunks rets allEdges uniConds = true)
+    (hwarp : checkMirValidUniSetWith true f warpVars warpRfPtrs warpSums succChunks rets allEdges warpUniConds = true)
+    (hcfg : checkUniformBarriersWith cfgDerived inv = true)
+    (hskU : uniSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchU : chunk16 uniSums.length (uniSums.map BlockUniSummary.succDsts) = succChunks)
+    (hskW : warpSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchW : chunk16 warpSums.length (warpSums.map BlockUniSummary.succDsts) = succChunks)
     (hrets : returnBlocks (mirToCfg f) = rets)
-    (href : refineCfgWithUni cfg uniConds = cfgRefined)
-    (hae : collectAllArgEdges f = allEdges)
-    (huni : checkMirValidUniSetFast f uniVars rfPtrs sums succChunks rets allEdges uniConds = true)
-    (hcfg : checkUniformBarriersWith cfgRefined inv = true) :
-    UniformBarriers f cfg := by
+    (hder : deriveControlFlowCfg f uniConds warpUniConds = cfgDerived)
+    (hae : collectAllArgEdges f = allEdges) :
+    UniformBarriers f := by
   have hbar := uniform_barriers_cfg_of_stateMap hcfg
-  rw [← href] at hbar
-  exact ⟨uniVars, rfPtrs, uniConds, mirValidUniSet_of_check hsk hch hrets hae huni, hbar⟩
+  rw [← hder] at hbar
+  exact ⟨uniVars, rfPtrs, uniConds, warpVars, warpRfPtrs, warpUniConds,
+    mirValidUniSetWith_of_check hskU hchU hrets hae huni,
+    mirValidUniSetWith_of_check hskW hchW hrets hae hwarp, hbar⟩
+
+/-- Reusable soundness theorem proving `TmemLifecycleMir f` from certified CTA-uniform,
+    warp-uniform, and Lean-derived `ControlFlowCfg` certificates (`zero` exporter hints). -/
+theorem tmem_lifecycle_mir_of_certs {f : MirFunc} {cfgDerived : ControlFlowCfg}
+    {uniVars rfPtrs warpVars warpRfPtrs : List Nat}
+    {uniSums warpSums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
+    {allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)}
+    {uniConds warpUniConds : List Nat} {inv : StateMap}
+    (huni : checkMirValidUniSetWith false f uniVars rfPtrs uniSums succChunks rets allEdges uniConds = true)
+    (hwarp : checkMirValidUniSetWith true f warpVars warpRfPtrs warpSums succChunks rets allEdges warpUniConds = true)
+    (hcfg : checkTmemLifecycleWith cfgDerived inv = true)
+    (hskU : uniSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchU : chunk16 uniSums.length (uniSums.map BlockUniSummary.succDsts) = succChunks)
+    (hskW : warpSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchW : chunk16 warpSums.length (warpSums.map BlockUniSummary.succDsts) = succChunks)
+    (hrets : returnBlocks (mirToCfg f) = rets)
+    (hder : deriveControlFlowCfg f uniConds warpUniConds = cfgDerived)
+    (hae : collectAllArgEdges f = allEdges) :
+    TmemLifecycleMir f := by
+  have htmem := tmem_lifecycle_of_stateMap hcfg
+  rw [← hder] at htmem
+  exact ⟨uniVars, rfPtrs, uniConds, warpVars, warpRfPtrs, warpUniConds,
+    mirValidUniSetWith_of_check hskU hchU hrets hae huni,
+    mirValidUniSetWith_of_check hskW hchW hrets hae hwarp, htmem⟩
 
 /-- Single-theorem wrapper retained for compact negative tests. -/
-def checkUniformBarriersMir (f : MirFunc) (uniVars rfPtrs : List Nat)
-    (sums : List BlockUniSummary) (succChunks : List (List (List Nat))) (rets : List Nat)
-    (cfgRefined : ControlFlowCfg)
+def checkUniformBarriersMir (f : MirFunc) (uniVars rfPtrs warpVars warpRfPtrs : List Nat)
+    (uniSums warpSums : List BlockUniSummary) (succChunks : List (List (List Nat))) (rets : List Nat)
+    (cfgDerived : ControlFlowCfg)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat))
-    (uniConds : List Nat) (inv : StateMap) : Bool :=
-  checkMirValidUniSetFast f uniVars rfPtrs sums succChunks rets allEdges uniConds &&
-  checkUniformBarriersWith cfgRefined inv
+    (uniConds warpUniConds : List Nat) (inv : StateMap) : Bool :=
+  checkMirValidUniSetWith false f uniVars rfPtrs uniSums succChunks rets allEdges uniConds &&
+  checkMirValidUniSetWith true f warpVars warpRfPtrs warpSums succChunks rets allEdges warpUniConds &&
+  checkUniformBarriersWith cfgDerived inv
 
-/-- Reusable soundness theorem for `UniformBarriers f cfg`. -/
-theorem uniform_barriers_of_stateMap {f : MirFunc} {cfg cfgRefined : ControlFlowCfg}
-    {uniVars rfPtrs : List Nat}
-    {sums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
+/-- Reusable single-theorem soundness wrapper for `UniformBarriers f`. -/
+theorem uniform_barriers_of_stateMap {f : MirFunc} {cfgDerived : ControlFlowCfg}
+    {uniVars rfPtrs warpVars warpRfPtrs : List Nat}
+    {uniSums warpSums : List BlockUniSummary} {succChunks : List (List (List Nat))} {rets : List Nat}
     {allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)}
-    {uniConds : List Nat} {inv : StateMap}
-    (hsk : sums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
-    (hch : chunk16 sums.length (sums.map BlockUniSummary.succDsts) = succChunks)
+    {uniConds warpUniConds : List Nat} {inv : StateMap}
+    (hcheck : checkUniformBarriersMir f uniVars rfPtrs warpVars warpRfPtrs uniSums warpSums succChunks rets cfgDerived allEdges uniConds warpUniConds inv = true)
+    (hskU : uniSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchU : chunk16 uniSums.length (uniSums.map BlockUniSummary.succDsts) = succChunks)
+    (hskW : warpSums.map (fun s => (s.succDsts, s.condBrOpt)) = extractTermSkeleton f)
+    (hchW : chunk16 warpSums.length (warpSums.map BlockUniSummary.succDsts) = succChunks)
     (hrets : returnBlocks (mirToCfg f) = rets)
-    (href : refineCfgWithUni cfg uniConds = cfgRefined)
-    (hae : collectAllArgEdges f = allEdges)
-    (hcheck : checkUniformBarriersMir f uniVars rfPtrs sums succChunks rets cfgRefined allEdges uniConds inv = true) :
-    UniformBarriers f cfg := by
+    (hder : deriveControlFlowCfg f uniConds warpUniConds = cfgDerived)
+    (hae : collectAllArgEdges f = allEdges) :
+    UniformBarriers f := by
   unfold checkUniformBarriersMir at hcheck
-  rcases Bool.and_eq_true_iff.mp hcheck with ⟨huni, hcfg⟩
-  exact uniform_barriers_of_certs hsk hch hrets href hae huni hcfg
+  rcases Bool.and_eq_true_iff.mp hcheck with ⟨huw, hcfg⟩
+  rcases Bool.and_eq_true_iff.mp huw with ⟨huni, hwarp⟩
+  exact uniform_barriers_of_certs huni hwarp hcfg hskU hchU hskW hchW hrets hder hae
 
 /-- Variables referenced inside a single `Rhs` expression. -/
 def uniRhsVars : Rhs → List Nat
   | .copy s | .notBool s | .intCast _ s | .load s | .cvtaShared s | .loadTmemBase s _ | .atomicOp _ _ s _ _ | .ctaUint1 _ _ s | .ctaUnary s => [s]
-  | .binOp _ _ l r | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => [l, r]
-  | .mbarTryWait _ sv _ => [sv]
+  | .mapSharedRank l r | .binOp _ _ l r | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => [l, r]
+  | .mbarTryWait _ sv pv _ => [sv, pv]
   | _ => []
 
 /-- Collect variables read before being locally assigned in `stmts` + `term` (the cross-block variables!). -/
@@ -707,29 +749,46 @@ def inferSplitCertFor (f : MirFunc) (mcfg : ControlFlowCfg) (pdomLists : List (L
   | _ => {}
 
 /-- Simulate one block without failing early (for fixed-point shrinking in `MetaM`). -/
-def simBlockUni (f : MirFunc) (curU curR : List Nat) (stmts : List Stmt) :
+def simBlockUni (allowWarpDiv : Bool) (f : MirFunc)
+    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (curU curR : List Nat) (stmts : List Stmt) :
     List Nat × List Nat × List Nat × List Nat :=
-  stmts.foldl (fun (badU, badR, uSet, rSet) st =>
+  let (_, _, bu, br, nu, nr) := stmts.foldl (fun (txs, cm, badU, badR, uSet, rSet) st =>
     match st with
     | .assign dst rhs =>
-        let uOk := rhs.isCtaUni f uSet.contains rSet.contains
+        let uOk := rhs.isUniWith allowWarpDiv f txs.contains (assocLookup · cm) uSet.contains rSet.contains
         let rOk := rhs.isRfSmemPtr f rSet.contains
+        let tOk := match rhs with
+          | .sreg .tidX => true
+          | .copy s => txs.contains s
+          | .intCast dw s => decide (16 ≤ dw) && txs.contains s
+          | _ => false
+        let cOpt := match rhs with
+          | .constInt w v => some (wordMod w v)
+          | .copy s => assocLookup s cm
+          | .intCast dw s => (assocLookup s cm).map (wordMod dw)
+          | _ => none
+        let txs' := if tOk then (if txs.contains dst then txs else dst :: txs) else txs.filter (· != dst)
+        let cm' := match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm
         let bu := if !uOk && !badU.contains dst then dst :: badU else badU
         let br := if !rOk && !badR.contains dst then dst :: badR else badR
         let nu := if uOk then (if uSet.contains dst then uSet else dst :: uSet) else uSet.filter (· != dst)
         let nr := if rOk then (if rSet.contains dst then rSet else dst :: rSet) else rSet.filter (· != dst)
-        (bu, br, nu, nr)
-    | _ => (badU, badR, uSet, rSet)) ([], [], curU, curR)
+        (txs', cm', bu, br, nu, nr)
+    | _ => (txs, cm, badU, badR, uSet, rSet)) (seedTx, seedC, [], [], curU, curR)
+  (bu, br, nu, nr)
 
 /-- Monotonic shrink computing `(uniVars, rfPtrs, splitCerts)` over cross-block variables only! -/
-def inferGlobalUniLoop (f : MirFunc) (mcfg : ControlFlowCfg) (pdomLists : List (List Nat))
+def inferGlobalUniLoop (allowWarpDiv : Bool) (f : MirFunc)
+    (seedTx : List Nat) (seedC : List (Nat × Nat))
+    (mcfg : ControlFlowCfg) (pdomLists : List (List Nat))
     (rets indices : List Nat)
     (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat)) :
     Nat → List Nat → List Nat → List (Option SplitCert) →
     List Nat × List Nat × List SplitCert
   | 0, curU, curR, scOpts => (curU, curR, scOpts.map (·.getD {}))
   | fuel + 1, curU, curR, scOpts =>
-      let sims := f.blocks.map fun blk => simBlockUni f curU curR blk.stmts
+      let sims := f.blocks.map fun blk => simBlockUni allowWarpDiv f seedTx seedC curU curR blk.stmts
       let exitAt := fun b =>
         let (_, _, exU, exR) := sims.getD b ([], [], [], [])
         (exU, exR)
@@ -769,12 +828,39 @@ def inferGlobalUniLoop (f : MirFunc) (mcfg : ControlFlowCfg) (pdomLists : List (
       let nextR := curR.filter fun v => !badR.contains v
       if nextU.length == curU.length && nextR.length == curR.length then
         (curU, curR, scOpts'.map (·.getD {}))
-      else inferGlobalUniLoop f mcfg pdomLists rets indices allEdges fuel nextU nextR scOpts'
+      else inferGlobalUniLoop allowWarpDiv f seedTx seedC mcfg pdomLists rets indices allEdges fuel nextU nextR scOpts'
 
-/-- Infer the compact uniformity certificate bundle in native `MetaM` code. -/
-def inferUniformityBundle (f : MirFunc) (cfg : ControlFlowCfg) :
+/-- Infer `(uniVars, rfPtrs, sums, uniConds)` for `allowWarpDiv` (`false` = CTA, `true` = warp). -/
+def inferUniLayer (allowWarpDiv : Bool) (f : MirFunc)
+    (mcfg : ControlFlowCfg) (skel : List (List Nat × Option (Nat × Nat × Nat)))
+    (pdomLists : List (List Nat)) (rets indices crossVars initR : List Nat)
+    (allEdges : List (Nat × Nat × Nat × Nat × Nat × Nat))
+    (queriedExitAt : List (List Nat)) (allConds : List Nat) :
+    List Nat × List Nat × List BlockUniSummary × List Nat :=
+  let (seedTx, seedC) := if allowWarpDiv then collectWarpUniSeeds f else ([], [])
+  let initSc := indices.map fun _ => (none : Option SplitCert)
+  let (uniVars, rfPtrs, splitCerts) :=
+    inferGlobalUniLoop allowWarpDiv f seedTx seedC mcfg pdomLists rets indices allEdges (crossVars.length + 3) crossVars initR initSc
+  let sums := indices.map fun b =>
+    let (sDsts, cbOpt) := skel.getD b ([], none)
+    let (_, exU, exR) := checkExecUniStmtsWith allowWarpDiv f uniVars rfPtrs seedTx seedC uniVars rfPtrs (f.blockAt b).stmts
+    let qs := queriedExitAt.getD b []
+    { succDsts := sDsts, condBrOpt := cbOpt
+    , exitUni := exU.filter qs.contains
+    , exitRf := exR.filter qs.contains
+    , split := splitCerts.getD b {} }
+  let uniConds := allConds.filter fun c =>
+    indices.all fun mb =>
+      match (f.blockAt mb).term with
+      | .condBr mc _ _ _ _ => mc != c || (sums.getD mb {}).exitUni.contains c
+      | _ => true
+  (uniVars, rfPtrs, sums, uniConds)
+
+/-- Infer CTA-uniformity, warp-uniformity, Lean-derived `ControlFlowCfg`, and `StateMap` purely from `f : MirFunc`. -/
+def inferMirControlFlowBundle (f : MirFunc) :
     List Nat × List Nat × List BlockUniSummary × List Nat ×
-    List (Nat × Nat × Nat × Nat × Nat × Nat) × List Nat × ControlFlowCfg × StateMap :=
+    List Nat × List Nat × List BlockUniSummary × List Nat ×
+    List Nat × List (Nat × Nat × Nat × Nat × Nat × Nat) × ControlFlowCfg × StateMap :=
   let mcfg := mirToCfg f
   let skel := extractTermSkeleton f
   let rets := returnBlocks mcfg
@@ -784,34 +870,26 @@ def inferUniformityBundle (f : MirFunc) (cfg : ControlFlowCfg) :
   let entryArgs := (f.blockAt 0).args.map BlockArg.varId
   let initR := crossVars.filter fun v => !entryArgs.contains v
   let allEdges := collectAllArgEdges f
-  let initSc := indices.map fun _ => (none : Option SplitCert)
-  let (uniVars, rfPtrs, splitCerts) :=
-    inferGlobalUniLoop f mcfg pdomLists rets indices allEdges (crossVars.length + 3) crossVars initR initSc
   let queriedExitAt := indices.map fun b =>
     let edgeQs := allEdges.foldl (fun a e =>
       if e.2.2.2.1 == b && !a.contains e.2.2.2.2.2 then e.2.2.2.2.2 :: a else a) []
     match (f.blockAt b).term with
     | .condBr c _ _ _ _ => if edgeQs.contains c then edgeQs else c :: edgeQs
     | _ => edgeQs
-  let sums := indices.map fun b =>
-    let (sDsts, cbOpt) := skel.getD b ([], none)
-    let (_, exU, exR) := checkExecUniStmts f uniVars rfPtrs uniVars rfPtrs (f.blockAt b).stmts
-    let qs := queriedExitAt.getD b []
-    { succDsts := sDsts, condBrOpt := cbOpt
-    , exitUni := exU.filter qs.contains
-    , exitRf := exR.filter qs.contains
-    , split := splitCerts.getD b {} }
   let allConds := indices.foldl (fun acc mb =>
     match (f.blockAt mb).term with
     | .condBr c _ _ _ _ => if acc.contains c then acc else c :: acc
     | _ => acc) []
-  let uniConds := allConds.filter fun c =>
-    indices.all fun mb =>
-      match (f.blockAt mb).term with
-      | .condBr mc _ _ _ _ => mc != c || (sums.getD mb {}).exitUni.contains c
-      | _ => true
-  let refined := refineCfgWithUni cfg uniConds
-  (uniVars, rfPtrs, sums, rets, allEdges, uniConds, refined, inferStateMap refined)
+  let (uniVars, rfPtrs, uniSums, uniConds) :=
+    inferUniLayer false f mcfg skel pdomLists rets indices crossVars initR allEdges queriedExitAt allConds
+  let (warpVars, warpRfPtrs, warpSums, warpUniConds) :=
+    if f.blockDimY == 1 then
+      inferUniLayer true f mcfg skel pdomLists rets indices crossVars initR allEdges queriedExitAt allConds
+    else
+      (uniVars, rfPtrs, uniSums, uniConds)
+  let derived := deriveControlFlowCfg f uniConds warpUniConds
+  (uniVars, rfPtrs, uniSums, uniConds, warpVars, warpRfPtrs, warpSums, warpUniConds,
+   rets, allEdges, derived, inferStateMap derived)
 
 open Lean Elab Command Meta in
 /-- Collapse `@OfNat.ofNat Nat (lit n) _` wrappers generated by `toExpr` into 1-node raw `Literal.natVal n`
@@ -828,16 +906,15 @@ partial def stripOfNatWrappers (e : Expr) : Expr :=
   | _ => e
 
 open Lean Elab Command Meta in
-/-- Emits compact `cfgUniVars`, `cfgRfPtrs`, `cfgUniSums`, `cfgSuccChunks`, `cfgRets`, `cfgAllEdges`,
-    `cfgUniConds`, `cfgRefined`, and `cfgUniStateMap` constants. -/
-elab "cfg_def_uni_state_map " fnId:ident cfgId:ident : command => do
+/-- Derives `cfgDerived : ControlFlowCfg` and `cfgStateMap : StateMap` together with certified
+    CTA-uniform (`cfgUni*`) and warp-uniform (`cfgWarp*`) witnesses purely from `mirFunc` (`1` argument!). -/
+elab "cfg_def_mir_control_flow " fnId:ident : command => do
   Command.liftTermElabM do
     let ns ← getCurrNamespace
     let fExpr ← Term.elabTerm (← `($fnId:ident)) (some (mkConst ``MirFunc))
-    let cExpr ← Term.elabTerm (← `($cfgId:ident)) (some (mkConst ``ControlFlowCfg))
     let fVal ← unsafe evalExpr MirFunc (mkConst ``MirFunc) fExpr
-    let cVal ← unsafe evalExpr ControlFlowCfg (mkConst ``ControlFlowCfg) cExpr
-    let (uniVars, rfPtrs, sums, rets, allEdges, uniConds, refinedCfg, smVal) := inferUniformityBundle fVal cVal
+    let (uniVars, rfPtrs, uniSums, uniConds, warpVars, warpRfPtrs, warpSums, warpUniConds,
+         rets, allEdges, derivedCfg, smVal) := inferMirControlFlowBundle fVal
     let natTy := mkConst ``Nat
     let natListTy ← Meta.mkAppM ``List #[natTy]
     let n2 ← Meta.mkAppM ``Prod #[natTy, natTy]
@@ -849,39 +926,25 @@ elab "cfg_def_uni_state_map " fnId:ident cfgId:ident : command => do
     let sumListTy ← Meta.mkAppM ``List #[mkConst ``BlockUniSummary]
     let natList2Ty ← Meta.mkAppM ``List #[natListTy]
     let natList3Ty ← Meta.mkAppM ``List #[natList2Ty]
-    let succChunks := chunk16 sums.length (sums.map BlockUniSummary.succDsts)
+    let succChunks := chunk16 uniSums.length (uniSums.map BlockUniSummary.succDsts)
     let stListTy ← Meta.mkAppM ``List #[mkConst ``CtaState]
     let smTy ← Meta.mkAppM ``List #[stListTy]
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgUniVars, levelParams := [], type := natListTy, value := stripOfNatWrappers (toExpr uniVars),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgRfPtrs, levelParams := [], type := natListTy, value := stripOfNatWrappers (toExpr rfPtrs),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgUniSums, levelParams := [], type := sumListTy, value := stripOfNatWrappers (toExpr sums),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgSuccChunks, levelParams := [], type := natList3Ty, value := stripOfNatWrappers (toExpr succChunks),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgRets, levelParams := [], type := natListTy, value := stripOfNatWrappers (toExpr rets),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgAllEdges, levelParams := [], type := allEdgesTy, value := stripOfNatWrappers (toExpr allEdges),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgUniConds, levelParams := [], type := natListTy, value := stripOfNatWrappers (toExpr uniConds),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgRefined, levelParams := [], type := mkConst ``ControlFlowCfg, value := stripOfNatWrappers (toExpr refinedCfg),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    let origSmVal := if refinedCfg == cVal then smVal else inferStateMap cVal
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgUniStateMap, levelParams := [], type := smTy, value := stripOfNatWrappers (toExpr smVal),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
-    addDecl <| Declaration.defnDecl {
-      name := ns ++ `cfgStateMap, levelParams := [], type := smTy, value := stripOfNatWrappers (toExpr origSmVal),
-      hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
+    let emitDef (nm : Name) (ty val : Expr) : TermElabM Unit :=
+      addDecl <| Declaration.defnDecl {
+        name := ns ++ nm, levelParams := [], type := ty, value := stripOfNatWrappers val,
+        hints := ReducibilityHints.regular 1, safety := DefinitionSafety.safe }
+    emitDef `cfgUniVars natListTy (toExpr uniVars)
+    emitDef `cfgRfPtrs natListTy (toExpr rfPtrs)
+    emitDef `cfgUniSums sumListTy (toExpr uniSums)
+    emitDef `cfgUniConds natListTy (toExpr uniConds)
+    emitDef `cfgWarpVars natListTy (toExpr warpVars)
+    emitDef `cfgWarpRfPtrs natListTy (toExpr warpRfPtrs)
+    emitDef `cfgWarpSums sumListTy (toExpr warpSums)
+    emitDef `cfgWarpUniConds natListTy (toExpr warpUniConds)
+    emitDef `cfgSuccChunks natList3Ty (toExpr succChunks)
+    emitDef `cfgRets natListTy (toExpr rets)
+    emitDef `cfgAllEdges allEdgesTy (toExpr allEdges)
+    emitDef `cfgDerived (mkConst ``ControlFlowCfg) (toExpr derivedCfg)
+    emitDef `cfgStateMap smTy (toExpr smVal)
 
 end CudaOxide.Proofs.ControlFlow

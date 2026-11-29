@@ -7,6 +7,7 @@ import CudaOxide.Mir.Launch
 import CudaOxide.Mir.Scalar
 import CudaOxide.Mir.ControlFlow
 import CudaOxide.Mir.Program
+import CudaOxide.Mir.DeriveCfg
 import CudaOxide.Contracts.Access
 import CudaOxide.Contracts.ControlFlow
 import CudaOxide.Contracts.Program
@@ -28,11 +29,10 @@ from `PostMem2Reg` `dialect-mir` by `crates/lean-exporter`.
   ┌─────────────────────────────────────────────────────────────────────┐
   │ import CudaOxide                                                    │
   │                                                                     │
-  │ -- 1. Transcribe the kernel 1-to-1 using `Mir.Program` & `Mir.CF`   │
+  │ -- 1. Transcribe the kernel 1-to-1 into `Mir.Program.MirFunc`       │
   │ def mirFunc : CudaOxide.Mir.Program.MirFunc := ...                  │
-  │ def controlFlowCfg : CudaOxide.Mir.ControlFlow.ControlFlowCfg := .. │
   │                                                                     │
-  │ -- 2. State `Contracts.*` and prove them using `Proofs.*`           │
+  │ -- 2. Lean 4 derives `ControlFlowCfg` & proves `Contracts.*`        │
   │ theorem verify_no_oob_idx_param0 : MirNoOobGlobal mirFunc 0 := ...  │
   └──────────┬───────────────────────────┬──────────────────────────┬───┘
              │                           │                          │

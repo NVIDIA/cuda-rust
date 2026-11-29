@@ -104,8 +104,8 @@ def MirNoGlobalRace (f : MirFunc) (paramId : Nat) : Prop :=
     (`¬ asyncOrdered f env ev₁ ev₂`) nor serialized by morally-strong atomics
     (`¬ morallyStrongAtomic t₁ t₂ ev₁ ev₂`), at least one is a write, and their element
     indices collide (`ev₁.index = ev₂.index`), then `t₁ = t₂`. -/
-def MirNoSharedRace (f : MirFunc) (cfg : ControlFlowCfg) (sharedId : Nat) : Prop :=
-  UniformBarriers f cfg ∧                                   -- CTA barriers are uniform so `ev.phase` epochs align, AND
+def MirNoSharedRace (f : MirFunc) (sharedId : Nat) : Prop :=
+  UniformBarriers f ∧                                       -- CTA barriers are uniform so `ev.phase` epochs align, AND
   ∀ env : InputEnv, ∀ t₁ t₂ : ThreadCtx, ∀ ev₁ ev₂ : MemEvent, -- Pick ANY launch `env`, two CTA threads, and two events:
     f.validInput env →                                      -- IF `env` satisfies launch preconditions,
     f.validThread t₁ → f.validThread t₂ →                   -- AND both `t₁` and `t₂` are valid CTA threads,

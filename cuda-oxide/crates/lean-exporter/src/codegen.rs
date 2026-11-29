@@ -3,29 +3,31 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Renders a [`TranslatedFunction`] into a `.lean` source file.
-//!
-//! ```text
-//!   TranslatedFunction
-//!     ├── Scalar     ──► emits `CudaOxide.Mir.Scalar.Expr` + `evaluate`
-//!     └── MirProgram ──► emits `CudaOxide.Mir.Program.MirFunc` + `ControlFlowCfg`
-//!                        + `MirNoOobGlobal`, `MirNoOobShared`, `MirDisjointWrites`,
-//!                          `MirNoSharedRace`, `MirAssertRedundant`, `MirNoOobTmem`,
-//!                          `UniformBarriers`, `TmemLifecycle`, `MirWritesAllElems`
-//! ```
+//! Renders a [`TranslatedFunction`] into a `.lean` source file containing only the
+//! 1-to-1 `MirFunc` definition and declarative contract obligations (`ControlFlowCfg`
+//! is derived inside Lean 4 from `mirFunc`).
 
 use crate::{
     ExportError,
     spec::{KernelVerificationSpec, ReqExpr, ReqRel},
-    ssa::{
-        CfgBranchCond, CfgMbarWaitKind, CfgOpItem, GuardExpr, IdxExpr, TranscribedCfgBlock,
-        TranscribedControlFlowCfg,
-    },
     translate::{
         TranslatedFunction,
-        program::{MirParamKind, MirProgramData, MirRhs, MirStmt, MirTerminator},
+        program::{
+            MirCfgNote, MirParamKind, MirProgramData, MirRhs, MirStmt, MirTerminator, MirWaitKind,
+        },
     },
 };
+
+/// Render mode for [`render_mir_program_module`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderMode {
+    /// Emit all obligations in one `.lean` module.
+    Full,
+    /// Emit only `mirFunc` + `UniformBarriers` / `TmemLifecycleMir` (standalone control-flow shard).
+    ControlFlowOnly,
+    /// Emit `mirFunc` + all `Mir.Program` obligations (`MirNoSharedRace` takes `hunif` proved by `ControlFlowOnly`).
+    ProgramOnly,
+}
 
 /// Render any [`TranslatedFunction`] into a complete Lean 4 file.
 pub fn render_lean_module(translated: &TranslatedFunction) -> Result<String, ExportError> {
@@ -47,43 +49,27 @@ pub fn render_lean_module(translated: &TranslatedFunction) -> Result<String, Exp
             let_lines.join("\n"),
         )),
         TranslatedFunction::MirProgram { spec, program, .. } => {
-            render_mir_program_module(spec, program, true)
+            render_mir_program_module(spec, program, RenderMode::Full)
         }
     }
 }
 
-/// Render a [`TranslatedFunction`] into one or more Lean 4 proof shards so large kernels can
-/// check `TmemLifecycle` (`ControlFlowCfg`) and `MirFunc` obligations in separate `lean` OS
-/// processes without accumulating both `mimalloc` heaps in one process on 16 GB CI runners.
+/// Render a [`TranslatedFunction`] into one or more Lean 4 proof shards so large kernels
+/// verify control-flow obligations (`UniformBarriers` + `TmemLifecycleMir`) and `MirFunc`
+/// arithmetic/race obligations in separate `lean` OS processes without accumulating both
+/// `mimalloc` WHNF heaps simultaneously on 16 GB CI runners.
 pub fn render_lean_verification_shards(
     translated: &TranslatedFunction,
 ) -> Result<Vec<String>, ExportError> {
     match translated {
         TranslatedFunction::MirProgram { spec, program, .. }
-            if spec.tmem_lifecycle && program.blocks.len() > 64 =>
+            if program.blocks.len() > 64
+                && (spec.uniform_barriers || spec.tmem_lifecycle || program.num_barriers > 0) =>
         {
-            let bx = u64::from(spec.block_size);
-            let by = u64::from(spec.block_y);
-            let cdx = u64::from(spec.cluster_dim_x);
-            let tmem_shard = format!(
-                "-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n\
-                 -- SPDX-License-Identifier: Apache-2.0\n\
-                 import CudaOxide\n\n\
-                 set_option maxRecDepth 65536\n\
-                 set_option maxHeartbeats 20000000\n\n\
-                 namespace CudaOxide.Generated\n\
-                 open CudaOxide.Proofs.ControlFlow\n\n\
-                 {}\n\n\
-                 cfg_def_state_map controlFlowCfg\n\n\
-                 theorem verify_tmem_lifecycle :\n    \
-                 CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \
-                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) rfl\n\n\
-                 #print axioms verify_tmem_lifecycle\n\n\
-                 end CudaOxide.Generated\n",
-                format_control_flow_cfg(bx, by, cdx, &program.control_flow_cfg)
-            );
-            let main_shard = render_mir_program_module(spec, program, false)?;
-            Ok(vec![tmem_shard, main_shard])
+            Ok(vec![
+                render_mir_program_module(spec, program, RenderMode::ControlFlowOnly)?,
+                render_mir_program_module(spec, program, RenderMode::ProgramOnly)?,
+            ])
         }
         _ => Ok(vec![render_lean_module(translated)?]),
     }
@@ -135,195 +121,37 @@ pub fn proved_obligation_descriptions(spec: &KernelVerificationSpec) -> Vec<Stri
         ));
     }
     if spec.uniform_barriers {
-        items.push(
-            "uniform_barriers -> CudaOxide.Contracts.ControlFlow.UniformBarriers".to_string(),
-        );
+        items.push("uniform_barriers -> CudaOxide.Contracts.ControlFlow.UniformBarriers".into());
     }
     if spec.tmem_lifecycle {
         items.push(
-            "tmem_lifecycle -> CudaOxide.Contracts.ControlFlow.TmemLifecycle + CudaOxide.Contracts.Program.MirNoOobTmem"
-                .to_string(),
+            "tmem_lifecycle -> CudaOxide.Contracts.ControlFlow.TmemLifecycleMir + CudaOxide.Contracts.Program.MirNoOobTmem"
+                .into(),
         );
     }
     items
 }
 
-/// Format a compositional [`IdxExpr`] into its Lean `CudaOxide.Mir.ControlFlow.IdxExpr` constructor tree.
-fn format_idx_expr(expr: &IdxExpr) -> String {
-    match expr {
-        IdxExpr::Tx => ".tx".to_string(),
-        IdxExpr::Ty => ".ty".to_string(),
-        IdxExpr::ClusterCtaidX => ".clusterCtaidX".to_string(),
-        IdxExpr::LoopVar => ".loopVar".to_string(),
-        IdxExpr::Const(n) => format!("(.const {n})"),
-        IdxExpr::Add(a, b) => format!("(.add {} {})", format_idx_expr(a), format_idx_expr(b)),
-        IdxExpr::Mul(a, b) => format!("(.mul {} {})", format_idx_expr(a), format_idx_expr(b)),
-        IdxExpr::Div(a, d) => format!("(.div {} {d})", format_idx_expr(a)),
-        IdxExpr::Mod(a, d) => format!("(.mod {} {d})", format_idx_expr(a)),
+/// Format a [`MirCfgNote`] into its `CudaOxide.Mir.Program.MirCfgNote` Lean constructor.
+fn format_cfg_note(note: &MirCfgNote) -> String {
+    match *note {
+        MirCfgNote::MbarInit(b, cnt) => format!("(.mbarInit {b} {cnt})"),
+        MirCfgNote::MbarInval(b) => format!("(.mbarInval {b})"),
+        MirCfgNote::ProxyFenceAsyncShared => ".proxyFenceAsyncShared".to_string(),
+        MirCfgNote::TmaCommitGroup => ".tmaCommitGroup".to_string(),
+        MirCfgNote::TmaWaitGroupRead(mp) => format!("(.tmaWaitGroupRead {mp})"),
+        MirCfgNote::GridDepWait => ".gridDepWait".to_string(),
+        MirCfgNote::GridDepTrigger => ".gridDepTrigger".to_string(),
+        MirCfgNote::UnverifiedGlobalAccess => ".unverifiedGlobalAccess".to_string(),
+        MirCfgNote::TmemRelinquishPermit(cg2) => format!("(.tmemRelinquishPermit {cg2})"),
+        MirCfgNote::TmemCommit(b, cg2, mc) => format!("(.tmemCommit {b} {cg2} {mc})"),
+        MirCfgNote::TmemLoadWait => ".tmemLoadWait".to_string(),
+        MirCfgNote::TmemLoadUse(ld) => format!("(.tmemLoadUse {ld})"),
+        MirCfgNote::TmemStoreWait => ".tmemStoreWait".to_string(),
+        MirCfgNote::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
+        MirCfgNote::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
+        MirCfgNote::WarpVoteSync(mv) => format!("(.warpVoteSync {mv})"),
     }
-}
-
-/// Format a compositional [`GuardExpr`] into its Lean `CudaOxide.Mir.ControlFlow.GuardExpr` constructor tree.
-fn format_guard_expr(guard: &GuardExpr) -> String {
-    match guard {
-        GuardExpr::True => ".tr".to_string(),
-        GuardExpr::Lt(a, b) => format!("(.lt {} {})", format_idx_expr(a), format_idx_expr(b)),
-        GuardExpr::Ge(a, b) => format!("(.ge {} {})", format_idx_expr(a), format_idx_expr(b)),
-        GuardExpr::Eq(a, b) => format!("(.eq {} {})", format_idx_expr(a), format_idx_expr(b)),
-        GuardExpr::Ne(a, b) => format!("(.ne {} {})", format_idx_expr(a), format_idx_expr(b)),
-        GuardExpr::And(p, q) => format!("(.and {} {})", format_guard_expr(p), format_guard_expr(q)),
-        GuardExpr::Unknown => ".unknown".to_string(),
-    }
-}
-
-/// Format a [`CfgMbarWaitKind`] into its `CudaOxide.Mir.ControlFlow.MbarWaitKind` constructor.
-/// Preserves the exact scope/ordering tag transcribed from the MIR `mbarrier_try_wait*` op.
-fn format_mbar_wait_kind(kind: CfgMbarWaitKind) -> &'static str {
-    match kind {
-        CfgMbarWaitKind::CtaAcquire => ".ctaAcquire",
-        CfgMbarWaitKind::ClusterAcquire => ".clusterAcquire",
-        CfgMbarWaitKind::ClusterRelaxed => ".clusterRelaxed",
-    }
-}
-
-/// Format a [`CfgBranchCond`] into a Lean `CudaOxide.Mir.ControlFlow.BranchCond` expression.
-fn format_cfg_branch_cond(cond: &CfgBranchCond) -> String {
-    match cond {
-        CfgBranchCond::Always => ".always".to_string(),
-        CfgBranchCond::Coord(g) => format!("(.coord {})", format_guard_expr(g)),
-        CfgBranchCond::MbarReady(b, init_free, wk) => {
-            format!(
-                "(.mbarReady {b} {init_free} {})",
-                format_mbar_wait_kind(*wk)
-            )
-        }
-        CfgBranchCond::MbarSpin(b) => format!("(.mbarSpin {b})"),
-        CfgBranchCond::PosLoopExit(body) => format!("(.posLoopExit {body})"),
-        CfgBranchCond::Uniform => ".uniform".to_string(),
-        CfgBranchCond::WarpUniform => ".warpUniform".to_string(),
-        CfgBranchCond::Unknown => ".unknown".to_string(),
-    }
-}
-
-/// Format a [`CfgOpItem`] into a Lean `CudaOxide.Mir.ControlFlow.CfgOp` expression.
-fn format_cfg_op(op: &CfgOpItem) -> String {
-    match op {
-        CfgOpItem::SyncThreads => ".syncThreads".to_string(),
-        CfgOpItem::SyncWarp { full_mask } => format!("(.syncWarp {full_mask})"),
-        CfgOpItem::ClusterSync => ".clusterSync".to_string(),
-        CfgOpItem::SharedRead { shared_id } => format!("(.sharedRead {shared_id})"),
-        CfgOpItem::SharedWrite { shared_id } => format!("(.sharedWrite {shared_id})"),
-        CfgOpItem::DsmemAccess { shared_id } => format!("(.dsmemAccess {shared_id})"),
-        CfgOpItem::MbarInit { bar_id, count } => format!("(.mbarInit {bar_id} {count})"),
-        CfgOpItem::MbarInval { bar_id } => format!("(.mbarInval {bar_id})"),
-        CfgOpItem::ProxyFenceAsyncShared => ".proxyFenceAsyncShared".to_string(),
-        CfgOpItem::MbarArrive {
-            bar_id,
-            is_cluster,
-            is_relaxed,
-        } => format!("(.mbarArrive {bar_id} {is_cluster} {is_relaxed})"),
-        CfgOpItem::MbarArriveExpectTx {
-            bar_id,
-            tx_bytes,
-            is_cluster,
-        } => format!("(.mbarArriveExpectTx {bar_id} {tx_bytes} {is_cluster})"),
-        CfgOpItem::TmaCopyG2S {
-            shared_id,
-            bar_id,
-            is_cg2,
-            is_multicast,
-        } => format!("(.tmaCopyG2S {shared_id} {bar_id} {is_cg2} {is_multicast})"),
-        CfgOpItem::TmaCopyS2G { shared_id } => format!("(.tmaCopyS2G {shared_id})"),
-        CfgOpItem::TmaBulkCommitGroup => ".tmaBulkCommitGroup".to_string(),
-        CfgOpItem::TmaBulkWaitGroupRead { max_pending } => {
-            format!("(.tmaBulkWaitGroupRead {max_pending})")
-        }
-        CfgOpItem::ClcTryCancel {
-            shared_id,
-            bar_id,
-            is_multicast,
-        } => format!("(.clcTryCancel {shared_id} {bar_id} {is_multicast})"),
-        CfgOpItem::TmemAlloc {
-            shared_id,
-            cols,
-            is_cg2,
-        } => format!("(.tmemAlloc {shared_id} {cols} {is_cg2})"),
-        CfgOpItem::TmemDealloc { cols, is_cg2 } => {
-            format!("(.tmemDealloc {cols} {is_cg2})")
-        }
-        CfgOpItem::TmemRelinquishPermit { is_cg2 } => {
-            format!("(.tmemRelinquishPermit {is_cg2})")
-        }
-        CfgOpItem::TmemAsyncIssue { smem_ids, is_cg2 } => {
-            let list = smem_ids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("(.tmemAsyncIssue [{list}] {is_cg2})")
-        }
-        CfgOpItem::TmemCommit {
-            bar_id,
-            is_cg2,
-            is_multicast,
-        } => format!("(.tmemCommit {bar_id} {is_cg2} {is_multicast})"),
-        CfgOpItem::TmemLoad { ld_id } => format!("(.tmemLoad {ld_id})"),
-        CfgOpItem::TmemLoadWait => ".tmemLoadWait".to_string(),
-        CfgOpItem::TmemLoadUse { ld_id } => format!("(.tmemLoadUse {ld_id})"),
-        CfgOpItem::TmemStoreWait => ".tmemStoreWait".to_string(),
-        CfgOpItem::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
-        CfgOpItem::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
-        CfgOpItem::WarpSyncFull => ".warpSyncFull".to_string(),
-        CfgOpItem::GridDepWait => ".gridDepWait".to_string(),
-        CfgOpItem::GridDepTrigger => ".gridDepTrigger".to_string(),
-        CfgOpItem::GlobalMemAccess => ".globalMemAccess".to_string(),
-    }
-}
-
-/// Format one [`TranscribedCfgBlock`] as a Lean `CudaOxide.Mir.ControlFlow.CfgBlock` literal.
-fn format_cfg_block(blk: &TranscribedCfgBlock) -> String {
-    let ops_str = blk
-        .ops
-        .iter()
-        .map(format_cfg_op)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let succs_str = blk
-        .succs
-        .iter()
-        .map(|(c, dst)| format!("({}, {dst})", format_cfg_branch_cond(c)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let cond_suffix = match blk.cond_var {
-        Some(cv) => format!(", condVarOpt := some {cv}"),
-        None => String::new(),
-    };
-    let ret_suffix = if blk.is_return {
-        ", isReturn := true"
-    } else {
-        ""
-    };
-    format!("{{ ops := [{ops_str}], succs := [{succs_str}]{cond_suffix}{ret_suffix} }}")
-}
-
-/// Format the full [`TranscribedControlFlowCfg`] as a Lean `def controlFlowCfg` declaration.
-fn format_control_flow_cfg(bx: u64, by: u64, cdx: u64, cfg: &TranscribedControlFlowCfg) -> String {
-    let block_lines = cfg
-        .blocks
-        .iter()
-        .map(|blk| format!("    {}", format_cfg_block(blk)))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    format!(
-        "def controlFlowCfg : CudaOxide.Mir.ControlFlow.ControlFlowCfg :=\n  \
-         {{ blockDimX := {bx}\n  \
-         , blockDimY := {by}\n  \
-         , clusterDimX := {cdx}\n  \
-         , numShared := {}\n  \
-         , numBarriers := {}\n  \
-         , blocks := [\n{block_lines}\n    ]\n  }}",
-        cfg.num_shared, cfg.num_barriers
-    )
 }
 
 /// Format a [`MirRhs`] into its `CudaOxide.Mir.Program.Rhs` Lean constructor.
@@ -338,6 +166,7 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::SlicePtr(p) => format!("(.slicePtr {p})"),
         MirRhs::SliceLen(p) => format!("(.sliceLen {p})"),
         MirRhs::SharedBase(s) => format!("(.sharedBase {s})"),
+        MirRhs::MapSharedRank(p, r) => format!("(.mapSharedRank {p} {r})"),
         MirRhs::BinOp(op, w, l, r) => format!("(.binOp .{op} {w} {l} {r})"),
         MirRhs::CheckedOvf(op, w, l, r) => format!("(.checkedOvf .{op} {w} {l} {r})"),
         MirRhs::CmpOp(op, l, r) => format!("(.cmpOp .{op} {l} {r})"),
@@ -345,9 +174,16 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::IntCast(dw, s) => format!("(.intCast {dw} {s})"),
         MirRhs::PtrOffset(b, i) => format!("(.ptrOffset {b} {i})"),
         MirRhs::Load(p) => format!("(.load {p})"),
-        MirRhs::MbarTryWait(b, s, is_acq) => format!("(.mbarTryWait {b} {s} {is_acq})"),
+        MirRhs::MbarTryWait(b, s, pv, wk) => {
+            let wk_str = match wk {
+                MirWaitKind::CtaAcquire => ".ctaAcquire",
+                MirWaitKind::ClusterAcquire => ".clusterAcquire",
+                MirWaitKind::ClusterRelaxed => ".clusterRelaxed",
+            };
+            format!("(.mbarTryWait {b} {s} {pv} {wk_str})")
+        }
         MirRhs::CvtaShared(p) => format!("(.cvtaShared {p})"),
-        MirRhs::LoadTmemBase(p, cols) => format!("(.loadTmemBase {p} {cols})"),
+        MirRhs::LoadTmemBase(p) => format!("(.loadTmemBase {p})"),
         MirRhs::AtomicOp(is_w, sc, p, id, w) => {
             format!("(.atomicOp {is_w} .{} {p} {id} {w})", sc.lean_name())
         }
@@ -382,14 +218,12 @@ fn format_req_rel(rel: &ReqRel) -> String {
     )
 }
 
-/// Render a line-by-line [`MirProgramData`] (`CudaOxide.Mir.Program.MirFunc`) and its
-/// declarative safety obligations (`MirNoOobGlobal`, `MirNoOobShared`, `MirDisjointWrites`,
-/// `MirNoSharedRace`, `MirAssertRedundant`, `MirNoOobTmem`, `UniformBarriers`, `TmemLifecycle`,
-/// and `MirWritesAllElems`).
+/// Render a 1-to-1 [`MirProgramData`] (`CudaOxide.Mir.Program.MirFunc`) and its declarative
+/// safety obligations under `mode`.
 fn render_mir_program_module(
     spec: &KernelVerificationSpec,
     program: &MirProgramData,
-    include_tmem_lifecycle: bool,
+    mode: RenderMode,
 ) -> Result<String, ExportError> {
     let bx = u64::from(spec.block_size);
     let by = u64::from(spec.block_y);
@@ -428,22 +262,44 @@ fn render_mir_program_module(
                 }
                 MirStmt::AssertCond(aid, c) => format!("(.assertCond {aid} {c})"),
                 MirStmt::SyncThreads => ".syncThreads".to_string(),
-                MirStmt::SyncWarp => ".syncWarp".to_string(),
+                MirStmt::ClusterSync => ".clusterSync".to_string(),
+                MirStmt::SyncWarp(mv) => format!("(.syncWarp (some {mv}))"),
                 MirStmt::BarrierSlotCheck(p) => format!("(.barrierSlotCheck {p})"),
                 MirStmt::TmaCopyS2G(p) => format!("(.tmaCopyS2G {p})"),
                 MirStmt::ClusterRankCheck(r) => format!("(.clusterRankCheck {r})"),
-                MirStmt::MbarArrive(b, s, is_rel) => format!("(.mbarArrive {b} {s} {is_rel})"),
-                MirStmt::MbarArriveExpectTx(b, s, tx) => {
-                    format!("(.mbarArriveExpectTx {b} {s} {tx})")
+                MirStmt::MbarArrive(b, s, is_rel, is_cl) => {
+                    format!("(.mbarArrive {b} {s} {is_rel} {is_cl})")
                 }
-                MirStmt::TmaCopyG2S(p, b, s, sp) => {
-                    format!("(.tmaCopyG2S {p} {b} {s} {sp})")
+                MirStmt::MbarArriveExpectTx(b, s, tx_v, is_cl) => {
+                    format!("(.mbarArriveExpectTx {b} {s} {tx_v} {is_cl})")
                 }
-                MirStmt::TmemAlloc(p, cols) => format!("(.tmemAlloc {p} {cols})"),
-                MirStmt::SmemDescRead(d, tb) => format!("(.smemDescRead {d} {tb})"),
-                MirStmt::TmemAccess(tv, hl, wc, wr) => {
-                    format!("(.tmemAccess {tv} {hl} {wc} {wr})")
+                MirStmt::TmaCopyG2S(p, b, s, cg2, mc) => {
+                    format!("(.tmaCopyG2S {p} {b} {s} 0 {cg2} {mc})")
                 }
+                MirStmt::ClcTryCancel(p, b, s, mc) => {
+                    format!("(.clcTryCancel {p} {b} {s} {mc})")
+                }
+                MirStmt::TmemAlloc(p, cols_v, cg2) => {
+                    format!("(.tmemAlloc {p} {cols_v} {cg2} false)")
+                }
+                MirStmt::TmemDealloc(addr_v, cols_v, cg2) => {
+                    format!("(.tmemDealloc {addr_v} {cols_v} {cg2})")
+                }
+                MirStmt::Tcgen05Mma(tv, iv, dvs, cg2) => {
+                    let list = dvs
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("(.tcgen05Mma {tv} {iv} [{list}] {cg2})")
+                }
+                MirStmt::Tcgen05Cp(tv, dv, hl, wc, cg2) => {
+                    format!("(.tcgen05Cp {tv} {dv} {hl} {wc} {cg2})")
+                }
+                MirStmt::Tcgen05Ld(ld, tv, hl, wc) => {
+                    format!("(.tcgen05Ld {ld} {tv} {hl} {wc})")
+                }
+                MirStmt::CfgNote(note) => format!("(.cfgNote {})", format_cfg_note(note)),
             })
             .collect();
         let term_str = match &blk.term {
@@ -479,22 +335,100 @@ fn render_mir_program_module(
         ));
     }
 
-    let need_uniform_barriers = spec.uniform_barriers
-        || (program.control_flow_cfg.num_barriers > 0 && !spec.tmem_lifecycle);
-    let need_cfg = need_uniform_barriers || (spec.tmem_lifecycle && include_tmem_lifecycle);
-    let cfg_section = if need_cfg {
-        let mut s = format!(
-            "{}\n\n",
-            format_control_flow_cfg(bx, by, cdx, &program.control_flow_cfg)
-        );
-        if need_uniform_barriers {
-            s.push_str("cfg_def_uni_state_map mirFunc controlFlowCfg\n\n");
-        } else {
-            s.push_str("cfg_def_state_map controlFlowCfg\n\n");
-        }
-        s
-    } else {
+    let rf_shared_line = if program.race_free_shared.is_empty() {
         String::new()
+    } else {
+        let rfs = program
+            .race_free_shared
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("  , raceFreeShared := [{rfs}]\n")
+    };
+
+    let need_uniform_barriers =
+        spec.uniform_barriers || (program.num_barriers > 0 && !spec.tmem_lifecycle);
+
+    if mode == RenderMode::ControlFlowOnly {
+        let mut cf_theorems = vec![
+            "theorem mirUni_valid :\n    \
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith false mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
+             rfl\n\n\
+             theorem mirWarpUni_valid :\n    \
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith true mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
+             rfl\n\n\
+             theorem cfgDerived_eq :\n    \
+             CudaOxide.Mir.ControlFlow.deriveControlFlowCfg mirFunc cfgUniConds cfgWarpUniConds = cfgDerived :=\n  \
+             rfl"
+                .to_string(),
+        ];
+        let mut cf_axioms = Vec::new();
+        if need_uniform_barriers {
+            cf_theorems.push(
+                "theorem cfgBarriers_valid :\n    \
+                 CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgDerived cfgStateMap = true :=\n  \
+                 rfl\n\n\
+                 theorem verify_uniform_barriers :\n    \
+                 CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc := by\n  \
+                 exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs mirUni_valid mirWarpUni_valid cfgBarriers_valid rfl rfl rfl rfl rfl cfgDerived_eq rfl"
+                    .to_string(),
+            );
+            cf_axioms.push("#print axioms verify_uniform_barriers".to_string());
+        }
+        if spec.tmem_lifecycle {
+            cf_theorems.push(
+                "theorem cfgTmem_valid :\n    \
+                 CudaOxide.Proofs.ControlFlow.checkTmemLifecycleWith cfgDerived cfgStateMap = true :=\n  \
+                 rfl\n\n\
+                 theorem verify_tmem_lifecycle :\n    \
+                 CudaOxide.Contracts.ControlFlow.TmemLifecycleMir mirFunc := by\n  \
+                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_mir_of_certs mirUni_valid mirWarpUni_valid cfgTmem_valid rfl rfl rfl rfl rfl cfgDerived_eq rfl"
+                    .to_string(),
+            );
+            cf_axioms.push("#print axioms verify_tmem_lifecycle".to_string());
+        }
+        return Ok(format!(
+            "-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n\
+             -- SPDX-License-Identifier: Apache-2.0\n\
+             import CudaOxide\n\n\
+             set_option maxRecDepth 65536\n\
+             set_option maxHeartbeats 20000000\n\n\
+             namespace CudaOxide.Generated\n\
+             open CudaOxide.Proofs.ControlFlow\n\n\
+             def mirFunc : CudaOxide.Mir.Program.MirFunc :=\n  \
+             {{ domain := {}\n  \
+             , blockDimX := {bx}\n  \
+             , blockDimY := {by}\n  \
+             , clusterDimX := {cdx}\n  \
+             , u32Coords := {}\n  \
+             , params := [{}]\n  \
+             , requires := [{}]\n  \
+             , sharedDecls := [{}]\n  \
+             , numBarriers := {}\n\
+             {rf_shared_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
+             cfg_def_mir_control_flow mirFunc\n\n\
+             {}\n\n\
+             {}\n\n\
+             end CudaOxide.Generated\n",
+            spec.domain,
+            spec.u32_coordinates,
+            param_strs.join(", "),
+            req_strs.join(", "),
+            shared_strs.join(", "),
+            program.num_barriers,
+            blk_strs.join(",\n"),
+            cf_theorems.join("\n\n"),
+            cf_axioms.join("\n"),
+        ));
+    }
+
+    let include_cf = mode == RenderMode::Full;
+    let need_cfg = include_cf && (need_uniform_barriers || spec.tmem_lifecycle);
+    let cfg_section = if need_cfg {
+        "cfg_def_mir_control_flow mirFunc\n\n"
+    } else {
+        ""
     };
 
     let mut theorems = vec![
@@ -583,27 +517,46 @@ fn render_mir_program_module(
         ));
         axiom_prints.push(format!("#print axioms {thm}"));
     }
-    if need_uniform_barriers {
+    if need_cfg {
         theorems.push(
             "theorem mirUni_valid :\n    \
-             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetFast mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith false mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
              rfl\n\n\
-             theorem cfgBarriers_valid :\n    \
-             CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgRefined cfgUniStateMap = true :=\n  \
+             theorem mirWarpUni_valid :\n    \
+             CudaOxide.Proofs.ControlFlow.checkMirValidUniSetWith true mirFunc cfgWarpVars cfgWarpRfPtrs cfgWarpSums cfgSuccChunks cfgRets cfgAllEdges cfgWarpUniConds = true :=\n  \
+             rfl\n\n\
+             theorem cfgDerived_eq :\n    \
+             CudaOxide.Mir.ControlFlow.deriveControlFlowCfg mirFunc cfgUniConds cfgWarpUniConds = cfgDerived :=\n  \
+             rfl"
+                .to_string(),
+        );
+    }
+    if include_cf && need_uniform_barriers {
+        theorems.push(
+            "theorem cfgBarriers_valid :\n    \
+             CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgDerived cfgStateMap = true :=\n  \
              rfl\n\n\
              theorem verify_uniform_barriers :\n    \
-             CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc controlFlowCfg := by\n  \
-             exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs rfl rfl rfl rfl rfl mirUni_valid cfgBarriers_valid"
+             CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc := by\n  \
+             exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs mirUni_valid mirWarpUni_valid cfgBarriers_valid rfl rfl rfl rfl rfl cfgDerived_eq rfl"
                 .to_string(),
         );
         axiom_prints.push("#print axioms verify_uniform_barriers".to_string());
     }
     for &sid in &spec.no_data_race {
         let thm = format!("verify_no_data_race_shared{sid}");
+        let (hdr, arg) = if include_cf {
+            ("", "verify_uniform_barriers")
+        } else {
+            (
+                " (hunif : CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc)",
+                "hunif",
+            )
+        };
         theorems.push(format!(
-            "theorem {thm} :\n    \
-             CudaOxide.Contracts.Program.MirNoSharedRace mirFunc controlFlowCfg {sid} := by\n  \
-             apply vcNoSharedRace_of_table verify_uniform_barriers mirFunc_valid mirEvents_eq (by mir_bind_shared_pairs)\n  \
+            "theorem {thm}{hdr} :\n    \
+             CudaOxide.Contracts.Program.MirNoSharedRace mirFunc {sid} := by\n  \
+             apply vcNoSharedRace_of_table {arg} mirFunc_valid mirEvents_eq (by mir_bind_shared_pairs)\n  \
              mir_vc mirFunc"
         ));
         axiom_prints.push(format!("#print axioms {thm}"));
@@ -618,11 +571,14 @@ fn render_mir_program_module(
         );
         axiom_prints.push("#print axioms verify_no_oob_tmem".to_string());
     }
-    if spec.tmem_lifecycle && include_tmem_lifecycle {
+    if spec.tmem_lifecycle && include_cf {
         theorems.push(
-            "theorem verify_tmem_lifecycle :\n    \
-             CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \
-             exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) rfl"
+            "theorem cfgTmem_valid :\n    \
+             CudaOxide.Proofs.ControlFlow.checkTmemLifecycleWith cfgDerived cfgStateMap = true :=\n  \
+             rfl\n\n\
+             theorem verify_tmem_lifecycle :\n    \
+             CudaOxide.Contracts.ControlFlow.TmemLifecycleMir mirFunc := by\n  \
+             exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_mir_of_certs mirUni_valid mirWarpUni_valid cfgTmem_valid rfl rfl rfl rfl rfl cfgDerived_eq rfl"
                 .to_string(),
         );
         axiom_prints.push("#print axioms verify_tmem_lifecycle".to_string());
@@ -648,18 +604,6 @@ fn render_mir_program_module(
         axiom_prints.push(format!("#print axioms {thm}"));
     }
 
-    let rf_shared_line = if program.race_free_shared.is_empty() {
-        String::new()
-    } else {
-        let rfs = program
-            .race_free_shared
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("  , raceFreeShared := [{rfs}]\n")
-    };
-
     Ok(format!(
         "-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n\
          -- SPDX-License-Identifier: Apache-2.0\n\
@@ -679,10 +623,10 @@ fn render_mir_program_module(
          , u32Coords := {}\n  \
          , params := [{}]\n  \
          , requires := [{}]\n  \
-         , sharedDecls := [{}]\n\
+         , sharedDecls := [{}]\n  \
+         , numBarriers := {}\n\
          {rf_shared_line}  , blocks := [\n{}\n    ]\n  }}\n\n\
-         {cfg_section}\
-         {}\n\n\
+         {cfg_section}{}\n\n\
          {}\n\n\
          end CudaOxide.Generated\n",
         spec.domain,
@@ -690,6 +634,7 @@ fn render_mir_program_module(
         param_strs.join(", "),
         req_strs.join(", "),
         shared_strs.join(", "),
+        program.num_barriers,
         blk_strs.join(",\n"),
         theorems.join("\n\n"),
         axiom_prints.join("\n"),

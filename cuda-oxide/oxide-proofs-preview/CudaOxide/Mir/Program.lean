@@ -153,6 +153,57 @@ instance : LawfulBEq CmpOp where
   rfl := by intro a; cases a <;> rfl
   eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
+/-- Memory-consistency scope and ordering qualifier on an `mbarrier_try_wait*` operation. -/
+inductive MirWaitKind where
+  /-- `.acquire.cta` (`mbarrier_try_wait_parity`, `mbarrier_try_wait`, `mbarrier_test_wait`). -/
+  | ctaAcquire
+  /-- `.acquire.cluster` (`mbarrier_try_wait_parity_cluster`). -/
+  | clusterAcquire
+  /-- `.relaxed.cluster` (`mbarrier_try_wait_parity_cluster_relaxed`, execution-only). -/
+  | clusterRelaxed
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq MirWaitKind where
+  rfl := by intro a; cases a <;> rfl
+  eq_of_beq := by intro a b; cases a <;> cases b <;> decide
+
+/-- Control-flow-only hardware operations transcribed 1-to-1 into `BasicBlock.stmts`
+    (carrying raw SSA variable IDs so `deriveControlFlowCfg` resolves constants inside Lean 4). -/
+inductive MirCfgNote where
+  /-- `mbarrier_init(&BAR, countVar)` via generic proxy. -/
+  | mbarInit (barId countVar : Nat)
+  /-- `mbarrier_inval(&BAR)` resetting `barId` back to `.uninit`. -/
+  | mbarInval (barId : Nat)
+  /-- `fence_proxy_async_shared_cta()` flushing generic writes to the async proxy. -/
+  | proxyFenceAsyncShared
+  /-- `cp_async_bulk_commit_group()` committing prior TMA `S2G` stores as one group. -/
+  | tmaCommitGroup
+  /-- `cp_async_bulk_wait_group_read(maxPendingVar)` / `cp_async_bulk_wait_group(maxPendingVar)`. -/
+  | tmaWaitGroupRead (maxPendingVar : Nat)
+  /-- `grid::dependency::wait()` (`griddepcontrol.wait`). -/
+  | gridDepWait
+  /-- `grid::dependency::trigger_dependents()` (`griddepcontrol.launch_dependents`). -/
+  | gridDepTrigger
+  /-- Unclaimed global-memory load/store or TMA descriptor access (ordered after `gridDepWait` under PDL). -/
+  | unverifiedGlobalAccess
+  /-- Warp-collective `tcgen05_relinquish_alloc_permit*` (`isCg2` = 2-CTA mode). -/
+  | tmemRelinquishPermit (isCg2 : Bool := false)
+  /-- Single-thread `tcgen05_commit*(&BAR)` (`isCg2` = 2-CTA, `isMulticast` = `.multicast::cluster`). -/
+  | tmemCommit (barId : Nat) (isCg2 : Bool := false) (isMulticast : Bool := false)
+  /-- `tcgen05_load_wait()` retiring in-flight `tcgen05_ld` register loads. -/
+  | tmemLoadWait
+  /-- Consumer read of the register result produced by `tcgen05_ld` site `ldId`. -/
+  | tmemLoadUse (ldId : Nat)
+  /-- Warp-convergent `tcgen05_store_wait()`. -/
+  | tmemStoreWait
+  /-- `tcgen05_fence_before_thread_sync()`. -/
+  | tmemFenceBeforeSync
+  /-- `tcgen05_fence_after_thread_sync()`. -/
+  | tmemFenceAfterSync
+  /-- Synchronous warp vote/redux/match collective (`nvvm.vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `maskVar`. -/
+  | warpVoteSync (maskVar : Nat)
+  deriving Repr, BEq, DecidableEq
+
 /-- Right-hand side of a single SSA assignment statement in `PostMem2Reg` MIR. -/
 inductive Rhs where
   /-- Copy / alias an existing SSA variable (`mir.cast` pointer reborrow, etc.). -/
@@ -175,6 +226,8 @@ inductive Rhs where
   | sliceLen (param : Nat)
   /-- Base pointer of static `SharedArray` `sharedId` (`mir.shared_alloc`). -/
   | sharedBase (sharedId : Nat)
+  /-- Cross-CTA Distributed Shared Memory pointer `cluster::map_shared_rank(ptr, rankVar)`. -/
+  | mapSharedRank (ptr rankVar : Nat)
   /-- Unsigned `width`-bit binary operation on SSA variables `lhs` and `rhs`. -/
   | binOp (op : BinOp) (width lhs rhs : Nat)
   /-- Unsigned `width`-bit overflow boolean (`true` iff `lhs op rhs` wraps/underflows `width` bits). -/
@@ -189,12 +242,12 @@ inductive Rhs where
   | ptrOffset (base idx : Nat)
   /-- Memory load from pointer variable `ptr` (`mir.load`). -/
   | load (ptr : Nat)
-  /-- Hardware `mbarrier_try_wait*(&BAR[slot], parity)` poll (`isAcquire = false` for `.relaxed` waits). -/
-  | mbarTryWait (barId slotVar : Nat) (isAcquire : Bool := true)
+  /-- Hardware `mbarrier_try_wait*(&BAR[slot], parityVar)` poll with raw `parityVar` SSA ID and `waitKind`. -/
+  | mbarTryWait (barId slotVar : Nat) (parityVar : Nat := 0) (waitKind : MirWaitKind := .ctaAcquire)
   /-- `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr)` (`nvvm.cvta_generic_to_shared_offset`). -/
   | cvtaShared (ptr : Nat)
-  /-- Load the base `TMEM` handle of `cols` columns from shared-memory slot `ptr` (`TMEM_ADDR[0]`). -/
-  | loadTmemBase (ptr cols : Nat)
+  /-- Load the base `TMEM` handle from shared-memory slot `ptr` (`TMEM_ADDR[0]`, `colsHint = 0` resolves from `tmemAlloc`). -/
+  | loadTmemBase (ptr : Nat) (colsHint : Nat := 0)
   /-- Result-producing atomic memory access (`atomic_load`, `atomic_rmw`, `atomic_cmpxchg`, `packed_atomic_add`). -/
   | atomicOp (isWrite : Bool) (scope : AtomicScope) (ptr id width : Nat)
   /-- Arbitrary `width`-bit unsigned integer produced by an opaque call/extract (`id`, `width`). -/
@@ -223,26 +276,40 @@ inductive Stmt where
   | assertCond (assertId cond : Nat)
   /-- CTA-wide barrier `thread::sync_threads()` (`nvvm.barrier0`). -/
   | syncThreads
-  /-- Full-warp barrier `warp::sync_mask(u32::MAX)` (`nvvm.bar_warp_sync` with `0xffff_ffff`). -/
-  | syncWarp
+  /-- Cluster-wide barrier `cluster::cluster_sync()` (`nvvm.cluster_sync` / `nvvm.cluster_barrier`). -/
+  | clusterSync
+  /-- Intra-warp barrier `warp::sync_mask(mask)` (`maskVarOpt = none` for literal `u32::MAX` in model tests). -/
+  | syncWarp (maskVarOpt : Option Nat := none)
   /-- Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr`. -/
   | barrierSlotCheck (ptr : Nat)
   /-- Asynchronous TMA `S2G` shared-memory source read `cp_async_bulk_tensor_*_s2g(ptr, ...)`. -/
   | tmaCopyS2G (ptr : Nat)
   /-- Bounds-checked peer CTA rank (`rank < clusterDimX`) on `cluster::map_shared_rank*`. -/
   | clusterRankCheck (rankVar : Nat)
-  /-- Plain thread arrival `mbarrier_arrive*(&BAR[slot])` (`isRelease = false` for `.relaxed` arrives). -/
-  | mbarArrive (barId slotVar : Nat) (isRelease : Bool := true)
-  /-- Byte-counted arrival `mbarrier_arrive_expect_tx(&BAR[slot], count, txBytes)`. -/
-  | mbarArriveExpectTx (barId slotVar txBytes : Nat)
-  /-- Asynchronous TMA global-to-shared copy writing `spanElems` elements at `ptr` on `(barId, slotVar)`. -/
-  | tmaCopyG2S (ptr barId slotVar spanElems : Nat)
-  /-- Warp-collective `tcgen05_alloc(ptr, cols)` writing `TMEM` handle slot `ptr`. -/
-  | tmemAlloc (ptr cols : Nat)
-  /-- Asynchronous `tcgen05` shared-memory descriptor read of `tileBytes` bytes from `descVar`. -/
+  /-- Plain thread arrival `mbarrier_arrive*(&BAR[slot])` (`isRelease = false` for `.relaxed`, `isCluster` for remote). -/
+  | mbarArrive (barId slotVar : Nat) (isRelease : Bool := true) (isCluster : Bool := false)
+  /-- Byte-counted arrival `mbarrier_arrive_expect_tx*(&BAR[slot], count, txBytesVar)` carrying raw SSA `txBytesVar`. -/
+  | mbarArriveExpectTx (barId slotVar txBytesVar : Nat) (isCluster : Bool := false)
+  /-- 1-to-1 asynchronous TMA `g2s` copy on `ptr` and `(barId, slotVar)` (element span derived in Lean from `expect_tx`). -/
+  | tmaCopyG2S (ptr barId slotVar : Nat) (spanHint : Nat := 0) (isCg2 : Bool := false) (isMulticast : Bool := false)
+  /-- Asynchronous 16-byte Blackwell CLC `clc_try_cancel*` writing `ptr` on `(barId, slotVar)`. -/
+  | clcTryCancel (ptr barId slotVar : Nat) (isMulticast : Bool := false)
+  /-- Warp-collective `tcgen05_alloc(ptr, colsVar)` writing `TMEM` handle slot `ptr` (`colsHint > 0` for model tests). -/
+  | tmemAlloc (ptr colsVar : Nat) (isCg2 : Bool := false) (colsIsLiteral : Bool := false)
+  /-- Warp-collective `tcgen05_dealloc(addrVar, colsVar)` freeing `TMEM` columns. -/
+  | tmemDealloc (addrVar colsVar : Nat) (isCg2 : Bool := false)
+  /-- Asynchronous `tcgen05.mma*` reading raw 32-bit `idescVar` and 64-bit SMEM descriptors `descVars` into `tmemVar`. -/
+  | tcgen05Mma (tmemVar idescVar : Nat) (descVars : List Nat) (isCg2 : Bool := false)
+  /-- Asynchronous `tcgen05.cp*` copying `descVar` (`heightLanes x widthCols`) into `tmemVar`. -/
+  | tcgen05Cp (tmemVar descVar heightLanes widthCols : Nat) (isCg2 : Bool := false)
+  /-- Warp-restricted `tcgen05.ld*` (`ldId`) reading `heightLanes x widthCols` from `tmemVar`. -/
+  | tcgen05Ld (ldId tmemVar heightLanes widthCols : Nat)
+  /-- Asynchronous `tcgen05` shared-memory descriptor read of `tileBytes` bytes from `descVar` (legacy/fixture form). -/
   | smemDescRead (descVar tileBytes : Nat)
-  /-- Blackwell Tensor Memory (`TMEM`) access (`tcgen05.mma`, `tcgen05.cp`, or `tcgen05.ld`). -/
+  /-- Blackwell Tensor Memory (`TMEM`) access (`tmemVar`, `heightLanes`, `widthCols`, `warpRestricted`). -/
   | tmemAccess (tmemVar heightLanes widthCols : Nat) (warpRestricted : Bool)
+  /-- Non-memory control-flow / lifecycle instruction (`mbarInit`, `proxyFence`, `tmemCommit`, `gridDep*`, etc.). -/
+  | cfgNote (note : MirCfgNote)
   deriving Repr, DecidableEq
 
 /-- Block terminator transferring control to successor blocks or returning. -/
@@ -337,6 +404,8 @@ structure MirFunc where
   requires : List ReqRel := []
   /-- Static `SharedArray` declarations (`0 .. sharedDecls.length - 1`). -/
   sharedDecls : List SharedDecl := []
+  /-- Static `Barrier` (`mbarrier`) declaration count (`0 .. numBarriers - 1`). -/
+  numBarriers : Nat := 0
   /-- `SharedArray` IDs proved race-free (`no_data_race`), whose uniform-index reads are CTA-uniform. -/
   raceFreeShared : List Nat := []
   /-- Topologically ordered basic blocks (`0` is the entry block). -/
@@ -347,13 +416,98 @@ structure MirFunc where
 def MirFunc.blockAt (f : MirFunc) (b : Nat) : BasicBlock :=
   f.blocks.getD b { term := .unreachable }
 
-/-- True when `f` signals `Barrier` group `barId` via release `mbarrier_arrive` or positive `mbarrier_arrive_expect_tx`. -/
-def MirFunc.hasValidBarSignal (f : MirFunc) (barId : Nat) : Bool :=
-  f.blocks.any fun blk =>
-    blk.stmts.any fun
-      | .mbarArrive b _ rel => b == barId && rel
-      | .mbarArriveExpectTx b _ tx => b == barId && decide (0 < tx)
-      | _ => false
+/-- Collect every valid non-entry block-argument edge `(dstBlk, paramIdx, argVarId, srcBlk, armIdx, passedVarId)`
+    across `f` in a single pass (`armIdx = 0` for `goto` / `condBr` then-arm, `1` for else-arm). -/
+def collectAllArgEdges (f : MirFunc) : List (Nat × Nat × Nat × Nat × Nat × Nat) :=
+  let dstArgLists := f.blocks.map fun blk => blk.args.map BlockArg.varId
+  let pushArgs := fun (dst src arm : Nat) (args : List Nat) (acc : List (Nat × Nat × Nat × Nat × Nat × Nat)) =>
+    if dst == 0 then acc
+    else
+      let dArgs := dstArgLists.getD dst []
+      (List.range (min dArgs.length args.length)).foldr (fun k a =>
+        match dArgs[k]?, args[k]? with
+        | some argId, some v => (dst, k, argId, src, arm, v) :: a
+        | _, _ => a) acc
+  let rec go : Nat → List BasicBlock → List (Nat × Nat × Nat × Nat × Nat × Nat)
+    | _, [] => []
+    | p, blk :: rest =>
+        let tail := go (p + 1) rest
+        match blk.term with
+        | .goto dst args => pushArgs dst p 0 args tail
+        | .condBr _ tBlk tArgs fBlk fArgs =>
+            pushArgs tBlk p 0 tArgs (pushArgs fBlk p 1 fArgs tail)
+        | .ret | .unreachable => tail
+  go 0 f.blocks
+
+/-- Decode a 32-bit Blackwell `tcgen05` instruction descriptor `idesc` (PTX ISA 9.7.18) into
+    `(heightLanes, widthCols)` (`isCg2 = true` halves per-CTA `M` height when `mRaw ≥ 128`). -/
+def decodeTcgen05Idesc (idesc : Nat) (isCg2 : Bool) : Option (Nat × Nat) :=
+  if idesc < 256 then none
+  else
+    let nDim := ((idesc / 131072) % 64) * 8
+    let mRaw := ((idesc / 16777216) % 32) * 16
+    let mDim := if isCg2 && 128 ≤ mRaw then mRaw / 2 else mRaw
+    if mDim == 0 || nDim == 0 then none else some (mDim, nDim)
+
+/-- Look up key `k` in an association list `xs`. -/
+def assocLookup {α : Type} (k : Nat) : List (Nat × α) → Option α
+  | [] => none
+  | (x, v) :: rest => if x == k then some v else assocLookup k rest
+
+/-- Insert or overwrite `(k, v)` in `xs` without copying `xs` when `k` is not present. -/
+def assocSet {α : Type} (k : Nat) (v : α) (xs : List (Nat × α)) : List (Nat × α) :=
+  match assocLookup k xs with
+  | none => (k, v) :: xs
+  | some _ => (k, v) :: xs.filter (fun p => p.1 != k)
+
+/-- Remove any binding for `k` from `xs` (no-op `O(|xs|)` check when `k` is absent). -/
+def assocErase {α : Type} (k : Nat) (xs : List (Nat × α)) : List (Nat × α) :=
+  match assocLookup k xs with
+  | none => xs
+  | some _ => xs.filter (fun p => p.1 != k)
+
+/-- Fast power-of-two lookup avoiding `2 ^ 64` exponentiation in kernel WHNF. -/
+def fastPow2 : Nat → Nat
+  | 8 => 256
+  | 16 => 65536
+  | 32 => 4294967296
+  | 64 => 18446744073709551616
+  | w => 2 ^ w
+
+/-- Fast unsigned modular wraparound `val mod 2^w` for static summary passes. -/
+def fastWordMod (w val : Nat) : Nat :=
+  if w == 0 then val else val % fastPow2 w
+
+/-- 16-bucket `Nat` hash set for `O(1)` membership tests in kernel WHNF. -/
+abbrev NatSet16 := List (List Nat)
+
+/-- Empty 16-bucket `NatSet16`. -/
+def NatSet16.empty : NatSet16 := List.replicate 16 []
+
+/-- Membership check in `NatSet16`. -/
+def NatSet16.contains (s : NatSet16) (v : Nat) : Bool :=
+  (s.getD (v % 16) []).contains v
+
+/-- Insert `v` into `NatSet16`. -/
+def NatSet16.insert (s : NatSet16) (v : Nat) : NatSet16 :=
+  let b := v % 16
+  let bucket := s.getD b []
+  if bucket.contains v then s else s.set b (v :: bucket)
+
+/-- Compute the set of variable IDs that are `BlockArg`s or assigned more than once across `f`
+    in a single linear `O(stmts)` pass (replacing quadratic `defSites.filter`). -/
+def collectMultiOrArgVars (f : MirFunc) : NatSet16 :=
+  let initMulti := f.blocks.foldl (fun acc blk =>
+    blk.args.foldl (fun a ba => a.insert ba.varId) acc) NatSet16.empty
+  let (_, multi) := f.blocks.foldl (fun (seen, mult) blk =>
+    blk.stmts.foldl (fun (sn, ml) st =>
+      match st with
+      | .assign dst _ =>
+          if ml.contains dst then (sn, ml)
+          else if sn.contains dst then (sn, ml.insert dst)
+          else (sn.insert dst, ml)
+      | _ => (sn, ml)) (seen, mult)) (NatSet16.empty, initMulti)
+  multi
 
 /-- Coordinates of one executing GPU hardware thread. -/
 structure ThreadCtx where
@@ -541,6 +695,7 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
   | .slicePtr p => .ptr .global p 0
   | .sliceLen p => .int (env.sliceLen p)
   | .sharedBase s => .ptr .shared s 0
+  | .mapSharedRank ptr _ => regs ptr
   | .binOp op w l r =>
       match regs l, regs r with
       | .int a, .int b => .int (evalBinOp op w a b)
@@ -585,8 +740,8 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
       | .ptr sp bid off, .int delta => .ptr sp bid (off + delta)
       | _, _ => .unk
   | .load _ => .unk
-  | .mbarTryWait barId slotVar isAcquire =>
-      if !isAcquire then .unk
+  | .mbarTryWait barId slotVar _ waitKind =>
+      if waitKind == .clusterRelaxed then .unk
       else
         let s := match regs slotVar with | .int k => k | _ => 0
         .bool (env.mbarFlag barId s)
@@ -635,12 +790,314 @@ structure TmemEvent where
   warpRestricted : Bool
   deriving Repr, DecidableEq
 
+/-- Step block-local `(constMap, maxMap, id1Map, id2Map, ptrMap)` sequentially across `stmts`. -/
+def stepBlockConstMax (stmts : List Stmt)
+    (cMap mMap : List (Nat × Nat))
+    (id1Map id2Map : List (Nat × (Nat × Nat)))
+    (pMap : List (Nat × (Nat × Nat))) :
+    List (Nat × Nat) × List (Nat × Nat) × List (Nat × (Nat × Nat)) ×
+    List (Nat × (Nat × Nat)) × List (Nat × (Nat × Nat)) :=
+  stmts.foldl (fun (cm, mm, i1, i2, pm) st =>
+    match st with
+    | .assign dst rhs =>
+        let cOpt : Option Nat := match rhs with
+          | .constInt w v => some (fastWordMod w v)
+          | .copy s => assocLookup s cm
+          | .intCast dw s => (assocLookup s cm).map (fastWordMod dw)
+          | .binOp op w l r =>
+              match assocLookup l cm, assocLookup r cm with
+              | some cl, some cr => some (evalBinOp op w cl cr)
+              | _, _ => none
+          | _ => none
+        let mOpt : Option Nat := match cOpt with
+          | some c => some c
+          | none =>
+              match rhs with
+              | .copy s => assocLookup s mm
+              | .intCast dw s =>
+                  match assocLookup s mm with
+                  | some ub =>
+                      let lim := fastPow2 dw
+                      if dw == 0 || ub < lim then some ub else some (lim - 1)
+                  | none => none
+              | _ => none
+        let i1Opt : Option (Nat × Nat) := match cOpt with
+          | some c => decodeTcgen05Idesc c false
+          | none => match rhs with | .copy s | .intCast _ s => assocLookup s i1 | _ => none
+        let i2Opt : Option (Nat × Nat) := match cOpt with
+          | some c => decodeTcgen05Idesc c true
+          | none => match rhs with | .copy s | .intCast _ s => assocLookup s i2 | _ => none
+        let pOpt : Option (Nat × Nat) := match rhs with
+          | .sharedBase sid => some (sid, 0)
+          | .copy s | .mapSharedRank s _ => assocLookup s pm
+          | .ptrOffset base idx =>
+              match assocLookup base pm, assocLookup idx cm with
+              | some (sid, off0), some delta => some (sid, off0 + delta)
+              | some (sid, _), none => some (sid, 0)
+              | none, _ => none
+          | _ => none
+        let cm' := match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm
+        let mm' := match mOpt with | some m => assocSet dst m mm | none => assocErase dst mm
+        let i1' := match i1Opt with | some s => assocSet dst s i1 | none => assocErase dst i1
+        let i2' := match i2Opt with | some s => assocSet dst s i2 | none => assocErase dst i2
+        let pm' := match pOpt with | some p => assocSet dst p pm | none => assocErase dst pm
+        (cm', mm', i1', i2', pm')
+    | _ => (cm, mm, i1, i2, pm)) (cMap, mMap, id1Map, id2Map, pMap)
+
+/-- Pre-summarized static tables computed purely inside Lean 4 from `f : MirFunc`. -/
+structure MirStaticSummary where
+  /-- Cross-block `(constMap, maxMap, id1Map, id2Map, ptrMap)` seed for unique-def & joined `BlockArg`s. -/
+  seed : List (Nat × Nat) × List (Nat × Nat) × List (Nat × (Nat × Nat)) ×
+         List (Nat × (Nat × Nat)) × List (Nat × (Nat × Nat)) := ([], [], [], [], [])
+  /-- Per-`barId` worst-case `expect_tx` byte count (`0` when any site is non-constant). -/
+  barTxBytes : List (Nat × Nat) := []
+  /-- Per-`(ptrVar, barId)` resolved `tmaCopyG2S` element span. -/
+  tmaSpanByPtrBar : List ((Nat × Nat) × Nat) := []
+  /-- Resolved `tcgen05_alloc` column count (`0` when absent). -/
+  allocCols : Nat := 0
+
+/-- Compute `MirStaticSummary` from `f : MirFunc` in linear `O(stmts)` RPO passes inside Lean 4. -/
+def computeMirStaticSummary (f : MirFunc) : MirStaticSummary :=
+  let multiSet := collectMultiOrArgVars f
+  let nonEntryArgs := (f.blocks.drop 1).flatMap fun blk => blk.args.map BlockArg.varId
+  let allEdges := if nonEntryArgs.isEmpty then [] else collectAllArgEdges f
+  let emptyEx : List (Nat × Nat) × List (Nat × Nat) × List (Nat × (Nat × Nat)) ×
+                List (Nat × (Nat × Nat)) × List (Nat × (Nat × Nat)) := ([], [], [], [], [])
+  let runRpoPass := fun (argSeed : List (Nat × Nat) × List (Nat × Nat) × List (Nat × (Nat × Nat)) ×
+                                   List (Nat × (Nat × Nat)) × List (Nat × (Nat × Nat))) =>
+    let argKeys := f.blocks.foldl (fun acc blk => blk.args.foldl (fun a ba => a.insert ba.varId) acc) NatSet16.empty
+    let multiOnly := f.blocks.foldl (fun (_, ml) blk =>
+      blk.stmts.foldl (fun (sn, m2) st =>
+        match st with
+        | .assign dst _ =>
+            if m2.contains dst || argKeys.contains dst then (sn, m2)
+            else if sn.contains dst then (sn, m2.insert dst)
+            else (sn.insert dst, m2)
+        | _ => (sn, m2)) (NatSet16.empty, ml)) (NatSet16.empty, NatSet16.empty)
+    let _ := multiSet
+    let mLoc := multiOnly.2
+    -- Separate persistent `cur` (`argSeed` + unique-def regs, NEVER filtered!) from per-block `loc` (`mLoc` regs, dropped in `O(1)`!):
+    let (exitsRev, acc) := f.blocks.foldl (fun (exs, cur) blk =>
+      let (loc, nextCur) := blk.stmts.foldl (fun ((cm, mm, i1, i2, pm), (gc, gm, gi1, gi2, gp)) st =>
+        match st with
+        | .assign dst rhs =>
+            let lkC := fun k => (assocLookup k cm).orElse fun _ => assocLookup k gc
+            let lkM := fun k => (assocLookup k mm).orElse fun _ => assocLookup k gm
+            let lkI1 := fun k => (assocLookup k i1).orElse fun _ => assocLookup k gi1
+            let lkI2 := fun k => (assocLookup k i2).orElse fun _ => assocLookup k gi2
+            let lkP := fun k => (assocLookup k pm).orElse fun _ => assocLookup k gp
+            let cOpt : Option Nat := match rhs with
+              | .constInt w v => some (fastWordMod w v)
+              | .copy s => lkC s
+              | .intCast dw s => (lkC s).map (fastWordMod dw)
+              | .binOp op w l r => match lkC l, lkC r with | some cl, some cr => some (evalBinOp op w cl cr) | _, _ => none
+              | _ => none
+            let mOpt : Option Nat := match cOpt with
+              | some c => some c
+              | none => match rhs with
+                | .copy s => lkM s
+                | .intCast dw s => match lkM s with | some ub => let lim := fastPow2 dw; if dw == 0 || ub < lim then some ub else some (lim - 1) | none => none
+                | _ => none
+            let i1Opt : Option (Nat × Nat) := match cOpt with
+              | some c => decodeTcgen05Idesc c false
+              | none => match rhs with | .copy s | .intCast _ s => lkI1 s | _ => none
+            let i2Opt : Option (Nat × Nat) := match cOpt with
+              | some c => decodeTcgen05Idesc c true
+              | none => match rhs with | .copy s | .intCast _ s => lkI2 s | _ => none
+            let pOpt : Option (Nat × Nat) := match rhs with
+              | .sharedBase sid => some (sid, 0)
+              | .copy s | .mapSharedRank s _ => lkP s
+              | .ptrOffset base idx =>
+                  match lkP base, lkC idx with
+                  | some (sid, off0), some delta => some (sid, off0 + delta)
+                  | some (sid, _), none => some (sid, 0)
+                  | none, _ => none
+              | _ => none
+            if mLoc.contains dst || argKeys.contains dst then
+              let cm' := match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm
+              let mm' := match mOpt with | some m => assocSet dst m mm | none => assocErase dst mm
+              let i1' := match i1Opt with | some s => assocSet dst s i1 | none => assocErase dst i1
+              let i2' := match i2Opt with | some s => assocSet dst s i2 | none => assocErase dst i2
+              let pm' := match pOpt with | some p => assocSet dst p pm | none => assocErase dst pm
+              ((cm', mm', i1', i2', pm'), (gc, gm, gi1, gi2, gp))
+            else
+              let gc' := match cOpt with | some c => (dst, c) :: gc | none => gc
+              let gm' := match mOpt with | some m => (dst, m) :: gm | none => gm
+              let gi1' := match i1Opt with | some s => (dst, s) :: gi1 | none => gi1
+              let gi2' := match i2Opt with | some s => (dst, s) :: gi2 | none => gi2
+              let gp' := match pOpt with | some p => (dst, p) :: gp | none => gp
+              ((cm, mm, i1, i2, pm), (gc', gm', gi1', gi2', gp'))
+        | _ => ((cm, mm, i1, i2, pm), (gc, gm, gi1, gi2, gp))) (emptyEx, cur)
+      let blkExit := (loc.1 ++ nextCur.1, loc.2.1 ++ nextCur.2.1, loc.2.2.1 ++ nextCur.2.2.1,
+                      loc.2.2.2.1 ++ nextCur.2.2.2.1, loc.2.2.2.2 ++ nextCur.2.2.2.2)
+      (blkExit :: exs, nextCur)) ([], argSeed)
+    (exitsRev.reverse, acc)
+  let (exits0, sd0) := runRpoPass emptyEx
+  let (finalExits, sd) :=
+    if nonEntryArgs.isEmpty then (exits0, sd0)
+    else
+      let mkArgSeed := fun (exits : List (List (Nat × Nat) × List (Nat × Nat) × List (Nat × (Nat × Nat)) ×
+                                          List (Nat × (Nat × Nat)) × List (Nat × (Nat × Nat)))) =>
+        let argC := nonEntryArgs.filterMap fun aid =>
+          let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+          match inEdges with
+          | [] => none
+          | e0 :: rest =>
+              match assocLookup e0.2.2.2.2.2 (exits.getD e0.2.2.2.1 emptyEx).1 with
+              | none => none
+              | some c0 =>
+                  if rest.all (fun e => assocLookup e.2.2.2.2.2 (exits.getD e.2.2.2.1 emptyEx).1 == some c0)
+                  then some (aid, c0) else none
+        let argM := nonEntryArgs.filterMap fun aid =>
+          let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+          if inEdges.isEmpty then none
+          else
+            let vals := inEdges.filterMap fun e => assocLookup e.2.2.2.2.2 (exits.getD e.2.2.2.1 emptyEx).2.1
+            if vals.length == inEdges.length then some (aid, vals.foldl max 0) else none
+        let joinIdesc := fun (useCg2 : Bool) =>
+          nonEntryArgs.filterMap fun aid =>
+            let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+            if inEdges.isEmpty then none
+            else
+              let vals := inEdges.filterMap fun e =>
+                let ex := exits.getD e.2.2.2.1 emptyEx
+                assocLookup e.2.2.2.2.2 (if useCg2 then ex.2.2.2.1 else ex.2.2.1)
+              match vals with
+              | (h0, w0) :: rest =>
+                  if vals.length == inEdges.length then
+                    some (aid, rest.foldl (fun (ha, wa) (hb, wb) => (max ha hb, max wa wb)) (h0, w0))
+                  else none
+              | [] => none
+        let argP := nonEntryArgs.filterMap fun aid =>
+          let inEdges := allEdges.filter fun e => e.2.2.1 == aid
+          match inEdges with
+          | [] => none
+          | e0 :: rest =>
+              match assocLookup e0.2.2.2.2.2 (exits.getD e0.2.2.2.1 emptyEx).2.2.2.2 with
+              | none => none
+              | some (sid0, off0) =>
+                  if rest.all (fun e =>
+                      match assocLookup e.2.2.2.2.2 (exits.getD e.2.2.2.1 emptyEx).2.2.2.2 with
+                      | some (s, _) => s == sid0
+                      | none => false)
+                  then
+                    let sameOff := rest.all (fun e =>
+                      assocLookup e.2.2.2.2.2 (exits.getD e.2.2.2.1 emptyEx).2.2.2.2 == some (sid0, off0))
+                    some (aid, (sid0, if sameOff then off0 else 0))
+                  else none
+        (argC, argM, joinIdesc false, joinIdesc true, argP)
+      let (exits1, _) := runRpoPass (mkArgSeed exits0)
+      runRpoPass (mkArgSeed exits1)
+  -- Extract `arriveSites`, `tmaSites`, and `allocCols` directly from `finalExits` (ZERO extra `stepBlockConstMax` passes!):
+  let arriveSites : List (Nat × Option Nat) := (f.blocks.zip finalExits).flatMap fun (blk, ex) =>
+    blk.stmts.filterMap fun
+      | .mbarArriveExpectTx bid _ txVar _ => some (bid, assocLookup txVar ex.2.1)
+      | _ => none
+  let barIds := arriveSites.foldl (fun acc (bid, _) => if acc.contains bid then acc else bid :: acc) []
+  let barTx : List (Nat × Nat) := barIds.map fun bid =>
+    let sites := arriveSites.filter fun p => p.1 == bid
+    if sites.any (fun p => p.2.isNone) then (bid, 0)
+    else (bid, sites.foldl (fun acc (_, vo) => max acc (vo.getD 0)) 0)
+  let tmaSites : List (Nat × Nat × Nat × Nat × Bool) := (f.blocks.zip finalExits).flatMap fun (blk, ex) =>
+    blk.stmts.filterMap fun
+      | .tmaCopyG2S ptr barId _ 0 isCg2 _ =>
+          let (sid, cOff) := (assocLookup ptr ex.2.2.2.2).getD (0, 0)
+          some (ptr, barId, sid, cOff, isCg2)
+      | _ => none
+  let tmaSpans : List ((Nat × Nat) × Nat) := tmaSites.map fun (ptr, barId, sid, cOff, isCg2) =>
+    let decl := f.sharedDecls.getD sid { size := 1, elemBytes := 1 }
+    let eb := max 1 decl.elemBytes
+    match assocLookup barId barTx with
+    | none => ((ptr, barId), max 1 decl.size)
+    | some tx =>
+        if tx == 0 then ((ptr, barId), max 1 (decl.size + 1))
+        else
+          let peerSites := tmaSites.filter fun (_, bid, _, _, _) => bid == barId
+          let sameBufOffs := (peerSites.filter fun (_, _, s2, _, _) => s2 == sid).map fun (_, _, _, o2, _) => o2
+          let posSteps := sameBufOffs.filter (· > 0)
+          let perCtaTx := if isCg2 then tx / 2 else tx
+          let perCallTx := match posSteps with
+            | h :: t =>
+                let minStep := t.foldl min h
+                if cOff > 0 || sameBufOffs.any (· > 0) then minStep * eb else perCtaTx
+            | [] =>
+                let nonSub := peerSites.length
+                if isCg2 && 2 ≤ nonSub then perCtaTx / 2 else perCtaTx
+          ((ptr, barId), max 1 ((perCallTx + eb - 1) / eb))
+  let allocCols : Nat := ((f.blocks.zip finalExits).flatMap fun (blk, ex) =>
+    blk.stmts.filterMap fun
+      | .tmemAlloc _ colsVar _ true => some colsVar
+      | .tmemAlloc _ colsVar _ false => assocLookup colsVar ex.1
+      | _ => none).head?.getD 0
+  { seed := sd, barTxBytes := barTx, tmaSpanByPtrBar := tmaSpans, allocCols := allocCols }
+
+/-- Resolve `tmaCopyG2S` element span from `MirStaticSummary`. -/
+def MirStaticSummary.resolveTmaSpan (sum : MirStaticSummary) (ptr barId spanHint : Nat) : Nat :=
+  if 0 < spanHint then spanHint
+  else
+    match sum.tmaSpanByPtrBar.find? (fun p => p.1 == (ptr, barId)) with
+    | some (_, sp) => sp
+    | none => 1
+
+/-- Resolve `loadTmemBase` column count from `MirStaticSummary`. -/
+def MirStaticSummary.resolveTmemCols (sum : MirStaticSummary) (colsHint : Nat) : Nat :=
+  if 0 < colsHint then colsHint else sum.allocCols
+
+/-- Resolve `tcgen05Mma` `(heightLanes, widthCols)` from `MirStaticSummary`. -/
+def MirStaticSummary.resolveIdescShape (sum : MirStaticSummary) (idescVar : Nat) (isCg2 : Bool) : Nat × Nat :=
+  let tbl := if isCg2 then sum.seed.2.2.2.1 else sum.seed.2.2.1
+  (assocLookup idescVar tbl).getD (129, 513)
+
+/-- Resolve `tmemDealloc` column count from `MirStaticSummary`. -/
+def MirStaticSummary.resolveDeallocCols (sum : MirStaticSummary) (colsVar : Nat) : Nat :=
+  (assocLookup colsVar sum.seed.1).getD 513
+
+/-- True when `syncWarp maskVarOpt` specifies the full 32-lane mask (`0xffff_ffff`). -/
+def MirStaticSummary.resolveSyncWarpFull (sum : MirStaticSummary) (maskVarOpt : Option Nat) : Bool :=
+  match maskVarOpt with
+  | none => true
+  | some mv =>
+      match assocLookup mv sum.seed.1 with
+      | some c => (c % 4294967296) == 4294967295
+      | none => false
+
+/-- True when `f` signals `Barrier` group `barId` via release `mbarrier_arrive` or positive `mbarrier_arrive_expect_tx`. -/
+def MirFunc.hasValidBarSignal (f : MirFunc) (barId : Nat) : Bool :=
+  let sum := computeMirStaticSummary f
+  (f.blocks.any fun blk =>
+    blk.stmts.any fun
+      | .mbarArrive b _ rel _ => b == barId && rel
+      | _ => false) ||
+  match assocLookup barId sum.barTxBytes with
+  | some tx => decide (0 < tx)
+  | none => false
+
+/-- Resolve `tmaCopyG2S` element span from `spanHint` (when `> 0`) or `computeMirStaticSummary f`. -/
+def MirFunc.resolveTmaSpan (f : MirFunc) (ptr barId spanHint : Nat) : Nat :=
+  (computeMirStaticSummary f).resolveTmaSpan ptr barId spanHint
+
+/-- Resolve `loadTmemBase` column count from `colsHint` (when `> 0`) or `computeMirStaticSummary f`. -/
+def MirFunc.resolveTmemCols (f : MirFunc) (colsHint : Nat) : Nat :=
+  (computeMirStaticSummary f).resolveTmemCols colsHint
+
+/-- Resolve `tcgen05Mma` `(heightLanes, widthCols)` for Tier-1 `idescVar` (failing closed to `(129, 513)`). -/
+def MirFunc.resolveIdescShape (f : MirFunc) (idescVar : Nat) (isCg2 : Bool) : Nat × Nat :=
+  (computeMirStaticSummary f).resolveIdescShape idescVar isCg2
+
+/-- Resolve `tmemDealloc` column count for Tier-1 `colsVar` (failing closed to `513`). -/
+def MirFunc.resolveDeallocCols (f : MirFunc) (colsVar : Nat) : Nat :=
+  (computeMirStaticSummary f).resolveDeallocCols colsVar
+
+/-- True when `syncWarp maskVarOpt` specifies the full 32-lane mask (`0xffff_ffff`). -/
+def MirFunc.resolveSyncWarpFull (f : MirFunc) (maskVarOpt : Option Nat) : Bool :=
+  (computeMirStaticSummary f).resolveSyncWarpFull maskVarOpt
+
 /-- Scan `stmts` within the current basic block for a release `Stmt.mbarArrive`, continuing across up
     to `hopFuel` unconditional zero-arg `.goto` blocks (`SharedArray::index` hops) if not reassigned. -/
 def findBlockArriveLocal : List Stmt → Option (Nat × Nat) × Bool × List Nat
   | [] => (none, false, [])
-  | .mbarArrive b s true :: _ => (some (b, s), false, [])
-  | .syncThreads :: _ => (none, true, [])
+  | .mbarArrive b s true _ :: _ => (some (b, s), false, [])
+  | .syncThreads :: _ | .clusterSync :: _ => (none, true, [])
   | .assign dst _ :: rest =>
       let (res, stopped, defs) := findBlockArriveLocal rest
       match res with
@@ -682,7 +1139,8 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             | _ => []
           let (r', p', evs, tevs) := execStmts f env t (regs.set dst .unk) phases term rest
           (r', p', ev ++ evs, tevs)
-      | .assign dst (.loadTmemBase ptr cols) =>
+      | .assign dst (.loadTmemBase ptr colsHint) =>
+          let cols := f.resolveTmemCols colsHint
           let ev := match regs ptr with
             | .ptr sp bid off =>
                 [{ isWrite := false, space := sp, bufId := bid, index := off,
@@ -729,14 +1187,15 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             | _ => []
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
           (r', p', ev ++ evs, tevs)
-      | .assertCond _ _ | .clusterRankCheck _ | .mbarArrive _ _ _ | .mbarArriveExpectTx _ _ _ =>
+      | .assertCond _ _ | .clusterRankCheck _ | .mbarArrive _ _ _ _ | .mbarArriveExpectTx _ _ _ _ | .cfgNote _ =>
           execStmts f env t regs phases term rest
-      | .syncThreads =>
+      | .syncThreads | .clusterSync =>
           execStmts f env t regs (phases.1 + 1, phases.2) term rest
-      | .syncWarp =>
-          execStmts f env t regs (phases.1, phases.2 + 1) term rest
-      | .tmaCopyG2S ptr barId slotVar spanElems =>
-          let span := max 1 spanElems
+      | .syncWarp maskVarOpt =>
+          let nextPhases := if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases
+          execStmts f env t regs nextPhases term rest
+      | .tmaCopyG2S ptr barId slotVar spanHint _ _ =>
+          let span := max 1 (f.resolveTmaSpan ptr barId spanHint)
           let ev := match regs ptr, regs slotVar with
             | .ptr sp bid off, .int sVal =>
                 (List.range span).map fun k =>
@@ -745,7 +1204,18 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             | _, _ => []
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
           (r', p', ev ++ evs, tevs)
-      | .tmemAlloc ptr _cols =>
+      | .clcTryCancel ptr barId slotVar _ =>
+          let ev := match regs ptr, regs slotVar with
+            | .ptr sp bid off, .int sVal =>
+                let eb := max 1 (f.sharedDecls.getD bid { size := 0, elemBytes := 8 }).elemBytes
+                let span := max 1 ((16 + eb - 1) / eb)
+                (List.range span).map fun k =>
+                  { isWrite := true, space := sp, bufId := bid, index := off + k,
+                    phase := phases.1, warpPhase := phases.2, syncBar := some (barId, sVal) }
+            | _, _ => []
+          let (r', p', evs, tevs) := execStmts f env t regs phases term rest
+          (r', p', ev ++ evs, tevs)
+      | .tmemAlloc ptr _cols _ _ =>
           let ev :=
             if t.tx % 32 == 0 then
               match regs ptr with
@@ -756,6 +1226,57 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             else []
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
           (r', p', ev ++ evs, tevs)
+      | .tmemDealloc addrVar colsVar _ =>
+          let cols := f.resolveDeallocCols colsVar
+          let tev := match regs addrVar with
+            | .tmemPtr aCols rel =>
+                [{ allocCols := aCols, relAddr := rel, heightLanes := 128,
+                   widthCols := cols, warpRestricted := false }]
+            | _ => []
+          let (r', p', evs, tevs) := execStmts f env t regs phases term rest
+          (r', p', evs, tev ++ tevs)
+      | .tcgen05Mma tmemVar idescVar descVars isCg2 =>
+          let (hl, wc) := f.resolveIdescShape idescVar isCg2
+          let descEvs := descVars.zipIdx.flatMap fun (dv, rank) =>
+            let span := max 1 (if rank == 0 then hl * 32 else (if isCg2 then wc / 2 else wc) * 32)
+            match regs dv with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                (List.range span).map fun k =>
+                  { isWrite := false, space := .shared, bufId := sid,
+                    index := (byteOff + k) / eb, phase := phases.1, warpPhase := phases.2 }
+            | _ => []
+          let tev := match regs tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddr := rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false }]
+            | _ => []
+          let (r', p', evs, tevs) := execStmts f env t regs phases term rest
+          (r', p', descEvs ++ evs, tev ++ tevs)
+      | .tcgen05Cp tmemVar descVar hl wc _ =>
+          let span := max 1 (hl * wc * 4)
+          let descEv := match regs descVar with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                (List.range span).map fun k =>
+                  { isWrite := false, space := .shared, bufId := sid,
+                    index := (byteOff + k) / eb, phase := phases.1, warpPhase := phases.2 }
+            | _ => []
+          let tev := match regs tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddr := rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false }]
+            | _ => []
+          let (r', p', evs, tevs) := execStmts f env t regs phases term rest
+          (r', p', descEv ++ evs, tev ++ tevs)
+      | .tcgen05Ld _ tmemVar hl wc =>
+          let tev := match regs tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddr := rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := true }]
+            | _ => []
+          let (r', p', evs, tevs) := execStmts f env t regs phases term rest
+          (r', p', evs, tev ++ tevs)
       | .smemDescRead descVar tileBytes =>
           let span := max 1 tileBytes
           let ev := match regs descVar with
@@ -843,14 +1364,15 @@ def stmtsNoTrap (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
           (regs cond == .bool true) && stmtsNoTrap f env t regs phases term rest
       | .assign dst (.load _) =>
           stmtsNoTrap f env t (regs.set dst .unk) phases term rest
-      | .assign dst (.loadTmemBase _ cols) =>
-          stmtsNoTrap f env t (regs.set dst (.tmemPtr cols 0)) phases term rest
+      | .assign dst (.loadTmemBase _ colsHint) =>
+          stmtsNoTrap f env t (regs.set dst (.tmemPtr (f.resolveTmemCols colsHint) 0)) phases term rest
       | .assign dst rhs =>
           stmtsNoTrap f env t (regs.set dst (evalRhs f env t regs rhs)) phases term rest
-      | .syncThreads =>
+      | .syncThreads | .clusterSync =>
           stmtsNoTrap f env t regs (phases.1 + 1, phases.2) term rest
-      | .syncWarp =>
-          stmtsNoTrap f env t regs (phases.1, phases.2 + 1) term rest
+      | .syncWarp maskVarOpt =>
+          let nextPhases := if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases
+          stmtsNoTrap f env t regs nextPhases term rest
       | _ =>
           stmtsNoTrap f env t regs phases term rest
 
@@ -916,18 +1438,36 @@ theorem EmitsTrapFreeEvent.toEmitsEvent {f : MirFunc} {env : InputEnv} {t : Thre
     EmitsTrapFreeEvent f env t ev → EmitsEvent f env t ev
   | ⟨b, phases, regs, hr, _, hmem⟩ => ⟨b, phases, regs, hr.toReachable, hmem⟩
 
-/-- True when `rhs` produces a CTA-uniform value given uniform variable predicate `isUni`
-    and race-free `SharedArray` pointer predicate `isRfPtr`. -/
-def Rhs.isCtaUni (_f : MirFunc) (isUni isRfPtr : Nat → Bool) : Rhs → Bool
+/-- True when `n ≥ 32` is a power of two (`n &&& (n - 1) == 0`). -/
+def isPow2AtLeast32 (n : Nat) : Bool :=
+  decide (32 ≤ n) && (n &&& (n - 1) == 0)
+
+/-- True when `rhs` produces a CTA-uniform (`allowWarpDiv = false`) or warp-uniform
+    (`allowWarpDiv = true` on `f.blockDimY == 1`, allowing `tidX / 2^k` for `k ≥ 5`) value. -/
+def Rhs.isUniWith (allowWarpDiv : Bool) (f : MirFunc)
+    (isPureTx : Nat → Bool) (constLookup : Nat → Option Nat)
+    (isUni isRfPtr : Nat → Bool) : Rhs → Bool
   | .copy src | .notBool src | .intCast _ src | .cvtaShared src | .ctaUint1 _ _ src | .ctaUnary src => isUni src
+  | .mapSharedRank ptr r => isUni ptr && isUni r
   | .constInt _ _ | .constBool _ | .paramScalar _ | .slicePtr _ | .sliceLen _ | .sharedBase _ | .ctaConst => true
   | .sreg r =>
       match r with
       | .ctaidX | .ctaidY | .ntidX | .ntidY | .nctaidX | .nctaidY | .nctaidZ | .clusterCtaidX => true
       | .tidX | .tidY | .laneId => false
-  | .binOp _ _ l r | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => isUni l && isUni r
+  | .binOp op _ l r =>
+      (isUni l && isUni r) ||
+      (allowWarpDiv && f.blockDimY == 1 && isPureTx l &&
+        match op, constLookup r with
+        | .div, some c => isPow2AtLeast32 c
+        | .shr, some sh => decide (5 ≤ sh && sh ≤ 31)
+        | _, _ => false)
+  | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => isUni l && isUni r
   | .load ptr => isRfPtr ptr && isUni ptr
-  | .index1D | .coord2DU32 | .mbarTryWait _ _ _ | .loadTmemBase _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .opaqueVal => false
+  | .index1D | .coord2DU32 | .mbarTryWait _ _ _ _ | .loadTmemBase _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .opaqueVal => false
+
+/-- Backward-compatible CTA-uniformity predicate (`allowWarpDiv = false`). -/
+def Rhs.isCtaUni (f : MirFunc) (isUni isRfPtr : Nat → Bool) (rhs : Rhs) : Bool :=
+  rhs.isUniWith false f (fun _ => false) (fun _ => none) isUni isRfPtr
 
 /-- True when `rhs` produces a pointer into a race-free `SharedArray` (`sid ∈ f.raceFreeShared`). -/
 def Rhs.isRfSmemPtr (f : MirFunc) (isRfPtr : Nat → Bool) : Rhs → Bool
@@ -935,46 +1475,68 @@ def Rhs.isRfSmemPtr (f : MirFunc) (isRfPtr : Nat → Bool) : Rhs → Bool
   | .copy src | .ptrOffset src _ => isRfPtr src
   | _ => false
 
-/-- Step `(ok, curUni, curRf)` sequentially across `stmts` starting from `(globalUni, globalRf)`:
-    any assignment to a variable in `globalUni` (resp. `globalRf`) must be locally uniform (resp. `rfPtr`),
-    while block-local scratch registers update `(curUni, curRf)` locally within the block. -/
-def checkExecUniStmts (f : MirFunc) (globalUni globalRf : List Nat) :
-    List Nat → List Nat → List Stmt → Bool × List Nat × List Nat
-  | curUni, curRf, [] => (true, curUni, curRf)
-  | curUni, curRf, stmt :: rest =>
-      match stmt with
-      | .assign dst rhs =>
-          let uOk := rhs.isCtaUni f curUni.contains curRf.contains
-          let rOk := rhs.isRfSmemPtr f curRf.contains
-          if (globalUni.contains dst && !uOk) || (globalRf.contains dst && !rOk) then
-            (false, [], [])
-          else
-            let nextUni := if uOk then (if curUni.contains dst then curUni else dst :: curUni) else curUni.filter (· != dst)
-            let nextRf := if rOk then (if curRf.contains dst then curRf else dst :: curRf) else curRf.filter (· != dst)
-            checkExecUniStmts f globalUni globalRf nextUni nextRf rest
-      | _ => checkExecUniStmts f globalUni globalRf curUni curRf rest
+/-- Step `(ok, curUni, curRf)` sequentially across `stmts` under `allowWarpDiv` (`false` = CTA-uniform,
+    `true` = warp-uniform on 1D blocks), tracking local constants and pure-`tidX` copies in lockstep. -/
+def checkExecUniStmtsWith (allowWarpDiv : Bool) (f : MirFunc) (globalUni globalRf : List Nat)
+    (initPureTx : List Nat) (initConsts : List (Nat × Nat)) :
+    List Nat → List Nat → List Stmt → Bool × List Nat × List Nat :=
+  let rec go (curTx : List Nat) (cMap : List (Nat × Nat)) (curUni curRf : List Nat) :
+      List Stmt → Bool × List Nat × List Nat
+    | [] => (true, curUni, curRf)
+    | stmt :: rest =>
+        match stmt with
+        | .assign dst rhs =>
+            let uOk := rhs.isUniWith allowWarpDiv f curTx.contains (assocLookup · cMap) curUni.contains curRf.contains
+            let rOk := rhs.isRfSmemPtr f curRf.contains
+            if (globalUni.contains dst && !uOk) || (globalRf.contains dst && !rOk) then
+              (false, [], [])
+            else
+              let txOk := match rhs with
+                | .sreg .tidX => true
+                | .copy s => curTx.contains s
+                | .intCast dw s => decide (16 ≤ dw) && curTx.contains s
+                | _ => false
+              let cOpt := match rhs with
+                | .constInt w v => some (fastWordMod w v)
+                | .copy s => assocLookup s cMap
+                | .intCast dw s => (assocLookup s cMap).map (fastWordMod dw)
+                | _ => none
+              let nextTx := if txOk then (if curTx.contains dst then curTx else dst :: curTx) else (if curTx.contains dst then curTx.filter (· != dst) else curTx)
+              let nextC := match cOpt with | some c => assocSet dst c cMap | none => assocErase dst cMap
+              let nextUni := if uOk then (if curUni.contains dst then curUni else dst :: curUni) else (if curUni.contains dst then curUni.filter (· != dst) else curUni)
+              let nextRf := if rOk then (if curRf.contains dst then curRf else dst :: curRf) else (if curRf.contains dst then curRf.filter (· != dst) else curRf)
+              go nextTx nextC nextUni nextRf rest
+        | _ => go curTx cMap curUni curRf rest
+  go initPureTx initConsts
 
-/-- Collect every valid non-entry block-argument edge `(dstBlk, paramIdx, argVarId, srcBlk, armIdx, passedVarId)`
-    across `f` in a single pass (`armIdx = 0` for `goto` / `condBr` then-arm, `1` for else-arm). -/
-def collectAllArgEdges (f : MirFunc) : List (Nat × Nat × Nat × Nat × Nat × Nat) :=
-  let dstArgLists := f.blocks.map fun blk => blk.args.map BlockArg.varId
-  let pushArgs := fun (dst src arm : Nat) (args : List Nat) (acc : List (Nat × Nat × Nat × Nat × Nat × Nat)) =>
-    if dst == 0 then acc
-    else
-      let dArgs := dstArgLists.getD dst []
-      (List.range (min dArgs.length args.length)).foldr (fun k a =>
-        match dArgs[k]?, args[k]? with
-        | some argId, some v => (dst, k, argId, src, arm, v) :: a
-        | _, _ => a) acc
-  let rec go : Nat → List BasicBlock → List (Nat × Nat × Nat × Nat × Nat × Nat)
-    | _, [] => []
-    | p, blk :: rest =>
-        let tail := go (p + 1) rest
-        match blk.term with
-        | .goto dst args => pushArgs dst p 0 args tail
-        | .condBr _ tBlk tArgs fBlk fArgs =>
-            pushArgs tBlk p 0 tArgs (pushArgs fBlk p 1 fArgs tail)
-        | .ret | .unreachable => tail
-  go 0 f.blocks
+/-- Collect single-definition cross-block pure-`tidX` variables and integer constants in `f`
+    in a single linear `O(stmts)` RPO pass (`zero` `O(V^2)` scans). -/
+def collectWarpUniSeeds (f : MirFunc) : List Nat × List (Nat × Nat) :=
+  let multiSet := collectMultiOrArgVars f
+  f.blocks.foldl (fun (pTx, cMap) blk =>
+    let (locTx, locC) := blk.stmts.foldl (fun (txs, cm) st =>
+      match st with
+      | .assign dst rhs =>
+          let tOk := match rhs with
+            | .sreg .tidX => true
+            | .copy s => txs.contains s
+            | .intCast dw s => decide (16 ≤ dw) && txs.contains s
+            | _ => false
+          let cOpt := match rhs with
+            | .constInt w v => some (fastWordMod w v)
+            | .copy s => assocLookup s cm
+            | .intCast dw s => (assocLookup s cm).map (fastWordMod dw)
+            | _ => none
+          let txs' := if tOk then (if txs.contains dst then txs else dst :: txs) else (if txs.contains dst then txs.filter (· != dst) else txs)
+          let cm' := match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm
+          (txs', cm')
+      | _ => (txs, cm)) (pTx, cMap)
+    (locTx.filter (fun v => !multiSet.contains v),
+     locC.filter (fun (v, _) => !multiSet.contains v))) ([], [])
+
+/-- CTA-uniformity block checker (`allowWarpDiv = false`). -/
+def checkExecUniStmts (f : MirFunc) (globalUni globalRf : List Nat)
+    (curUni curRf : List Nat) (stmts : List Stmt) : Bool × List Nat × List Nat :=
+  checkExecUniStmtsWith false f globalUni globalRf [] [] curUni curRf stmts
 
 end CudaOxide.Mir.Program

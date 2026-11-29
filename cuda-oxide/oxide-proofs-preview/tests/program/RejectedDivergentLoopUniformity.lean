@@ -29,24 +29,12 @@ def splitLoopMir : MirFunc :=
       , term := .goto 4 [11] },
       { stmts := [.syncThreads], term := .ret } ] }
 
-/-- `ControlFlowCfg` claiming `.uniform` on block `4` (`condVarOpt := some 9`). -/
-def splitLoopCfg : ControlFlowCfg :=
-  { blockDimX := 64, blockDimY := 1, numShared := 0, numBarriers := 0
-  , blocks := [
-      { condVarOpt := some 3, succs := [(.coord (.lt .tx (.const 16)), 1), (.coord (.ge .tx (.const 16)), 2)] },
-      { succs := [(.always, 3)] },
-      { succs := [(.always, 3)] },
-      { succs := [(.always, 4)] },
-      { condVarOpt := some 9, succs := [(.uniform, 5), (.uniform, 6)] },
-      { ops := [.syncThreads], succs := [(.always, 4)] },
-      { ops := [.syncThreads], isReturn := true } ] }
+cfg_def_mir_control_flow splitLoopMir
 
-cfg_def_uni_state_map splitLoopMir splitLoopCfg
-
--- Attempting to prove `UniformBarriers splitLoopMir splitLoopCfg` fails because `9 ∉ cfgUniVars`.
+-- Attempting to prove `UniformBarriers splitLoopMir` fails because `9 ∉ cfgUniVars` (`deriveControlFlowCfg` labels `9` as `.unknown`).
 theorem rejected_split_loop_uniform_barriers :
-    UniformBarriers splitLoopMir splitLoopCfg := by
-  have h : checkUniformBarriersMir splitLoopMir cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgRefined cfgAllEdges cfgUniConds cfgUniStateMap = true := by
-    have hf : checkUniformBarriersMir splitLoopMir cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgRefined cfgAllEdges cfgUniConds cfgUniStateMap = false := rfl
+    UniformBarriers splitLoopMir := by
+  have h : checkUniformBarriersMir splitLoopMir cfgUniVars cfgRfPtrs cfgWarpVars cfgWarpRfPtrs cfgUniSums cfgWarpSums cfgSuccChunks cfgRets cfgDerived cfgAllEdges cfgUniConds cfgWarpUniConds cfgStateMap = true := by
+    have hf : checkUniformBarriersMir splitLoopMir cfgUniVars cfgRfPtrs cfgWarpVars cfgWarpRfPtrs cfgUniSums cfgWarpSums cfgSuccChunks cfgRets cfgDerived cfgAllEdges cfgUniConds cfgWarpUniConds cfgStateMap = false := rfl
     omega                                                   -- `false = true` fails in `omega`!
-  exact uniform_barriers_of_stateMap rfl rfl rfl rfl rfl h
+  exact uniform_barriers_of_stateMap h rfl rfl rfl rfl rfl rfl rfl

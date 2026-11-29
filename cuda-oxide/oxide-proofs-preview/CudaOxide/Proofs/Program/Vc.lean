@@ -850,13 +850,13 @@ theorem mem_upperTriPairs {α : Type} {x y : α} :
       | Or.inl h1 => Or.inl (List.mem_append_right _ h1)
       | Or.inr h2 => Or.inr (List.mem_append_right _ h2)
 
-/-- Bridge theorem for `MirNoSharedRace`: requires `UniformBarriers cfg` to align barrier
+/-- Bridge theorem for `MirNoSharedRace`: requires `UniformBarriers f` to align barrier
     phases across CTA threads, then prunes barrier-disjoint, mbarrier-ordered, same-single-thread,
     and symmetric duplicate event pairs, reducing remaining conflicts on `sharedId` to `tx₁ = tx₂ ∧ ty₁ = ty₂`. -/
-theorem vcNoSharedRace_of_table {f : MirFunc} {cfg : ControlFlowCfg} {tbl : List SymBlockInv}
+theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
     {memEvs : List SymMemEvent} {sharedId : Nat}
     {pairs : List (SymMemEvent × SymMemEvent × Bool × Option (SymInt × SymInt))}
-    (hunif : UniformBarriers f cfg)
+    (hunif : UniformBarriers f)
     (hvalid : validSymFunc f tbl = true)
     (hmem : collectSymMemEvents f tbl = memEvs)
     (hpairs : (let sevs := dedupEvents (memEvs.filter fun s => s.space == .shared && s.bufId == sharedId)
@@ -882,8 +882,8 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {cfg : ControlFlowCfg} {tbl : List
                   if f.blockDimY == 1 then t₁.tx / 32 = t₂.tx / 32
                   else (t₁.ty * f.blockDimX + t₁.tx) / 32 = (t₂.ty * f.blockDimX + t₂.tx) / 32
               | false => t₁.tx = t₂.tx ∧ t₁.ty = t₂.ty))) ∧ acc) True) :
-    MirNoSharedRace f cfg sharedId := by
-  refine ⟨hunif, ?_⟩                                        -- Supply `UniformBarriers cfg` for phase alignment
+    MirNoSharedRace f sharedId := by
+  refine ⟨hunif, ?_⟩                                        -- Supply `UniformBarriers f` for phase alignment
   intro env t₁ t₂ ev₁ ev₂ hIn hT1 hT2 hbx hby hem1 hem2 hsp1 hsp2 hb1 hb2 hph hwp hnotOrd hnotAt hw hidx
   obtain ⟨h₁, s1, hs1, i1, k1, hk1, hd1, hw1, hssp1, hsbid1, hab1, hasc1, ho1, hi1, hpc1, hps1, hwps1⟩ :=
     emitsEvent_mem_collect hvalid hIn hT1 hem1
@@ -1098,7 +1098,7 @@ theorem vcAssertRedundant_of_table {f : MirFunc} {tbl : List SymBlockInv}
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvf
   obtain ⟨_, _, hallB⟩ := hvf
   have hbOk := List.all_eq_true.mp hallB b (List.mem_range.mpr hb)
-  rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
+  rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, symExecStmtsWith_eq] at hbOk
   obtain ⟨_, _, _, hmA, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b {}).effCond hpc (f.blockAt b).term
     (f.blockAt b).stmts regs (tbl.getD b {}).regs phases ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) hm hps hbOk.1.1.1 hbOk.1.2
   obtain ⟨aev, haevMem, haid, hpce, hcondEval⟩ := hmA pfx sfx assertId cond hstmts -- Step 3: Map `assertCond` to symbolic `aev`
@@ -1112,7 +1112,7 @@ theorem vcAssertRedundant_of_table {f : MirFunc} {tbl : List SymBlockInv}
         unfold collectSymAssertEvents
         rw [List.mem_flatMap]
         refine ⟨b, List.mem_range.mpr hb, ?_⟩
-        dsimp only; rw [hr]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]; exact haevMem
+        dsimp only; rw [hr]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, symExecStmtsWith_eq]; exact haevMem
       suffices hgen : ∀ xs : List SymAssertEvent,
           xs.foldr (fun x acc => (x.pathCond.holds env t havoc → (x.condOpt.getD (.lit false)).holds env t havoc) ∧ acc) True →
           xs.foldr (fun x acc => (x.pathCond.eval env t havoc = true → (x.condOpt.getD (.lit false)).eval env t havoc = true) ∧ acc) True by
@@ -1168,8 +1168,8 @@ def symRankEventsOfStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) :
   | [] => []
   | .assign dst (.load _) :: rest =>
       symRankEventsOfStmts f pCond (sregs.setVar dst .unk) rest
-  | .assign dst (.loadTmemBase _ cols) :: rest =>
-      symRankEventsOfStmts f pCond (sregs.setVar dst (.tmemPtr cols (.const 0))) rest
+  | .assign dst (.loadTmemBase _ colsHint) :: rest =>
+      symRankEventsOfStmts f pCond (sregs.setVar dst (.tmemPtr (f.resolveTmemCols colsHint) (.const 0))) rest
   | .assign dst rhs :: rest =>
       symRankEventsOfStmts f pCond (sregs.setVar dst (symEvalRhs f sregs rhs)) rest
   | .clusterRankCheck rv :: rest =>
@@ -1219,7 +1219,8 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
               obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
                 rest tl sfx (regs.set dst .unk) (sregs.setVar dst .unk) phases rv r hnext htl (by simpa [execStmts] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
-          | loadTmemBase ptr cols =>
+          | loadTmemBase ptr colsHint =>
+              let cols := f.resolveTmemCols colsHint
               have hnext : ∀ v, ((sregs.setVar dst (.tmemPtr cols (.const 0))).getVar v).matchesVal env t havoc
                   ((regs.set dst (.tmemPtr cols 0)) v) := by
                 intro v; unfold RegFile.set; rw [getVar_setVar]
@@ -1228,8 +1229,8 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
                 rest tl sfx (regs.set dst (.tmemPtr cols 0)) (sregs.setVar dst (.tmemPtr cols (.const 0))) phases rv r hnext htl (by simpa [execStmts] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
-          | sliceLen _ | sharedBase _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | sliceLen _ | sharedBase _ | mapSharedRank _ _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
+          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
               obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
                 rest tl sfx _ _ phases rv r hnextGen htl (by simpa [execStmts, evalRhs] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
@@ -1237,18 +1238,18 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, List.Mem.tail _ hmem, hp, hrEq⟩
-      | store _ _ | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | assertCond _ _ | mbarArrive _ _ _ | mbarArriveExpectTx _ _ _
-      | tmaCopyG2S _ _ _ _ | tmemAlloc _ _ | smemDescRead _ _ | tmemAccess _ _ _ _ =>
+      | store _ _ | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | assertCond _ _ | mbarArrive _ _ _ _ | mbarArriveExpectTx _ _ _ _ | cfgNote _
+      | tmaCopyG2S _ _ _ _ _ _ | clcTryCancel _ _ _ _ | tmemAlloc _ _ _ _ | tmemDealloc _ _ _ | tcgen05Mma _ _ _ _ | tcgen05Cp _ _ _ _ _ | tcgen05Ld _ _ _ _ | smemDescRead _ _ | tmemAccess _ _ _ _ =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, hmem, hp, hrEq⟩
-      | syncThreads =>
+      | syncThreads | clusterSync =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs (phases.1 + 1, phases.2) rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, hmem, hp, hrEq⟩
-      | syncWarp =>
+      | syncWarp maskVarOpt =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
-            rest tl sfx regs sregs (phases.1, phases.2 + 1) rv r hmatch htl (by simpa [execStmts] using hr)
+            rest tl sfx regs sregs (if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases) rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, hmem, hp, hrEq⟩
 
 /-- Collect all `SymRankEvent`s across reachable blocks in `tbl`. -/
@@ -1315,8 +1316,8 @@ def findBlockGlobalWrite (f : MirFunc) (paramId : Nat) (pCond : SymBool) (sregs 
   | [] => (sregs, none, some (.lit true))
   | .assign dst (.load _) :: rest =>
       findBlockGlobalWrite f paramId pCond (sregs.setVar dst .unk) rest
-  | .assign dst (.loadTmemBase _ cols) :: rest =>
-      findBlockGlobalWrite f paramId pCond (sregs.setVar dst (.tmemPtr cols (.const 0))) rest
+  | .assign dst (.loadTmemBase _ colsHint) :: rest =>
+      findBlockGlobalWrite f paramId pCond (sregs.setVar dst (.tmemPtr (f.resolveTmemCols colsHint) (.const 0))) rest
   | .assign dst rhs :: rest =>
       findBlockGlobalWrite f paramId pCond (sregs.setVar dst (symEvalRhs f sregs rhs)) rest
   | .assertCond _ cond :: rest =>
@@ -1366,7 +1367,8 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               exact ⟨hr, hnt, fun idxSym hs => by
                 obtain ⟨ev, hev, hprops⟩ := hw idxSym hs
                 exact ⟨ev, List.mem_append_right _ hev, hprops⟩⟩
-          | loadTmemBase ptr cols =>
+          | loadTmemBase ptr colsHint =>
+              let cols := f.resolveTmemCols colsHint
               have hnext : ∀ v, ((sregs.setVar dst (.tmemPtr cols (.const 0))).getVar v).matchesVal env t havoc
                   ((regs.set dst (.tmemPtr cols 0)) v) := by
                 intro v; unfold RegFile.set; rw [getVar_setVar]
@@ -1383,8 +1385,8 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               obtain ⟨ev, hev, hprops⟩ := hw idxSym (by simpa [findBlockGlobalWrite] using hs)
               exact ⟨ev, List.mem_append_right _ (by simpa [evalRhs] using hev), hprops⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
-          | sliceLen _ | sharedBase _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ | cvtaShared _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | sliceLen _ | sharedBase _ | mapSharedRank _ _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
+          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
               exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest _ _ phases hnextGen
       | assertCond aid cond =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite f paramId pCond sregs rest |> fun _ =>
@@ -1449,16 +1451,16 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               | _ =>
                   simp only [sev, symSinglePtrEvent, hspv] at hcur
                   split at hcur <;> contradiction
-      | syncThreads =>
+      | syncThreads | clusterSync =>
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (phases.1 + 1, phases.2) hmatch
-      | syncWarp =>
-          exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (phases.1, phases.2 + 1) hmatch
-      | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | tmaCopyG2S _ _ _ _ | tmemAlloc _ _ | smemDescRead _ _ =>
+      | syncWarp maskVarOpt =>
+          exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases) hmatch
+      | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | tmaCopyG2S _ _ _ _ _ _ | clcTryCancel _ _ _ _ | tmemAlloc _ _ _ _ | tcgen05Mma _ _ _ _ | tcgen05Cp _ _ _ _ _ | smemDescRead _ _ =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs phases hmatch
           exact ⟨hr, hnt, fun idxSym hs => by
             obtain ⟨ev, hev, hprops⟩ := hw idxSym hs
             exact ⟨ev, List.mem_append_right _ hev, hprops⟩⟩
-      | clusterRankCheck _ | mbarArrive _ _ _ | mbarArriveExpectTx _ _ _ | tmemAccess _ _ _ _ =>
+      | clusterRankCheck _ | mbarArrive _ _ _ _ | mbarArriveExpectTx _ _ _ _ | cfgNote _ | tmemDealloc _ _ _ | tcgen05Ld _ _ _ _ | tmemAccess _ _ _ _ =>
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs phases hmatch
 
 /-- Symbolic leaf collected from entry block `0` for `MirWritesAllElems`:

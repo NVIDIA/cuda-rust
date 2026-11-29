@@ -356,17 +356,20 @@ pub fn check_generated_lean_in_cache(
             )
         })?;
 
+    let lean_jobs = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 3).to_string())
+        .unwrap_or_else(|_| "2".to_string());
     let output = if use_direct_lean {
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
-            .args(["-j", "2"])
+            .args(["-j", &lean_jobs])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean", "-j", "2"])
+            .args(["env", "lean", "-j", &lean_jobs])
             .arg(&temp_path)
             .output()
     };

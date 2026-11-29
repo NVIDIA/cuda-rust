@@ -72,12 +72,13 @@ pub fn render_lean_verification_shards(
                  set_option maxRecDepth 65536\n\
                  set_option maxHeartbeats 20000000\n\n\
                  namespace CudaOxide.Generated\n\
+                 open CudaOxide.Proofs.Program\n\
                  open CudaOxide.Proofs.ControlFlow\n\n\
                  {}\n\n\
                  cfg_def_state_map controlFlowCfg\n\n\
                  theorem verify_tmem_lifecycle :\n    \
                  CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \
-                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) rfl\n\n\
+                 exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) (by mir_refl_rhs)\n\n\
                  #print axioms verify_tmem_lifecycle\n\n\
                  end CudaOxide.Generated\n",
                 format_control_flow_cfg(bx, by, cdx, &program.control_flow_cfg)
@@ -347,6 +348,9 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::Load(p) => format!("(.load {p})"),
         MirRhs::MbarTryWait(b, s, is_acq) => format!("(.mbarTryWait {b} {s} {is_acq})"),
         MirRhs::CvtaShared(p) => format!("(.cvtaShared {p})"),
+        MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
+            format!("(.tcgen05SmemDesc {a} {lbo} {sbo} {base} {mode} {swz})")
+        }
         MirRhs::LoadTmemBase(p, cols) => format!("(.loadTmemBase {p} {cols})"),
         MirRhs::AtomicOp(is_w, sc, p, id, w) => {
             format!("(.atomicOp {is_w} .{} {p} {id} {w})", sc.lean_name())
@@ -501,17 +505,17 @@ fn render_mir_program_module(
         "mir_def_sym_table mirFunc\n\n\
          theorem mirFunc_valid :\n    \
          CudaOxide.Proofs.Program.validSymFunc mirFunc symTable = true :=\n  \
-         by first | exact mirValidWitness | rfl\n\n\
+         by first | exact mirValidWitness | mir_refl_rhs\n\n\
          theorem mirEvents_eq :\n    \
          CudaOxide.Proofs.Program.collectSymMemEvents mirFunc symTable = symMemEvents :=\n  \
-         rfl"
-        .to_string(),
+         by mir_refl_rhs"
+            .to_string(),
     ];
     if !program.candidate_asserts.is_empty() {
         theorems.push(
             "theorem mirAsserts_eq :\n    \
              CudaOxide.Proofs.Program.collectSymAssertEvents mirFunc symTable = symAssertEvents :=\n  \
-             rfl"
+             by mir_refl_rhs"
                 .to_string(),
         );
     }
@@ -519,16 +523,16 @@ fn render_mir_program_module(
         theorems.push(
             "theorem mirTmem_eq :\n    \
              CudaOxide.Proofs.Program.collectSymTmemEvents mirFunc symTable = symTmemEvents :=\n  \
-             rfl"
-            .to_string(),
+             by mir_refl_rhs"
+                .to_string(),
         );
     }
     if program.has_cluster_rank_checks {
         theorems.push(
             "theorem mirRanks_eq :\n    \
              CudaOxide.Proofs.Program.collectSymRankEvents mirFunc symTable = symRankEvents :=\n  \
-             rfl"
-            .to_string(),
+             by mir_refl_rhs"
+                .to_string(),
         );
     }
     let mut axiom_prints = vec!["#print axioms mirFunc_valid".to_string()];
@@ -587,13 +591,13 @@ fn render_mir_program_module(
         theorems.push(
             "theorem mirUni_valid :\n    \
              CudaOxide.Proofs.ControlFlow.checkMirValidUniSetFast mirFunc cfgUniVars cfgRfPtrs cfgUniSums cfgSuccChunks cfgRets cfgAllEdges cfgUniConds = true :=\n  \
-             rfl\n\n\
+             by mir_refl_rhs\n\n\
              theorem cfgBarriers_valid :\n    \
              CudaOxide.Proofs.ControlFlow.checkUniformBarriersWith cfgRefined cfgUniStateMap = true :=\n  \
-             rfl\n\n\
+             by mir_refl_rhs\n\n\
              theorem verify_uniform_barriers :\n    \
              CudaOxide.Contracts.ControlFlow.UniformBarriers mirFunc controlFlowCfg := by\n  \
-             exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs rfl rfl rfl rfl rfl mirUni_valid cfgBarriers_valid"
+             exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_certs (by mir_refl_rhs) (by mir_refl_rhs) (by mir_refl_rhs) (by mir_refl_rhs) (by mir_refl_rhs) mirUni_valid cfgBarriers_valid"
                 .to_string(),
         );
         axiom_prints.push("#print axioms verify_uniform_barriers".to_string());
@@ -622,7 +626,7 @@ fn render_mir_program_module(
         theorems.push(
             "theorem verify_tmem_lifecycle :\n    \
              CudaOxide.Contracts.ControlFlow.TmemLifecycle controlFlowCfg := by\n  \
-             exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) rfl"
+             exact CudaOxide.Proofs.ControlFlow.tmem_lifecycle_of_stateMap (cfg := controlFlowCfg) (inv := cfgStateMap) (by mir_refl_rhs)"
                 .to_string(),
         );
         axiom_prints.push("#print axioms verify_tmem_lifecycle".to_string());

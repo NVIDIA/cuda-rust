@@ -40,6 +40,10 @@ cluster synchronization, elected-lane results and multicast TMA. The
 [`fp16_gemm_256x352_cute`](../../cute-rs-preview/examples/fp16_gemm_256x352_cute)
 example exercises these together. It also preserves fixed cluster dimensions
 in `nvvm.cluster_dim` and the scalar order of compiler-created register arrays.
+A shared-memory operand descriptor built at runtime inside device code with
+`Tcgen05SmemDescriptor` exports as one `nvvm.tcgen05_mma_smem_desc_v2` operation
+rather than raw shifts and ORs (`const` items still fold at Rust compile time into
+`u64` constants), so downstream MLIR passes see which shared buffer an MMA reads.
 Unsupported primitive selectors and intrinsic identities fail at export.
 
 ## Primitive-only profile

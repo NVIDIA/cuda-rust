@@ -3,6 +3,8 @@
 :::{admonition} Preview
 :class: warning
 Compile-time Lean 4 verification (`#[verify(...)]` and `cuda-oxide/oxide-proofs-preview/`) is in preview. It covers a validated subset of `PostMem2Reg` integer, shared-memory, barrier, 2-CTA cluster, and Blackwell `tcgen05` / `TMEM` MIR through the pinned Lean `v4.33.1` toolchain. Kernels outside that subset fail closed at compile time, and attribute syntax and supported operations may change between releases.
+
+The Dev Container and `nix develop` shell include Lean `v4.33.1` out of the box; for manual host setup, see the {ref}`installation guide <installation-lean-verifier>`.
 :::
 
 On a CPU, **Safe Rust** means your program has zero undefined behavior:

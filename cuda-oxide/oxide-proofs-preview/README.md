@@ -93,6 +93,8 @@ Extending to new GPU workloads (such as MoE routing, Attention, or block-scaled 
 
 ## 3. Commands
 
+Requires Lean `v4.33.1` (`lake` on `PATH` or `~/.elan/bin/lake`; preinstalled in `nix develop` and `.devcontainer/`, or via [Elan](https://github.com/leanprover/elan) with `--default-toolchain leanprover/lean4:v4.33.1`).
+
 Run from `cuda-oxide/`:
 
 ```bash

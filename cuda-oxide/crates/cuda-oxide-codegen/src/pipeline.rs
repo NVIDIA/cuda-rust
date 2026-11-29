@@ -334,6 +334,7 @@ pub fn compile_translated_module(
         module,
         MirPreparation {
             promote_and_unroll,
+            no_auto_unroll: backend.no_auto_unroll,
             verbose: request.trace.verbose,
             mir_pass_pipeline: backend.mir_pass_pipeline.as_deref(),
         },

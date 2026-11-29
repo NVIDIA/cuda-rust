@@ -36,6 +36,7 @@ names = (
     "isize_range_for",
     "const_generic_bound",
     "unannotated_range_accumulator",
+    "unannotated_nested_2d_accumulator",
 )
 local_memory = re.compile(r"(?m)(?:^|\s)\.local\b|ld\.local|st\.local")
 

@@ -3,51 +3,52 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Automatic full unrolling of loops that index a small local array with their
-//! counter.
-//!
-//! A loop such as
+//! Automatic full unrolling of constant-trip loops that promote a small local
+//! array to registers.
 //!
 //! ```text
+//! BEFORE (rolled at opt -O2 -> 128 B .local stack frame):
 //!   let mut acc = [[0f32; 4]; 8];
 //!   for n in 0..8 { acc[n] = mma(acc[n], a, b[n]); }
+//!
+//! AFTER (unrolled in mir-transforms -> constant indices -> 0 B .local):
+//!   acc[0] = mma(acc[0], a, b[0]);
+//!   ...
+//!   acc[7] = mma(acc[7], a, b[7]);
 //! ```
 //!
-//! keeps `acc` in memory. mem2reg cannot promote an array indexed by a runtime
-//! value, so `acc` stays a `mir.alloca` reached through
-//! `mir.array_element_addr acc, n`. Unless LLVM's cost model happens to unroll
-//! the loop (at `-O2` it often does not), the array becomes a `.local` stack
-//! slot, and every access goes to memory (NVIDIA/cuda-rust#1815). Unrolling the
-//! loop fully makes every index a constant, and the array becomes registers.
+//! `mem2reg` and LLVM's SROA can promote a function-local `mir.alloca` to
+//! registers only when every element address resolves to a compile-time
+//! constant. At `opt -O2`, LLVM's loop-unroll cost threshold (`150`) frequently
+//! leaves short accumulator loops rolled, demoting the array to `.local` memory
+//! (NVIDIA/cuda-rust#1815).
 //!
-//! [`plant_auto_unroll_hints`] finds such loops and plants a full-unroll
-//! `mir.unroll_hint` in each, so the unroll pass handles them with the same
-//! machinery as `#[unroll]`. A loop gets a hint when:
+//! This module proves when unrolling an unannotated innermost loop (and any
+//! enclosing or sibling constant-trip loops that index the same allocation)
+//! turns **every** access to a small local numeric array (`<= 512` bytes) into
+//! a non-escaping, constant-indexed load or store:
 //!
-//! - it contains no other loop and carries neither `#[unroll]` nor
-//!   `#[nounroll]`;
-//! - one of its blocks takes `mir.array_element_addr` of a function-local
-//!   `mir.alloca` (directly or through further element and field address
-//!   steps) with an index computed inside the loop, and the alloca holds at
-//!   most [`AUTO_UNROLL_MAX_ARRAY_BYTES`] bytes of integers and floats.
+//! - The loop has no `#[unroll]` or `#[nounroll]` annotation, has a constant
+//!   trip count of at most [`AUTO_UNROLL_MAX_COPIES`], and clones at most
+//!   [`AUTO_UNROLL_MAX_OPS`] operations.
+//! - At least one `mir.array_element_addr` inside the loop computes its index
+//!   from the loop's induction variable (plus constants or enclosing
+//!   constant-trip loop counters), not from a constant alone.
+//! - **Whole-allocation promotion check**: every transitive use of the root
+//!   `mir.alloca` across the function is a non-volatile `mir.load`, non-volatile
+//!   destination `mir.store`, storage-lifetime marker, or field/element/cast
+//!   projection whose array indices fold to constants once eligible constant-trip
+//!   loops unroll (with nested loop trip products bounded by
+//!   [`AUTO_UNROLL_MAX_COPIES`]). If any runtime-indexed access or pointer escape
+//!   would keep the array in `.local` anyway, the loop is left rolled.
 //!
-//! The unroll pass decides after normalizing the loop (`check`). It unrolls
-//! only when:
-//!
-//! - the trip count is a compile-time constant of at most
-//!   [`AUTO_UNROLL_MAX_COPIES`];
-//! - such an access's index is computed from the counter and constants alone,
-//!   so it folds to a constant in every copy;
-//! - the copies stay within [`AUTO_UNROLL_MAX_OPS`] cloned operations.
-//!
-//! An automatic hint that fails any check is dropped without a warning, because
-//! nobody asked for it. `#[nounroll]` opts a loop out, and setting
-//! `CUDA_OXIDE_NO_AUTO_UNROLL` turns the rule off for a whole build.
-//!
-//! LLVM's AMDGPU backend has the same rule: `AMDGPUTTIImpl::getUnrollingPreferences`
-//! raises the unroll threshold for a loop that indexes a small private
-//! `alloca` with a loop-varying value. NVPTX has no equivalent.
+//! Discovery runs iteratively from the inside out so multi-dimensional register
+//! tiles (`for m in 0..4 { for n in 0..4 { acc[m][n] = ... } }`) unroll both
+//! inner `n` and outer `m`. Loops that fail any check stay rolled silently.
+//! `#[nounroll]` opts out a single loop, and `BackendOptions::no_auto_unroll`
+//! (`CUDA_OXIDE_NO_AUTO_UNROLL`) disables automatic unrolling for a build.
 
+use dialect_mir::attributes::MirCastKindAttr;
 use dialect_mir::ops::aggregate::{MirArrayElementAddrOp, MirExtractFieldOp, MirFieldAddrOp};
 use dialect_mir::ops::arithmetic::{
     MirAddOp, MirBitAndOp, MirBitOrOp, MirBitXorOp, MirCheckedAddOp, MirCheckedMulOp,
@@ -56,8 +57,9 @@ use dialect_mir::ops::arithmetic::{
 use dialect_mir::ops::cast::MirCastOp;
 use dialect_mir::ops::constants::MirConstantOp;
 use dialect_mir::ops::control_flow::{MirNoUnrollHintOp, MirUnrollHintOp};
-use dialect_mir::ops::memory::MirAllocaOp;
-use dialect_mir::types::{MirArrayType, MirFP16Type};
+use dialect_mir::ops::memory::{MirAllocaOp, MirLoadOp, MirStoreOp};
+use dialect_mir::ops::{MirStorageDeadOp, MirStorageLiveOp};
+use dialect_mir::types::{MirArrayType, MirFP16Type, MirPtrType};
 use pliron::basic_block::BasicBlock;
 use pliron::builtin::types::{FP32Type, FP64Type, IntegerType};
 use pliron::context::{Context, Ptr};
@@ -65,78 +67,183 @@ use pliron::graph::dominance::DomInfo;
 use pliron::linked_list::ContainsLinkedList;
 use pliron::op::Op;
 use pliron::operation::Operation;
+use pliron::opts::simplify_cfg::simplify_cfg;
 use pliron::pass::AnalysisManager;
+use pliron::region::Region;
 use pliron::result::Result;
-use pliron::r#type::TypeHandle;
+use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::analyses::induction::LoopRecurrences;
+use crate::analyses::induction::{self, LoopRecurrences};
 use crate::analyses::loop_info::LoopInfo;
+use crate::canonicalize::{
+    CanonicalizeOutcome, fold_branches_to_unreachable, hoist_header_constants,
+    thread_iterator_exit_test,
+};
 use crate::unroll::collect_functions;
 
 /// Largest local array, in bytes, whose loop is unrolled automatically.
 ///
-/// This is half of the 255 32-bit registers a thread can address, so the
-/// promoted array leaves room for everything else the kernel keeps live. It is
-/// large enough for typical per-thread `mma.sync` accumulator tiles (8 × 4
-/// `f32` = 128 bytes, 16 × 8 = 512 bytes).
+/// Half of the 255 32-bit registers a thread can address (`128` 32-bit words),
+/// large enough for typical per-thread `mma.sync` accumulator tiles (`8 x 4`
+/// `f32` = 128 B, `4 x 4 x 4` `f32` = 256 B, `16 x 8` `f32` = 512 B).
 pub const AUTO_UNROLL_MAX_ARRAY_BYTES: u64 = 512;
 
+/// Maximum body copies automatic unrolling may create for one loop or nested
+/// local-array loop nest.
 pub const AUTO_UNROLL_MAX_COPIES: u64 = 64;
 
-/// Most operations an automatic unroll may clone in total (copies × body).
+/// Maximum operations automatic unrolling may clone (`copies * body_ops`).
 ///
-/// This is far below the explicit `#[unroll]` limits: an annotation states that
-/// the author wants the growth, an automatic unroll only buys registers.
+/// Kept far below the explicit `#[unroll]` limit (`65,536`) so automatic
+/// unrolling only expands compact register-tile loops.
 pub const AUTO_UNROLL_MAX_OPS: u64 = 4_096;
 
+/// Environment variable name read at the `BackendOptions::from_env` boundary to
+/// disable automatic local-array unrolling for a build.
 pub const NO_AUTO_UNROLL_ENV: &str = "CUDA_OXIDE_NO_AUTO_UNROLL";
 
-/// Plant a full-unroll hint in every loop that qualifies (see the module
-/// documentation) and return the planted hint operations, so the unroll pass
-/// can tell them from `#[unroll]` annotations.
+/// Precomputed induction variable, constant trip count, and operation count for
+/// one unrollable constant-trip loop in a function.
+#[derive(Clone, Copy)]
+struct EligibleLoop {
+    /// Primary counter block argument on the loop header.
+    iv: Value,
+    /// Exact constant trip count (`<= AUTO_UNROLL_MAX_COPIES`).
+    trip: u64,
+    /// Number of operations currently inside the loop's blocks.
+    ops: u64,
+}
+
+/// Fast pre-filter returning `true` only when `func_op` contains both a small
+/// numeric `mir.alloca` and a `mir.array_element_addr` operation.
+///
+/// Functions without both operations cannot contain an automatic-unroll
+/// candidate and are left byte-for-byte untouched.
+pub(crate) fn has_potential_candidate(ctx: &Context, func_op: Ptr<Operation>) -> bool {
+    let region = func_op.deref(ctx).get_region(0);
+    let mut has_small_alloca = false;
+    let mut has_elem_addr = false;
+    for block in region.deref(ctx).iter(ctx) {
+        for op in block.deref(ctx).iter(ctx) {
+            if let Some(alloca) = Operation::get_op::<MirAllocaOp>(op, ctx)
+                && byte_size(ctx, alloca.pointee_type(ctx), 0)
+                    .is_some_and(|bytes| bytes <= AUTO_UNROLL_MAX_ARRAY_BYTES)
+            {
+                has_small_alloca = true;
+            } else if Operation::get_op::<MirArrayElementAddrOp>(op, ctx).is_some() {
+                has_elem_addr = true;
+            }
+            if has_small_alloca && has_elem_addr {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Normalize range `for` loop exit tests in `func_op` so `induction::analyze`
+/// can see constant trip counts and header counters on enclosing and sibling
+/// range loops before planting automatic unroll hints.
+pub(crate) fn normalize_candidate_range_loops(
+    func_op: Ptr<Operation>,
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    function_changed: &mut bool,
+    changed: &mut bool,
+) -> Result<()> {
+    let region = func_op.deref(ctx).get_region(0);
+    for _ in 0..8 {
+        let info = compute_loop_info(module, region, ctx)?;
+        let mut order: Vec<usize> = (0..info.loops().len()).collect();
+        order.sort_by_key(|&id| info.loops()[id].blocks.len());
+        let mut step_changed = false;
+        for loop_id in order {
+            if has_nounroll_or_partial_hint(ctx, &info.loops()[loop_id].blocks) {
+                continue;
+            }
+            if let Some(ph) = info.preheader(ctx, region, loop_id)
+                && hoist_header_constants(ctx, &info, loop_id, ph)
+            {
+                step_changed = true;
+            }
+            if matches!(
+                thread_iterator_exit_test(ctx, &info, loop_id),
+                CanonicalizeOutcome::Changed
+            ) {
+                step_changed = true;
+                break;
+            }
+            if fold_branches_to_unreachable(ctx, &info.loops()[loop_id].blocks) {
+                step_changed = true;
+                break;
+            }
+        }
+        if !step_changed {
+            break;
+        }
+        *function_changed = true;
+        *changed = true;
+        simplify_cfg(func_op, ctx)?;
+    }
+    Ok(())
+}
+
+/// Plant a full-unroll hint in every qualifying innermost loop across `module`
+/// and return the planted hint operations.
 pub fn plant_auto_unroll_hints(
     module: Ptr<Operation>,
     ctx: &mut Context,
 ) -> Result<FxHashSet<Ptr<Operation>>> {
     let mut planted = FxHashSet::default();
-    if std::env::var_os(NO_AUTO_UNROLL_ENV).is_some() {
-        return Ok(planted);
-    }
+    let skipped = FxHashSet::default();
     for func_op in collect_functions(module, ctx) {
-        let region = func_op.deref(ctx).get_region(0);
-        let info = {
-            let mut analyses = AnalysisManager::default();
-            let mut dom_info = analyses.get_analysis_mut::<DomInfo>(module, ctx)?;
-            let dom = dom_info.get_dom_tree(ctx, region);
-            LoopInfo::compute(ctx, region, dom)
-        };
-        let mut sites = Vec::new();
-        for lp in info.loops() {
-            if !lp.children.is_empty() || has_unroll_annotation(ctx, &lp.blocks) {
-                continue;
-            }
-            if let Some(site) = find_candidate_access(ctx, &lp.blocks, |index| {
-                index
-                    .get_parent_block(ctx)
-                    .is_some_and(|block| lp.blocks.contains(&block))
-            }) {
-                sites.push(site);
-            }
+        if !has_potential_candidate(ctx, func_op) {
+            continue;
         }
-        for site in sites {
-            let hint = MirUnrollHintOp::new(ctx, 0).get_operation();
-            hint.insert_before(ctx, site);
-            planted.insert(hint);
-        }
+        plant_in_function(func_op, module, ctx, &skipped, &mut planted)?;
     }
     Ok(planted)
 }
 
-/// The unroll pass's final check for an automatic hint, after the loop has been
-/// normalized and its counter analyzed. `Err` says why the loop stays rolled;
-/// the pass reports it only in verbose builds.
+/// Plant full-unroll hints in qualifying innermost loops of `func_op`, skipping
+/// any loop header already recorded in `skipped_headers`.
+pub(crate) fn plant_in_function(
+    func_op: Ptr<Operation>,
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    skipped_headers: &FxHashSet<Ptr<BasicBlock>>,
+    planted: &mut FxHashSet<Ptr<Operation>>,
+) -> Result<usize> {
+    let region = func_op.deref(ctx).get_region(0);
+    let info = compute_loop_info(module, region, ctx)?;
+    let eligible = collect_eligible_loops(ctx, region, &info, None);
+    let mut sites = Vec::new();
+    for (loop_id, lp) in info.loops().iter().enumerate() {
+        if !lp.children.is_empty()
+            || skipped_headers.contains(&lp.header)
+            || has_any_unroll_annotation(ctx, &lp.blocks)
+            || !eligible.contains_key(&loop_id)
+        {
+            continue;
+        }
+        if let Some(site) = find_promotable_access_site(ctx, &info, &eligible, loop_id) {
+            sites.push(site);
+        }
+    }
+    let count = sites.len();
+    for site in sites {
+        let hint = MirUnrollHintOp::new(ctx, 0).get_operation();
+        hint.insert_before(ctx, site);
+        planted.insert(hint);
+    }
+    Ok(count)
+}
+
+/// Verify after loop normalization that unrolling `loop_id` stays within budget
+/// and promotes at least one local numeric array whose every access across the
+/// function resolves to a constant index.
 pub(crate) fn check(
     ctx: &Context,
     info: &LoopInfo,
@@ -154,13 +261,6 @@ pub(crate) fn check(
     }
     let iv_index = rec.primary_iv.ok_or("no loop counter was found")?;
     let iv = lp.header.deref(ctx).get_argument(iv_index);
-    if find_candidate_access(ctx, &lp.blocks, |index| {
-        folds_per_copy(ctx, index, iv, &lp.blocks, 0)
-    })
-    .is_none()
-    {
-        return Err("no local-array index is computed from the counter and constants alone".into());
-    }
     let mut ops_per_copy = 0u64;
     for &block in &lp.blocks {
         ops_per_copy += block.deref(ctx).iter(ctx).count() as u64;
@@ -171,10 +271,80 @@ pub(crate) fn check(
             "unrolling would clone {total} operations; the automatic limit is {AUTO_UNROLL_MAX_OPS}"
         ));
     }
+    let Some(region) = lp.header.deref(ctx).get_parent_region() else {
+        return Err("loop header has no parent region".into());
+    };
+    let current = EligibleLoop {
+        iv,
+        trip,
+        ops: ops_per_copy,
+    };
+    let eligible = collect_eligible_loops(ctx, region, info, Some((loop_id, current)));
+    if find_promotable_access_site(ctx, info, &eligible, loop_id).is_none() {
+        return Err("no small local array is fully promotable to constant-indexed accesses".into());
+    }
     Ok(())
 }
 
-fn has_unroll_annotation(ctx: &Context, blocks: &FxHashSet<Ptr<BasicBlock>>) -> bool {
+/// Compute dominance and natural loops for `region`.
+fn compute_loop_info(
+    module: Ptr<Operation>,
+    region: Ptr<Region>,
+    ctx: &mut Context,
+) -> Result<LoopInfo> {
+    let mut analyses = AnalysisManager::default();
+    let mut dom_info = analyses.get_analysis_mut::<DomInfo>(module, ctx)?;
+    let dom = dom_info.get_dom_tree(ctx, region);
+    Ok(LoopInfo::compute(ctx, region, dom))
+}
+
+/// Gather all constant-trip loops in `info` that carry no `#[nounroll]` or
+/// partial-unroll annotation and fit within [`AUTO_UNROLL_MAX_COPIES`] and
+/// [`AUTO_UNROLL_MAX_OPS`].
+fn collect_eligible_loops(
+    ctx: &Context,
+    region: Ptr<Region>,
+    info: &LoopInfo,
+    override_current: Option<(usize, EligibleLoop)>,
+) -> FxHashMap<usize, EligibleLoop> {
+    let mut map = FxHashMap::default();
+    for (lid, lp) in info.loops().iter().enumerate() {
+        if let Some((cur_id, cur)) = override_current
+            && lid == cur_id
+        {
+            map.insert(lid, cur);
+            continue;
+        }
+        if has_nounroll_or_partial_hint(ctx, &lp.blocks) {
+            continue;
+        }
+        let Some(ph) = info.preheader(ctx, region, lid) else {
+            continue;
+        };
+        let rec = induction::analyze(ctx, info, lid, ph);
+        let (Some(trip), Some(iv_idx)) = (rec.trip_count, rec.primary_iv) else {
+            continue;
+        };
+        if trip > AUTO_UNROLL_MAX_COPIES {
+            continue;
+        }
+        let ops: u64 = lp
+            .blocks
+            .iter()
+            .map(|b| b.deref(ctx).iter(ctx).count() as u64)
+            .sum();
+        if ops.saturating_mul(trip) > AUTO_UNROLL_MAX_OPS {
+            continue;
+        }
+        let iv = lp.header.deref(ctx).get_argument(iv_idx);
+        map.insert(lid, EligibleLoop { iv, trip, ops });
+    }
+    map
+}
+
+/// Return `true` when `blocks` contain any `mir.unroll_hint` or
+/// `mir.nounroll_hint`.
+fn has_any_unroll_annotation(ctx: &Context, blocks: &FxHashSet<Ptr<BasicBlock>>) -> bool {
     blocks.iter().any(|block| {
         block.deref(ctx).iter(ctx).any(|op| {
             Operation::get_op::<MirUnrollHintOp>(op, ctx).is_some()
@@ -183,16 +353,32 @@ fn has_unroll_annotation(ctx: &Context, blocks: &FxHashSet<Ptr<BasicBlock>>) -> 
     })
 }
 
-/// The first `mir.array_element_addr` in `blocks` that indexes a small local
-/// array with an index accepted by `index_ok`.
-fn find_candidate_access(
+/// Return `true` when `blocks` directly carry `#[nounroll]` or partial
+/// `#[unroll(N)]` (`factor != 0`), preventing full unrolling of that loop.
+fn has_nounroll_or_partial_hint(ctx: &Context, blocks: &FxHashSet<Ptr<BasicBlock>>) -> bool {
+    blocks.iter().any(|block| {
+        block.deref(ctx).iter(ctx).any(|op| {
+            Operation::get_op::<MirNoUnrollHintOp>(op, ctx).is_some()
+                || Operation::get_op::<MirUnrollHintOp>(op, ctx)
+                    .is_some_and(|hint| hint.factor(ctx) != 0)
+        })
+    })
+}
+
+/// Find the first `mir.array_element_addr` in `loop_id` whose root `mir.alloca`
+/// is small, driven by `loop_id`'s counter, and fully promotable across all
+/// uses in the function.
+fn find_promotable_access_site(
     ctx: &Context,
-    blocks: &FxHashSet<Ptr<BasicBlock>>,
-    index_ok: impl Fn(Value) -> bool,
+    info: &LoopInfo,
+    eligible: &FxHashMap<usize, EligibleLoop>,
+    loop_id: usize,
 ) -> Option<Ptr<Operation>> {
-    // Visit blocks in region order so the result does not depend on hashing.
-    let block = *blocks.iter().next()?;
-    let region = block.deref(ctx).get_parent_region()?;
+    let blocks = &info.loops()[loop_id].blocks;
+    let first_block = *blocks.iter().next()?;
+    let region = first_block.deref(ctx).get_parent_region()?;
+    let mut checked_allocas = FxHashMap::default();
+
     for block in region.deref(ctx).iter(ctx) {
         if !blocks.contains(&block) {
             continue;
@@ -202,8 +388,13 @@ fn find_candidate_access(
                 continue;
             }
             let base = op.deref(ctx).get_operand(0);
-            let index = op.deref(ctx).get_operand(1);
-            if index_ok(index) && small_local_array(ctx, base) {
+            let Some(alloca_op) = root_small_alloca(ctx, base) else {
+                continue;
+            };
+            let promotable = *checked_allocas.entry(alloca_op).or_insert_with(|| {
+                alloca_promotes_via_loop(ctx, alloca_op, info, eligible, loop_id)
+            });
+            if promotable {
                 return Some(op);
             }
         }
@@ -211,31 +402,167 @@ fn find_candidate_access(
     None
 }
 
-/// Whether `ptr` points into a function-local `mir.alloca` of at most
-/// [`AUTO_UNROLL_MAX_ARRAY_BYTES`] bytes, through element and field address
-/// steps only.
-fn small_local_array(ctx: &Context, ptr: Value) -> bool {
-    let mut ptr = ptr;
+/// Walk `ptr` back through `mir.array_element_addr`, `mir.field_addr`, and
+/// pointee-preserving pointer casts to a `mir.alloca` of at most
+/// [`AUTO_UNROLL_MAX_ARRAY_BYTES`] bytes.
+fn root_small_alloca(ctx: &Context, mut ptr: Value) -> Option<Ptr<Operation>> {
     for _ in 0..8 {
-        let Some(def) = ptr.defining_op() else {
-            return false;
-        };
+        let def = ptr.defining_op()?;
         if let Some(alloca) = Operation::get_op::<MirAllocaOp>(def, ctx) {
-            return byte_size(ctx, alloca.pointee_type(ctx), 0)
-                .is_some_and(|bytes| bytes <= AUTO_UNROLL_MAX_ARRAY_BYTES);
+            let bytes = byte_size(ctx, alloca.pointee_type(ctx), 0)?;
+            return (bytes <= AUTO_UNROLL_MAX_ARRAY_BYTES).then_some(def);
         }
         if Operation::get_op::<MirArrayElementAddrOp>(def, ctx).is_none()
             && Operation::get_op::<MirFieldAddrOp>(def, ctx).is_none()
+            && !is_same_pointee_ptr_cast(ctx, def)
         {
-            return false;
+            return None;
         }
         ptr = def.deref(ctx).get_operand(0);
     }
-    false
+    None
 }
 
-/// The size of an array of integers and floats, or of such a scalar; `None`
-/// for any other type, which keeps the rule to plain register arrays.
+/// Check that every transitive use of `alloca_op` in the function is a
+/// non-escaping load/store whose array indices fold to constants once eligible
+/// constant-trip loops unroll, and that at least one index inside `target_loop`
+/// strictly depends on `target_loop`'s induction variable.
+fn alloca_promotes_via_loop(
+    ctx: &Context,
+    alloca_op: Ptr<Operation>,
+    info: &LoopInfo,
+    eligible: &FxHashMap<usize, EligibleLoop>,
+    target_loop: usize,
+) -> bool {
+    let target_blocks = &info.loops()[target_loop].blocks;
+    let root = alloca_op.deref(ctx).get_result(0);
+    let mut stack: Vec<(Value, u32, FxHashSet<usize>)> = vec![(root, 0, FxHashSet::default())];
+    let mut visited_uses = 0usize;
+    let mut drives_target_iv = false;
+
+    while let Some((ptr_val, depth, chain_loops)) = stack.pop() {
+        if depth > 8 {
+            return false;
+        }
+        for use_ref in ptr_val.uses(ctx) {
+            visited_uses += 1;
+            if visited_uses > 512 || use_ref.find_index(ctx) != 0 {
+                return false;
+            }
+            let user = use_ref.user_op();
+            if let Some(load) = Operation::get_op::<MirLoadOp>(user, ctx) {
+                if load.is_volatile(ctx) {
+                    return false;
+                }
+            } else if let Some(store) = Operation::get_op::<MirStoreOp>(user, ctx) {
+                if store.is_volatile(ctx) {
+                    return false;
+                }
+            } else if Operation::get_op::<MirStorageLiveOp>(user, ctx).is_some()
+                || Operation::get_op::<MirStorageDeadOp>(user, ctx).is_some()
+            {
+                continue;
+            } else if Operation::get_op::<MirFieldAddrOp>(user, ctx).is_some()
+                || is_same_pointee_ptr_cast(ctx, user)
+            {
+                stack.push((
+                    user.deref(ctx).get_result(0),
+                    depth + 1,
+                    chain_loops.clone(),
+                ));
+            } else if Operation::get_op::<MirArrayElementAddrOp>(user, ctx).is_some() {
+                let Some(user_block) = user.deref(ctx).get_parent_block() else {
+                    return false;
+                };
+                let idx = user.deref(ctx).get_operand(1);
+                let mut idx_loops = FxHashSet::default();
+                if !trace_foldable_index(ctx, idx, user_block, info, eligible, 0, &mut idx_loops) {
+                    return false;
+                }
+                if target_blocks.contains(&user_block) && idx_loops.contains(&target_loop) {
+                    drives_target_iv = true;
+                }
+                let mut next_chain = chain_loops.clone();
+                next_chain.extend(idx_loops);
+                if !nested_budget_ok(&next_chain, info, eligible) {
+                    return false;
+                }
+                stack.push((user.deref(ctx).get_result(0), depth + 1, next_chain));
+            } else {
+                return false;
+            }
+        }
+    }
+    drives_target_iv
+}
+
+/// Verify that the combined trip product and estimated unrolled operation count
+/// across all nested loops indexing a multi-dimensional access stay within the
+/// automatic limits.
+fn nested_budget_ok(
+    chain_loops: &FxHashSet<usize>,
+    info: &LoopInfo,
+    eligible: &FxHashMap<usize, EligibleLoop>,
+) -> bool {
+    let mut combined_trips = 1u64;
+    let mut outermost: Option<(usize, usize)> = None;
+    for &lid in chain_loops {
+        let Some(entry) = eligible.get(&lid) else {
+            return false;
+        };
+        combined_trips = combined_trips.saturating_mul(entry.trip);
+        if combined_trips > AUTO_UNROLL_MAX_COPIES {
+            return false;
+        }
+        let body_len = info.loops()[lid].blocks.len();
+        if outermost.is_none_or(|(_, best_len)| body_len > best_len) {
+            outermost = Some((lid, body_len));
+        }
+    }
+    if let Some((outer_id, _)) = outermost
+        && let Some(outer) = eligible.get(&outer_id)
+        && outer.ops.saturating_mul(combined_trips) > AUTO_UNROLL_MAX_OPS
+    {
+        return false;
+    }
+    true
+}
+
+/// Return `true` when `op` is a `MirCastOp` (`PtrToPtr`) that preserves pointee
+/// type and address space (such as reborrowing a local array slot).
+fn is_same_pointee_ptr_cast(ctx: &Context, op: Ptr<Operation>) -> bool {
+    let Some(cast) = Operation::get_op::<MirCastOp>(op, ctx) else {
+        return false;
+    };
+    if !cast
+        .get_attr_cast_kind(ctx)
+        .is_some_and(|kind| matches!(*kind, MirCastKindAttr::PtrToPtr))
+    {
+        return false;
+    }
+    let src_ty = op.deref(ctx).get_operand(0).get_type(ctx);
+    let dst_ty = op.deref(ctx).get_result(0).get_type(ctx);
+    let (src_ref, dst_ref) = (src_ty.deref(ctx), dst_ty.deref(ctx));
+    let (Some(src_ptr), Some(dst_ptr)) = (
+        src_ref.downcast_ref::<MirPtrType>(),
+        dst_ref.downcast_ref::<MirPtrType>(),
+    ) else {
+        return false;
+    };
+    src_ptr.pointee == dst_ptr.pointee && src_ptr.address_space == dst_ptr.address_space
+}
+
+/// Return `true` when `op` is an integer-to-integer `MirCastOp` that `sccp` can
+/// constant-fold once its operand becomes a constant.
+fn is_int_to_int_cast(ctx: &Context, op: Ptr<Operation>) -> bool {
+    Operation::get_op::<MirCastOp>(op, ctx).is_some_and(|cast| {
+        cast.get_attr_cast_kind(ctx)
+            .is_some_and(|kind| matches!(*kind, MirCastKindAttr::IntToInt))
+    })
+}
+
+/// Return the byte size of a scalar integer/float or fixed-size array of such
+/// elements, or `None` for any other type.
 fn byte_size(ctx: &Context, ty: TypeHandle, depth: u32) -> Option<u64> {
     if depth > 8 {
         return None;
@@ -261,22 +588,27 @@ fn byte_size(ctx: &Context, ty: TypeHandle, depth: u32) -> Option<u64> {
     None
 }
 
-/// Whether `v` is computed from the counter `iv` and constants alone, through
-/// integer arithmetic, casts and field extraction (of checked arithmetic's
-/// result pairs) inside the loop. In a full unroll the counter
-/// is a literal in every copy, so such a value folds to a constant there.
-fn folds_per_copy(
+/// Recursively verify that `v` folds to a compile-time constant from constants
+/// and the primary counters of eligible enclosing loops at `access_block`,
+/// recording every loop counter `v` depends on in `used_loops`.
+fn trace_foldable_index(
     ctx: &Context,
     v: Value,
-    iv: Value,
-    blocks: &FxHashSet<Ptr<BasicBlock>>,
+    access_block: Ptr<BasicBlock>,
+    info: &LoopInfo,
+    eligible: &FxHashMap<usize, EligibleLoop>,
     depth: u32,
+    used_loops: &mut FxHashSet<usize>,
 ) -> bool {
-    if v == iv {
-        return true;
-    }
     if depth > 16 {
         return false;
+    }
+    if let Some((&lid, _)) = eligible
+        .iter()
+        .find(|&(&lid, entry)| entry.iv == v && info.loops()[lid].blocks.contains(&access_block))
+    {
+        used_loops.insert(lid);
+        return true;
     }
     let Some(def) = v.defining_op() else {
         return false;
@@ -284,10 +616,6 @@ fn folds_per_copy(
     if Operation::get_op::<MirConstantOp>(def, ctx).is_some() {
         return true;
     }
-    let in_loop = def
-        .deref(ctx)
-        .get_parent_block()
-        .is_some_and(|block| blocks.contains(&block));
     let foldable = Operation::get_op::<MirAddOp>(def, ctx).is_some()
         || Operation::get_op::<MirSubOp>(def, ctx).is_some()
         || Operation::get_op::<MirMulOp>(def, ctx).is_some()
@@ -301,13 +629,21 @@ fn folds_per_copy(
         || Operation::get_op::<MirBitAndOp>(def, ctx).is_some()
         || Operation::get_op::<MirBitOrOp>(def, ctx).is_some()
         || Operation::get_op::<MirBitXorOp>(def, ctx).is_some()
-        || Operation::get_op::<MirCastOp>(def, ctx).is_some()
+        || is_int_to_int_cast(ctx, def)
         || Operation::get_op::<MirExtractFieldOp>(def, ctx).is_some();
-    if !in_loop || !foldable {
+    if !foldable {
         return false;
     }
     let operands: Vec<Value> = def.deref(ctx).operands().collect();
-    operands
-        .into_iter()
-        .all(|operand| folds_per_copy(ctx, operand, iv, blocks, depth + 1))
+    operands.into_iter().all(|operand| {
+        trace_foldable_index(
+            ctx,
+            operand,
+            access_block,
+            info,
+            eligible,
+            depth + 1,
+            used_loops,
+        )
+    })
 }

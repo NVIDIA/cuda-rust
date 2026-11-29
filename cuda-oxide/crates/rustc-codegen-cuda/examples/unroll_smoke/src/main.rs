@@ -677,6 +677,35 @@ mod kernels {
             .wrapping_add(acc[6][2] ^ acc[7][3]);
     }
 
+    /// Regression for 2D register tiles: iterative automatic unrolling must
+    /// unroll both inner `n` and outer `m` so `acc` (`4 x 4 x [u32; 4]`,
+    /// 256 bytes) stays in registers instead of spilling to `.local`.
+    #[allow(clippy::needless_range_loop)]
+    #[kernel]
+    pub fn unannotated_nested_2d_accumulator(input: &[u32], mut out: DisjointSlice<u32>) {
+        let tid = thread::index_1d().get();
+        let Some(out_elem) = out.get_mut(thread::index_1d()) else {
+            return;
+        };
+        let mut acc = [[[tid as u32; 4]; 4]; 4];
+        for m in 0..4 {
+            for n in 0..4 {
+                let base = ((m * 4 + n) * 32 + tid) * 2;
+                let x = input[base];
+                let y = input[base + 1];
+                acc[m][n] = [
+                    acc[m][n][0].wrapping_mul(x).wrapping_add(y),
+                    acc[m][n][1].wrapping_mul(y).wrapping_add(x),
+                    acc[m][n][2].wrapping_add(x.wrapping_mul(y)),
+                    acc[m][n][3].wrapping_sub(x.wrapping_mul(y)),
+                ];
+            }
+        }
+        *out_elem = (acc[0][0][0] ^ acc[1][1][1])
+            .wrapping_add(acc[2][2][2] ^ acc[3][3][3])
+            .wrapping_add(acc[0][3][1] ^ acc[3][0][2]);
+    }
+
     /// Range `for` loops over `isize`. core steps `isize` by casting to `i64`
     /// and back; those are the same dialect type, so the loops unroll like
     /// `i64`. `#[unroll]` on `0isize..8` (`a..b`) fills `acc`, `#[unroll]` on
@@ -1124,6 +1153,47 @@ fn main() {
             d_unannotated.to_host_vec(&stream).unwrap(),
             want_unannotated,
             "unannotated `0..8` range over an 8x4 accumulator"
+        );
+
+        let nested_2d_input: Vec<u32> = (0..(16 * N * 2) as u32)
+            .map(|i| i.wrapping_mul(11).wrapping_add(5))
+            .collect();
+        let d_nested_2d_input = DeviceBuffer::from_host(&stream, &nested_2d_input).unwrap();
+        let mut d_nested_2d = DeviceBuffer::<u32>::zeroed(&stream, N).unwrap();
+        // SAFETY: each thread writes its own element; the kernel reads 16 * N * 2 inputs.
+        unsafe {
+            module.unannotated_nested_2d_accumulator(
+                stream.as_ref(),
+                cfg,
+                &d_nested_2d_input,
+                &mut d_nested_2d,
+            )
+        }
+        .expect("launch unannotated_nested_2d_accumulator");
+        let want_nested_2d: Vec<u32> = (0..N as u32)
+            .map(|tid| {
+                let mut acc = [[[tid; 4]; 4]; 4];
+                for (m, row) in acc.iter_mut().enumerate() {
+                    for (n, lanes) in row.iter_mut().enumerate() {
+                        let i = ((m * 4 + n) * N + tid as usize) * 2;
+                        let (x, y) = (nested_2d_input[i], nested_2d_input[i + 1]);
+                        *lanes = [
+                            lanes[0].wrapping_mul(x).wrapping_add(y),
+                            lanes[1].wrapping_mul(y).wrapping_add(x),
+                            lanes[2].wrapping_add(x.wrapping_mul(y)),
+                            lanes[3].wrapping_sub(x.wrapping_mul(y)),
+                        ];
+                    }
+                }
+                (acc[0][0][0] ^ acc[1][1][1])
+                    .wrapping_add(acc[2][2][2] ^ acc[3][3][3])
+                    .wrapping_add(acc[0][3][1] ^ acc[3][0][2])
+            })
+            .collect();
+        assert_eq!(
+            d_nested_2d.to_host_vec(&stream).unwrap(),
+            want_nested_2d,
+            "unannotated `4x4` nested range over a 256-byte accumulator"
         );
 
         let mut d_const_bound = DeviceBuffer::<u32>::zeroed(&stream, N).unwrap();

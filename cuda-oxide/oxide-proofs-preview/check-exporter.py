@@ -1149,6 +1149,26 @@ mir.func @ballot_atomic_check: builtin.function <(mir.slice <builtin.integer ui3
             raise RuntimeError(f"Expected `.cta` BlockAtomic on global slice across blocks to fail MirNoGlobalRace:\n{res_bad_scope.stdout}")
         print("REJECTED as expected: `.cta`-scoped `BlockAtomic` on global slice across blocks fails `MirNoGlobalRace`.", flush=True)
 
+        good_cta_scope_source = (
+            ballot_atomic_source.replace(
+                "z64 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;",
+                "bx_u32 = nvvm.read_ptx_sreg_ctaid_x () [] []: <() -> (builtin.integer ui32)>;\n"
+                "    z64 = mir.cast (bx_u32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;",
+                1,
+            ).replace(
+                "nvvm_rmw_scope: nvvm.atomic_scope Device",
+                "nvvm_rmw_scope: nvvm.atomic_scope Block",
+                1,
+            )
+        )
+        good_cta_mir = temporary / "good_cta_scope_atomic.mir"
+        good_cta_mir.write_text(good_cta_scope_source)
+        good_cta_lean = require_export(good_cta_mir, "ballot_atomic_check")
+        good_cta_file = temporary / "GoodCtaScopeAtomic.lean"
+        good_cta_file.write_text(good_cta_lean)
+        require_success("env", "lean", str(good_cta_file))
+        print("PASS: per-CTA `done[blockIdx_x()]` `.cta`-scoped `BlockAtomic` proves `MirNoGlobalRace`.", flush=True)
+
     print("Exporter checks passed for scalar, 1D vecadd, 2D SGEMM, Stage 3 warp/block reductions, Stage 4 sub-warp multi-buffer, Stage 5 async mbarrier, Stage 6 Blackwell tcgen05/TMEM, Stage 8 warp-specialized ring, Stage 9 2-CTA cluster + CLC, and Stage 10 dual-commit `_cg2` fixtures.")
 
 

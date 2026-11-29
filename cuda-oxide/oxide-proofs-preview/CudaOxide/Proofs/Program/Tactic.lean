@@ -609,7 +609,8 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
                CudaOxide.Mir.Program.ReqRel.holds, CudaOxide.Mir.Program.ReqExpr.checkedOk,
                CudaOxide.Mir.Program.ReqExpr.eval, SymInt.eval, SymBool.holds,
                SymBool.normDisc, extractIteOneCond, SymBool.holdsRaw,
-               SymBool.eval, symSpanInBounds, symRankInBounds, symWriteLeafOblig, symPairRaceOblig, symSlotGuardOpt,
+               SymBool.eval, symSpanInBounds, symRankInBounds, symWriteLeafOblig, symPairRaceOblig,
+               symSharedAtomicOrdered, Option.isSome, Option.isNone, symSlotGuardOpt,
                Nat.reduceLT,
                evalCmpOp_eq_true, evalCmpOp_eq_false, evalCmpProp,
                CudaOxide.Mir.Program.evalBinOp, CudaOxide.Mir.Program.wordMod, Option.getD,
@@ -779,7 +780,7 @@ elab "mir_solve_vc" : tactic => solveVcGoals 512 16
 macro "mir_vc" f:ident : tactic =>
   `(tactic| (
       unfold CudaOxide.Mir.Program.MirFunc.validInput CudaOxide.Mir.Program.MirFunc.validThread
-      dsimp only [$f:ident, CudaOxide.Mir.Program.reqRelsHold, CudaOxide.Mir.Program.ReqRel.holds, CudaOxide.Mir.Program.ReqExpr.checkedOk, CudaOxide.Mir.Program.ReqExpr.eval, List.foldr, List.all, Option.isNone, buildWriteWitnessSym, symSlotGuardOpt, symPairRaceOblig, Option.getD, eq_self, Bool.false_eq_true, Bool.true_eq_false, false_implies, true_implies, and_true, true_and, ↓reduceIte]
+      dsimp only [$f:ident, CudaOxide.Mir.Program.reqRelsHold, CudaOxide.Mir.Program.ReqRel.holds, CudaOxide.Mir.Program.ReqExpr.checkedOk, CudaOxide.Mir.Program.ReqExpr.eval, List.foldr, List.all, Option.isSome, Option.isNone, buildWriteWitnessSym, symSlotGuardOpt, symPairRaceOblig, symSharedAtomicOrdered, Option.getD, eq_self, Bool.and_self, Bool.and_true, Bool.true_and, Bool.and_false, Bool.false_and, Bool.false_eq_true, Bool.true_eq_false, false_implies, true_implies, and_true, true_and, ↓reduceIte]
       mir_solve_vc))
 
 end CudaOxide.Proofs.Program

@@ -4390,8 +4390,9 @@ fn lean_derives_all_four_cfg_tags_from_mir_func_without_exporter_hints() {
     // 1. Exported `.lean` module must NEVER contain `ControlFlowCfg` or pre-decoded shapes/parities:
     let stage6_lean =
         export_named_source(TCGEN05_MATMUL_FIXTURE, "tcgen05_matmul_verified").unwrap();
-    assert!(!stage6_lean.contains("ControlFlowCfg"));
+    assert!(!stage6_lean.contains("ControlFlow.ControlFlowCfg"));
     assert!(!stage6_lean.contains("def controlFlowCfg"));
+    assert!(stage6_lean.contains("deriveControlFlowCfg mirFunc"));
     assert!(!stage6_lean.contains(".warpUniform"));
     assert!(!stage6_lean.contains(".posLoopExit"));
     assert!(!stage6_lean.contains(".mbarReady"));

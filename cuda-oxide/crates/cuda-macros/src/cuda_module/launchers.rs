@@ -1260,6 +1260,123 @@ fn cuda_module_launch_call(kernel: &CudaModuleKernel) -> TokenStream2 {
     let config = internal_ident("__cuda_oxide_config");
     let args = internal_ident("__cuda_oxide_args");
     let cluster_dim = kernel.cluster_dim.map(|(x, y, z)| quote! { (#x, #y, #z) });
+    if kernel.programmatic_dependent_launch {
+        let pdl_attrs = match (kernel.cluster_dim, kernel.cooperative) {
+            (None, false) => {
+                return quote! {
+                    {
+                        #stream.context().bind_to_thread()?;
+                        unsafe {
+                            ::cuda_core::launch_kernel_pdl(
+                                #function.cu_function(),
+                                #config.grid_dim,
+                                #config.block_dim,
+                                #config.shared_mem_bytes,
+                                #stream.cu_stream(),
+                                &mut #args,
+                            )
+                        }
+                    }
+                };
+            }
+            (Some((cx, cy, cz)), false) => quote! {
+                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 2] =
+                    ::core::mem::zeroed();
+                let __c_base = (&mut __cuda_oxide_attrs[0]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __c_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                );
+                let __dim_ptr = __c_base.add(8).cast::<u32>();
+                __dim_ptr.write_unaligned(#cx);
+                __dim_ptr.add(1).write_unaligned(#cy);
+                __dim_ptr.add(2).write_unaligned(#cz);
+                let __p_base = (&mut __cuda_oxide_attrs[1]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __p_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                );
+                __p_base.add(8).cast::<i32>().write_unaligned(1);
+                let __num_attrs: u32 = 2;
+            },
+            (None, true) => quote! {
+                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 2] =
+                    ::core::mem::zeroed();
+                let __coop_base = (&mut __cuda_oxide_attrs[0]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __coop_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+                );
+                __coop_base.add(8).cast::<i32>().write_unaligned(1);
+                let __p_base = (&mut __cuda_oxide_attrs[1]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __p_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                );
+                __p_base.add(8).cast::<i32>().write_unaligned(1);
+                let __num_attrs: u32 = 2;
+            },
+            (Some((cx, cy, cz)), true) => quote! {
+                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 3] =
+                    ::core::mem::zeroed();
+                let __c_base = (&mut __cuda_oxide_attrs[0]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __c_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                );
+                let __dim_ptr = __c_base.add(8).cast::<u32>();
+                __dim_ptr.write_unaligned(#cx);
+                __dim_ptr.add(1).write_unaligned(#cy);
+                __dim_ptr.add(2).write_unaligned(#cz);
+                let __coop_base = (&mut __cuda_oxide_attrs[1]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __coop_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+                );
+                __coop_base.add(8).cast::<i32>().write_unaligned(1);
+                let __p_base = (&mut __cuda_oxide_attrs[2]
+                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
+                    .cast::<u8>();
+                __p_base.cast::<u32>().write_unaligned(
+                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+                );
+                __p_base.add(8).cast::<i32>().write_unaligned(1);
+                let __num_attrs: u32 = 3;
+            },
+        };
+        return quote! {
+            {
+                #stream.context().bind_to_thread()?;
+                unsafe {
+                    #pdl_attrs
+                    let __launch_cfg = ::cuda_core::sys::CUlaunchConfig_st {
+                        gridDimX: #config.grid_dim.0,
+                        gridDimY: #config.grid_dim.1,
+                        gridDimZ: #config.grid_dim.2,
+                        blockDimX: #config.block_dim.0,
+                        blockDimY: #config.block_dim.1,
+                        blockDimZ: #config.block_dim.2,
+                        sharedMemBytes: #config.shared_mem_bytes,
+                        hStream: #stream.cu_stream(),
+                        attrs: __cuda_oxide_attrs.as_mut_ptr(),
+                        numAttrs: __num_attrs,
+                    };
+                    ::cuda_core::IntoResult::result(::cuda_core::sys::cuLaunchKernelEx(
+                        &__launch_cfg,
+                        #function.cu_function(),
+                        #args.as_mut_ptr(),
+                        ::core::ptr::null_mut(),
+                    ))
+                }
+            }
+        };
+    }
     match (cluster_dim, kernel.cooperative) {
         (Some(cluster_dim), true) => quote! {
             unsafe {

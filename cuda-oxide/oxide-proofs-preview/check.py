@@ -29,6 +29,8 @@ REJECTED = (
     ("tests/program/RejectedDivergentLoopUniformity.lean", "barrier loop bounded by a split-thread join"),
     ("RejectedMixedAtomicRace.lean", "mixed atomic and non-atomic access on global slice"),
     ("RejectedCrossBlockCtaAtomic.lean", "CTA-scoped BlockAtomic on global slice across blocks"),
+    ("tests/program/RejectedCrossWarpSyncMaskRace.lean", "cross-warp shared-memory race across sync_mask alone"),
+    ("tests/program/Rejected2DNon32RowSyncMaskRace.lean", "2D non-multiple-of-32 row cross-warp sync_mask race"),
 )
 # Refused by the CTA state machine: `decide` evaluates `checkUniformBarriersWith` to `false`.
 REJECTED_BARRIERS = (
@@ -36,6 +38,9 @@ REJECTED_BARRIERS = (
     ("RejectedDivergentEarlyReturn.lean", "thread-divergent early return before sync_threads"),
     ("RejectedConditionalUniformInit.lean", "conditional uniform diamond leaving shared memory uninitialized"),
     ("RejectedDivergentWarpVote.lean", "full-warp vote collective inside sub-warp divergent guard"),
+    ("RejectedSubwarpSyncMask.lean", "sub-warp divergent warp::sync_mask"),
+    ("RejectedTmaS2GMissingFence.lean", "TMA S2G store without fence_proxy_async_shared_cta"),
+    ("RejectedPdlMissingWait.lean", "PDL trigger_dependents / global access without grid::dependency::wait"),
 )
 
 

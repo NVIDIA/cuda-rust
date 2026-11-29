@@ -716,3 +716,23 @@ pub(crate) fn cooperative_launch_entry(attr: TokenStream, item: TokenStream) -> 
     }
     .into()
 }
+
+pub(crate) fn programmatic_dependent_launch_entry(
+    attr: TokenStream,
+    item: TokenStream,
+) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    let input = parse_macro_input!(item as ItemFn);
+    quote! {
+        #input
+    }
+    .into()
+}

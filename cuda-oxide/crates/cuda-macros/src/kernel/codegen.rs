@@ -267,6 +267,7 @@ pub(crate) fn route_generic_kernel_attrs(
             || attr_path_ends_with(attr, "launch_contract")
             || attr_path_ends_with(attr, "cluster_launch")
             || attr_path_ends_with(attr, "cooperative_launch")
+            || attr_path_ends_with(attr, "programmatic_dependent_launch")
             || attr_path_ends_with(attr, "verify")
     };
 

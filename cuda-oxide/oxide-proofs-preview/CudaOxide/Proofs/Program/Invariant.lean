@@ -21,8 +21,10 @@ structure SymBlockInv where
   pathCond : SymBool := .lit false
   /-- Symbolic register bindings on entry to block `b`. -/
   regs : SymRegList := []
-  /-- Barrier-phase invariant on entry to block `b`. -/
+  /-- CTA barrier-phase invariant on entry to block `b`. -/
   phaseSpec : PhaseSpec := .bot
+  /-- Intra-warp `sync_mask` phase invariant on entry to block `b`. -/
+  warpPhaseSpec : PhaseSpec := .bot
   /-- Verified inductive `(varId, width, bound)` upper bounds on loop-header `BlockArg`s. -/
   loopBounds : List (Nat × Nat × Nat) := []
   deriving Repr, DecidableEq, Lean.ToExpr
@@ -186,33 +188,73 @@ def mergePhaseSpecs (p1 p2 : PhaseSpec) : PhaseSpec :=
       if m1 == m2 && r1 == r2 then .modGe (min min1 min2) m1 r1 else .any
   | _, _ => .any
 
-/-- Count `Stmt.syncThreads` barriers along a simple `O(blocks)` cycle starting at loop header `hdr`. -/
-def inferLoopBarrierModulus (f : MirFunc) (hdr : Nat) : Nat :=
+/-- Count barriers matching `isBar` along a simple `O(blocks)` cycle starting at loop header `hdr`
+    (preferring forward branches that reach an `isBar` block when a skip arm has `0` barriers). -/
+def inferCycleBarrierCount (isBar : Stmt → Bool) (f : MirFunc) (hdr : Nat) : Nat :=
   let n := f.blocks.length
-  let rec dfs : Nat → Nat → List Nat → Nat → Option Nat × List Nat
-    | 0, _, seen, _ => (none, seen)
-    | fuel + 1, u, seen, accSync =>
-        let blk := f.blockAt u
-        let blkSyncs := (blk.stmts.filter (· == .syncThreads)).length
-        let tot := accSync + blkSyncs
-        let succs := match blk.term with
+  if !(f.blocks.drop hdr).any (fun blk => blk.stmts.any isBar) then 0
+  else
+    let canHitBar : List Bool :=
+      (List.range n).reverse.foldl (fun acc u =>
+        let hasSelf := (f.blockAt u).stmts.any isBar
+        let succs := match (f.blockAt u).term with
           | .goto d _ => [d]
           | .condBr _ t _ e _ => [t, e]
           | _ => []
-        if succs.contains hdr && u ≥ hdr then
-          (some tot, seen)
-        else
-          succs.foldl (fun (found, sn) s =>
-            match found with
-            | some _ => (found, sn)
-            | none =>
-                if s > hdr && s < n && !(sn.contains s) then
-                  dfs fuel s (s :: sn) tot
-                else
-                  (none, sn)) (none, seen)
-  match (dfs (n + 1) hdr [hdr] 0).1 with
-  | some m => m
-  | none => 0
+        let hit := hasSelf || succs.any (fun s => s > u && s < n && acc.getD (s - (u + 1)) false)
+        hit :: acc) []
+    let rec dfs : Nat → Nat → List Nat → Nat → Option Nat × List Nat
+      | 0, _, seen, _ => (none, seen)
+      | fuel + 1, u, seen, accSync =>
+          let blk := f.blockAt u
+          let blkSyncs := (blk.stmts.filter isBar).length
+          let tot := accSync + blkSyncs
+          let rawSuccs := match blk.term with
+            | .goto d _ => [d]
+            | .condBr _ t _ e _ =>
+                if tot == 0 && !(canHitBar.getD t false) && canHitBar.getD e false then [e, t] else [t, e]
+            | _ => []
+          if rawSuccs.contains hdr && u ≥ hdr && tot > 0 then
+            (some tot, seen)
+          else
+            rawSuccs.foldl (fun (found, sn) s =>
+              match found with
+              | some _ => (found, sn)
+              | none =>
+                  if s > hdr && s < n && !(sn.contains s) then
+                    dfs fuel s (s :: sn) tot
+                  else
+                    (none, sn)) (none, seen)
+    match (dfs (n + 1) hdr [hdr] 0).1 with
+    | some m => m
+    | none => 0
+
+/-- Count `Stmt.syncThreads` barriers along a simple `O(blocks)` cycle starting at loop header `hdr`. -/
+def inferLoopBarrierModulus (f : MirFunc) (hdr : Nat) : Nat :=
+  inferCycleBarrierCount (· == .syncThreads) f hdr
+
+/-- Infer the `Stmt.syncWarp` modulus across `hdr` and all nested inner loop headers `h ≥ hdr`
+    that can reach `hdr` along paths staying within blocks `≥ hdr` (robust to RPO block ordering). -/
+def inferLoopWarpModulus (f : MirFunc) (hdr : Nat) : Nat :=
+  let n := f.blocks.length
+  let succsOf := fun (u : Nat) =>
+    match (f.blockAt u).term with
+    | .goto dst _ => [dst]
+    | .condBr _ tBlk _ fBlk _ => [tBlk, fBlk]
+    | .ret | .unreachable => []
+  let rec bwdWave : Nat → List Nat → List Nat → List Nat
+    | 0, _, vis => vis
+    | _ + 1, [], vis => vis
+    | fuel + 1, front, vis =>
+        let preds := (List.range n).filter fun u =>
+          u ≥ hdr && !(vis.contains u) && (succsOf u).any (front.contains ·)
+        if preds.isEmpty then vis
+        else bwdWave fuel preds (preds ++ vis)
+  let inLoop := bwdWave (n + 1) [hdr] [hdr]
+  inLoop.foldl (fun g h =>
+    if (f.blockAt h).isLoopHeader then
+      Nat.gcd g (inferCycleBarrierCount (· == .syncWarp) f h)
+    else g) 0
 
 /-- Construct initial `SymRegList` for `block 0` from `f.params`. -/
 def initialSymRegs (f : MirFunc) : SymRegList :=
@@ -235,11 +277,11 @@ def stmtUsedVars : Stmt → List Nat
   | .assign _ rhs => rhsUsedVars rhs
   | .store p v | .atomicStore _ p v => [p, v]
   | .assertCond _ c => [c]
-  | .barrierSlotCheck p | .tmemAlloc p _ | .smemDescRead p _ | .tmemAccess p _ _ _ => [p]
+  | .barrierSlotCheck p | .tmaCopyS2G p | .tmemAlloc p _ | .smemDescRead p _ | .tmemAccess p _ _ _ => [p]
   | .clusterRankCheck r => [r]
   | .mbarArrive _ sv _ | .mbarArriveExpectTx _ sv _ => [sv]
   | .tmaCopyG2S p _ sv _ => [p, sv]
-  | .syncThreads => []
+  | .syncThreads | .syncWarp => []
 
 /-- Collect variables read before being overwritten inside `stmts`. -/
 def upwardExposedVars : List Nat → List Stmt → List Nat
@@ -280,7 +322,8 @@ def inferSymTablePass (f : MirFunc) (hdrBounds : Nat → List (Nat × Nat × Nat
   else
     let crossLive := crossBlockUsedVars f
     let init0 : SymBlockInv :=
-      { reachable := true, pathCond := .lit true, regs := initialSymRegs f, phaseSpec := .exact 0 }
+      { reachable := true, pathCond := .lit true, regs := initialSymRegs f,
+        phaseSpec := .exact 0, warpPhaseSpec := .exact 0 }
     let initTable := init0 :: List.replicate (n - 1) {}
     (List.range n).foldl (fun tbl b =>
       let inv := tbl.getD b {}
@@ -288,7 +331,8 @@ def inferSymTablePass (f : MirFunc) (hdrBounds : Nat → List (Nat × Nat × Nat
       else
         let blk := f.blockAt b
         let effC := inv.effCond
-        let (outRegs, outPs, _, _, _) := symExecStmts f effC inv.regs inv.phaseSpec blk.term blk.stmts
+        let (outRegs, (outPs, outWps), _, _, _) :=
+          symExecStmts f effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
         let pushEdge := fun (acc : List SymBlockInv) (edgeCond : SymBool) (dst : Nat) (argVars : List Nat) =>
           if dst ≤ b || dst ≥ n then acc
           else
@@ -303,22 +347,20 @@ def inferSymTablePass (f : MirFunc) (hdrBounds : Nat → List (Nat × Nat × Nat
                   else r.setVar ba.varId (.int (.havoc ba.varId ba.width))) boundRegs
               else
                 boundRegs
-            let nextPs :=
-              if dstBlk.isLoopHeader then
-                let m := inferLoopBarrierModulus f dst
-                if m == 0 then outPs
-                else
-                  match outPs with
-                  | .exact k => .modGe k m (k % m)
-                  | .modGe minP m0 r0 => if m == m0 then .modGe minP m0 r0 else .any
-                  | _ => .any
+            let widenMod := fun (m : Nat) (ps : PhaseSpec) =>
+              if m == 0 then ps
               else
-                outPs
+                match ps with
+                | .exact k => .modGe k m (k % m)
+                | .modGe minP m0 r0 => if m == m0 then .modGe minP m0 r0 else .any
+                | _ => .any
+            let nextPs := if dstBlk.isLoopHeader then widenMod (inferLoopBarrierModulus f dst) outPs else outPs
+            let nextWps := if dstBlk.isLoopHeader then widenMod (inferLoopWarpModulus f dst) outWps else outWps
             let lbs := if dstBlk.isLoopHeader then hdrBounds dst else []
             let merged : SymBlockInv :=
               if !curDst.reachable then
                 { reachable := true, pathCond := edgeCond, regs := nextRegs,
-                  phaseSpec := nextPs, loopBounds := lbs }
+                  phaseSpec := nextPs, warpPhaseSpec := nextWps, loopBounds := lbs }
               else
                 let (_, raRel, rbRel) := stripCommonPrefix curDst.pathCond.toConjList edgeCond.toConjList
                 let relCond :=
@@ -331,6 +373,7 @@ def inferSymTablePass (f : MirFunc) (hdrBounds : Nat → List (Nat × Nat × Nat
                 , pathCond := SymBool.disj curDst.pathCond edgeCond
                 , regs := mergeSymRegLists relCond curDst.pathCond edgeCond curDst.regs nextRegs
                 , phaseSpec := mergePhaseSpecs curDst.phaseSpec nextPs
+                , warpPhaseSpec := mergePhaseSpecs curDst.warpPhaseSpec nextWps
                 , loopBounds := curDst.loopBounds }
             acc.set dst merged
         match blk.term with
@@ -363,7 +406,8 @@ def pruneHdrBounds (f : MirFunc) (tbl : List SymBlockInv)
         let inv := tbl.getD b {}
         let blk := f.blockAt b
         let effC := inv.effCond
-        let (outRegs, _, _, _, _) := symExecStmts f effC inv.regs inv.phaseSpec blk.term blk.stmts
+        let (outRegs, _, _, _, _) :=
+          symExecStmts f effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
         let checkOne := fun ec dst args =>
           if dst != hdr then true
           else
@@ -394,7 +438,7 @@ def collectUnkHdrVars (f : MirFunc) (tbl : List SymBlockInv) (hdrs : List Nat) :
         let fitsAll := inBlocks.all fun b =>
           let inv := tbl.getD b {}
           let blk := f.blockAt b
-          let (outRegs, _, _, _, _) := symExecStmts f inv.effCond inv.regs inv.phaseSpec blk.term blk.stmts
+          let (outRegs, _, _, _, _) := symExecStmts f inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
           let checkArgs := fun dst args =>
             if dst != hdr then true
             else
@@ -430,7 +474,8 @@ def inferSymTable (f : MirFunc) : List SymBlockInv :=
           if !inv.reachable || !termTargets (f.blockAt b).term hdr then []
           else
             let blk := f.blockAt b
-            let (outRegs, _, _, _, _) := symExecStmts f inv.effCond inv.regs inv.phaseSpec blk.term blk.stmts
+            let (outRegs, _, _, _, _) :=
+              symExecStmts f inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
             match blk.term with
             | .goto dst args => if dst == hdr then [(b, outRegs, args)] else []
             | .condBr _ tBlk tArgs fBlk fArgs =>
@@ -579,9 +624,9 @@ theorem checkLoopRegsEquiv_getVar {hdrArgIds : List Nat} {edgeCond : SymBool} :
         simpa [Nat.add_assoc, Nat.add_comm 1 k] using hnc
       simpa [List.getD] using checkLoopRegsEquiv_getVar (idx + 1) ds [] k h.2 hnc'
 
-/-- Validate a single CFG edge `(b -> dst)` passing `argVars` under `edgeCond` and `(outRegs, outPs)`. -/
+/-- Validate a single CFG edge `(b -> dst)` passing `argVars` under `edgeCond` and `(outRegs, outPss)`. -/
 def validSymEdge (f : MirFunc) (tbl : List SymBlockInv)
-    (edgeCond : SymBool) (outRegs : SymRegList) (outPs : PhaseSpec)
+    (edgeCond : SymBool) (outRegs : SymRegList) (outPss : PhaseSpec × PhaseSpec)
     (dst : Nat) (argVars : List Nat) : Bool :=
   decide (dst < f.blocks.length) &&
   let dstBlk := f.blockAt dst
@@ -589,7 +634,8 @@ def validSymEdge (f : MirFunc) (tbl : List SymBlockInv)
   decide (argVars.length == dstBlk.args.length) &&
   distinctBlockArgIds dstBlk.args &&
   dstInv.reachable &&
-  dstInv.phaseSpec.subsumes outPs &&
+  dstInv.phaseSpec.subsumes outPss.1 &&
+  dstInv.warpPhaseSpec.subsumes outPss.2 &&
   let passedRegs := bindSymBlockArgs outRegs outRegs dstBlk.args argVars
   let maxVars := max dstInv.regs.length passedRegs.length
   if !dstBlk.isLoopHeader then
@@ -628,6 +674,7 @@ def validSymFunc (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
   decide (inv0.pathCond == .lit true) &&
   decide (inv0.loopBounds == []) &&
   decide (inv0.phaseSpec == .exact 0) &&
+  decide (inv0.warpPhaseSpec == .exact 0) &&
   decide (inv0.regs == initSR) &&
   (List.range f.blocks.length).all fun b =>
     let inv := tbl.getD b {}
@@ -635,23 +682,103 @@ def validSymFunc (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
     else
       let blk := f.blockAt b
       let effC := inv.effCond
-      let (outRegs, outPs, mevs, aevs, tevs) := symExecStmts f effC inv.regs inv.phaseSpec blk.term blk.stmts
+      let (outRegs, outPss, mevs, aevs, tevs) :=
+        symExecStmts f effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
       mevs.all (fun mev => mev.indexOpt.isSome) &&
       aevs.all (fun aev => aev.condOpt.isSome) &&
       tevs.all (fun tev => tev.relAddrOpt.isSome) &&
       match blk.term with
       | .ret | .unreachable => true
       | .goto dst args =>
-          validSymEdge f tbl effC outRegs outPs dst args
+          validSymEdge f tbl effC outRegs outPss dst args
       | .condBr cv tBlk tArgs fBlk fArgs =>
           match outRegs.getVar cv with
           | .bool cSym =>
-              validSymEdge f tbl (SymBool.conj effC cSym) outRegs outPs tBlk tArgs &&
-              validSymEdge f tbl (SymBool.conj effC (.not cSym)) outRegs outPs fBlk fArgs
+              validSymEdge f tbl (SymBool.conj effC cSym) outRegs outPss tBlk tArgs &&
+              validSymEdge f tbl (SymBool.conj effC (.not cSym)) outRegs outPss fBlk fArgs
           | .unk =>
-              validSymEdge f tbl effC outRegs outPs tBlk tArgs &&
-              validSymEdge f tbl effC outRegs outPs fBlk fArgs
+              validSymEdge f tbl effC outRegs outPss tBlk tArgs &&
+              validSymEdge f tbl effC outRegs outPss fBlk fArgs
           | _ => false
+
+/-- Entry-block (`block 0`) header check of `validSymFunc`. -/
+def validSymFuncHeader (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
+  decide (0 < f.blocks.length) &&
+  decide (tbl.length == f.blocks.length) &&
+  let inv0 := tbl.getD 0 {}
+  let initSR := initialSymRegs f
+  inv0.reachable &&
+  decide (inv0.pathCond == .lit true) &&
+  decide (inv0.loopBounds == []) &&
+  decide (inv0.phaseSpec == .exact 0) &&
+  decide (inv0.warpPhaseSpec == .exact 0) &&
+  decide (inv0.regs == initSR)
+
+/-- Single-block step of `validSymFunc` at basic block `b`. -/
+def validSymBlockAt (f : MirFunc) (tbl : List SymBlockInv) (b : Nat) : Bool :=
+  let inv := tbl.getD b {}
+  if !inv.reachable then true
+  else
+    let blk := f.blockAt b
+    let effC := inv.effCond
+    let (outRegs, outPss, mevs, aevs, tevs) :=
+      symExecStmts f effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
+    mevs.all (fun mev => mev.indexOpt.isSome) &&
+    aevs.all (fun aev => aev.condOpt.isSome) &&
+    tevs.all (fun tev => tev.relAddrOpt.isSome) &&
+    match blk.term with
+    | .ret | .unreachable => true
+    | .goto dst args =>
+        validSymEdge f tbl effC outRegs outPss dst args
+    | .condBr cv tBlk tArgs fBlk fArgs =>
+        match outRegs.getVar cv with
+        | .bool cSym =>
+            validSymEdge f tbl (SymBool.conj effC cSym) outRegs outPss tBlk tArgs &&
+            validSymEdge f tbl (SymBool.conj effC (.not cSym)) outRegs outPss fBlk fArgs
+        | .unk =>
+            validSymEdge f tbl effC outRegs outPss tBlk tArgs &&
+            validSymEdge f tbl effC outRegs outPss fBlk fArgs
+        | _ => false
+
+/-- Check `validSymBlockAt` over the half-open block interval `[start, start + count)`. -/
+def validSymBlockRange (f : MirFunc) (tbl : List SymBlockInv) (start count : Nat) : Bool :=
+  (List.range count).all fun k => validSymBlockAt f tbl (start + k)
+
+/-- Inductive step combining `validSymBlockRange f tbl 0 start` with `validSymBlockRange f tbl start count`. -/
+theorem validSymBlockRange_append {f : MirFunc} {tbl : List SymBlockInv} {start count : Nat}
+    (h1 : validSymBlockRange f tbl 0 start = true)
+    (h2 : validSymBlockRange f tbl start count = true) :
+    validSymBlockRange f tbl 0 (start + count) = true := by
+  unfold validSymBlockRange at *                            -- Unpack `List.range` universal quantifiers
+  rw [List.all_eq_true] at *
+  intro k hk
+  rw [List.mem_range, Nat.zero_add] at *
+  by_cases hlt : k < start                                  -- Split `[0, start)` vs `[start, start + count)`
+  · have h := h1 k (List.mem_range.mpr hlt)
+    simpa [Nat.zero_add] using h
+  · have h := h2 (k - start) (List.mem_range.mpr (by omega))
+    have heq : start + (k - start) = k := by omega
+    rwa [heq] at h
+
+/-- Assemble `validSymFunc f tbl = true` from `validSymFuncHeader` and a full `[0, bound)` block range. -/
+theorem validSymFunc_of_range {f : MirFunc} {tbl : List SymBlockInv} {bound : Nat}
+    (hhdr : validSymFuncHeader f tbl = true)
+    (hge : f.blocks.length ≤ bound)
+    (hrng : validSymBlockRange f tbl 0 bound = true) :
+    validSymFunc f tbl = true := by
+  unfold validSymFuncHeader at hhdr
+  unfold validSymBlockRange at hrng
+  unfold validSymFunc
+  dsimp only at hhdr ⊢
+  have hall : ((List.range f.blocks.length).all fun b => validSymBlockAt f tbl b) = true := by
+    rw [List.all_eq_true] at hrng ⊢
+    intro b hb
+    have hb' : b < bound := Nat.lt_of_lt_of_le (List.mem_range.mp hb) hge
+    have h := hrng b (List.mem_range.mpr hb')
+    simpa [Nat.zero_add] using h
+  unfold validSymBlockAt at hall
+  rw [hall, Bool.and_true]
+  exact hhdr
 
 /-- Extract the `Nat` payload of a concrete `Val` (`0` otherwise). -/
 def Val.asInt : Val → Nat
@@ -712,21 +839,21 @@ theorem loopBoundsCond_eval_true {env : InputEnv} {t : ThreadCtx} {havoc' : Nat 
         exact decide_eq_true hhd
       · exact loopBoundsCond_eval_true rest (fun p hp => hall p (List.Mem.tail _ hp))
 
-/-- Edge preservation lemma: if `validSymEdge` holds on `(b -> dst)`, concrete `(outRegs, outPhase)`
+/-- Edge preservation lemma: if `validSymEdge` holds on `(b -> dst)`, concrete `(outRegs, outPhases)`
     transitions to `dstInv` under an updated `havoc'`. -/
 theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEnv} {t : ThreadCtx}
-    (hvalidIn : f.validInput env) (hth : f.validThread t)
+    (hvalidIn : f.validInput env) (hTh : f.validThread t)
     {edgeCond : SymBool} {outRegs : RegFile} {outSR : SymRegList}
-    {outPhase : Nat} {outPs : PhaseSpec} {havoc : Nat → Nat}
+    {outPhases : Nat × Nat} {outPss : PhaseSpec × PhaseSpec} {havoc : Nat → Nat}
     {dst : Nat} {argVars : List Nat}
-    (hedge : validSymEdge f tbl edgeCond outSR outPs dst argVars = true)
+    (hedge : validSymEdge f tbl edgeCond outSR outPss dst argVars = true)
     (hecond : edgeCond.eval env t havoc = true)
     (hmatch : ∀ v, (outSR.getVar v).matchesVal env t havoc (outRegs v))
-    (hps : outPs.matchesPhase outPhase = true) :
+    (hps : matchesPhasePair outPss outPhases = true) :
     (tbl.getD dst {}).reachable = true ∧
     ∃ havoc' : Nat → Nat,
       (tbl.getD dst {}).effCond.eval env t havoc' = true ∧
-      (tbl.getD dst {}).phaseSpec.matchesPhase outPhase = true ∧
+      matchesPhasePair ((tbl.getD dst {}).phaseSpec, (tbl.getD dst {}).warpPhaseSpec) outPhases = true ∧
       ∀ v, ((tbl.getD dst {}).regs.getVar v).matchesVal env t havoc'
              ((bindBlockArgs outRegs outRegs (f.blockAt dst).args argVars) v) := by
   unfold validSymEdge at hedge
@@ -737,8 +864,8 @@ theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEn
   by_cases hhdr : (f.blockAt dst).isLoopHeader = false    -- Split: ordinary forward join vs. loop header
   · rw [hhdr] at hedge                                    -- Case 1: Acyclic destination (`havoc' := havoc` unchanged)
     simp only [Bool.not_false, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hedge
-    obtain ⟨_, ⟨⟨⟨_, _⟩, hreach⟩, hsub⟩, ⟨hlbsEmpty, hpcond⟩, hallV⟩ := hedge
-    refine ⟨hreach, havoc, ?_, phaseSpec_subsumes_sound hsub hps, ?_⟩
+    obtain ⟨_, ⟨⟨⟨⟨_, _⟩, hreach⟩, hsub1⟩, hsub2⟩, ⟨hlbsEmpty, hpcond⟩, hallV⟩ := hedge
+    refine ⟨hreach, havoc, ?_, matchesPhasePair_subsumes hsub1 hsub2 hps, ?_⟩
     · unfold SymBlockInv.effCond                          -- Goal 1a: `edgeCond` implies `dstInv.pathCond`
       rw [hlbsEmpty]
       exact symBool_conj_true (symImpliesVal_sound hecond _ true hpcond) rfl
@@ -753,7 +880,7 @@ theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEn
       · rfl
     rw [hhdrT] at hedge
     simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hedge
-    obtain ⟨_, ⟨⟨⟨_, _⟩, hreach⟩, hsub⟩, ⟨⟨⟨⟨_, hpcDisj⟩, hpcond⟩, hlbsOk⟩, hargsOk⟩, hallV⟩ := hedge
+    obtain ⟨_, ⟨⟨⟨⟨_, _⟩, hreach⟩, hsub1⟩, hsub2⟩, ⟨⟨⟨⟨_, hpcDisj⟩, hpcond⟩, hlbsOk⟩, hargsOk⟩, hallV⟩ := hedge
     let dstBlk := f.blockAt dst
     let dstInv := tbl.getD dst {}
     let passedSR := bindSymBlockArgs outSR outSR dstBlk.args argVars
@@ -770,7 +897,7 @@ theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEn
         · rfl
         · exact False.elim (hk (List.contains_iff_mem.mp hck))
       dsimp only [havoc']; rw [hc]; simp
-    refine ⟨hreach, havoc', ?_, phaseSpec_subsumes_sound hsub hps, ?_⟩
+    refine ⟨hreach, havoc', ?_, matchesPhasePair_subsumes hsub1 hsub2 hps, ?_⟩
     · apply symBool_conj_true                             -- Goal 2a: Both `pathCond` and inductive `loopBounds` hold under `havoc'`
       · rw [symBool_eval_congr hagree dstInv.pathCond hpcDisj]
         exact symImpliesVal_sound hecond dstInv.pathCond true hpcond
@@ -789,8 +916,8 @@ theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEn
         dsimp only [havoc', dstBlk]
         rw [hcontains, if_pos rfl, hbVal]
         dsimp only [Val.asInt]
-        rw [symIntFitsWidth_sound hvalidIn hfitsW]
-        exact symIntBoundedUnder_sound hvalidIn hth hecond eSym lim hbndE
+        rw [symIntFitsWidth_sound hvalidIn hTh hfitsW]
+        exact symIntBoundedUnder_sound hvalidIn hTh hecond eSym lim hbndE
     · intro v                                             -- Goal 2b: Every register in `dstInv.regs` matches under `havoc'`
       by_cases hmem : hdrArgIds.contains v = true         -- Split: loop-carried `BlockArg` vs. outer invariant var
       · have hvMem : v ∈ hdrArgIds := List.contains_iff_mem.mp hmem -- Subcase: loop-carried `BlockArg` (`SymInt.havoc vid w` or `.unk`)
@@ -811,60 +938,60 @@ theorem validSymEdge_sound {f : MirFunc} {tbl : List SymBlockInv} {env : InputEn
           dsimp only [SymVal.matchesVal, SymInt.eval, havoc', dstBlk]
           rw [hmem, if_pos rfl, hbVal]
           dsimp only [Val.asInt]
-          rw [symIntFitsWidth_sound hvalidIn hfitsM]
+          rw [symIntFitsWidth_sound hvalidIn hTh hfitsM]
       · have hmf : hdrArgIds.contains (0 + v) = false := by -- Subcase: outer variable unchanged across loop backedge
           cases hc : hdrArgIds.contains v <;> simp_all
         have hvOk := checkLoopRegsEquiv_getVar 0 dstInv.regs passedSR v hallV hmf
         have hmBase := symValEquivUnder_sound hecond _ _ _ hvOk.2 (hpassed v)
         exact symVal_matches_congr hagree _ _ hvOk.1 hmBase
 
-/-- Core inductive soundness theorem: every reachable concrete state `(b, regs, phase)`
+/-- Core inductive soundness theorem: every reachable concrete state `(b, regs, phases)`
     of `f` satisfies the validated symbolic invariant `tbl.getD b {}` for some `havoc`. -/
 theorem symReachable_sound {f : MirFunc} {tbl : List SymBlockInv}
     (hvalid : validSymFunc f tbl = true)
-    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hth : f.validThread t)
-    {b phase : Nat} {regs : RegFile}
-    (hreach : Reachable f env t b regs phase) :
+    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hTh : f.validThread t)
+    {b : Nat} {phases : Nat × Nat} {regs : RegFile}
+    (hreach : Reachable f env t b regs phases) :
     b < f.blocks.length ∧
     (tbl.getD b {}).reachable = true ∧
     ∃ havoc : Nat → Nat,
       (tbl.getD b {}).effCond.eval env t havoc = true ∧
-      (tbl.getD b {}).phaseSpec.matchesPhase phase = true ∧
+      matchesPhasePair ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) phases = true ∧
       ∀ v, ((tbl.getD b {}).regs.getVar v).matchesVal env t havoc (regs v) := by
   have hvf := hvalid                                      -- Unpack top-level `validSymFunc` entry & per-block checks
   unfold validSymFunc at hvf
   dsimp only at hvf
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hvf
-  obtain ⟨⟨hpos, _⟩, ⟨⟨⟨⟨h0r, h0c⟩, h0lbs⟩, h0p⟩, h0regs⟩, hallB⟩ := hvf
+  obtain ⟨⟨hpos, _⟩, ⟨⟨⟨⟨⟨h0r, h0c⟩, h0lbs⟩, h0p⟩, h0wp⟩, h0regs⟩, hallB⟩ := hvf
   induction hreach with                                   -- Induction on concrete `Reachable` execution steps
-  | entry _ =>                                            -- Base case: kernel entry at `block 0` (`phase = 0`)
+  | entry _ =>                                            -- Base case: kernel entry at `block 0` (`phases = (0, 0)`)
       refine ⟨hpos, h0r, fun _ => 0, ?_, ?_, ?_⟩
       · unfold SymBlockInv.effCond; rw [h0c, h0lbs]; rfl
-      · rw [h0p]; rfl
+      · unfold matchesPhasePair; rw [h0p, h0wp]; rfl
       · intro v; rw [h0regs]; exact initialSymRegs_correct f env t (fun _ => 0) v
   | @stepGoto b0 dst p0 outP r0 outR evs tevs args _ hexec hterm hdst ih => -- Inductive step: unconditional `goto dst`
       obtain ⟨hb0, hr0, havoc, hpc0, hps0, hm0⟩ := ih     --   Apply IH at source block `b0`
       have hbOk := List.all_eq_true.mp hallB b0 (List.mem_range.mpr hb0)
       rw [hr0] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
       obtain ⟨hmOut, hpsOut, _, _, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b0 {}).effCond hpc0 (f.blockAt b0).term
-        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 (tbl.getD b0 {}).phaseSpec hm0 hps0 hbOk.1.1.1 hbOk.1.2
+        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 ((tbl.getD b0 {}).phaseSpec, (tbl.getD b0 {}).warpPhaseSpec) hm0 hps0 hbOk.1.1.1 hbOk.1.2
       rw [hexec] at hmOut hpsOut                          --   Step through `b0.stmts` via `symExecStmts_correct`
       rw [hterm] at hbOk hmOut hpsOut
       obtain ⟨hrDst, havoc', hpcDst, hpsDst, hmDst⟩ :=    --   Cross `(b0 -> dst)` via `validSymEdge_sound`
-        validSymEdge_sound hvalidIn hth hbOk.2 hpc0 hmOut hpsOut
+        validSymEdge_sound hvalidIn hTh hbOk.2 hpc0 hmOut hpsOut
       exact ⟨hdst, hrDst, havoc', hpcDst, hpsDst, hmDst⟩
   | @stepCondTrue b0 tBlk fBlk cond p0 outP r0 outR evs tevs tArgs fArgs _ hexec hterm hcond hdst ih => -- Inductive step: `condBr` true arm
       obtain ⟨hb0, hr0, havoc, hpc0, hps0, hm0⟩ := ih
       have hbOk := List.all_eq_true.mp hallB b0 (List.mem_range.mpr hb0)
       rw [hr0] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
       obtain ⟨hmOut, hpsOut, _, _, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b0 {}).effCond hpc0 (f.blockAt b0).term
-        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 (tbl.getD b0 {}).phaseSpec hm0 hps0 hbOk.1.1.1 hbOk.1.2
+        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 ((tbl.getD b0 {}).phaseSpec, (tbl.getD b0 {}).warpPhaseSpec) hm0 hps0 hbOk.1.1.1 hbOk.1.2
       rw [hexec] at hmOut hpsOut
       rw [hterm] at hbOk hmOut hpsOut
       rcases hbOk with ⟨_, hbrOk⟩
       dsimp only at hbrOk
       have hcv := hmOut cond; dsimp only at hcv
-      cases hget : (symExecStmts f (tbl.getD b0 {}).effCond (tbl.getD b0 {}).regs (tbl.getD b0 {}).phaseSpec (.condBr cond tBlk tArgs fBlk fArgs) (f.blockAt b0).stmts).1.getVar cond with
+      cases hget : (symExecStmts f (tbl.getD b0 {}).effCond (tbl.getD b0 {}).regs ((tbl.getD b0 {}).phaseSpec, (tbl.getD b0 {}).warpPhaseSpec) (.condBr cond tBlk tArgs fBlk fArgs) (f.blockAt b0).stmts).1.getVar cond with
       | bool cSym =>                                      --   Tracked boolean guard: strengthen `effCond` with `cSym = true`
           rw [hget] at hbrOk hcv                          --   Substitute `getVar cond = .bool cSym` into edge check & match
           rw [SymVal.matchesVal] at hcv                   --   Unpack `outR cond = .bool (cSym.eval env t havoc)`
@@ -874,13 +1001,13 @@ theorem symReachable_sound {f : MirFunc} {tbl : List SymBlockInv}
           simp only [Bool.and_eq_true] at hbrOk           --   Split `validSymEdge` conjunction across both outgoing arms
           have hec := symBool_conj_true hpc0 hcTrue       --   Combine entry path condition `hpc0` with `cSym = true`
           obtain ⟨hrDst, havoc', hpcDst, hpsDst, hmDst⟩ :=
-            validSymEdge_sound hvalidIn hth hbrOk.1 hec hmOut hpsOut
+            validSymEdge_sound hvalidIn hTh hbrOk.1 hec hmOut hpsOut
           exact ⟨hdst, hrDst, havoc', hpcDst, hpsDst, hmDst⟩
       | unk =>                                            --   Untracked float/runtime guard: preserve `effCond` conservatively
           rw [hget] at hbrOk
           simp only [Bool.and_eq_true] at hbrOk
           obtain ⟨hrDst, havoc', hpcDst, hpsDst, hmDst⟩ :=
-            validSymEdge_sound hvalidIn hth hbrOk.1 hpc0 hmOut hpsOut
+            validSymEdge_sound hvalidIn hTh hbrOk.1 hpc0 hmOut hpsOut
           exact ⟨hdst, hrDst, havoc', hpcDst, hpsDst, hmDst⟩
       | int _ | ptr _ _ _ | condPtr _ _ _ _ | smemOff _ _ | smemDesc _ _ | tmemPtr _ _ =>
           rw [hget] at hbrOk; contradiction
@@ -889,13 +1016,13 @@ theorem symReachable_sound {f : MirFunc} {tbl : List SymBlockInv}
       have hbOk := List.all_eq_true.mp hallB b0 (List.mem_range.mpr hb0)
       rw [hr0] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
       obtain ⟨hmOut, hpsOut, _, _, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b0 {}).effCond hpc0 (f.blockAt b0).term
-        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 (tbl.getD b0 {}).phaseSpec hm0 hps0 hbOk.1.1.1 hbOk.1.2
+        (f.blockAt b0).stmts r0 (tbl.getD b0 {}).regs p0 ((tbl.getD b0 {}).phaseSpec, (tbl.getD b0 {}).warpPhaseSpec) hm0 hps0 hbOk.1.1.1 hbOk.1.2
       rw [hexec] at hmOut hpsOut
       rw [hterm] at hbOk hmOut hpsOut
       rcases hbOk with ⟨_, hbrOk⟩
       dsimp only at hbrOk
       have hcv := hmOut cond; dsimp only at hcv
-      cases hget : (symExecStmts f (tbl.getD b0 {}).effCond (tbl.getD b0 {}).regs (tbl.getD b0 {}).phaseSpec (.condBr cond tBlk tArgs fBlk fArgs) (f.blockAt b0).stmts).1.getVar cond with
+      cases hget : (symExecStmts f (tbl.getD b0 {}).effCond (tbl.getD b0 {}).regs ((tbl.getD b0 {}).phaseSpec, (tbl.getD b0 {}).warpPhaseSpec) (.condBr cond tBlk tArgs fBlk fArgs) (f.blockAt b0).stmts).1.getVar cond with
       | bool cSym =>                                      --   Tracked boolean guard: strengthen `effCond` with `!cSym = true`
           rw [hget] at hbrOk hcv                          --   Substitute `getVar cond = .bool cSym` into edge check & match
           rw [SymVal.matchesVal] at hcv                   --   Unpack `outR cond = .bool (cSym.eval env t havoc)`
@@ -907,13 +1034,13 @@ theorem symReachable_sound {f : MirFunc} {tbl : List SymBlockInv}
             simp [SymBool.eval, hcFalse]
           have hec := symBool_conj_true hpc0 hnotTrue     --   Combine entry path condition `hpc0` with `!cSym = true`
           obtain ⟨hrDst, havoc', hpcDst, hpsDst, hmDst⟩ :=
-            validSymEdge_sound hvalidIn hth hbrOk.2 hec hmOut hpsOut
+            validSymEdge_sound hvalidIn hTh hbrOk.2 hec hmOut hpsOut
           exact ⟨hdst, hrDst, havoc', hpcDst, hpsDst, hmDst⟩
       | unk =>                                            --   Untracked float/runtime guard: preserve `effCond` conservatively
           rw [hget] at hbrOk
           simp only [Bool.and_eq_true] at hbrOk
           obtain ⟨hrDst, havoc', hpcDst, hpsDst, hmDst⟩ :=
-            validSymEdge_sound hvalidIn hth hbrOk.2 hpc0 hmOut hpsOut
+            validSymEdge_sound hvalidIn hTh hbrOk.2 hpc0 hmOut hpsOut
           exact ⟨hdst, hrDst, havoc', hpcDst, hpsDst, hmDst⟩
       | int _ | ptr _ _ _ | condPtr _ _ _ _ | smemOff _ _ | smemDesc _ _ | tmemPtr _ _ =>
           rw [hget] at hbrOk; contradiction
@@ -923,26 +1050,26 @@ def collectSymMemEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymMemEven
   (List.range f.blocks.length).flatMap fun b =>
     let inv := tbl.getD b {}
     if !inv.reachable then []
-    else (symExecStmts f inv.effCond inv.regs inv.phaseSpec (f.blockAt b).term (f.blockAt b).stmts).2.2.1
+    else (symExecStmts f inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.1
 
 /-- Collect all `SymAssertEvent`s emitted across reachable blocks in `tbl`. -/
 def collectSymAssertEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymAssertEvent :=
   (List.range f.blocks.length).flatMap fun b =>
     let inv := tbl.getD b {}
     if !inv.reachable then []
-    else (symExecStmts f inv.effCond inv.regs inv.phaseSpec (f.blockAt b).term (f.blockAt b).stmts).2.2.2.1
+    else (symExecStmts f inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.2.1
 
 /-- Collect all `SymTmemEvent`s emitted across reachable blocks in `tbl`. -/
 def collectSymTmemEvents (f : MirFunc) (tbl : List SymBlockInv) : List SymTmemEvent :=
   (List.range f.blocks.length).flatMap fun b =>
     let inv := tbl.getD b {}
     if !inv.reachable then []
-    else (symExecStmts f inv.effCond inv.regs inv.phaseSpec (f.blockAt b).term (f.blockAt b).stmts).2.2.2.2
+    else (symExecStmts f inv.effCond inv.regs (inv.phaseSpec, inv.warpPhaseSpec) (f.blockAt b).term (f.blockAt b).stmts).2.2.2.2
 
 /-- Lemma: every concrete `EmitsEvent` corresponds to a `SymMemEvent` in `collectSymMemEvents`. -/
 theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
     (hvalid : validSymFunc f tbl = true)
-    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hth : f.validThread t)
+    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hTh : f.validThread t)
     {ev : MemEvent} (hemits : EmitsEvent f env t ev) :
     ∃ havoc : Nat → Nat, ∃ sev ∈ collectSymMemEvents f tbl, ∃ idxSym : SymInt, ∃ k : Nat,
       k < sev.span ∧ 0 < sev.elemDiv ∧
@@ -950,9 +1077,11 @@ theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
       evalSyncBar env t havoc sev.syncBar = ev.syncBar ∧ sev.atomicScope = ev.atomicScope ∧
       sev.indexOpt = some idxSym ∧
       (idxSym.eval env t havoc + k) / sev.elemDiv = ev.index ∧
-      sev.pathCond.eval env t havoc = true ∧ sev.phaseSpec.matchesPhase ev.phase = true := by
-  obtain ⟨b, phase, regs, hreach, hevMem⟩ := hemits
-  obtain ⟨hb, hr, havoc, hpc, hps, hm⟩ := symReachable_sound hvalid hvalidIn hth hreach
+      sev.pathCond.eval env t havoc = true ∧
+      sev.phaseSpec.matchesPhase ev.phase = true ∧
+      sev.warpPhaseSpec.matchesPhase ev.warpPhase = true := by
+  obtain ⟨b, phases, regs, hreach, hevMem⟩ := hemits
+  obtain ⟨hb, hr, havoc, hpc, hps, hm⟩ := symReachable_sound hvalid hvalidIn hTh hreach
   have hvf := hvalid
   unfold validSymFunc at hvf; dsimp only at hvf
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvf
@@ -960,9 +1089,9 @@ theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
   have hbOk := List.all_eq_true.mp hallB b (List.mem_range.mpr hb)
   rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
   obtain ⟨_, _, hmE, _, _⟩ := symExecStmts_correct f env t havoc (tbl.getD b {}).effCond hpc (f.blockAt b).term
-    (f.blockAt b).stmts regs (tbl.getD b {}).regs phase (tbl.getD b {}).phaseSpec hm hps hbOk.1.1.1 hbOk.1.2
-  obtain ⟨sev, hsev, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse⟩ := hmE ev hevMem
-  refine ⟨havoc, sev, ?_, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse⟩
+    (f.blockAt b).stmts regs (tbl.getD b {}).regs phases ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) hm hps hbOk.1.1.1 hbOk.1.2
+  obtain ⟨sev, hsev, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse, hwpse⟩ := hmE ev hevMem
+  refine ⟨havoc, sev, ?_, idxS, k, hks, hdiv, hw, hsp, hbid, hab, hasc, hidxOpt, hidxEv, hpce, hpse, hwpse⟩
   unfold collectSymMemEvents
   rw [List.mem_flatMap]
   refine ⟨b, List.mem_range.mpr hb, ?_⟩
@@ -971,15 +1100,15 @@ theorem emitsEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
 /-- Lemma: every concrete `EmitsTmemEvent` corresponds to a `SymTmemEvent` in `collectSymTmemEvents`. -/
 theorem emitsTmemEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
     (hvalid : validSymFunc f tbl = true)
-    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hth : f.validThread t)
+    {env : InputEnv} {t : ThreadCtx} (hvalidIn : f.validInput env) (hTh : f.validThread t)
     {tev : TmemEvent} (hemits : EmitsTmemEvent f env t tev) :
     ∃ havoc : Nat → Nat, ∃ stev ∈ collectSymTmemEvents f tbl, ∃ relSym : SymInt,
       stev.allocCols = tev.allocCols ∧ stev.heightLanes = tev.heightLanes ∧
       stev.widthCols = tev.widthCols ∧ stev.warpRestricted = tev.warpRestricted ∧
       stev.relAddrOpt = some relSym ∧ relSym.eval env t havoc = tev.relAddr ∧
       stev.pathCond.eval env t havoc = true := by
-  obtain ⟨b, phase, regs, hreach, htevMem⟩ := hemits
-  obtain ⟨hb, hr, havoc, hpc, hps, hm⟩ := symReachable_sound hvalid hvalidIn hth hreach
+  obtain ⟨b, phases, regs, hreach, htevMem⟩ := hemits
+  obtain ⟨hb, hr, havoc, hpc, hps, hm⟩ := symReachable_sound hvalid hvalidIn hTh hreach
   have hvf := hvalid
   unfold validSymFunc at hvf; dsimp only at hvf
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hvf
@@ -987,7 +1116,7 @@ theorem emitsTmemEvent_mem_collect {f : MirFunc} {tbl : List SymBlockInv}
   have hbOk := List.all_eq_true.mp hallB b (List.mem_range.mpr hb)
   rw [hr] at hbOk; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hbOk
   obtain ⟨_, _, _, _, hmT⟩ := symExecStmts_correct f env t havoc (tbl.getD b {}).effCond hpc (f.blockAt b).term
-    (f.blockAt b).stmts regs (tbl.getD b {}).regs phase (tbl.getD b {}).phaseSpec hm hps hbOk.1.1.1 hbOk.1.2
+    (f.blockAt b).stmts regs (tbl.getD b {}).regs phases ((tbl.getD b {}).phaseSpec, (tbl.getD b {}).warpPhaseSpec) hm hps hbOk.1.1.1 hbOk.1.2
   obtain ⟨stev, hstev, relS, hac, hhl, hwc, hwr, hro, hre, hpce⟩ := hmT tev htevMem
   refine ⟨havoc, stev, ?_, relS, hac, hhl, hwc, hwr, hro, hre, ?_⟩
   · unfold collectSymTmemEvents

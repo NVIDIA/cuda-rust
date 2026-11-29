@@ -13,8 +13,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use dialect_mir::types::{
-    MirArrayType, MirDisjointSliceType, MirEnumType, MirPtrType, MirSliceType, MirStructType,
-    MirTupleType,
+    MirArrayType, MirDisjointSliceType, MirEnumType, MirPointerKind, MirPtrType, MirSliceType,
+    MirStructType, MirTupleType,
 };
 use dialect_nvvm::ops::atomic::{
     AtomicScope as NvvmAtomicScope, NvvmAtomicCmpxchgOp, NvvmAtomicLoadOp, NvvmAtomicOpInterface,
@@ -161,8 +161,12 @@ pub enum MirStmt {
     AssertCond(usize, usize),
     /// CTA-wide `thread::sync_threads()` (`nvvm.barrier0`).
     SyncThreads,
+    /// Full-warp `warp::sync_mask(u32::MAX)` (`nvvm.bar_warp_sync` with `0xffff_ffff`).
+    SyncWarp,
     /// Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr_var`.
     BarrierSlotCheck(usize),
+    /// Asynchronous TMA `S2G` shared-memory source read `cp_async_bulk_tensor_*_s2g(ptr_var, ...)`.
+    TmaCopyS2G(usize),
     /// Bounds-checked peer CTA rank (`rank < clusterDimX`) on `cluster::map_shared_rank*`.
     ClusterRankCheck(usize),
     /// Plain arrival `mbarrier_arrive*(&BAR[slot])` on `(bar_id, slot_var, is_release)`.
@@ -551,6 +555,16 @@ pub(super) fn translate_mir_program(
                 tags.insert(arg, LocalTag::UnverifiedPtr);
             }
         } else {
+            if let Some(ptr) = ty_ref.downcast_ref::<MirPtrType>()
+                && (ptr.is_mutable || ptr.kind == MirPointerKind::Erased)
+            {
+                return Err(reject(
+                    "kernel contract",
+                    format!(
+                        "raw pointer parameter {idx} is forbidden in `#[verify]` kernel `{kernel_name}`"
+                    ),
+                ));
+            }
             let w = mir_uint_width(ctx, ty);
             if w <= 1
                 && (ty_ref.downcast_ref::<MirPtrType>().is_some()
@@ -666,6 +680,9 @@ pub(super) fn translate_mir_program(
                         | "nvvm.read_ptx_sreg_ctaid_y"
                         | "nvvm.read_ptx_sreg_ntid_x"
                         | "nvvm.read_ptx_sreg_ntid_y"
+                        | "nvvm.read_ptx_sreg_nctaid_x"
+                        | "nvvm.read_ptx_sreg_nctaid_y"
+                        | "nvvm.read_ptx_sreg_nctaid_z"
                         | "nvvm.read_ptx_sreg_cluster_ctaid_x"
                         | "nvvm.read_ptx_sreg_cluster_nctaid_x"
                         | "nvvm.clc_query_is_canceled"
@@ -803,6 +820,9 @@ pub(super) fn translate_mir_program(
                         | "nvvm.read_ptx_sreg_ctaid_y"
                         | "nvvm.read_ptx_sreg_ntid_x"
                         | "nvvm.read_ptx_sreg_ntid_y"
+                        | "nvvm.read_ptx_sreg_nctaid_x"
+                        | "nvvm.read_ptx_sreg_nctaid_y"
+                        | "nvvm.read_ptx_sreg_nctaid_z"
                         | "nvvm.read_ptx_sreg_cluster_ctaid_x"
                         | "nvvm.read_ptx_sreg_cluster_nctaid_x"
                         | "nvvm.clc_query_is_canceled"
@@ -1103,7 +1123,18 @@ pub(super) fn translate_mir_program(
                         }
                     } else if cstr.contains("IntToInt") {
                         if let Some(&c) = const_u128_vals.get(&op.get_operand(0)) {
-                            let dw = mir_uint_width(ctx, op.get_result(0).get_type(ctx));
+                            let dw = {
+                                let w = mir_uint_width(ctx, op.get_result(0).get_type(ctx));
+                                if w > 0 {
+                                    w
+                                } else {
+                                    op.get_result(0)
+                                        .get_type(ctx)
+                                        .deref(ctx)
+                                        .downcast_ref::<IntegerType>()
+                                        .map_or(0, IntegerType::width)
+                                }
+                            };
                             if dw > 1 {
                                 let masked = if dw >= 128 {
                                     c
@@ -1794,8 +1825,14 @@ pub(super) fn translate_mir_program(
                             "pointer handle cannot be passed to `nvvm.bar_warp_sync`",
                         ));
                     }
-                    if const_u64_vals.get(&mask_v) == Some(&0xFFFF_FFFF) {
-                        cfg_blocks[new_b].ops.push(CfgOpItem::WarpSyncFull);
+                    let full_mask = const_u128_vals
+                        .get(&mask_v)
+                        .is_some_and(|&m| (m as u32) == u32::MAX);
+                    cfg_blocks[new_b]
+                        .ops
+                        .push(CfgOpItem::SyncWarp { full_mask });
+                    if full_mask {
+                        stmts.push(MirStmt::SyncWarp);
                     }
                 }
                 "mir.return" => {
@@ -1920,6 +1957,24 @@ pub(super) fn translate_mir_program(
                 "nvvm.cluster_sync" | "nvvm.cluster_barrier" => {
                     stmts.push(MirStmt::SyncThreads);
                     cfg_blocks[new_b].ops.push(CfgOpItem::ClusterSync);
+                }
+                "nvvm.grid_dependency_wait" => {
+                    if !spec.uniform_barriers {
+                        return Err(reject(
+                            &opid,
+                            "`grid::dependency::wait` in a `#[verify]` kernel requires `uniform_barriers`",
+                        ));
+                    }
+                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepWait);
+                }
+                "nvvm.grid_dependency_launch_dependents" => {
+                    if !spec.uniform_barriers {
+                        return Err(reject(
+                            &opid,
+                            "`grid::dependency::trigger_dependents` in a `#[verify]` kernel requires `uniform_barriers`",
+                        ));
+                    }
+                    cfg_blocks[new_b].ops.push(CfgOpItem::GridDepTrigger);
                 }
                 "nvvm.fence_proxy_async_shared_cta"
                 | "nvvm.fence_mbarrier_init_release_cluster"
@@ -2220,113 +2275,182 @@ pub(super) fn translate_mir_program(
                     ));
                 }
                 _ if opid.starts_with("nvvm.cp_async_bulk") => {
-                    if !opid.starts_with("nvvm.cp_async_bulk_tensor_g2s") {
-                        return Err(reject(
-                            &opid,
-                            format!("unsupported async bulk operation `{opid}`"),
-                        ));
-                    }
-                    let (
-                        Some(smem_v),
-                        Some(LocalTag::SharedPtr(sid, sz)),
-                        Some(bar_v),
-                        Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
-                    ) = (
-                        op.operands().next(),
-                        op.operands().next().and_then(|v| tags.get(&v).copied()),
-                        op.operands().nth(1),
-                        op.operands().nth(1).and_then(|v| tags.get(&v).copied()),
-                    )
-                    else {
-                        return Err(reject(
-                            &opid,
-                            "`cp_async_bulk_tensor_g2s` requires a verified `SharedArray` destination and static `Barrier`",
-                        ));
-                    };
-                    if let Some((bar_sid, _)) = shared_opt {
-                        if !spec.no_oob_shared.contains(&bar_sid) {
+                    if opid == "nvvm.cp_async_bulk_commit_group" && op.get_num_operands() == 0 {
+                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaBulkCommitGroup);
+                    } else if matches!(
+                        opid.as_str(),
+                        "nvvm.cp_async_bulk_wait_group_read" | "nvvm.cp_async_bulk_wait_group"
+                    ) && op.get_num_operands() == 1
+                    {
+                        let Some(max_pending) = const_u64_vals.get(&op.get_operand(0)).copied()
+                        else {
                             return Err(reject(
                                 &opid,
-                                "`SharedArray<Barrier, ...>` must be listed in `no_oob_idx(...)`",
+                                format!("`{opid}` requires a constant group count"),
+                            ));
+                        };
+                        cfg_blocks[new_b]
+                            .ops
+                            .push(CfgOpItem::TmaBulkWaitGroupRead { max_pending });
+                    } else if opid.starts_with("nvvm.cp_async_bulk_tensor_s2g") {
+                        let (Some(smem_v), Some(LocalTag::SharedPtr(sid, _))) = (
+                            op.operands().next(),
+                            op.operands().next().and_then(|v| tags.get(&v).copied()),
+                        ) else {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_s2g` requires a verified `SharedArray` source",
+                            ));
+                        };
+                        if !spec.no_oob_shared.contains(&sid) {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_s2g` source `SharedArray` must be listed in `no_oob_idx(...)`",
                             ));
                         }
-                        accessed_shared.insert(bar_sid);
-                        if let Some(pair) = ptr_assert_map.remove(&bar_v)
+                        accessed_shared.insert(sid);
+                        if let Some(pair) = ptr_assert_map.remove(&smem_v)
                             && !candidate_asserts.contains(&pair)
                         {
                             candidate_asserts.push(pair);
                         }
-                        stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
-                    }
-                    let elem_bytes = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
-                    if elem_bytes == 0 {
+                        cfg_blocks[new_b]
+                            .ops
+                            .push(CfgOpItem::TmaCopyS2G { shared_id: sid });
+                        stmts.push(MirStmt::TmaCopyS2G(val_ids[&smem_v]));
+                    } else if !opid.starts_with("nvvm.cp_async_bulk_tensor_g2s") {
                         return Err(reject(
                             &opid,
-                            "cannot determine SharedArray element byte size for async bulk copy",
+                            format!("unsupported async bulk operation `{opid}`"),
                         ));
-                    }
-                    accessed_shared.insert(sid);
-                    if let Some(pair) = ptr_assert_map.remove(&smem_v)
-                        && !candidate_asserts.contains(&pair)
-                    {
-                        candidate_asserts.push(pair);
-                    }
-                    let slot_vid = if shared_opt.is_some() {
-                        bar_slot_vars.get(&bar_v).copied().ok_or_else(|| {
+                    } else {
+                        let (
+                            Some(smem_v),
+                            Some(LocalTag::SharedPtr(sid, sz)),
+                            Some(bar_v),
+                            Some(LocalTag::BarrierPtr { bar_id, shared_opt }),
+                        ) = (
+                            op.operands().next(),
+                            op.operands().next().and_then(|v| tags.get(&v).copied()),
+                            op.operands().nth(1),
+                            op.operands().nth(1).and_then(|v| tags.get(&v).copied()),
+                        )
+                        else {
+                            return Err(reject(
+                                &opid,
+                                "`cp_async_bulk_tensor_g2s` requires a verified `SharedArray` destination and static `Barrier`",
+                            ));
+                        };
+                        if let Some((bar_sid, _)) = shared_opt {
+                            if !spec.no_oob_shared.contains(&bar_sid) {
+                                return Err(reject(
+                                    &opid,
+                                    "`SharedArray<Barrier, ...>` must be listed in `no_oob_idx(...)`",
+                                ));
+                            }
+                            accessed_shared.insert(bar_sid);
+                            if let Some(pair) = ptr_assert_map.remove(&bar_v)
+                                && !candidate_asserts.contains(&pair)
+                            {
+                                candidate_asserts.push(pair);
+                            }
+                            stmts.push(MirStmt::BarrierSlotCheck(val_ids[&bar_v]));
+                        }
+                        let elem_bytes = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
+                        if elem_bytes == 0 {
+                            return Err(reject(
+                                &opid,
+                                "cannot determine SharedArray element byte size for async bulk copy",
+                            ));
+                        }
+                        accessed_shared.insert(sid);
+                        if let Some(pair) = ptr_assert_map.remove(&smem_v)
+                            && !candidate_asserts.contains(&pair)
+                        {
+                            candidate_asserts.push(pair);
+                        }
+                        let slot_vid = if shared_opt.is_some() {
+                            bar_slot_vars.get(&bar_v).copied().ok_or_else(|| {
                             reject(
                                 &opid,
                                 "`SharedArray<Barrier, ...>` pointer requires a resolved element slot index",
                             )
                         })?
-                    } else {
-                        zero_slot_vid
-                    };
-                    let is_cg2 = opid.ends_with("_cg2");
-                    let is_multicast = opid.contains("multicast");
-                    let bar_dests = tma_dests_per_bar.get(&bar_id);
-                    let total_sites = bar_dests.map_or(1, Vec::len);
-                    let sub_panel_step = ptr_const_offset
-                        .get(&smem_v)
-                        .filter(|&&(parent_v, off)| {
-                            off > 0 && bar_dests.is_some_and(|ds| ds.contains(&parent_v))
-                        })
-                        .and_then(|&(parent_v, _)| {
-                            bar_dests?
-                                .iter()
-                                .filter_map(|dv| {
+                        } else {
+                            zero_slot_vid
+                        };
+                        let is_cg2 = opid.ends_with("_cg2");
+                        let is_multicast = opid.contains("multicast");
+                        let bar_dests = tma_dests_per_bar.get(&bar_id);
+                        let total_sites = bar_dests.map_or(1, Vec::len);
+                        let sub_step_for = |dv: Value| -> Option<u64> {
+                            let ds = bar_dests?;
+                            let root_v = if let Some(&(pv, off)) = ptr_const_offset.get(&dv)
+                                && off > 0
+                                && ds.contains(&pv)
+                            {
+                                pv
+                            } else if ds.iter().any(|other| {
+                                ptr_const_offset
+                                    .get(other)
+                                    .is_some_and(|&(pv, o)| pv == dv && o > 0)
+                            }) {
+                                dv
+                            } else {
+                                return None;
+                            };
+                            ds.iter()
+                                .filter_map(|other| {
                                     ptr_const_offset
-                                        .get(dv)
-                                        .filter(|&&(pv, o)| pv == parent_v && o > 0)
+                                        .get(other)
+                                        .filter(|&&(pv, o)| pv == root_v && o > 0)
                                         .map(|&(_, o)| o)
                                 })
                                 .min()
+                        };
+                        let sub_panel_step = sub_step_for(smem_v);
+                        let (sub_total_bytes, non_sub_sites) =
+                            bar_dests.map_or((0u64, 1u64), |ds| {
+                                let mut sub_bytes = 0u64;
+                                let mut non_sub = 0u64;
+                                for &dv in ds {
+                                    if let Some(st) = sub_step_for(dv) {
+                                        sub_bytes = sub_bytes.saturating_add(st * elem_bytes);
+                                    } else {
+                                        non_sub += 1;
+                                    }
+                                }
+                                (sub_bytes, non_sub.max(1))
+                            });
+                        let span_elems = arrived_tx_bytes_per_bar
+                            .get(&bar_id)
+                            .map_or(sz, |&tx| {
+                                let per_cta_tx = if is_cg2 { tx / 2 } else { tx };
+                                let per_call_tx = if let Some(step_elems) = sub_panel_step {
+                                    step_elems * elem_bytes
+                                } else if sub_total_bytes > 0 && sub_total_bytes < per_cta_tx {
+                                    (per_cta_tx - sub_total_bytes) / non_sub_sites
+                                } else if is_cg2 && total_sites >= 2 {
+                                    per_cta_tx / 2
+                                } else {
+                                    per_cta_tx
+                                };
+                                per_call_tx.div_ceil(elem_bytes)
+                            })
+                            .max(1);
+                        cfg_blocks[new_b].ops.push(CfgOpItem::TmaCopyG2S {
+                            shared_id: sid,
+                            bar_id,
+                            is_cg2,
+                            is_multicast,
                         });
-                    let span_elems = arrived_tx_bytes_per_bar
-                        .get(&bar_id)
-                        .map_or(sz, |&tx| {
-                            let per_cta_tx = if is_cg2 { tx / 2 } else { tx };
-                            let per_call_tx = if let Some(step_elems) = sub_panel_step {
-                                step_elems * elem_bytes
-                            } else if is_cg2 && total_sites >= 2 {
-                                per_cta_tx / 2
-                            } else {
-                                per_cta_tx
-                            };
-                            per_call_tx.div_ceil(elem_bytes)
-                        })
-                        .max(1);
-                    cfg_blocks[new_b].ops.push(CfgOpItem::TmaCopyG2S {
-                        shared_id: sid,
-                        bar_id,
-                        is_cg2,
-                        is_multicast,
-                    });
-                    stmts.push(MirStmt::TmaCopyG2S(
-                        val_ids[&smem_v],
-                        bar_id,
-                        slot_vid,
-                        span_elems,
-                    ));
+                        stmts.push(MirStmt::TmaCopyG2S(
+                            val_ids[&smem_v],
+                            bar_id,
+                            slot_vid,
+                            span_elems,
+                        ));
+                    }
                 }
                 "nvvm.clc_try_cancel" | "nvvm.clc_try_cancel_multicast" => {
                     let (
@@ -2770,8 +2894,12 @@ pub(super) fn translate_mir_program(
                         }
                     }
                     match tags.get(&ptr_v).copied() {
-                        Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr) => {}
+                        Some(LocalTag::StackSlot) => {}
+                        Some(LocalTag::UnverifiedPtr) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                        }
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             if matches!(params.get(p), Some(MirParamKind::Slice(false))) {
                                 return Err(reject(
                                     "mir.store",
@@ -3042,6 +3170,9 @@ pub(super) fn translate_mir_program(
                 | "nvvm.read_ptx_sreg_ctaid_y"
                 | "nvvm.read_ptx_sreg_ntid_x"
                 | "nvvm.read_ptx_sreg_ntid_y"
+                | "nvvm.read_ptx_sreg_nctaid_x"
+                | "nvvm.read_ptx_sreg_nctaid_y"
+                | "nvvm.read_ptx_sreg_nctaid_z"
                 | "nvvm.read_ptx_sreg_laneid"
                 | "nvvm.read_ptx_sreg_cluster_ctaid_x"
                     if op.get_num_results() == 1 =>
@@ -3060,6 +3191,9 @@ pub(super) fn translate_mir_program(
                         "nvvm.read_ptx_sreg_ctaid_y" => "ctaidY",
                         "nvvm.read_ptx_sreg_ntid_x" => "ntidX",
                         "nvvm.read_ptx_sreg_ntid_y" => "ntidY",
+                        "nvvm.read_ptx_sreg_nctaid_x" => "nctaidX",
+                        "nvvm.read_ptx_sreg_nctaid_y" => "nctaidY",
+                        "nvvm.read_ptx_sreg_nctaid_z" => "nctaidZ",
                         "nvvm.read_ptx_sreg_cluster_ctaid_x" => {
                             coord_exprs.insert(res, IdxExpr::ClusterCtaidX);
                             "clusterCtaidX"
@@ -3607,6 +3741,7 @@ pub(super) fn translate_mir_program(
                     let (ptr_v, res) = (op.get_operand(0), op.get_result(0));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             let actual_eb = ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx));
                             if expected_eb > 0 && actual_eb != expected_eb {
@@ -3754,6 +3889,9 @@ pub(super) fn translate_mir_program(
                                 tags.get(&ptr_v),
                                 Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr)
                             ) {
+                                if matches!(tags.get(&ptr_v), Some(LocalTag::UnverifiedPtr)) {
+                                    cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
+                                }
                                 tags.insert(res, LocalTag::UnverifiedPtr);
                                 stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                             } else {
@@ -4192,6 +4330,7 @@ pub(super) fn translate_mir_program(
                         .unwrap_or_else(|| ptr_pointee_elem_bytes(ctx, ptr_v.get_type(ctx)));
                     match tags.get(&ptr_v).copied() {
                         Some(LocalTag::GlobalPtr(p)) => {
+                            cfg_blocks[new_b].ops.push(CfgOpItem::GlobalMemAccess);
                             let expected_eb = slice_elem_bytes.get(&p).copied().unwrap_or(0);
                             if expected_eb == 0 || actual_eb != expected_eb {
                                 return Err(reject(
@@ -4564,6 +4703,7 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
         }
         MirStmt::AssertCond(_, c) => out.push(*c),
         MirStmt::BarrierSlotCheck(r)
+        | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
         | MirStmt::MbarArrive(_, r, _)
         | MirStmt::MbarArriveExpectTx(_, r, _)
@@ -4574,7 +4714,7 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             out.push(*p);
             out.push(*s);
         }
-        MirStmt::SyncThreads => {}
+        MirStmt::SyncThreads | MirStmt::SyncWarp => {}
     }
 }
 

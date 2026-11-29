@@ -114,8 +114,6 @@ def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
     activeGuardAt cfg b = .tr ∧                             --   (1) `b` sits outside thread-divergent `if` guards,
     (isCyclicBlockBool cfg b = false →                      --   (2) if `b` is acyclic, no thread-divergent split
       NoDivergentBypass cfg b)) ∧                           --       bypasses `b` to `return`, AND
-  (∀ wBlk : Nat, wBlk ∈ warpSyncBlocks cfg →                --   (2b) every full-warp `0xFFFF_FFFF` collective executes
-    (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY = true) ∧ -- with all 32 warp lanes converged, AND
   ((cyclicBarrierBlocks cfg ≠ [] →                          --   (3) if cyclic barriers exist, an enclosing loop
     cyclicBarrierLoopBodyStarts cfg ≠ []) ∧                 --       header dominates them, AND
    ∀ hdr body : Nat,                                        --       from every loop body start `(hdr, body)`:
@@ -132,9 +130,15 @@ def UniformBarriersCfg (cfg : ControlFlowCfg) : Prop :=
       ¬ PathAvoiding cfg ((clusterSyncBlocks cfg).filter (· != dBlk)) dBlk ret) ∧
   (∀ s rBlk : Nat, (s, rBlk) ∈ sharedReadSites cfg →        --   (6) every upward-exposed `SharedArray` read is dominated
     ¬ PathAvoiding cfg (sharedInitDominators cfg s) 0 rBlk) ∧ --     from entry `0` by a guaranteed initializer/barrier, AND
-  validMbarArrivalCounts cfg = true ∧                       --   (7) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
-  (0 < cfg.numBarriers ∧ tmemAllocSites cfg = [] →          --   (8) when `Barrier`s are used (outside `tmem_lifecycle`),
-    SafeCtaExecution false cfg ∧ NoUnbackpressuredLoop cfg) --       `mbarrier` init/proxy/back-pressure hold on all paths.
+  (∀ wBlk : Nat, wBlk ∈ warpSyncBlocks cfg →                --   (7) every `warp::sync_mask` uses full `0xffff_ffff` mask
+    ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) = true ∧
+    (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY = true) ∧ -- and warp-convergent control flow, AND
+  (∀ pBlk : Nat, pBlk ∈ exposedPdlDepBlocks cfg →           --   (8) when PDL (`griddepcontrol`) is active, every global/TMA
+    ¬ PathAvoiding cfg (pdlWaitBlocks cfg) 0 pBlk) ∧        --       access or `trigger_dependents` is dominated from entry `0` by `grid::dependency::wait()`, AND
+  validMbarArrivalCounts cfg = true ∧                       --   (9) 1-CTA `mbarrier` arrival sites match `mbarrier_init` counts, AND
+  ((0 < cfg.numBarriers ∨ hasTmaS2G cfg = true) ∧           --  (10) when `Barrier`s or TMA `S2G` stores are used (outside `tmem_lifecycle`),
+    tmemAllocSites cfg = [] →
+    SafeCtaExecution false cfg ∧ NoUnbackpressuredLoop cfg) --       `mbarrier` & TMA `S2G` proxy/wait invariants hold on all paths.
 
 /-- Build the 1-to-1 structural `ControlFlowCfg` skeleton directly from `f.blocks`. -/
 def mirToCfg (f : MirFunc) : ControlFlowCfg :=

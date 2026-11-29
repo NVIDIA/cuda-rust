@@ -1022,18 +1022,28 @@ fn verifies_stage5_async_copy_and_mbarrier_token_ordering() {
         "unexpected Lean error for oversized TMA transfer: {err}"
     );
 
-    // 6. Negative check E (Hole #4): Unmodeled `s2g` TMA copy (`nvvm.cp_async_bulk_tensor_s2g_tile_2d`)
-    // must be rejected fail-closed rather than silently ignored!
-    let unmodeled_s2g = ASYNC_COPY_FIXTURE.replace(
+    // 6. Negative check E: Unfenced/uncommitted `s2g` TMA copy (`nvvm.cp_async_bulk_tensor_s2g_tile_2d`)
+    // is rejected by Lean 4's TMA S2G state machine, while unmodeled raw `nvvm.cp_async_bulk_s2g`
+    // is rejected fail-closed by `lean-exporter`.
+    let bad_s2g = ASYNC_COPY_FIXTURE.replace(
         "mir.goto () [^exit] []: <() -> ()>",
         "nvvm.cp_async_bulk_tensor_s2g_tile_2d (tile_r_raw, tmap, tile_x, tile_y) [] []: <(mir.ptr <builtin.fp32 ,mutable:true,addrspace:3,kind:Erased>, mir.ptr <builtin.integer ui8,mutable:false,addrspace:0,kind:SharedRef>, builtin.integer si32, builtin.integer si32) -> ()>;\n        mir.goto () [^exit] []: <() -> ()>",
     );
-    let err = export_named_source(&unmodeled_s2g, "async_copy_stage")
-        .expect_err("unmodeled `cp_async_bulk_tensor_s2g` must be rejected fail-closed");
+    let bad_s2g_lean =
+        export_named_source(&bad_s2g, "async_copy_stage").expect("exports tensor s2g to Lean");
+    lean_exporter::runner::check_generated_lean(&bad_s2g_lean, &lean_dir)
+        .expect_err("unfenced/uncommitted `cp_async_bulk_tensor_s2g` must fail in Lean 4");
+
+    let unverified_src_s2g = ASYNC_COPY_FIXTURE.replace(
+        "mir.goto () [^exit] []: <() -> ()>",
+        "nvvm.cp_async_bulk_tensor_s2g_tile_2d (tmap, tmap, tile_x, tile_y) [] []: <(mir.ptr <builtin.integer ui8,mutable:false,addrspace:0,kind:SharedRef>, mir.ptr <builtin.integer ui8,mutable:false,addrspace:0,kind:SharedRef>, builtin.integer si32, builtin.integer si32) -> ()>;\n        mir.goto () [^exit] []: <() -> ()>",
+    );
+    let err = export_named_source(&unverified_src_s2g, "async_copy_stage")
+        .expect_err("`cp_async_bulk_tensor_s2g` on non-SharedArray pointer must be rejected");
     assert!(
         err.to_string()
-            .contains("unsupported async bulk operation `nvvm.cp_async_bulk_tensor_s2g_tile_2d`"),
-        "unexpected error for s2g TMA copy: {err}"
+            .contains("requires a verified `SharedArray` source"),
+        "unexpected error for non-SharedArray s2g source: {err}"
     );
 }
 
@@ -3219,13 +3229,14 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
         }
         MirStmt::AssertCond(_, r)
         | MirStmt::BarrierSlotCheck(r)
+        | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
         | MirStmt::MbarArrive(_, r, _)
         | MirStmt::MbarArriveExpectTx(_, r, _)
         | MirStmt::TmemAlloc(r, _)
         | MirStmt::SmemDescRead(r, _)
         | MirStmt::TmemAccess(r, _, _, _) => vec![*r],
-        MirStmt::SyncThreads => Vec::new(),
+        MirStmt::SyncThreads | MirStmt::SyncWarp => Vec::new(),
     }
 }
 
@@ -4084,12 +4095,12 @@ mir.func @ballot_and_atomics: builtin.function <(mir.slice <builtin.fp32 ,mutabl
     let raw_ptr_atomic = valid_mir
         .replacen(
             "builtin.function <(mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>,",
-            "builtin.function <(mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>, mir.ptr <builtin.integer ui32,mutable:true,addrspace:0,kind:Erased>,",
+            "builtin.function <(mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>, mir.disjoint_slice <builtin.integer ui32, []>,",
             1,
         )
         .replacen(
             "^entry(x: mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>,",
-            "^entry(x: mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>, raw_p: mir.ptr <builtin.integer ui32,mutable:true,addrspace:0,kind:Erased>,",
+            "^entry(x: mir.slice <builtin.fp32 ,mutable:false,kind:SharedRef>, raw_ds: mir.disjoint_slice <builtin.integer ui32, []>,",
             1,
         )
         .replacen("0>=2", "0>=3", 1)
@@ -4098,7 +4109,7 @@ mir.func @ballot_and_atomics: builtin.function <(mir.slice <builtin.fp32 ,mutabl
         .replacen("verify_no_oob_idx: builtin.string \"0,1,2\"", "verify_no_oob_idx: builtin.string \"0,2,3\"", 1)
         .replacen(
             "_old_ticket = nvvm.atomic_rmw (done0, c1_u32)",
-            "_old_ticket = nvvm.atomic_rmw (raw_p, c1_u32)",
+            "raw_p = mir.extract_field (raw_ds) [] [index: mir.field_index 0]: <(mir.disjoint_slice <builtin.integer ui32, []>) -> (mir.ptr <builtin.integer ui32,mutable:true,addrspace:0,kind:RawMut>)>;\n    _old_ticket = nvvm.atomic_rmw (raw_p, c1_u32)",
             1,
         );
     let raw_err = export_named_source(&raw_ptr_atomic, "ballot_and_atomics")
@@ -4156,5 +4167,208 @@ mir.func @ballot_and_atomics: builtin.function <(mir.slice <builtin.fp32 ,mutabl
             .expect("exports disjoint_writes(1,2)");
         lean_exporter::runner::check_generated_lean(&false_disjoint_lean, &lean_dir)
             .expect_err("Lean 4 must reject disjoint_writes claim on shared global atomic done[0]");
+    }
+}
+
+#[test]
+fn warp_sync_mask_and_nctaid_export_and_reject_races_in_lean() {
+    let valid_mir = r#"
+builtin.module @warp_sync_stage {
+  ^entry():
+    mir.func @warp_sync_transpose_k: builtin.function <(builtin.integer ui32) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, launch_contract_u32_coords: builtin.string "true", reqntid_x: builtin.integer <64: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_data_race: builtin.string "0", verify_no_oob_shared: builtin.string "0", verify_uniform_barriers: builtin.string "true"]
+    {
+      ^entry(_n: builtin.integer ui32):
+        tid = nvvm.read_ptx_sreg_tid_x () [] []: <() -> (builtin.integer ui32)>;
+        gdim = nvvm.read_ptx_sreg_nctaid_x () [] []: <() -> (builtin.integer ui32)>;
+        c32 = mir.constant () [] [value: builtin.integer <32: ui32>]: <() -> (builtin.integer ui32)>;
+        c1 = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;
+        full_mask = mir.constant () [] [value: builtin.integer <4294967295: ui32>]: <() -> (builtin.integer ui32)>;
+        w = mir.div (tid, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        lane = mir.rem (tid, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        lane_next = mir.add (lane, c1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        xor_lane = mir.rem (lane_next, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        w_base = mir.mul (w, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        peer_slot32 = mir.add (w_base, xor_lane) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        tid64 = mir.cast (tid) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        peer64 = mir.cast (peer_slot32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        s_raw = mir.shared_alloc () [] [elem_type: builtin.type builtin.integer ui32, size: builtin.integer <64: i64>, alloc_key: builtin.string "SMEM_EPI", source_name: builtin.string "warp_sync_transpose_k::SMEM_EPI"]: <() -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        wptr = mir.ptr_offset (s_raw, tid64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        mir.store (wptr, gdim) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui32) -> ()>;
+        mir.goto () [^sync] []: <() -> ()>
+
+      ^sync():
+        nvvm.bar_warp_sync (full_mask) [] []: <(builtin.integer ui32) -> ()>;
+        mir.goto () [^read] []: <() -> ()>
+
+      ^read():
+        rptr = mir.ptr_offset (s_raw, peer64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        _v = mir.load (rptr) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>) -> (builtin.integer ui32)>;
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+
+    let valid_lean =
+        export_named_source(valid_mir, "warp_sync_transpose_k").expect("exports valid warp sync");
+    assert!(valid_lean.contains(".sreg .nctaidX"));
+    assert!(valid_lean.contains(".syncWarp"));
+    assert!(valid_lean.contains("(.syncWarp true)"));
+
+    if let Some(lean_dir) = lean_package_dir_if_available() {
+        lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
+            .expect("valid intra-warp sync_mask staging must prove race-free in Lean 4");
+
+        // Negative 1: dropping `nvvm.bar_warp_sync` creates an intra-warp race on `lane ^ 1`.
+        let no_sync_mir = valid_mir.replace(
+            "        nvvm.bar_warp_sync (full_mask) [] []: <(builtin.integer ui32) -> ()>;\n",
+            "",
+        );
+        let no_sync_lean = export_named_source(&no_sync_mir, "warp_sync_transpose_k")
+            .expect("exports missing warp sync");
+        lean_exporter::runner::check_generated_lean(&no_sync_lean, &lean_dir)
+            .expect_err("intra-warp peer read without nvvm.bar_warp_sync must fail in Lean 4");
+
+        // Negative 2: partial mask `0x0000_ffff` (`65535`) emits `(.syncWarp false)` and fails `UniformBarriers`.
+        let partial_mask_mir = valid_mir.replace("<4294967295: ui32>", "<65535: ui32>");
+        let partial_mask_lean = export_named_source(&partial_mask_mir, "warp_sync_transpose_k")
+            .expect("exports partial warp sync mask");
+        assert!(partial_mask_lean.contains("(.syncWarp false)"));
+        lean_exporter::runner::check_generated_lean(&partial_mask_lean, &lean_dir)
+            .expect_err("partial-mask nvvm.bar_warp_sync must fail UniformBarriers in Lean 4");
+
+        // Negative 3: cross-warp `(tid + 32) % 64` read across `nvvm.bar_warp_sync` alone fails `MirNoSharedRace`.
+        let cross_warp_mir = valid_mir.replace(
+            "peer_slot32 = mir.add (w_base, xor_lane)",
+            "c64 = mir.constant () [] [value: builtin.integer <64: ui32>]: <() -> (builtin.integer ui32)>;\n        t_plus32 = mir.add (tid, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;\n        peer_slot32 = mir.rem (t_plus32, c64)",
+        );
+        let cross_warp_lean = export_named_source(&cross_warp_mir, "warp_sync_transpose_k")
+            .expect("exports cross-warp read");
+        lean_exporter::runner::check_generated_lean(&cross_warp_lean, &lean_dir)
+            .expect_err("cross-warp shared read across nvvm.bar_warp_sync must fail in Lean 4");
+    }
+}
+
+#[test]
+fn tma_s2g_verifies_lifecycle_and_rejects_raw_ptr_or_missing_fence_commit_wait() {
+    let valid_s2g_mir = r#"
+builtin.module @tma_s2g_stage {
+  ^entry():
+    mir.func @tma_s2g_epilogue_k: builtin.function <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui32) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, launch_contract_u32_coords: builtin.string "true", reqntid_x: builtin.integer <64: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_data_race: builtin.string "0", verify_no_oob_shared: builtin.string "0", verify_uniform_barriers: builtin.string "true"]
+    {
+      ^entry(c_tma: mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, _n: builtin.integer ui32):
+        tid = nvvm.read_ptx_sreg_tid_x () [] []: <() -> (builtin.integer ui32)>;
+        c32 = mir.constant () [] [value: builtin.integer <32: ui32>]: <() -> (builtin.integer ui32)>;
+        c0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;
+        c0_i32 = mir.constant () [] [value: builtin.integer <0: si32>]: <() -> (builtin.integer si32)>;
+        full_mask = mir.constant () [] [value: builtin.integer <4294967295: ui32>]: <() -> (builtin.integer ui32)>;
+        w = mir.div (tid, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        lane = mir.rem (tid, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        w_base32 = mir.mul (w, c32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        tid64 = mir.cast (tid) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        wbase64 = mir.cast (w_base32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        s_raw = mir.shared_alloc () [] [elem_type: builtin.type builtin.integer ui32, size: builtin.integer <64: i64>, alloc_key: builtin.string "SMEM_EPI", source_name: builtin.string "tma_s2g_epilogue_k::SMEM_EPI"]: <() -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        wptr = mir.ptr_offset (s_raw, tid64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        mir.store (wptr, tid) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui32) -> ()>;
+        nvvm.fence_proxy_async_shared_cta () [] []: <() -> ()>;
+        nvvm.bar_warp_sync (full_mask) [] []: <(builtin.integer ui32) -> ()>;
+        is_lane0 = mir.eq (lane, c0_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;
+        mir.cond_br (is_lane0) [^issue_s2g, ^after_s2g] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^issue_s2g():
+        box_ptr = mir.ptr_offset (s_raw, wbase64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        box_u8 = mir.cast (box_ptr) [] [cast_kind: mir.cast_kind PtrToPtr]: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>) -> (mir.ptr <builtin.integer ui8, mutable:true, addrspace:3, kind:Erased>)>;
+        nvvm.cp_async_bulk_tensor_s2g_tile_2d (box_u8, c_tma, c0_i32, c0_i32) [] []: <(mir.ptr <builtin.integer ui8, mutable:true, addrspace:3, kind:Erased>, mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer si32, builtin.integer si32) -> ()>;
+        nvvm.cp_async_bulk_commit_group () [] []: <() -> ()>;
+        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;
+        mir.goto () [^after_s2g] []: <() -> ()>
+
+      ^after_s2g():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+
+    // Raw pointer entry parameter (`kind:Erased`) must be rejected by `lean-exporter`.
+    let raw_ptr_mir =
+        valid_s2g_mir.replace("addrspace:0, kind:SharedRef", "addrspace:0, kind:Erased");
+    let raw_err = export_named_source(&raw_ptr_mir, "tma_s2g_epilogue_k").unwrap_err();
+    assert!(
+        raw_err
+            .to_string()
+            .contains("raw pointer parameter 0 is forbidden"),
+        "unexpected raw-ptr error: {raw_err}"
+    );
+
+    let valid_lean = export_named_source(valid_s2g_mir, "tma_s2g_epilogue_k")
+        .expect("exports valid TMA S2G kernel");
+    assert!(valid_lean.contains("(.tmaCopyS2G 0)"));
+    assert!(valid_lean.contains(".tmaBulkCommitGroup"));
+    assert!(valid_lean.contains("(.tmaBulkWaitGroupRead 0)"));
+
+    if let Some(lean_dir) = lean_package_dir_if_available() {
+        lean_exporter::runner::check_generated_lean(&valid_lean, &lean_dir)
+            .expect("valid TMA S2G lifecycle must pass Lean 4");
+
+        // Negative 1: missing `fence_proxy_async_shared_cta` fails `UniformBarriers`.
+        let no_fence = valid_s2g_mir.replace(
+            "        nvvm.fence_proxy_async_shared_cta () [] []: <() -> ()>;\n",
+            "",
+        );
+        let no_fence_lean =
+            export_named_source(&no_fence, "tma_s2g_epilogue_k").expect("exports no-fence S2G");
+        lean_exporter::runner::check_generated_lean(&no_fence_lean, &lean_dir)
+            .expect_err("missing fence_proxy_async_shared_cta before S2G must fail in Lean 4");
+
+        // Negative 2: missing `cp_async_bulk_commit_group` fails `UniformBarriers`.
+        let no_commit = valid_s2g_mir.replace(
+            "        nvvm.cp_async_bulk_commit_group () [] []: <() -> ()>;\n",
+            "",
+        );
+        let no_commit_lean =
+            export_named_source(&no_commit, "tma_s2g_epilogue_k").expect("exports no-commit S2G");
+        lean_exporter::runner::check_generated_lean(&no_commit_lean, &lean_dir)
+            .expect_err("missing cp_async_bulk_commit_group must fail in Lean 4");
+
+        // Negative 3: `wait_group_read(1)` without draining to `0` before return fails `UniformBarriers`.
+        let undrained = valid_s2g_mir.replace(
+            "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;",
+            "        c1_u32 = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;\n        nvvm.cp_async_bulk_wait_group_read (c1_u32) [] []: <(builtin.integer ui32) -> ()>;",
+        );
+        let undrained_lean =
+            export_named_source(&undrained, "tma_s2g_epilogue_k").expect("exports undrained S2G");
+        lean_exporter::runner::check_generated_lean(&undrained_lean, &lean_dir).expect_err(
+            "returning with pending S2G groups (`wait_group_read(1)`) must fail in Lean 4",
+        );
+
+        // Positive + Negative 4: Programmatic Dependent Launch (`grid_dependency_wait` +
+        // `grid_dependency_launch_dependents`) passes when `wait` dominates TMA `S2G` + `trigger`,
+        // and fails in Lean 4 when `wait` is omitted!
+        let valid_pdl_s2g = valid_s2g_mir
+            .replace(
+                "        nvvm.cp_async_bulk_tensor_s2g_tile_2d",
+                "        nvvm.grid_dependency_wait () [] []: <() -> ()>;\n        nvvm.cp_async_bulk_tensor_s2g_tile_2d",
+            )
+            .replace(
+                "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;",
+                "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;\n        nvvm.grid_dependency_launch_dependents () [] []: <() -> ()>;",
+            );
+        let valid_pdl_lean = export_named_source(&valid_pdl_s2g, "tma_s2g_epilogue_k")
+            .expect("exports valid PDL + TMA S2G kernel");
+        assert!(valid_pdl_lean.contains(".gridDepWait"));
+        assert!(valid_pdl_lean.contains(".gridDepTrigger"));
+        lean_exporter::runner::check_generated_lean(&valid_pdl_lean, &lean_dir)
+            .expect("valid PDL wait -> TMA S2G -> trigger_dependents must pass Lean 4");
+
+        let pdl_missing_wait = valid_pdl_s2g.replace(
+            "        nvvm.grid_dependency_wait () [] []: <() -> ()>;\n",
+            "",
+        );
+        let pdl_missing_wait_lean = export_named_source(&pdl_missing_wait, "tma_s2g_epilogue_k")
+            .expect("exports PDL kernel missing grid_dependency_wait");
+        lean_exporter::runner::check_generated_lean(&pdl_missing_wait_lean, &lean_dir).expect_err(
+            "PDL kernel issuing TMA S2G or trigger_dependents without grid_dependency_wait must fail in Lean 4",
+        );
     }
 }

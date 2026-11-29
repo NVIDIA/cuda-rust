@@ -227,6 +227,15 @@ pub(crate) fn verify_entry(attr: TokenStream, item: TokenStream) -> TokenStream 
     let args = parse_macro_input!(attr as VerifyArgs);
     let mut input = parse_macro_input!(item as ItemFn);
 
+    if let Some(unsafety) = &input.sig.unsafety {
+        return syn::Error::new_spanned(
+            unsafety,
+            "`#[verify]` kernels must be safe functions (`fn`, not `unsafe fn`)",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     if let Some(params) = standalone_requires_params(&input)
         && let Err(error) = resolve_and_inject_verify_markers(&args, &params, &mut input)
     {
@@ -253,6 +262,7 @@ pub(crate) fn validate_routed_verify_attrs(
         if !attr_path_ends_with(attr, "verify") {
             continue;
         }
+        reject_manual_unsafe_blocks(body_stmts)?;
         let args = attr.parse_args::<VerifyArgs>()?;
         markers.extend(build_verify_marker_stmts(&args, &params, &shared_statics)?);
         rewrite_verified_shared_accesses(&args, &shared_statics, body_stmts);
@@ -265,11 +275,57 @@ fn resolve_and_inject_verify_markers(
     params: &[CudaModuleParam],
     input: &mut ItemFn,
 ) -> syn::Result<()> {
+    reject_manual_unsafe_blocks(&input.block.stmts)?;
     let shared_statics = collect_shared_array_statics(&input.block.stmts);
     let stmts = build_verify_marker_stmts(args, params, &shared_statics)?;
     rewrite_verified_shared_accesses(args, &shared_statics, &mut input.block.stmts);
     for (idx, stmt) in stmts.into_iter().enumerate() {
         input.block.stmts.insert(idx, stmt);
+    }
+    Ok(())
+}
+
+/// Reject any user-written `unsafe { ... }` block inside a `#[verify]` kernel body
+/// before `VerifiedSharedArrayRewriter` inserts compiler-scoped `unsafe` blocks.
+fn reject_manual_unsafe_blocks(stmts: &[Stmt]) -> syn::Result<()> {
+    use syn::visit::Visit;
+
+    struct ManualUnsafeVisitor {
+        err: Option<syn::Error>,
+    }
+
+    impl<'ast> Visit<'ast> for ManualUnsafeVisitor {
+        fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+            let rendered = quote!(#node).to_string();
+            if rendered.contains("__cuda_verify_")
+                || rendered.contains("__launch_contract_config")
+                || rendered.contains("__grid_constant_config")
+                || rendered.contains("make_kernel_scope")
+            {
+                return;
+            }
+            if self.err.is_none() {
+                self.err = Some(syn::Error::new_spanned(
+                    node.unsafe_token,
+                    "manual `unsafe` blocks are forbidden inside `#[verify]` kernels; declare the safety obligation in `#[verify(...)]` instead",
+                ));
+            }
+        }
+
+        fn visit_item(&mut self, _node: &'ast Item) {
+            // Do not traverse nested items declared inside the function block.
+        }
+    }
+
+    let mut visitor = ManualUnsafeVisitor { err: None };
+    for stmt in stmts {
+        if crate::kernel::scope::is_kernel_configuration_marker(stmt) {
+            continue;
+        }
+        visitor.visit_stmt(stmt);
+        if let Some(err) = visitor.err {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -282,6 +338,8 @@ struct VerifiedSharedArrayRewriter {
     verified_shared: Vec<Ident>,
     /// In-body `Barrier` (`mbarrier`) statics declared inside the kernel function.
     barrier_statics: Vec<Ident>,
+    /// True when `uniform_barriers` is present on `#[verify(...)]`.
+    uniform_barriers: bool,
     /// True when `tmem_lifecycle` is present on `#[verify(...)]`.
     tmem_lifecycle: bool,
     /// True while traversing inside an existing `unsafe { ... }` block.
@@ -399,7 +457,18 @@ impl VerifiedSharedArrayRewriter {
         match name.as_str() {
             "fence_proxy_async_shared_cta" => {
                 call_expr.args.is_empty()
-                    && (!self.barrier_statics.is_empty() || self.tmem_lifecycle)
+                    && (!self.barrier_statics.is_empty()
+                        || self.uniform_barriers
+                        || self.tmem_lifecycle)
+            }
+            "wait" | "trigger_dependents" => {
+                call_expr.args.is_empty()
+                    && self.uniform_barriers
+                    && path_expr
+                        .path
+                        .segments
+                        .iter()
+                        .any(|seg| seg.ident == "dependency")
             }
             "mbarrier_init"
             | "mbarrier_inval"
@@ -446,6 +515,15 @@ impl VerifiedSharedArrayRewriter {
                         .args
                         .iter()
                         .any(|bar| expr_targets_static(bar, &self.barrier_statics))
+            }
+            _ if (self.uniform_barriers || self.tmem_lifecycle)
+                && name.starts_with("cp_async_bulk_tensor_")
+                && name.contains("_s2g") =>
+            {
+                call_expr
+                    .args
+                    .first()
+                    .is_some_and(|src| expr_targets_static(src, &self.verified_shared))
             }
             "cvta_generic_to_shared_offset" => call_expr.args.first().is_some_and(|ptr| {
                 (self.tmem_lifecycle && expr_targets_static(ptr, &self.verified_shared))
@@ -746,6 +824,7 @@ fn rewrite_verified_shared_accesses(
     let mut rewriter = VerifiedSharedArrayRewriter {
         verified_shared,
         barrier_statics,
+        uniform_barriers: args.uniform_barriers.is_some(),
         tmem_lifecycle: args.tmem_lifecycle.is_some(),
         in_unsafe: false,
     };
@@ -877,6 +956,17 @@ fn build_verify_marker_stmts(
     params: &[CudaModuleParam],
     shared_statics: &[Ident],
 ) -> syn::Result<Vec<Stmt>> {
+    for param in params {
+        if matches!(param.device_ty, Type::Ptr(_)) {
+            return Err(syn::Error::new(
+                param.name.span(),
+                format!(
+                    "raw pointer parameter `{}` is forbidden in `#[verify]` kernels; use `&[T]`, `&mut [T]`, `DisjointSlice<T>`, or `#[grid_constant] &TmaDescriptor`",
+                    param.name
+                ),
+            ));
+        }
+    }
     validate_mutable_slice_verify_coverage(Some(args), params)?;
     let mut stmts = Vec::new();
     for ident in &args.no_oob_idx {
@@ -1053,8 +1143,8 @@ mod tests {
         };
         assert!(err.to_string().contains("requires `uniform_barriers`"));
 
-        // `rewrite_verified_shared_accesses` must wrap `g2s` TMA copies on verified `TILE_A`
-        // + `BAR`, while leaving unverified `OTHER_TILE` and `s2g` TMA copies unwrapped.
+        // `rewrite_verified_shared_accesses` must wrap `g2s` and `s2g` TMA copies on verified
+        // `TILE_A` while leaving unverified `OTHER_TILE` copies unwrapped.
         let mut async_fn: ItemFn = parse_quote! {
             pub fn async_k(a: &[f32], mut c: DisjointSlice<f32>) {
                 static mut TILE_A: SharedArray<f32, 4096, 128> = SharedArray::UNINIT;
@@ -1063,6 +1153,7 @@ mod tests {
                 cp_async_bulk_tensor_2d_g2s_cta(&raw mut TILE_A as *mut u8, tmap, 0, 0, &raw mut BAR);
                 cp_async_bulk_tensor_2d_g2s_cta(&raw mut OTHER_TILE as *mut u8, tmap, 0, 0, &raw mut BAR);
                 cp_async_bulk_tensor_2d_s2g(&raw const TILE_A as *const u8, tmap, 0, 0);
+                cp_async_bulk_tensor_2d_s2g(&raw const OTHER_TILE as *const u8, tmap, 0, 0);
             }
         };
         let shared_all = collect_shared_array_statics(&async_fn.block.stmts);
@@ -1070,8 +1161,32 @@ mod tests {
         let rendered = quote!(#async_fn).to_string();
         assert_eq!(
             rendered.matches("unsafe").count(),
-            1,
-            "only verified g2s TMA copy on TILE_A should be wrapped in unsafe: {rendered}"
+            2,
+            "verified g2s and s2g TMA copies on TILE_A should be wrapped in unsafe (leaving OTHER_TILE unwrapped): {rendered}"
+        );
+
+        // Manual `unsafe` blocks and raw pointer parameters on `#[verify]` kernels must be rejected.
+        let mut manual_unsafe_fn: ItemFn = parse_quote! {
+            pub fn bad_unsafe_k(a: &[f32], mut c: DisjointSlice<f32>) {
+                unsafe { *c.as_mut_ptr() = 1.0; }
+            }
+        };
+        let err = resolve_and_inject_verify_markers(&tiled_args, &params, &mut manual_unsafe_fn)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("manual `unsafe` blocks are forbidden")
+        );
+
+        let raw_ptr_fn: ItemFn = parse_quote! {
+            pub fn bad_ptr_k(p: *mut f32) {}
+        };
+        let raw_params = standalone_requires_params(&raw_ptr_fn).expect("raw params");
+        let empty_verify: VerifyArgs = syn::parse_str("uniform_barriers").unwrap();
+        let err = build_verify_marker_stmts(&empty_verify, &raw_params, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("raw pointer parameter `p` is forbidden")
         );
 
         // `tmem_lifecycle(a)` with arguments must be rejected.

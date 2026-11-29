@@ -160,6 +160,11 @@ pub enum CfgBranchCond {
 pub enum CfgOpItem {
     /// Block-wide `thread::sync_threads()` (`nvvm.barrier0`).
     SyncThreads,
+    /// Intra-warp `warp::sync_mask(mask)` (`nvvm.bar_warp_sync`).
+    SyncWarp {
+        /// True when `mask` is the full 32-lane mask (`0xffff_ffff`).
+        full_mask: bool,
+    },
     /// Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync` / `nvvm.cluster_barrier`).
     ClusterSync,
     /// Generic-proxy shared-memory load on `shared_id`.
@@ -219,6 +224,18 @@ pub enum CfgOpItem {
         is_cg2: bool,
         /// True when the TMA instruction carries `.multicast::cluster`.
         is_multicast: bool,
+    },
+    /// Asynchronous TMA store `cp_async_bulk_tensor_*_s2g(SMEM, TMAP, ...)`.
+    TmaCopyS2G {
+        /// Source `SharedArray` static index (`0..num_shared`).
+        shared_id: usize,
+    },
+    /// `cp_async_bulk_commit_group()` committing prior async bulk operations as one group.
+    TmaBulkCommitGroup,
+    /// `cp_async_bulk_wait_group_read(max_pending)` / `cp_async_bulk_wait_group(max_pending)`.
+    TmaBulkWaitGroupRead {
+        /// Maximum bulk-copy groups allowed to remain in flight (`0` drains all pending groups).
+        max_pending: u64,
     },
     /// Asynchronous Blackwell CLC `clc_try_cancel*` writing `shared_id` on `bar_id`.
     ClcTryCancel {
@@ -286,6 +303,12 @@ pub enum CfgOpItem {
     TmemFenceAfterSync,
     /// Full-warp (`0xFFFF_FFFF`) synchronous warp collective (`vote.sync`, `redux.sync`, `match.sync`, `bar.warp.sync`).
     WarpSyncFull,
+    /// Programmatic Dependent Launch wait (`grid::dependency::wait`, PTX `griddepcontrol.wait`).
+    GridDepWait,
+    /// Programmatic Dependent Launch trigger (`grid::dependency::trigger_dependents`, PTX `griddepcontrol.launch_dependents`).
+    GridDepTrigger,
+    /// Global-memory read, write, or atomic operation (`MirMemSpace.global`).
+    GlobalMemAccess,
 }
 
 /// One basic block transcribed into `CudaOxide.Mir.ControlFlow.CfgBlock`.

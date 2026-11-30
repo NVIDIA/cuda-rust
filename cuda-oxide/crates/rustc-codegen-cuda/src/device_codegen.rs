@@ -353,6 +353,8 @@ pub struct DeviceCodegenConfig {
     pub output_name: String,
     /// Optional exact path for the prepared semantic CUTLASS MLIR module.
     pub mlir_output: Option<PathBuf>,
+    /// Optional explicit MLIR consumer profile (`CUDA_OXIDE_MLIR_PROFILE`).
+    pub mlir_profile: Option<String>,
     /// Device artifact backend selected by the rustc frontend.
     pub device_backend: mir_importer::DeviceBackend,
     /// Print verbose progress to stderr.
@@ -371,6 +373,7 @@ impl Default for DeviceCodegenConfig {
             output_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: mir_importer::DeviceBackend::Native,
             verbose: false,
             dump_rustc_mir: false,
@@ -1029,6 +1032,7 @@ pub fn generate_device_code<'tcx>(
     let output_dir = config.output_dir.clone();
     let output_name = config.output_name.clone();
     let mlir_output = config.mlir_output.clone();
+    let mlir_profile = config.mlir_profile.clone();
     let device_backend = config.device_backend.clone();
     let verbose = config.verbose;
     let show_rustc_mir = config.dump_rustc_mir;
@@ -1258,6 +1262,7 @@ pub fn generate_device_code<'tcx>(
             output_dir: output_dir.clone(),
             output_name: output_name.clone(),
             mlir_output: mlir_output.clone(),
+            mlir_profile: mlir_profile.clone(),
             device_backend: device_backend.clone(),
             verbose,
             show_mir_dialect: show_mir,

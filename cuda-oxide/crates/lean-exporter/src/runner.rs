@@ -49,7 +49,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ExportError,
-    codegen::{proved_obligation_descriptions, render_lean_module},
+    codegen::{
+        proved_obligation_descriptions, render_lean_module, render_lean_verification_shards,
+    },
     reject,
     spec::has_verification_attributes,
     translate::{TranslatedFunction, translate_function},
@@ -358,12 +360,13 @@ pub fn check_generated_lean_in_cache(
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
+            .args(["-j", "2"])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean"])
+            .args(["env", "lean", "-j", "2"])
             .arg(&temp_path)
             .output()
     };
@@ -472,7 +475,7 @@ pub fn verify_module_kernels(
 
     let lean_dir = default_lean_package_dir();
     let mut prepared = Vec::with_capacity(functions.len());
-    let mut lean_modules = Vec::with_capacity(functions.len());
+    let mut lean_shard_groups: Vec<Vec<String>> = Vec::with_capacity(functions.len());
     for func in functions {
         let name = MirFuncOp::wrap(ctx, func)
             .map(|f| f.get_symbol_name(ctx).to_string())
@@ -488,15 +491,17 @@ pub fn verify_module_kernels(
             None
         };
         let translated = translate_function(ctx, func)?;
-        let lean_code = render_lean_module(&translated)?;
         if let (Some(out_path), Some(mir_src)) = (&export_file, mir_snapshot)
             && export_fn_filter
                 .as_deref()
                 .is_none_or(|wanted| wanted == name)
         {
+            let lean_code = render_lean_module(&translated)?;
             append_inspection_bundle(out_path, &mir_src, &lean_code)?;
         }
-        lean_modules.push(lean_code);
+        if !export_only {
+            lean_shard_groups.push(render_lean_verification_shards(&translated)?);
+        }
         prepared.push((name, translated));
     }
 
@@ -504,25 +509,29 @@ pub fn verify_module_kernels(
         return Ok(());
     }
 
-    if lean_modules.len() == 1 {
-        check_generated_lean(&lean_modules[0], &lean_dir)?;
-    } else {
-        ensure_lean_library_built(&lean_dir)?;
-        std::thread::scope(|s| -> Result<(), ExportError> {
-            let handles: Vec<_> = lean_modules
-                .iter()
-                .map(|src| {
-                    let lean_dir_ref = &lean_dir;
-                    s.spawn(move || check_generated_lean(src, lean_dir_ref))
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| reject("lean verifier", "parallel Lean worker panicked"))??;
+    // Verify kernels one by one (so multi-kernel crates never multiply peak RSS across K kernels),
+    // while overlapping a single kernel's `[ControlFlowOnly, ProgramOnly]` 2-shard pair in parallel
+    // (`2 x lean -j 2` = 4 threads saturating 4-vCPU CI, combined peak RSS ~11 GB < 16 GB).
+    ensure_lean_library_built(&lean_dir)?;
+    for shards in &lean_shard_groups {
+        if shards.len() <= 1 {
+            for src in shards {
+                check_generated_lean(src, &lean_dir)?;
             }
-            Ok(())
-        })?;
+        } else {
+            std::thread::scope(|scope| -> Result<(), ExportError> {
+                let handles: Vec<_> = shards
+                    .iter()
+                    .map(|src| scope.spawn(|| check_generated_lean(src, &lean_dir)))
+                    .collect();
+                for handle in handles {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(reject("lean verifier", "worker thread panicked"))
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
     }
 
     for (name, translated) in &prepared {
@@ -536,12 +545,12 @@ pub fn verify_module_kernels(
                 for &assert_op in proven_assert_ops {
                     Operation::erase(assert_op, ctx);
                 }
-                let requires_list = if spec.requires_len_ge.is_empty() {
+                let requires_list = if spec.requires.is_empty() {
                     "none".to_string()
                 } else {
-                    spec.requires_len_ge
+                    spec.requires
                         .iter()
-                        .map(|(lhs, rhs)| format!("param[{lhs}].len() >= param[{rhs}].len()"))
+                        .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };

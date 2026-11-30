@@ -453,6 +453,28 @@ fn generic_expansion_confines_grid_constant_marker_to_entry() {
 }
 
 #[test]
+fn generic_expansion_confines_launch_bounds_marker_to_entry() {
+    let kernel: ItemFn = parse_quote! {
+        pub fn tiled<T: Tile>(out: *mut u32, tag: T) {
+            ::cuda_device::thread::__launch_bounds_config(
+                const { ::cuda_device::thread::__launch_bounds_max_threads(T::MAX_THREADS) },
+                const { T::MIN_BLOCKS },
+            );
+            work(out, tag);
+        }
+    };
+    let expanded = generic_kernel_no_instantiation_tokens(kernel, None);
+
+    let helper = expansion_fn_source(&expanded, "tiled");
+    assert!(
+        !helper.contains("__launch_bounds_config"),
+        "helper leaked launch_bounds marker:\n{helper}"
+    );
+    let entry = expansion_fn_source(&expanded, &format!("{KERNEL_PREFIX}tiled"));
+    assert!(entry.contains("__launch_bounds_config"));
+}
+
+#[test]
 fn legacy_instantiation_confines_unchecked_marker_to_entry_and_hidden_twin() {
     // Legacy `#[kernel(Type, ...)]` instantiation supports by-value
     // parameters of the single type parameter (see
@@ -682,19 +704,21 @@ fn generic_kernel_routes_launch_contract_to_entry_only() {
 fn generic_kernel_forwards_only_exact_top_level_configuration_markers() {
     let kernel: ItemFn = parse_quote! {
         fn map<T>() {
-            ::cuda_device::thread::__launch_bounds_config::<64, 2>();
+            ::cuda_device::thread::__launch_bounds_config(const { 64 }, const { 2 });
             unsafe {
                 ::cuda_device::thread::__launch_contract_config::<1, true>();
             }
             ::cuda_device::thread::__launch_contract_block_config::<64, 1, 1>();
             ::cuda_device::cluster::__cluster_config::<2, 1, 1>();
             ::cuda_device::shared::__dynamic_shared_alignment::<128>();
-            cuda_device::thread::__launch_bounds_config::<4, 1>();
+            cuda_device::thread::__launch_bounds_config(const { 4 }, const { 1 });
             unrelated();
-            other::cuda_device::thread::__launch_bounds_config::<32, 1>();
-            cuda_device::thread::__launch_bounds_config::<16, 1>(7);
+            other::cuda_device::thread::__launch_bounds_config(const { 32 }, const { 1 });
+            ::cuda_device::thread::__launch_bounds_config(const { 16 }, 1);
+            ::cuda_device::thread::__launch_bounds_config::<16, 1>();
+            ::cuda_device::thread::__launch_bounds_config(const { 16 });
             {
-                cuda_device::thread::__launch_bounds_config::<8, 1>();
+                ::cuda_device::thread::__launch_bounds_config(const { 8 }, const { 1 });
             }
         }
     };
@@ -703,16 +727,17 @@ fn generic_kernel_forwards_only_exact_top_level_configuration_markers() {
     let forwarded = quote!(#(#markers)*).to_string().replace(' ', "");
 
     assert_eq!(markers.len(), 5);
-    assert!(forwarded.contains("__launch_bounds_config::<64,2>()"));
+    assert!(forwarded.contains("__launch_bounds_config(const{64},const{2})"));
     assert!(forwarded.contains("__launch_contract_config::<1,true>()"));
     assert!(forwarded.contains("__launch_contract_block_config::<64,1,1>()"));
     assert!(forwarded.contains("__cluster_config::<2,1,1>()"));
     assert!(forwarded.contains("__dynamic_shared_alignment::<128>()"));
     assert!(!forwarded.contains("unrelated"));
-    assert!(!forwarded.contains("::<4,1>()"));
+    assert!(!forwarded.contains("const{4}"));
     assert!(!forwarded.contains("other::cuda_device"));
-    assert!(!forwarded.contains("::<16,1>(7)"));
-    assert!(!forwarded.contains("::<8,1>()"));
+    assert!(!forwarded.contains("const{16}"));
+    assert!(!forwarded.contains("::<16,1>"));
+    assert!(!forwarded.contains("const{8}"));
 }
 
 /// The two hygiene regressions for the injected launch-context scope spell

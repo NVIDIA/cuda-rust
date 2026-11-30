@@ -54,6 +54,8 @@ structure InputEnv where
   opaqueUint : ThreadCtx → Nat → Nat := fun _ _ => 0
   /-- CTA-uniform 32-bit grid dimension `gridDim.{x, y, z}` (`dim = 0, 1, 2`). -/
   nctaid : Nat → Nat := fun _ => 1
+  /-- Hardware-elected lane (`0..31` mod 32) per warp for `elect.sync`. -/
+  electLane : Nat → Nat := fun _ => 0
 
 /-- Conjunction of bit-width bounds `env.scalar i < 2 ^ w` and `env.sliceLen i < 2 ^ 64` over `params`. -/
 def paramBoundsProp (env : InputEnv) : Nat → List ParamKind → Prop
@@ -228,7 +230,7 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
       match regs base, regs idx with
       | .ptr sp bid off, .int delta => .ptr sp bid (off + delta)
       | _, _ => .unk
-  | .load _ => .unk
+  | .load _ _ => .unk
   | .mbarTryWait barId slotVar _ waitKind =>
       if waitKind == .clusterRelaxed then .unk
       else
@@ -247,9 +249,12 @@ def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rh
             .smemDesc sid byteOff
           else .unk
       | _, _, _, _, _, _ => .unk
-  | .loadTmemBase _ _ => .unk
+  | .loadTmemBase _ _ _ => .unk
   | .atomicOp _ _ _ id w => if 1 < w then .int (wordMod w (env.opaqueUint t id)) else .unk
   | .opaqueUint id w | .ctaUint1 id w _ => .int (wordMod w (env.opaqueUint t id))
+  | .warpElectPred =>
+      let linTid := t.ty * f.blockDimX + t.tx
+      .bool (decide (linTid % 32 = env.electLane (linTid / 32) % 32))
   | .ctaConst | .ctaUnary _ | .ctaBin _ _ | .opaqueVal => .unk
 
 /-- Memory access event observed while executing a basic block. -/
@@ -291,7 +296,7 @@ structure TmemEvent where
 def findBlockArriveLocal : List Stmt → Option (Nat × Nat) × Bool × List Nat
   | [] => (none, false, [])
   | .mbarArrive b s true _ :: _ => (some (b, s), false, [])
-  | .syncThreads :: _ | .clusterSync :: _ => (none, true, [])
+  | .syncThreads :: _ | .clusterSync _ :: _ => (none, true, [])
   | .assign dst _ :: rest =>
       let (res, stopped, defs) := findBlockArriveLocal rest
       match res with
@@ -318,6 +323,30 @@ def findTrailArrive (f : MirFunc) : Nat → Terminator → List Stmt → Option 
                 else none
             | _, _ => none
 
+/-- Scan `stmts` (and up to `hopFuel` zero-arg `.goto` hops) for a trailing `MirCfgNote.namedBarrier`. -/
+def findBlockNamedBarLocal : List Stmt → Option Nat × Bool
+  | [] => (none, false)
+  | .cfgNote (.namedBarrier nb _ _) :: _ => (some nb, false)
+  | .syncThreads :: _ | .clusterSync _ :: _ => (none, true)
+  | _ :: rest => findBlockNamedBarLocal rest
+
+/-- Multi-hop `.goto` extension of `findBlockNamedBarLocal`. -/
+def findTrailNamedBar (f : MirFunc) : Nat → Terminator → List Stmt → Option Nat
+  | hopFuel, term, stmts =>
+      let (localRes, stopped) := findBlockNamedBarLocal stmts
+      match localRes with
+      | some nb => some nb
+      | none =>
+          if stopped then none
+          else
+            match hopFuel, term with
+            | fuel + 1, .goto dst [] =>
+                let dstBlk := f.blockAt dst
+                if dst < f.blocks.length && dstBlk.args.isEmpty then
+                  findTrailNamedBar f fuel dstBlk.term dstBlk.stmts
+                else none
+            | _, _ => none
+
 /-- Execute a list of statements sequentially from `(regs, phases)`, accumulating `MemEvent`s and `TmemEvent`s. -/
 def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
     (regs : RegFile) (phases : Nat × Nat) (term : Terminator) :
@@ -325,20 +354,24 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
   | [] => (regs, phases, [], [])
   | stmt :: rest =>
       match stmt with
-      | .assign dst (.load ptr) =>
+      | .assign dst (.load ptr nOpt) =>
+          let nbar := match nOpt with | some nb => some (2000, nb + 1) | none => none
           let ev := match regs ptr with
             | .ptr sp bid off =>
                 [{ isWrite := false, space := sp, bufId := bid, index := off,
-                   phase := phases.1, warpPhase := phases.2 }]
+                   phase := phases.1, warpPhase := phases.2,
+                   syncBar := if sp == .shared then nbar else none }]
             | _ => []
           let (r', p', evs, tevs) := execStmts f env t (regs.set dst .unk) phases term rest
           (r', p', ev ++ evs, tevs)
-      | .assign dst (.loadTmemBase ptr colsHint) =>
+      | .assign dst (.loadTmemBase ptr colsHint nOpt) =>
           let cols := f.resolveTmemCols colsHint
+          let nbar := match nOpt with | some nb => some (2000, nb + 1) | none => none
           let ev := match regs ptr with
             | .ptr sp bid off =>
                 [{ isWrite := false, space := sp, bufId := bid, index := off,
-                   phase := phases.1, warpPhase := phases.2 }]
+                   phase := phases.1, warpPhase := phases.2,
+                   syncBar := if sp == .shared then nbar else none }]
             | _ => []
           let (r', p', evs, tevs) := execStmts f env t (regs.set dst (.tmemPtr cols 0)) phases term rest
           (r', p', ev ++ evs, tevs)
@@ -354,7 +387,7 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       | .assign dst rhs =>
           let v := evalRhs f env t regs rhs
           execStmts f env t (regs.set dst v) phases term rest
-      | .store ptr _val =>
+      | .store ptr _val _ =>
           let sbar := match findTrailArrive f 8 term rest with
             | some (b, sv) => match regs sv with | .int sVal => some (b, sVal) | _ => none
             | none => none
@@ -383,7 +416,7 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
           (r', p', ev ++ evs, tevs)
       | .assertCond _ _ | .clusterRankCheck _ | .mbarArrive _ _ _ _ | .mbarArriveExpectTx _ _ _ _ | .cfgNote _ =>
           execStmts f env t regs phases term rest
-      | .syncThreads | .clusterSync =>
+      | .syncThreads | .clusterSync _ =>
           execStmts f env t regs (phases.1 + 1, phases.2) term rest
       | .syncWarp maskVarOpt =>
           let nextPhases := if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases
@@ -410,12 +443,16 @@ def execStmts (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
           (r', p', ev ++ evs, tevs)
       | .tmemAlloc ptr _cols _ _ =>
+          let nbar := match findTrailNamedBar f 4 term rest with
+            | some nb => some (2000, nb + 1)
+            | none => none
           let ev :=
             if t.tx % 32 == 0 then
               match regs ptr with
               | .ptr sp bid off =>
                   [{ isWrite := true, space := sp, bufId := bid, index := off,
-                     phase := phases.1, warpPhase := phases.2 }]
+                     phase := phases.1, warpPhase := phases.2,
+                     syncBar := if sp == .shared then nbar else none }]
               | _ => []
             else []
           let (r', p', evs, tevs) := execStmts f env t regs phases term rest
@@ -556,13 +593,13 @@ def stmtsNoTrap (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       match stmt with
       | .assertCond _ cond =>
           (regs cond == .bool true) && stmtsNoTrap f env t regs phases term rest
-      | .assign dst (.load _) =>
+      | .assign dst (.load _ _) =>
           stmtsNoTrap f env t (regs.set dst .unk) phases term rest
-      | .assign dst (.loadTmemBase _ colsHint) =>
+      | .assign dst (.loadTmemBase _ colsHint _) =>
           stmtsNoTrap f env t (regs.set dst (.tmemPtr (f.resolveTmemCols colsHint) 0)) phases term rest
       | .assign dst rhs =>
           stmtsNoTrap f env t (regs.set dst (evalRhs f env t regs rhs)) phases term rest
-      | .syncThreads | .clusterSync =>
+      | .syncThreads | .clusterSync _ =>
           stmtsNoTrap f env t regs (phases.1 + 1, phases.2) term rest
       | .syncWarp maskVarOpt =>
           let nextPhases := if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases

@@ -311,6 +311,20 @@ jobs:
       - name: Mark the workspace as a safe git directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+      - name: Install LLVM 21 for GPU-less device MIR/NVVM verification
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          install -d -m 0755 /etc/apt/keyrings
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | tee /etc/apt/keyrings/apt-llvm-org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt-llvm-org.asc] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" \
+            | tee /etc/apt/sources.list.d/llvm-21.list
+          apt-get update
+          apt-get install -y --no-install-recommends llvm-21
+          llc-21 --version | head -2
+          opt-21 --version | head -2
+
       - name: Install Elan and pinned Lean 4 toolchain
         working-directory: cuda-oxide/oxide-proofs-preview
         run: |
@@ -329,4 +343,5 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           python3 oxide-proofs-preview/check.py
           python3 oxide-proofs-preview/check-exporter.py
+          python3 oxide-proofs-preview/check-sync-bugs.py
           cargo test -p lean-exporter --all-targets

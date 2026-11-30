@@ -52,6 +52,8 @@ inductive SymBool where
   | lit (b : Bool)
   /-- Hardware `mbarrier_try_wait_parity(&BAR[slot], parity)` ready predicate on `(barId, slot)`. -/
   | mbarReady (barId : Nat) (slot : SymInt)
+  /-- Hardware `elect.sync` warp-leader predicate (`lane == env.electLane warp % 32`). -/
+  | warpElect (blockDimX : Nat)
   /-- Integer comparison `evalCmpOp op lhs rhs`. -/
   | cmp (op : CmpOp) (lhs rhs : SymInt)
   /-- Logical negation `!p`. -/
@@ -83,6 +85,7 @@ def SymInt.beq : SymInt → SymInt → Bool
 def SymBool.beq : SymBool → SymBool → Bool
   | .lit a, .lit b => a == b
   | .mbarReady b1 s1, .mbarReady b2 s2 => b1 == b2 && SymInt.beq s1 s2
+  | .warpElect d1, .warpElect d2 => d1 == d2
   | .cmp o1 l1 r1, .cmp o2 l2 r2 => o1 == o2 && SymInt.beq l1 l2 && SymInt.beq r1 r2
   | .not p1, .not p2 => SymBool.beq p1 p2
   | .and p1 q1, .and p2 q2 | .or p1 q1, .or p2 q2 => SymBool.beq p1 p2 && SymBool.beq q1 q2
@@ -108,6 +111,7 @@ theorem symInt_beq_refl : ∀ a : SymInt, SymInt.beq a a = true
 theorem symBool_beq_refl : ∀ p : SymBool, SymBool.beq p p = true
   | .lit _ => by simp [SymBool.beq]
   | .mbarReady _ s => by simp [SymBool.beq, symInt_beq_refl s]
+  | .warpElect _ => by simp [SymBool.beq]
   | .cmp _ l r => by simp [SymBool.beq, symInt_beq_refl l, symInt_beq_refl r]
   | .not p => by simp [SymBool.beq, symBool_beq_refl p]
   | .and p q | .or p q => by simp [SymBool.beq, symBool_beq_refl p, symBool_beq_refl q]
@@ -146,6 +150,7 @@ theorem symBool_eq_of_beq : (p q : SymBool) → SymBool.beq p q = true → p = q
       cases q <;> simp [SymBool.beq] at h
       rename_i b2 s2
       rw [h.1, symInt_eq_of_beq s1 s2 h.2]
+  | .warpElect _, q, h => by cases q <;> simp [SymBool.beq] at h; exact congrArg _ h
   | .cmp _ l1 r1, q, h => by
       cases q <;> simp [SymBool.beq] at h
       rename_i o2 l2 r2
@@ -198,6 +203,9 @@ def SymInt.eval (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymInt 
 def SymBool.eval (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymBool → Bool
   | .lit b => b
   | .mbarReady barId slot => env.mbarFlag barId (slot.eval env t havoc)
+  | .warpElect bdx =>
+      let lin := t.ty * bdx + t.tx
+      decide (lin % 32 = env.electLane (lin / 32) % 32)
   | .cmp op a b => evalCmpOp op (a.eval env t havoc) (b.eval env t havoc)
   | .not p => !(p.eval env t havoc)
   | .and p q => p.eval env t havoc && q.eval env t havoc
@@ -216,7 +224,7 @@ def SymInt.disjointHavoc (keys : List Nat) : SymInt → Bool
 
 /-- True when `SymBool` references no `.havoc` variable in `keys`. -/
 def SymBool.disjointHavoc (keys : List Nat) : SymBool → Bool
-  | .lit _ => true
+  | .lit _ | .warpElect _ => true
   | .mbarReady _ s => s.disjointHavoc keys
   | .cmp _ a b => a.disjointHavoc keys && b.disjointHavoc keys
   | .not p => p.disjointHavoc keys
@@ -250,7 +258,7 @@ theorem symInt_eval_congr {keys : List Nat} {env : InputEnv} {t : ThreadCtx}
 theorem symBool_eval_congr {keys : List Nat} {env : InputEnv} {t : ThreadCtx}
     {h₁ h₂ : Nat → Nat} (hagree : ∀ k, k ∉ keys → h₁ k = h₂ k) :
     ∀ p : SymBool, p.disjointHavoc keys = true → p.eval env t h₁ = p.eval env t h₂
-  | .lit _, _ => rfl
+  | .lit _, _ | .warpElect _, _ => rfl
   | .mbarReady _ s, hd => by
       simp only [SymBool.disjointHavoc] at hd
       simp only [SymBool.eval, symInt_eval_congr hagree s hd]
@@ -459,7 +467,7 @@ theorem hypImpliesAtomFuel_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
       · rename_i hm; exact directAtomMatch_sound hm hhyp
       · cases hyp with
         | lit b => cases b <;> simp [SymBool.eval] at hhyp himp
-        | mbarReady _ _ | ite _ _ _ => simp at himp
+        | mbarReady _ _ | warpElect _ | ite _ _ _ => simp at himp
         | and p q =>
             dsimp only at himp
             simp only [SymBool.eval, Bool.and_eq_true] at hhyp
@@ -538,7 +546,7 @@ theorem symImpliesTarget_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat →
       split at himp
       · rename_i ha; exact hypImpliesAtom_sound hyp ha hhyp
       · exact beq_iff_eq.mp himp
-  | .mbarReady _ _, want, himp => by
+  | .mbarReady _ _, want, himp | .warpElect _, want, himp => by
       unfold symImpliesTarget at himp
       split at himp
       · rename_i ha; exact hypImpliesAtom_sound hyp ha hhyp
@@ -630,7 +638,7 @@ theorem symImpliesValFuel_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
                 · exact symImpliesValFuel_sound fuel (by simp [SymBool.eval, hhyp.1, hq1]) target want h1
                 · exact symImpliesValFuel_sound fuel (by simp [SymBool.eval, hhyp.1, hq2]) target want h2
             | _ => contradiction
-        | lit _ | mbarReady _ _ | cmp _ _ _ | not _ | ite _ _ _ => contradiction
+        | lit _ | mbarReady _ _ | warpElect _ | cmp _ _ _ | not _ | ite _ _ _ => contradiction
 
 /-- Soundness of `symImpliesVal`. -/
 theorem symImpliesVal_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat}
@@ -702,7 +710,7 @@ theorem symBoolEquivUnder_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
           simp [SymBool.eval, hc, symBoolEquivUnder_sound hhyp tb act htb]
         · have hc := symImpliesVal_sound hhyp c false hcf
           simp [SymBool.eval, hc, symBoolEquivUnder_sound hhyp fb act hfb]
-  | .lit _, _, heq | .mbarReady _ _, _, heq | .cmp _ _ _, _, heq | .not _, _, heq
+  | .lit _, _, heq | .mbarReady _ _, _, heq | .warpElect _, _, heq | .cmp _ _ _, _, heq | .not _, _, heq
   | .and _ _, _, heq | .or _ _, _, heq => by
       unfold symBoolEquivUnder at heq
       split at heq

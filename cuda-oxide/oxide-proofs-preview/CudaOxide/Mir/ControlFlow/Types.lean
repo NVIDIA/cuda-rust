@@ -48,6 +48,8 @@ inductive IdxExpr where
   | div (a : IdxExpr) (d : Nat)
   /-- Euclidean remainder `a % d`. -/
   | mod (a : IdxExpr) (d : Nat)
+  /-- Bitwise XOR `a ^^^ b` (e.g. `cluster_ctaidX ^ 1` peer rank). -/
+  | bitXor (a b : IdxExpr)
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Evaluate an `IdxExpr` on concrete `(tx, ty, i, cr)`. -/
@@ -62,6 +64,14 @@ def IdxExpr.eval (e : IdxExpr) (tx ty i : Nat) (cr : Nat := 0) : Nat :=
   | .mul a b => a.eval tx ty i cr * b.eval tx ty i cr
   | .div a d => a.eval tx ty i cr / d
   | .mod a d => a.eval tx ty i cr % d
+  | .bitXor a b => a.eval tx ty i cr ^^^ b.eval tx ty i cr
+
+/-- True when `e` references the cluster rank register `.clusterCtaidX`. -/
+def IdxExpr.hasClusterRank : IdxExpr → Bool
+  | .clusterCtaidX => true
+  | .add a b | .mul a b | .bitXor a b => a.hasClusterRank || b.hasClusterRank
+  | .div a _ | .mod a _ => a.hasClusterRank
+  | _ => false
 
 /-- Compositional thread-coordinate branch predicate over `(tx, ty, i)`. -/
 inductive GuardExpr where
@@ -69,14 +79,18 @@ inductive GuardExpr where
   | tr
   /-- Strict upper bound `a < b` (e.g. `tid < 64`). -/
   | lt (a b : IdxExpr)
-  /-- Lower bound `a >= b` (negation of `a < b`). -/
+  /-- Lower bound `a ≥ b` (negation of `a < b`). -/
   | ge (a b : IdxExpr)
   /-- Equality guard `a = b` (e.g. `lane == 0` or `warp_id == 0`). -/
   | eq (a b : IdxExpr)
-  /-- Inequality guard `a != b` (negation of `a = b`). -/
+  /-- Inequality guard `a ≠ b` (negation of `a = b`). -/
   | ne (a b : IdxExpr)
-  /-- Conjunction of two dominating branch guards (`p /\ q`). -/
+  /-- Conjunction of two dominating branch guards (`p ∧ q`). -/
   | and (p q : GuardExpr)
+  /-- Hardware warp-leader election (`elect.sync` true branch: 1 elected lane per active warp). -/
+  | warpElect
+  /-- Negation of `.warpElect` (`!elect.sync`: 31 non-elected lanes; negates back to `.warpElect`). -/
+  | notWarpElect
   /-- Warp-convergent runtime branch (`!lane_divergent`, e.g. `if tile_kind == 0` inside `warp_id < 4`).
       Blocks CTA-wide `sync_threads()`, `isSingleLeader`, and unconditional `sharedWriterBlocks`,
       while preserving 32-lane intra-warp convergence for `tcgen05.ld` / `tcgen05.st`. -/
@@ -94,6 +108,8 @@ def GuardExpr.negate (g : GuardExpr) : GuardExpr :=
   | .ge a b => .lt a b
   | .eq a b => .ne a b
   | .ne a b => .eq a b
+  | .warpElect => .notWarpElect
+  | .notWarpElect => .warpElect
   | .and _ _ => .unknown
   | .warpDiv => .warpDiv
   | .unknown => .unknown
@@ -110,6 +126,20 @@ def GuardExpr.hasUnknown (g : GuardExpr) : Bool :=
   match g with
   | .warpDiv | .unknown => true
   | .and p q => p.hasUnknown || q.hasUnknown
+  | _ => false
+
+/-- True when `g` includes a hardware `elect.sync` leader guard (`.warpElect`). -/
+def GuardExpr.hasWarpElect (g : GuardExpr) : Bool :=
+  match g with
+  | .warpElect => true
+  | .and p q => p.hasWarpElect || q.hasWarpElect
+  | _ => false
+
+/-- True when `g` filters execution by CTA cluster rank (`.clusterCtaidX`). -/
+def GuardExpr.hasClusterRankFilter (g : GuardExpr) : Bool :=
+  match g with
+  | .lt a b | .ge a b | .eq a b | .ne a b => a.hasClusterRank || b.hasClusterRank
+  | .and p q => p.hasClusterRankFilter || q.hasClusterRankFilter
   | _ => false
 
 /-- True when `g` includes an exact `tx = C` thread check. -/
@@ -149,24 +179,25 @@ def GuardExpr.hasLaneEq (g : GuardExpr) : Bool :=
   | _ => false
 
 /-- True when `g` narrows execution to at most one thread in a CTA (`(blockDimX, blockDimY)`).
-    In multi-warp CTAs (`blockDimX > 32`), bare `lane == 0` selects multiple warps' lane-0 threads
-    and is NOT accepted without `warp == W`! -/
+    In multi-warp CTAs (`blockDimX > 32`), bare `lane == 0` or `elect.sync` selects multiple warps'
+    leader threads and is NOT accepted without `warp == W`! -/
 def GuardExpr.selectsAtMostOneThread (g : GuardExpr) (blockDimX : Nat := 32) (blockDimY : Nat := 1) : Bool :=
+  let intraWarpOne := g.hasLaneEq || g.hasWarpElect
   if blockDimY == 1 then
-    g.hasExactTxEq || (g.hasWarpEq && g.hasLaneEq) || (decide (blockDimX ≤ 32) && g.hasLaneEq)
+    g.hasExactTxEq || (g.hasWarpEq && intraWarpOne) || (decide (blockDimX ≤ 32) && intraWarpOne)
   else
     g.hasExactTxEq && g.hasExactTyEq
 
-/-- True when `g` narrows execution to at most one single thread in the CTA (`{t | g(t)}` has size `<= 1`,
+/-- True when `g` narrows execution to at most one single thread in the CTA (`{t | g(t)}` has size `≤ 1`,
     preserved under conjoining any inner runtime branch condition). -/
 def GuardExpr.isSingleLeader (g : GuardExpr) (blockDimX blockDimY : Nat) : Bool :=
   g.selectsAtMostOneThread blockDimX blockDimY
 
 /-- True when `g` narrows execution to at most one lane per 32-lane hardware warp
-    (`isSingleLeader` or an explicit `tx % 32 == L` lane guard on 1D / 32-aligned 2D blocks). -/
+    (`isSingleLeader`, an explicit `tx % 32 == L` lane guard, or `elect.sync` on 32-aligned blocks). -/
 def GuardExpr.isWarpLeader (g : GuardExpr) (blockDimX blockDimY : Nat) : Bool :=
   g.isSingleLeader blockDimX blockDimY ||
-  ((blockDimY == 1 || blockDimX % 32 == 0) && g.hasLaneEq)
+  ((blockDimY == 1 || blockDimX % 32 == 0) && (g.hasLaneEq || g.hasWarpElect))
 
 /-- True when `g` splits lanes within a 32-lane hardware warp or depends on lane-divergent `.unknown`. -/
 def GuardExpr.hasSubwarpDivergence (g : GuardExpr) : Bool :=
@@ -194,12 +225,14 @@ def GuardExpr.hasSubwarpLaneFilter (g : GuardExpr) : Bool :=
   | .tr => false
   | .lt .tx (.const bound) => bound != 32
   | .eq (.div .tx 32) (.const _) | .eq (.const _) (.div .tx 32) => false
+  | .ne (.div .tx 32) (.const _) | .ne (.const _) (.div .tx 32) => false
+  | .lt (.div .tx 32) (.const _) | .ge (.div .tx 32) (.const _) => false
   | .eq .clusterCtaidX (.const _) | .eq (.const _) .clusterCtaidX => false
   | .and p q => p.hasSubwarpLaneFilter || q.hasSubwarpLaneFilter
   | _ => true
 
 /-- Return `some warpIdx` when `g` selects exactly one full 32-lane hardware warp
-    (`(warpIdx + 1) * 32 <= blockDimX` in a 1D block `blockDimY = 1`) with zero
+    (`(warpIdx + 1) * 32 ≤ blockDimX` in a 1D block `blockDimY = 1`) with zero
     sub-warp lane filtering or `.unknown` branch nesting. -/
 def GuardExpr.selectsSingleFullWarp (g : GuardExpr) (blockDimX blockDimY : Nat) : Option Nat :=
   if blockDimY != 1 || g.hasSubwarpLaneFilter then
@@ -219,10 +252,12 @@ def GuardExpr.selectsSingleFullWarp (g : GuardExpr) (blockDimX blockDimY : Nat) 
     | _ => none
 
 /-- Evaluate a known coordinate `GuardExpr` to a concrete `Bool` on `(tx, ty, i, cr)`,
-    returning `none` if `g` depends on `.unknown`. -/
+    evaluating `.warpElect` on canonical warp-leader lane `tx % 32 = 0` and returning `none` on `.unknown`. -/
 def GuardExpr.evalBool (g : GuardExpr) (tx ty i : Nat) (cr : Nat := 0) : Option Bool :=
   match g with
   | .tr => some true
+  | .warpElect => some (decide (tx % 32 = 0))
+  | .notWarpElect => some (decide (tx % 32 ≠ 0))
   | .lt a b => some (decide (a.eval tx ty i cr < b.eval tx ty i cr))
   | .ge a b => some (decide (a.eval tx ty i cr ≥ b.eval tx ty i cr))
   | .eq a b => some (decide (a.eval tx ty i cr = b.eval tx ty i cr))
@@ -240,7 +275,7 @@ def GuardExpr.exactWarpOpt (g : GuardExpr) (blockDimX blockDimY : Nat) : Option 
     none
   else
     match g with
-    | .tr => if blockDimX ≤ 32 then some 0 else none
+    | .tr | .warpElect | .notWarpElect => if blockDimX ≤ 32 then some 0 else none
     | .lt .tx (.const 32) => some 0
     | .eq .tx (.const t) | .eq (.const t) .tx => some (t / 32)
     | .eq (.div .tx 32) (.const w) | .eq (.const w) (.div .tx 32) => some w
@@ -267,14 +302,15 @@ inductive BranchCond where
   | always
   /-- Thread-coordinate predicate (`tid == 0`, `warp_id == 0`, `tid < 64`, `lane == 0`). -/
   | coord (g : GuardExpr)
-  /-- `mbarrier_try_wait*` ready edge (`initFree = true` when initial ring parity is `1`). -/
+  /-- `mbarrier_try_wait*` ready edge (`initFree` = initial parity `1`, `isLitParity1` = literal `1`, `slotParityKey` = `(slot, parity)` SSA key). -/
   | mbarReady (barId : Nat) (initFree : Bool := false) (waitKind : MbarWaitKind := .ctaAcquire)
+      (isLitParity1 : Bool := false) (slotParityKey : Nat := 0)
   /-- `mbarrier_try_wait*` spin edge (`ready = false`). -/
   | mbarSpin (barId : Nat)
   /-- Exit edge of a positive-trip counted loop (`0 < bound`) whose body starts at `bodyBlk`. -/
   | posLoopExit (bodyBlk : Nat)
-  /-- CTA-uniform loop bound branch (`tile < num_tiles`, `col < 128`). -/
-  | uniform
+  /-- CTA-uniform loop bound or scalar branch (`uniKey` = canonical comparison key, `0` when unset). -/
+  | uniform (uniKey : Nat := 0)
   /-- Warp-convergent runtime branch (`!lane_divergent`, all 32 lanes of each warp take same arm). -/
   | warpUniform
   /-- Per-thread data-dependent or unmodeled runtime branch (`data[tid] > 0.0`). -/
@@ -282,14 +318,32 @@ inductive BranchCond where
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 /-- Control-flow-sensitive GPU or shared-memory operation inside a basic block,
-    derived inside Lean 4 in exact program order from `PostMem2Reg` `MirFunc`. -/
+    transcribed in exact program order from `PostMem2Reg` `dialect-mir`. -/
 inductive CfgOp where
   /-- CTA-wide `thread::sync_threads()` (`nvvm.barrier0`). -/
   | syncThreads
   /-- Intra-warp `warp::sync_mask(mask)` (`nvvm.bar_warp_sync`, `fullMask` = `mask == 0xffff_ffff`). -/
   | syncWarp (fullMask : Bool := true)
-  /-- Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync` / `nvvm.cluster_barrier`). -/
+  /-- Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync`). -/
   | clusterSync
+  /-- Cluster barrier arrival `barrier_cluster_arrive*` (`isRelaxed = true` for `.relaxed` execution-only arrive). -/
+  | clusterArrive (isRelaxed : Bool := false)
+  /-- Cluster barrier wait `barrier_cluster_wait*` (`ordered = true` when preceded by non-relaxed `clusterArrive`). -/
+  | clusterWait (ordered : Bool := true)
+  /-- Hardware warp-leader election `elect.sync` (`fullMask = true` when `mask == 0xffff_ffff`). -/
+  | warpElect (fullMask : Bool := true)
+  /-- Named CTA barrier `barrier.cta.sync{.aligned}` (`barId`, `threadCount`, `aligned`). -/
+  | namedBarrier (barId threadCount : Nat) (aligned : Bool := false)
+  /-- Constant/bounded cluster multicast CTA mask check (`0 < maskMax < 2 ^ clusterDimX`). -/
+  | multicastMaskCheck (maskMax : Nat)
+  /-- Cluster peer-rank fan-in bound on `mbarrier_arrive_cluster` (`maxFanIn` = max CTAs targeting one peer barrier). -/
+  | mbarClusterFanIn (barId maxFanIn : Nat)
+  /-- Ampere/Hopper `cp.async` global-to-shared issue into `sharedId`. -/
+  | cpAsyncIssue (sharedId : Nat)
+  /-- `cp.async.commit_group` sealing prior `cpAsyncIssue` copies into one FIFO group. -/
+  | cpAsyncCommitGroup
+  /-- `cp.async.wait_group N` / `wait_all` (`0`) draining older `cp.async` groups until `≤ maxPending` remain. -/
+  | cpAsyncWaitGroup (maxPending : Nat)
   /-- Generic-proxy shared-memory load on `sharedId`. -/
   | sharedRead (sharedId : Nat)
   /-- Generic-proxy shared-memory store on `sharedId`. -/
@@ -332,8 +386,10 @@ inductive CfgOp where
   | tmemLoadWait
   /-- Consumer read of the register result produced by `tmemLoad ldId`. -/
   | tmemLoadUse (ldId : Nat)
-  /-- Warp-convergent `tcgen05_store_wait()` retiring async `tcgen05.st` operations. -/
-  | tmemStoreWait
+  /-- Warp-convergent async `tcgen05_st_*` writing registers into `TMEM` (`drainsLoads = true` when consuming in-flight `tcgen05_ld` results). -/
+  | tmemStore (drainsLoads : Bool := false)
+  /-- Warp-convergent `tcgen05_store_wait()` retiring async `tcgen05.st` operations (and transitively `retiredLdIds`). -/
+  | tmemStoreWait (retiredLdIds : List Nat := [])
   /-- `tcgen05_fence_before_thread_sync()` ordering `tcgen05` prior to thread synchronization. -/
   | tmemFenceBeforeSync
   /-- `tcgen05_fence_after_thread_sync()` ordering `tcgen05` after thread synchronization. -/
@@ -348,7 +404,7 @@ inductive CfgOp where
   | globalMemAccess
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
-/-- One basic block in the kernel's compacted control-flow graph. -/
+/-- One basic block in the kernel's transcribed `PostMem2Reg` control-flow graph. -/
 structure CfgBlock where
   /-- Ordered GPU and shared-memory operations inside this block. -/
   ops : List CfgOp := []
@@ -360,7 +416,7 @@ structure CfgBlock where
   isReturn : Bool := false
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
-/-- Compact kernel control-flow graph derived inside Lean 4 from `PostMem2Reg` `MirFunc`. -/
+/-- Compact kernel control-flow graph transcribed from `PostMem2Reg` `dialect-mir`. -/
 structure ControlFlowCfg where
   /-- Static X dimension of the thread block (`reqntid_x`). -/
   blockDimX : Nat
@@ -388,9 +444,11 @@ def validTmemColsBool (cols : Nat) : Bool :=
 inductive ProxyState where
   /-- Clean: visible to both `generic` and `async` hardware proxies. -/
   | clean
-  /-- Written by a single leader thread; requires `fence_proxy_async_shared_cta()`. -/
+  /-- Every writing lane executed `fence_proxy_async_shared_cta()`; needs `sync_threads()`. -/
+  | fencedNeedSync
+  /-- Written by a single leader thread (or synchronized); requires `fence_proxy_async_shared_cta()`. -/
   | needsFence
-  /-- Written across multiple threads; requires `sync_threads()` then `fence_proxy_async_shared_cta()`. -/
+  /-- Written across multiple threads; requires `sync_threads()` + `fence_proxy_async_shared_cta()` (either order). -/
   | needsSyncAndFence
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
@@ -401,25 +459,37 @@ instance : LawfulBEq ProxyState where
 /-- Join (worst-case dirty state) of two `ProxyState` values. -/
 def ProxyState.merge (a b : ProxyState) : ProxyState :=
   match a, b with
-  | .needsSyncAndFence, _ | _, .needsSyncAndFence => .needsSyncAndFence
-  | .needsFence, _ | _, .needsFence => .needsFence
-  | .clean, .clean => .clean
+  | .clean, x | x, .clean => x
+  | a, b => if a == b then a else .needsSyncAndFence
 
 /-- True when abstract proxy state `abs` is at least as conservative (dirty) as `conc`. -/
 def ProxyState.subsumes (abs conc : ProxyState) : Bool :=
   match abs, conc with
   | .needsSyncAndFence, _ => true
-  | .needsFence, .needsFence | .needsFence, .clean => true
-  | .clean, .clean => true
-  | _, _ => false
+  | _, .clean => true
+  | a, c => a == c
+
+/-- Step `ProxyState` across a CTA-wide barrier (`sync_threads()` / `cluster_sync()`). -/
+def ProxyState.stepSync : ProxyState → ProxyState
+  | .needsSyncAndFence => .needsFence
+  | .fencedNeedSync => .clean
+  | other => other
+
+/-- Step `ProxyState` across `fence_proxy_async_shared_cta()` (`warpConv` = warp-convergent guard). -/
+def ProxyState.stepFence (warpConv : Bool) : ProxyState → ProxyState
+  | .needsFence => .clean
+  | .needsSyncAndFence => if warpConv then .fencedNeedSync else .needsSyncAndFence
+  | other => other
 
 /-- Intra-warp / CTA generic-to-async proxy state before `cp_async_bulk_tensor_*_s2g`. -/
 inductive S2GProxyState where
   /-- Clean: generic writes have been both proxy-fenced and warp/CTA-synchronized. -/
   | clean
+  /-- Written by a single leader thread; a single-leader `fence_proxy_async_shared_cta()` suffices. -/
+  | leaderNeedFence
   /-- Every writing lane executed `fence_proxy_async_shared_cta()`; needs `sync_mask` / `sync_threads`. -/
   | fencedNeedSync
-  /-- Writing lanes synchronized (or single-leader write); needs `fence_proxy_async_shared_cta()`. -/
+  /-- Multi-lane writers synchronized; EVERY writing lane must still execute `fence_proxy_async_shared_cta()`. -/
   | syncedNeedFence
   /-- Unfenced, unsynchronized multi-lane generic write. -/
   | dirty
@@ -433,6 +503,7 @@ instance : LawfulBEq S2GProxyState where
 def S2GProxyState.merge (a b : S2GProxyState) : S2GProxyState :=
   match a, b with
   | .clean, x | x, .clean => x
+  | .syncedNeedFence, .leaderNeedFence | .leaderNeedFence, .syncedNeedFence => .syncedNeedFence
   | a, b => if a == b then a else .dirty
 
 /-- Subsumption order on `S2GProxyState` (`.dirty` top, `.clean` bottom). -/
@@ -440,6 +511,7 @@ def S2GProxyState.subsumes (abs conc : S2GProxyState) : Bool :=
   match abs, conc with
   | .dirty, _ => true
   | _, .clean => true
+  | .syncedNeedFence, .leaderNeedFence => true
   | a, c => a == c
 
 /-- Step `S2GProxyState` across a full-warp or CTA barrier. -/
@@ -450,7 +522,8 @@ def S2GProxyState.stepSync : S2GProxyState → S2GProxyState
 
 /-- Step `S2GProxyState` across `fence_proxy_async_shared_cta()` (`warpConv` = warp-convergent guard). -/
 def S2GProxyState.stepFence (warpConv : Bool) : S2GProxyState → S2GProxyState
-  | .syncedNeedFence => .clean
+  | .leaderNeedFence => .clean
+  | .syncedNeedFence => if warpConv then .clean else .syncedNeedFence
   | .dirty => if warpConv then .fencedNeedSync else .dirty
   | o => o
 

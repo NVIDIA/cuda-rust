@@ -110,9 +110,9 @@ theorem execBlockOpsCached_eq (cfg : ControlFlowCfg) (b : Nat) (st : CtaState) (
 
 /-- Propagate one sweep across all blocks joining `if/else` diamonds per `visitedPosBodies` phase. -/
 def propagateOnce (cfg : ControlFlowCfg) (clusterBars commitBars : List Nat)
-    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List (BranchCond × Nat)))
+    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List Nat × List (BranchCond × Nat)))
     (inv : StateMap) : StateMap :=
-  metaList.foldl (fun acc (b, isPosBody, blkGuard, inCycle, warpSigBars, succEdges) =>
+  metaList.foldl (fun acc (b, isPosBody, blkGuard, inCycle, warpSigBars, unpairedLit1Bars, succEdges) =>
     let cur := acc.getD b []
     let ops := (cfg.blockAt b).ops
     cur.foldl (fun acc2 st =>
@@ -125,13 +125,13 @@ def propagateOnce (cfg : ControlFlowCfg) (clusterBars commitBars : List Nat)
               | _ => true
             if !enabled then acc3
             else
-              match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
+              match stepEdgeWith clusterBars commitBars warpSigBars unpairedLit1Bars outSt cond with
               | none => acc3
               | some nextSt => joinStateAt acc3 dst nextSt) acc2) acc) inv
 
 /-- Iterate `propagateOnce` `fuel` times until the abstract `StateMap` fixpoint stabilizes. -/
 def propagateLoop (cfg : ControlFlowCfg) (clusterBars commitBars : List Nat)
-    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List (BranchCond × Nat))) :
+    (metaList : List (Nat × Bool × GuardExpr × Bool × List Nat × List Nat × List (BranchCond × Nat))) :
     Nat → StateMap → StateMap
   | 0, inv => inv
   | fuel + 1, inv =>
@@ -148,7 +148,7 @@ def inferStateMap (cfg : ControlFlowCfg) : StateMap :=
       let commitBars := committedTmemBarrierIds cfg
       let metaList := (List.range (n + 1)).map fun b =>
         (b, decide (b ∈ posBodies), activeGuardAt cfg b, isCyclicBlockBool cfg b,
-         warpWaitSignaledBarsAt cfg b, ctaSuccs cfg b)
+         warpWaitSignaledBarsAt cfg b, unpairedLitParity1BarsAt cfg b, ctaSuccs cfg b)
       let init : StateMap := [CtaState.initial cfg] :: List.replicate n []
       propagateLoop cfg clusterBars commitBars metaList (4 * (n + 2)) init
 
@@ -167,6 +167,7 @@ def validStateMap (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap) :
       let inCycle := isCyclicBlockBool cfg b
       let isPos := decide (b ∈ posBodies)
       let warpSigBars := warpWaitSignaledBarsAt cfg b
+      let unpairedLit1Bars := unpairedLitParity1BarsAt cfg b
       let blk := cfg.blockAt b
       cur.all fun st =>
         match execBlockOpsCached cfg b isPos blkGuard inCycle st blk.ops with
@@ -175,7 +176,7 @@ def validStateMap (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMap) :
             (!blk.isReturn || validReturnState requireTmem outSt) &&
             ((enabledCtaSuccs cfg b outSt).all fun (cond, dst) =>
               decide (dst < cfg.blocks.length) &&
-              match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
+              match stepEdgeWith clusterBars commitBars warpSigBars unpairedLit1Bars outSt cond with
               | none => false
               | some nextSt => (inv.getD dst []).any fun dstSt => dstSt.subsumes nextSt)
 
@@ -194,6 +195,7 @@ def validStateBlockAt (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMa
     let inCycle := isCyclicBlockBool cfg b
     let isPos := decide (b ∈ posBodies)
     let warpSigBars := warpWaitSignaledBarsAt cfg b
+    let unpairedLit1Bars := unpairedLitParity1BarsAt cfg b
     let blk := cfg.blockAt b
     cur.all fun st =>
       match execBlockOpsCached cfg b isPos blkGuard inCycle st blk.ops with
@@ -202,7 +204,7 @@ def validStateBlockAt (requireTmem : Bool) (cfg : ControlFlowCfg) (inv : StateMa
           (!blk.isReturn || validReturnState requireTmem outSt) &&
           ((enabledCtaSuccs cfg b outSt).all fun (cond, dst) =>
             decide (dst < cfg.blocks.length) &&
-            match stepEdgeWith clusterBars commitBars warpSigBars outSt cond with
+            match stepEdgeWith clusterBars commitBars warpSigBars unpairedLit1Bars outSt cond with
             | none => false
             | some nextSt => (inv.getD dst []).any fun dstSt => dstSt.subsumes nextSt)
 
@@ -288,7 +290,7 @@ theorem ctaReachable_subsumed {requireTmem : Bool} {cfg : ControlFlowCfg} {inv :
           have hedge_ok := List.all_eq_true.mp hedges (cond, dst) hedgeA
           rcases Bool.and_eq_true_iff.mp hedge_ok with ⟨_, hstep_ok⟩
           have hse : stepEdgeWith (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg)
-              (warpWaitSignaledBarsAt cfg blk) outAbs cond = stepEdge cfg blk outAbs cond := rfl
+              (warpWaitSignaledBarsAt cfg blk) (unpairedLitParity1BarsAt cfg blk) outAbs cond = stepEdge cfg blk outAbs cond := rfl
           rw [hse] at hstep_ok
           cases htrA : stepEdge cfg blk outAbs cond with
           | none => rw [htrA] at hstep_ok; contradiction
@@ -341,7 +343,7 @@ theorem safeCtaExecution_of_stateMap {requireTmem : Bool} {cfg : ControlFlowCfg}
         rcases Bool.and_eq_true_iff.mp he with ⟨hdst, hstep⟩
         refine ⟨of_decide_eq_true hdst, ?_⟩
         have hse : stepEdgeWith (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg)
-            (warpWaitSignaledBarsAt cfg b) outAbs cond = stepEdge cfg b outAbs cond := rfl
+            (warpWaitSignaledBarsAt cfg b) (unpairedLitParity1BarsAt cfg b) outAbs cond = stepEdge cfg b outAbs cond := rfl
         rw [hse] at hstep
         cases hsA : stepEdge cfg b outAbs cond with
         | none => rw [hsA] at hstep; contradiction
@@ -491,7 +493,7 @@ def checkUniformBarriersWith (cfg : ControlFlowCfg) (inv : StateMap) : Bool :=
     ((cfg.blockAt wBlk).ops.all fun | .syncWarp full => full | _ => true) &&
     (activeGuardAt cfg wBlk).isWarpConvergent cfg.blockDimX cfg.blockDimY) &&
   ((exposedPdlDepBlocks cfg).all fun pBlk =>
-    certifyUnreachable cfg (pdlWaitBlocks cfg) 0 pBlk) &&
+    certifyUnreachable cfg (pdlDominatorsFor cfg pBlk) 0 pBlk) &&
   validMbarArrivalCounts cfg &&
   (!((decide (0 < cfg.numBarriers) || hasTmaS2G cfg) && decide (tmemAllocSites cfg = [])) ||
     (validStateMap false cfg inv && checkLoopBackpressure cfg))

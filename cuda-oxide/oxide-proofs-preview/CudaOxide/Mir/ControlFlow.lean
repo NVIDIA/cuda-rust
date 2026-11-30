@@ -243,7 +243,7 @@ def BranchCond.toGuardExpr (c : BranchCond) : GuardExpr :=
   | .coord g => g
   | .warpUniform => .warpDiv
   | .unknown => .unknown
-  | .always | .mbarReady _ _ _ | .mbarSpin _ | .posLoopExit _ | .uniform => .tr
+  | .always | .mbarReady .. | .mbarSpin _ | .posLoopExit _ | .uniform _ => .tr
 
 /-- Memoizable 1-argument pre-extracted `(tbl, reach0, branchReachSets)` summary for `activeGuardAt`. -/
 def cfgGuardSummary (cfg : ControlFlowCfg) :
@@ -318,10 +318,10 @@ def ctaSuccs (cfg : ControlFlowCfg) (b : Nat) : List (BranchCond × Nat) :=
   let succs := (cfg.blockAt b).succs
   match succs with
   | [(.coord g0, d0), (.coord g1, d1)] =>
-      if d0 != d1 && existsValidThread cfg g0 && !g0.hasUnknown
+      if d0 != d1 && existsValidThread cfg g0 && !g0.hasUnknown && !g0.hasClusterRankFilter
           && canReachAvoiding cfg d0 d1 [b] && postDominatesFromBool cfg d0 d1 then
         [(.coord g0, d0)]
-      else if d0 != d1 && existsValidThread cfg g1 && !g1.hasUnknown
+      else if d0 != d1 && existsValidThread cfg g1 && !g1.hasUnknown && !g1.hasClusterRankFilter
           && canReachAvoiding cfg d1 d0 [b] && postDominatesFromBool cfg d1 d0 then
         [(.coord g1, d1)]
       else
@@ -349,6 +349,31 @@ def priorTmemIssueReaches (cfg : ControlFlowCfg) (curBlk : Nat) : Bool :=
     ((cfg.blockAt bi).ops.any fun | .tmemAsyncIssue _ _ => true | _ => false) &&
     canReachAvoiding cfg bi curBlk []
 
+/-- Strip intra-warp `.unknown` / `.warpDiv` / `.warpElect` conjuncts so `activeWarpsOfGuard` extracts
+    the outer 32-lane warp partition even inside per-lane runtime branches (`if lane < bias.len()`). -/
+def GuardExpr.stripIntraWarpForWarps : GuardExpr → GuardExpr
+  | .unknown | .warpDiv | .warpElect | .notWarpElect => .tr
+  | .and p q => (p.stripIntraWarpForWarps).conj (q.stripIntraWarpForWarps)
+  | g => g
+
+/-- Active 32-lane warp indices `0 .. numWarps - 1` selected by `g` in a 1D block. -/
+def activeWarpsOfGuard (cfg : ControlFlowCfg) (g : GuardExpr) : List Nat :=
+  let nWarps := (cfg.blockDimX + 31) / 32
+  let gw := g.stripIntraWarpForWarps
+  (List.range nWarps).filter fun w =>
+    gw.evalBool (w * 32) 0 0 0 == some true
+
+/-- True when a warp-subset `namedBarrier` under `blkGuard` (`threadCount` threads) covers every warp in `cfg`
+    that executes `tmemLoad` or `tmemStore`. -/
+def namedBarrierCoversTmemUsers (cfg : ControlFlowCfg) (blkGuard : GuardExpr) (threadCount : Nat) : Bool :=
+  let partWarps := activeWarpsOfGuard cfg blkGuard
+  partWarps.length * 32 == threadCount &&
+  (List.range cfg.blocks.length).all fun b =>
+    let touchesTmem := (cfg.blockAt b).ops.any fun
+      | .tmemLoad _ | .tmemStore _ => true
+      | _ => false
+    !touchesTmem || (activeWarpsOfGuard cfg (activeGuardAt cfg b)).all (· ∈ partWarps)
+
 /-- Single-step operational semantics for one `CfgOp` inside block `curBlk`.
     Returns `none` immediately if any hardware ordering, proxy, barrier, or warp rule fails. -/
 def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle : Bool)
@@ -359,12 +384,8 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
       let cleanDone := !st.mmaHazard && st.pendingLoads.isEmpty
       some
         { st with
-          sharedProxy := st.sharedProxy.map fun
-            | .needsSyncAndFence => .needsFence
-            | other => other
-          barProxy := st.barProxy.map fun
-            | .needsSyncAndFence => .needsFence
-            | other => other
+          sharedProxy := st.sharedProxy.map ProxyState.stepSync
+          barProxy := st.barProxy.map ProxyState.stepSync
           barState := st.barState.map fun
             | .initUnsynced => .syncedIdle
             | other => other
@@ -387,13 +408,9 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
         let cleanDone := !st.mmaHazard && st.pendingLoads.isEmpty
         some
           { st with
-            sharedProxy := st.sharedProxy.map fun
-              | .needsSyncAndFence => .needsFence
-              | other => other
+            sharedProxy := st.sharedProxy.map ProxyState.stepSync
             sharedClusterSynced := List.replicate st.sharedClusterSynced.length true
-            barProxy := st.barProxy.map fun
-              | .needsSyncAndFence => .needsFence
-              | other => other
+            barProxy := st.barProxy.map ProxyState.stepSync
             barState := st.barState.map fun
               | .initUnsynced => .syncedIdle
               | other => other
@@ -404,16 +421,94 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             clusterSyncedSinceTmemUse := cleanDone
             s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
             s2gWait := st.s2gWait.map S2GWaitState.stepSync }
+  | .clusterArrive _ =>
+      if cfg.clusterDimX ≤ 1 || blkGuard != .tr then
+        none
+      else
+        some st
+  | .clusterWait ordered =>
+      if cfg.clusterDimX ≤ 1 || blkGuard != .tr then
+        none
+      else if !ordered then
+        some st
+      else
+        let cleanDone := !st.mmaHazard && st.pendingLoads.isEmpty
+        some
+          { st with
+            sharedProxy := st.sharedProxy.map ProxyState.stepSync
+            sharedClusterSynced := List.replicate st.sharedClusterSynced.length true
+            barProxy := st.barProxy.map ProxyState.stepSync
+            barState := st.barState.map fun
+              | .initUnsynced => .syncedIdle
+              | other => other
+            clusterLaunched := true
+            allocClusterSynced := true
+            unFencedTmemLoad := if cleanDone then false else st.unFencedTmemLoad
+            syncedSinceTmemUse := cleanDone
+            clusterSyncedSinceTmemUse := cleanDone
+            s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
+            s2gWait := st.s2gWait.map S2GWaitState.stepSync }
+  | .warpElect fullMask =>
+      if !fullMask || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY || blkGuard.hasWarpElect then
+        none
+      else
+        some st
+  | .namedBarrier id threadCount aligned =>
+      let ctaThreads := cfg.blockDimX * cfg.blockDimY
+      if id ≥ 16 || threadCount == 0 || threadCount % 32 != 0 || threadCount > ctaThreads
+          || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY then
+        none
+      else if aligned && (activeWarpsOfGuard cfg blkGuard).length * 32 != threadCount then
+        none
+      else if threadCount == ctaThreads then
+        let cleanDone := !st.mmaHazard && st.pendingLoads.isEmpty
+        some
+          { st with
+            sharedProxy := st.sharedProxy.map ProxyState.stepSync
+            barProxy := st.barProxy.map ProxyState.stepSync
+            barState := st.barState.map fun
+              | .initUnsynced => .syncedIdle
+              | other => other
+            unFencedTmemLoad := if cleanDone then false else st.unFencedTmemLoad
+            syncedSinceTmemUse := cleanDone
+            s2gProxy := st.s2gProxy.map S2GProxyState.stepSync
+            s2gWait := st.s2gWait.map S2GWaitState.stepSync }
+      else if namedBarrierCoversTmemUsers cfg blkGuard threadCount then
+        let cleanDone := !st.mmaHazard && st.pendingLoads.isEmpty
+        some
+          { st with
+            unFencedTmemLoad := if cleanDone then false else st.unFencedTmemLoad
+            syncedSinceTmemUse := cleanDone }
+      else
+        some st
+  | .multicastMaskCheck maskMax =>
+      if cfg.clusterDimX ≤ 1 || maskMax == 0 || maskMax ≥ (1 <<< cfg.clusterDimX) then
+        none
+      else
+        some st
+  | .mbarClusterFanIn _ _ =>
+      if cfg.clusterDimX ≤ 1 then none else some st
+  | .cpAsyncIssue s =>
+      if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length || s ≥ st.s2gWait.length then
+        none
+      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .inFlight != .idle then
+        none
+      else
+        let merged := ProxyState.merge (st.sharedProxy.getD s .clean) .needsSyncAndFence
+        let s2gMerged := S2GProxyState.merge (st.s2gProxy.getD s .clean) .dirty
+        some
+          { st with
+            sharedProxy := st.sharedProxy.set s merged
+            sharedClusterSynced := st.sharedClusterSynced.set s false
+            s2gProxy := st.s2gProxy.set s s2gMerged }
+  | .cpAsyncCommitGroup | .cpAsyncWaitGroup _ =>
+      some st
   | .proxyFenceAsyncShared =>
       let warpConv := blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY
       some
         { st with
-          sharedProxy := st.sharedProxy.map fun
-            | .needsFence => .clean
-            | other => other
-          barProxy := st.barProxy.map fun
-            | .needsFence => .clean
-            | other => other
+          sharedProxy := st.sharedProxy.map (ProxyState.stepFence warpConv)
+          barProxy := st.barProxy.map (ProxyState.stepFence warpConv)
           s2gProxy := st.s2gProxy.map (S2GProxyState.stepFence warpConv) }
   | .sharedRead s =>
       if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length then
@@ -437,7 +532,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
       else
         let dirty : ProxyState := if leaderClean then .needsFence else .needsSyncAndFence
         let merged := ProxyState.merge (st.sharedProxy.getD s .clean) dirty
-        let s2gDirty : S2GProxyState := if leaderClean then .syncedNeedFence else .dirty
+        let s2gDirty : S2GProxyState := if leaderClean then .leaderNeedFence else .dirty
         let s2gMerged := S2GProxyState.merge (st.s2gProxy.getD s .clean) s2gDirty
         some
           { st with
@@ -644,12 +739,35 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
       | _ => none
   | .tmemLoadUse ldId =>
       if ldId ∈ st.pendingLoads then none else some st
-  | .tmemStoreWait =>
+  | .tmemStore drainsLoads =>
+      if !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY then
+        none
+      else if st.mmaHazard || st.unFencedMbarWait
+          || (!drainsLoads && (st.unFencedTmemLoad || !st.pendingLoads.isEmpty)) then
+        none
+      else
+        match st.tmemPhase with
+        | .allocated _ _ =>
+            if !st.allocClusterSynced then none
+            else
+              some
+                { st with
+                  syncedSinceTmemUse := false
+                  clusterSyncedSinceTmemUse := false }
+        | _ => none
+  | .tmemStoreWait retiredLdIds =>
       if !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY then
         none
       else
         match st.tmemPhase with
-        | .allocated _ _ => some st
+        | .allocated _ _ =>
+            let remLoads := st.pendingLoads.filter (· ∉ retiredLdIds)
+            let clearedLoads := !retiredLdIds.isEmpty && remLoads.isEmpty
+            some
+              { st with
+                pendingLoads := remLoads
+                tmemCommitReady := true
+                unFencedTmemLoad := if clearedLoads then false else st.unFencedTmemLoad }
         | _ => none
   | .tmemFenceBeforeSync =>
       if !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY || !st.pendingLoads.isEmpty then
@@ -730,8 +848,30 @@ def barSignalBlocks (cfg : ControlFlowCfg) (barId : Nat) : List Nat :=
       | .mbarArriveExpectTx bid _ _ | .tmemCommit bid _ _ => bid == barId
       | _ => false
 
+/-- Collect acyclic `.uniform` split `(uniKey, armIdx)` pairs that strictly gate block `b`. -/
+def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List (Nat × Nat) :=
+  let reach0 := reachableNodesAvoiding cfg 0 []
+  if !reach0.contains b then []
+  else
+    (List.range cfg.blocks.length).filterMap fun u =>
+      if u == b || !reach0.contains u || isCyclicBlockBool cfg u || canReachAvoiding cfg 0 b [u] then
+        none
+      else
+        match (cfg.blockAt u).condVarOpt, (cfg.blockAt u).succs with
+        | some cv, [(.uniform uk0, d0), (.uniform uk1, d1)] =>
+            if uk0 ≥ 2 && uk1 ≥ 2 then
+              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (uk0 / 2, uk0 % 2)
+              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (uk1 / 2, uk1 % 2)
+              else none
+            else
+              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (cv + 10000000, 0)
+              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (cv + 10000000, 1)
+              else none
+        | _, _ => none
+
 /-- True when `barId` is signaled either by a distinct warp outside `srcBlk`'s warp guard, or
-    along an intra-warp path reachable from entry `0` strictly before `srcBlk`. -/
+    along an intra-warp path reachable from entry `0` strictly before `srcBlk`, with matching
+    outer `.uniform` branch guards so the producer cannot skip its arrival while `srcBlk` waits. -/
 def validWarpWaitSignal (cfg : ControlFlowCfg) (srcBlk barId : Nat) : Bool :=
   let waitGuard := activeGuardAt cfg srcBlk
   if !waitGuard.hasWarpFilter then
@@ -739,9 +879,12 @@ def validWarpWaitSignal (cfg : ControlFlowCfg) (srcBlk barId : Nat) : Bool :=
   else
     let sigBlks := barSignalBlocks cfg barId
     let waitWarp := waitGuard.exactWarpOpt cfg.blockDimX cfg.blockDimY
+    let waitUni := uniformGuardsAt cfg srcBlk
     sigBlks.any fun sBlk =>
       let sigGuard := activeGuardAt cfg sBlk
       let sigWarp := sigGuard.exactWarpOpt cfg.blockDimX cfg.blockDimY
+      let sigUni := uniformGuardsAt cfg sBlk
+      let uniAgrees := sigUni.all (· ∈ waitUni)
       let otherWarp :=
         match waitWarp, sigWarp with
         | some wW, some wS => wW != wS
@@ -750,8 +893,9 @@ def validWarpWaitSignal (cfg : ControlFlowCfg) (srcBlk barId : Nat) : Bool :=
             existsValidThread cfg (.and sigGuard (waitGuard.negate))
         | none, some wS => waitGuard.evalBool (wS * 32) 0 0 == some false
         | none, none => false
-      otherWarp ||
-        (sBlk != srcBlk && canReachAvoiding cfg 0 sBlk [srcBlk] && canReachAvoiding cfg sBlk srcBlk [])
+      uniAgrees &&
+      (otherWarp ||
+        (sBlk != srcBlk && canReachAvoiding cfg 0 sBlk [srcBlk] && canReachAvoiding cfg sBlk srcBlk []))
 
 /-- Barrier IDs signaled across CTAs (remote `mbarrier_arrive_cluster`, `_cg2`/multicast TMA,
     multicast `clc_try_cancel_multicast`, or `_cg2`/multicast `tcgen05_commit`), requiring a
@@ -777,14 +921,32 @@ def committedTmemBarrierIds (cfg : ControlFlowCfg) : List Nat :=
         | .tmemCommit b _ _ => b == barId
         | _ => false
 
-/-- Apply an outgoing terminator edge label `cond` using precomputed `(clusterBars, commitBars, warpSigBars)`. -/
-def stepEdgeWith (clusterBars commitBars warpSigBars : List Nat) (st : CtaState) (cond : BranchCond) :
+/-- Barriers where a literal-parity-`1` wait at `srcBlk` executes before any `!isLitParity1` wait on `barId`
+    can reach `srcBlk` (meaning `barId` is still in hardware phase `0`, so `parity = 1` returns `true` without waiting). -/
+def unpairedLitParity1BarsAt (cfg : ControlFlowCfg) (srcBlk : Nat) : List Nat :=
+  let lit1Bars := ((cfg.blockAt srcBlk).succs).filterMap fun
+    | (.mbarReady bid _ _ true _, _) => some bid
+    | _ => none
+  if lit1Bars.isEmpty then []
+  else
+    lit1Bars.filter fun barId =>
+      let hasPriorNonLit1 := (List.range cfg.blocks.length).any fun b =>
+        b != srcBlk &&
+        ((cfg.blockAt b).succs.any fun
+          | (.mbarReady bid _ _ isLit1 _, _) => bid == barId && !isLit1
+          | _ => false) &&
+        canReachAvoiding cfg b srcBlk []
+      !hasPriorNonLit1
+
+/-- Apply an outgoing terminator edge label `cond` using precomputed `(clusterBars, commitBars, warpSigBars, unpairedLit1Bars)`. -/
+def stepEdgeWith (clusterBars commitBars warpSigBars unpairedLit1Bars : List Nat) (st : CtaState) (cond : BranchCond) :
     Option CtaState :=
   match cond with
-  | .mbarReady barId initFree waitKind =>
+  | .mbarReady barId initFree waitKind isLitParity1 _ =>
+      let noWait := waitKind == .clusterRelaxed || (isLitParity1 && barId ∈ unpairedLit1Bars)
       if barId ∈ clusterBars && waitKind == .ctaAcquire then
         none
-      else if waitKind == .clusterRelaxed && st.sharedPendingTma.any (barId ∈ ·) then
+      else if noWait && st.sharedPendingTma.any (barId ∈ ·) then
         none
       else
         let crossWarpSig := barId ∈ warpSigBars
@@ -798,9 +960,9 @@ def stepEdgeWith (clusterBars commitBars warpSigBars : List Nat) (st : CtaState)
           let isCommitBar :=
             barId ∈ st.tmemCommitBars || (crossWarpSig && barId ∈ commitBars)
           let nextCommitReady :=
-            if isCommitBar && !st.mmaHazard then true else st.tmemCommitReady
+            if !noWait && isCommitBar && !st.mmaHazard then true else st.tmemCommitReady
           let nextPendingTma :=
-            if waitKind == .clusterRelaxed then st.sharedPendingTma
+            if noWait then st.sharedPendingTma
             else st.sharedPendingTma.map (·.filter (· != barId))
           some
             { st with
@@ -814,7 +976,7 @@ def stepEdgeWith (clusterBars commitBars warpSigBars : List Nat) (st : CtaState)
       | _ => none
   | .posLoopExit bodyBlk =>
       if bodyBlk ∈ st.visitedPosBodies then some st else none
-  | .always | .coord _ | .uniform | .warpUniform | .unknown => some st
+  | .always | .coord _ | .uniform _ | .warpUniform | .unknown => some st
 
 /-- Precompute the list of barriers satisfying `validWarpWaitSignal cfg srcBlk` at block `srcBlk`. -/
 def warpWaitSignaledBarsAt (cfg : ControlFlowCfg) (srcBlk : Nat) : List Nat :=
@@ -823,7 +985,7 @@ def warpWaitSignaledBarsAt (cfg : ControlFlowCfg) (srcBlk : Nat) : List Nat :=
 /-- Apply an outgoing terminator edge label `cond` from `srcBlk` to post-block state `st`. -/
 def stepEdge (cfg : ControlFlowCfg) (srcBlk : Nat) (st : CtaState) (cond : BranchCond) : Option CtaState :=
   stepEdgeWith (clusterSignaledBarrierIds cfg) (committedTmemBarrierIds cfg)
-    (warpWaitSignaledBarsAt cfg srcBlk) st cond
+    (warpWaitSignaledBarsAt cfg srcBlk) (unpairedLitParity1BarsAt cfg srcBlk) st cond
 
 /-- True when `st` is a clean CTA return state (no leaked `TMEM`, no uncommitted MMA,
     and no un-awaited `tcgen05_ld` registers). -/
@@ -839,9 +1001,12 @@ def validReturnState (requireTmem : Bool) (st : CtaState) : Bool :=
       | .allocated _ _ | .conflict => false
   phaseOk && !st.mmaHazard && st.pendingLoads.isEmpty && !st.s2gNeedsCommit && !st.s2gPendingDrain
 
-/-- True when `cfg` contains at least one `.tmaCopyS2G` async bulk store operation. -/
+/-- True when `cfg` contains `.tmaCopyS2G`, `.cpAsyncIssue`, or cross-CTA `.dsmemAccess` operations. -/
 def hasTmaS2G (cfg : ControlFlowCfg) : Bool :=
-  cfg.blocks.any fun blk => blk.ops.any fun | .tmaCopyS2G _ => true | _ => false
+  cfg.blocks.any fun blk =>
+    blk.ops.any fun
+      | .tmaCopyS2G _ | .cpAsyncIssue _ | .dsmemAccess _ => true
+      | _ => false
 
 /-- Indices of all basic blocks in `cfg` terminating in `mir.return`. -/
 def returnBlocks (cfg : ControlFlowCfg) : List Nat :=
@@ -851,7 +1016,7 @@ def returnBlocks (cfg : ControlFlowCfg) : List Nat :=
 def isCtaUniformSplit (cfg : ControlFlowCfg) (u : Nat) : Bool :=
   ((cfg.blockAt u).succs).all fun (bc, _) =>
     match bc with
-    | .always | .uniform | .posLoopExit _ => true
+    | .always | .uniform _ | .posLoopExit _ => true
     | _ => false
 
 /-- Build the reversed CFG (`v -> u` for every edge `u -> v` in `cfg`, `u, v < cfg.blocks.length`)
@@ -866,28 +1031,35 @@ def reverseCfg (cfg : ControlFlowCfg) : ControlFlowCfg :=
       else acc2) acc) (List.replicate n {})
   { cfg with blocks := revBlocks }
 
-/-- Indices of all basic blocks in `cfg` containing at least one `.syncThreads` or `.clusterSync` barrier. -/
+/-- Indices of all basic blocks in `cfg` containing a CTA-wide barrier (`.syncThreads`, `.clusterSync`,
+    `.clusterArrive`, `.clusterWait`, or full-CTA `.namedBarrier`). -/
 def syncBarrierBlocks (cfg : ControlFlowCfg) : List Nat :=
+  let ctaThreads := cfg.blockDimX * cfg.blockDimY
   (List.range cfg.blocks.length).filter fun b =>
-    (cfg.blockAt b).ops.any fun op => op == .syncThreads || op == .clusterSync
+    (cfg.blockAt b).ops.any fun
+      | .syncThreads | .clusterSync | .clusterArrive _ | .clusterWait _ => true
+      | .namedBarrier _ cnt _ => cnt == ctaThreads
+      | _ => false
 
 /-- Indices of all basic blocks in `cfg` containing a `.syncWarp` or `.warpSyncFull` collective. -/
 def warpSyncBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     (cfg.blockAt b).ops.any fun | .warpSyncFull | .syncWarp _ => true | _ => false
 
-/-- Indices of all basic blocks in `cfg` containing `.clusterSync`. -/
+/-- Indices of all basic blocks in `cfg` containing an ordered cluster synchronization (`.clusterSync` or `.clusterWait true`). -/
 def clusterSyncBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
-    (cfg.blockAt b).ops.any (· == .clusterSync)
+    (cfg.blockAt b).ops.any fun
+      | .clusterSync | .clusterWait true => true
+      | _ => false
 
-/-- Indices of all basic blocks in `cfg` whose `.dsmemAccess` is not followed by `.clusterSync` in the same block. -/
+/-- Indices of all basic blocks in `cfg` whose `.dsmemAccess` is not followed by an ordered cluster barrier in the same block. -/
 def unsyncedDsmemBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     (cfg.blockAt b).ops.foldl (fun dirty op =>
       match op with
       | .dsmemAccess _ => true
-      | .clusterSync => false
+      | .clusterSync | .clusterWait true => false
       | _ => dirty) false
 
 /-- Cyclic basic blocks in `cfg` containing `.syncThreads` or `.clusterSync`. -/
@@ -915,61 +1087,171 @@ def signaledMbarReadyBlocks (cfg : ControlFlowCfg) : List Nat :=
   let sig := signaledBarrierIds cfg
   let raw := cfg.blocks.flatMap fun blk =>
     blk.succs.filterMap fun
-      | (.mbarReady barId _ _, dst) => if barId ∈ sig then some dst else none
+      | (.mbarReady barId _ _ _ _, dst) => if barId ∈ sig then some dst else none
       | _ => none
   raw.filter fun dst => activeGuardAt cfg dst == .tr
 
-/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
+/-- Total number of `sync_threads()` / `cluster_sync()` / `sync_mask()` / `warpSyncFull` / `namedBarrier` / `gridDep*` operations plus signaled `mbarrier` wait edges in `cfg`. -/
 def countEffectiveBarriers (cfg : ControlFlowCfg) : Nat :=
   let syncCount := (cfg.blocks.map fun blk =>
     (blk.ops.filter fun
-      | .syncThreads | .clusterSync | .warpSyncFull | .syncWarp _ | .gridDepWait | .gridDepTrigger => true
+      | .syncThreads | .clusterSync | .clusterArrive _ | .clusterWait _
+      | .namedBarrier _ _ _ | .cpAsyncWaitGroup _
+      | .warpSyncFull | .syncWarp _ | .gridDepWait | .gridDepTrigger => true
       | _ => false).length).sum
   let sig := signaledBarrierIds cfg
   let mbarCount := (cfg.blocks.flatMap fun blk =>
     blk.succs.filterMap fun
-      | (.mbarReady barId _ _, dst) => if barId ∈ sig then some dst else none
+      | (.mbarReady barId _ _ _ _, dst) => if barId ∈ sig then some dst else none
       | _ => none).length
   syncCount + mbarCount
 
-/-- Triples `(prodBlk, consBlk, backpressureBlocks)` for cyclic async TMA and `TMEM` loops.
-    Every loop backedge from `consBlk` (and every self-cycle of a `TmaCopyG2S` producer when
-    consumers read its buffer) must cross `backpressureBlocks`. -/
+/-- Blocks containing `mbarrier_inval(&BAR)` (`CfgOp.mbarInval barId`). -/
+def mbarInvalBlocks (cfg : ControlFlowCfg) (barId : Nat) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any fun | .mbarInval bid => bid == barId | _ => false
+
+/-- Warp-convergent blocks containing `fence_proxy_async_shared_cta()`. -/
+def warpConvProxyFenceBlocks (cfg : ControlFlowCfg) : List Nat :=
+  (List.range cfg.blocks.length).filter fun b =>
+    ((cfg.blockAt b).ops.any (· == .proxyFenceAsyncShared)) &&
+    (activeGuardAt cfg b).isWarpConvergent cfg.blockDimX cfg.blockDimY
+
+/-- True when block `b` executes a warp-convergent `proxyFenceAsyncShared` after its last `.sharedRead s`. -/
+def hasIntraBlockPostReadFence (cfg : ControlFlowCfg) (b s : Nat) : Bool :=
+  (activeGuardAt cfg b).isWarpConvergent cfg.blockDimX cfg.blockDimY &&
+  (cfg.blockAt b).ops.foldl (fun fenced op =>
+    match op with
+    | .sharedRead sid => if sid == s then false else fenced
+    | .proxyFenceAsyncShared => true
+    | _ => fenced) false
+
+/-- Triples `(dstBlk, srcBlk, requiredInterveningBlocks)` for cyclic async TMA/`TMEM` back-pressure
+    and cross-warp / multicast / proxy / `mbarrier` re-init path-ordering invariants. -/
 def loopBackpressurePairs (cfg : ControlFlowCfg) : List (Nat × Nat × List Nat) :=
   let indices := List.range cfg.blocks.length
   let syncs := syncBarrierBlocks cfg
+  let cSyncs := clusterSyncBlocks cfg
   let sig := signaledBarrierIds cfg
   let committed := committedTmemBarrierIds cfg
+  let fBlks := if !(cfg.blocks.any fun blk => blk.ops.any fun | .sharedRead _ => true | _ => false) then []
+    else warpConvProxyFenceBlocks cfg
   let tmaPairs := (List.range cfg.numShared).flatMap fun s =>
-    let prodPair := indices.findSome? fun b =>
-      (cfg.blockAt b).ops.findSome? fun
-        | .tmaCopyG2S sid bid _ _ => if sid == s then some (b, bid) else none
-        | _ => none
-    match prodPair with
-    | none => []
-    | some (prodBlk, tmaBar) =>
-        if !isCyclicBlockBool cfg prodBlk then
-          []
+    let cycProds := indices.filterMap fun b =>
+      match (cfg.blockAt b).ops.findSome? (fun | .tmaCopyG2S sid bid _ _ => if sid == s then some (b, bid) else none | _ => none) with
+      | some p => if isCyclicBlockBool cfg b then some p else none
+      | none => none
+    cycProds.flatMap fun (prodBlk, tmaBar) =>
+      let emptyReadyBlks := cfg.blocks.flatMap fun blk =>
+        blk.succs.filterMap fun
+          | (.mbarReady bid _ _ _ _, dst) => if bid != tmaBar && bid ∈ sig then some dst else none
+          | _ => none
+      let bp := syncs ++ emptyReadyBlks
+      let consumers := indices.filter fun b =>
+        b != prodBlk &&
+        (cfg.blockAt b).ops.any fun
+          | .sharedRead sid => sid == s
+          | .tmemAsyncIssue smems _ => s ∈ smems
+          | _ => false
+      let crossPairs := consumers.filterMap fun consBlk =>
+        if canReachAvoiding cfg consBlk prodBlk [] then some (prodBlk, consBlk, bp) else none
+      let ringSelfPairs :=
+        if consumers.isEmpty then []
         else
-          let emptyReadyBlks := cfg.blocks.flatMap fun blk =>
-            blk.succs.filterMap fun
-              | (.mbarReady bid _ _, dst) => if bid != tmaBar && bid ∈ sig then some dst else none
-              | _ => none
-          let bp := syncs ++ emptyReadyBlks
-          let consumers := indices.filter fun b =>
-            b != prodBlk &&
-            (cfg.blockAt b).ops.any fun
-              | .sharedRead sid => sid == s
-              | .tmemAsyncIssue smems _ => s ∈ smems
-              | _ => false
-          let crossPairs := consumers.filterMap fun consBlk =>
-            if canReachAvoiding cfg consBlk prodBlk [] then some (prodBlk, consBlk, bp) else none
-          let ringSelfPairs :=
-            if consumers.isEmpty then []
-            else
-              ((cfg.blockAt prodBlk).succs.map Prod.snd).filterMap fun succBlk =>
-                if canReachAvoiding cfg succBlk prodBlk [] then some (prodBlk, succBlk, bp) else none
-          crossPairs ++ ringSelfPairs
+          ((cfg.blockAt prodBlk).succs.map Prod.snd).filterMap fun succBlk =>
+            if canReachAvoiding cfg succBlk prodBlk [] then some (prodBlk, succBlk, bp) else none
+      let readBlks := indices.filter fun rBlk =>
+        ((cfg.blockAt rBlk).ops.any fun | .sharedRead sid => sid == s | _ => false) &&
+        isCyclicBlockBool cfg rBlk &&
+        !hasIntraBlockPostReadFence cfg rBlk s
+      let reuseProxyPairs :=
+        if readBlks.isEmpty then []
+        else
+          let emptyArrBlks := indices.filter fun aBlk =>
+            ((cfg.blockAt aBlk).ops.any fun | .mbarArrive bid _ _ => bid != tmaBar | _ => false) &&
+            isCyclicBlockBool cfg aBlk
+          readBlks.flatMap fun rBlk =>
+            let targets := (prodBlk :: emptyArrBlks).filter fun t =>
+              t != rBlk && canReachAvoiding cfg rBlk t []
+            targets.map fun t => (t, rBlk, fBlks.filter (· != rBlk))
+      crossPairs ++ ringSelfPairs ++ reuseProxyPairs
+  let warpWaitToWideRead := (List.range cfg.numShared).flatMap fun s =>
+    let tmaBars := cfg.blocks.flatMap fun blk =>
+      blk.ops.filterMap fun
+        | .tmaCopyG2S sid bid _ _ => if sid == s then some bid else none
+        | _ => none
+    if tmaBars.isEmpty then []
+    else
+      let wideReads := indices.filter fun rBlk =>
+        ((cfg.blockAt rBlk).ops.any fun | .sharedRead sid => sid == s | _ => false) &&
+        !(activeGuardAt cfg rBlk).hasWarpFilter &&
+        !(activeGuardAt cfg rBlk).hasClusterRankFilter
+      if wideReads.isEmpty then []
+      else
+        let subWaitDsts := indices.flatMap fun wBlk =>
+          let cand := (cfg.blockAt wBlk).succs.filterMap fun
+            | (.mbarReady bid _ _ _ _, dst) => if bid ∈ tmaBars then some dst else none
+            | _ => none
+          if cand.isEmpty || !(activeGuardAt cfg wBlk).hasWarpFilter then [] else cand
+        subWaitDsts.flatMap fun wDst =>
+          wideReads.filterMap fun rBlk =>
+            if canReachAvoiding cfg wDst rBlk [] then some (rBlk, wDst, syncs) else none
+  let mcRankWaitPairs := (List.range cfg.numShared).flatMap fun s =>
+    let mcBars := cfg.blocks.flatMap fun blk =>
+      blk.ops.filterMap fun
+        | .tmaCopyG2S sid bid _ true => if sid == s then some bid else none
+        | _ => none
+    if mcBars.isEmpty then []
+    else
+      let reads := indices.filter fun rBlk =>
+        (cfg.blockAt rBlk).ops.any fun | .sharedRead sid => sid == s | _ => false
+      if reads.isEmpty then []
+      else
+        let unfilteredReady := indices.flatMap fun wBlk =>
+          let cand := (cfg.blockAt wBlk).succs.filterMap fun
+            | (.mbarReady bid _ wk _ _, dst) =>
+                if bid ∈ mcBars && wk != .clusterRelaxed then some dst else none
+            | _ => none
+          if cand.isEmpty || (activeGuardAt cfg wBlk).hasClusterRankFilter then [] else cand
+        reads.map fun rBlk => (rBlk, 0, unfilteredReady)
+  let reinitPairs := (List.range cfg.numBarriers).flatMap fun barId =>
+    let initBlks := indices.filter fun b =>
+      (cfg.blockAt b).ops.any fun | .mbarInit bid _ => bid == barId | _ => false
+    if initBlks.length ≤ 1 && !(initBlks.any (isCyclicBlockBool cfg)) then []
+    else
+      let invalBlks := mbarInvalBlocks cfg barId
+      initBlks.flatMap fun i1 =>
+        let postSyncs := syncs.filter fun sb => sb != i1 && canReachAvoiding cfg i1 sb []
+        postSyncs.flatMap fun sb =>
+          initBlks.filterMap fun i2 =>
+            if canReachAvoiding cfg sb i2 [] then some (i2, sb, invalBlks) else none
+  let mcInitPublishPairs := (clusterSignaledBarrierIds cfg).flatMap fun barId =>
+    let initBlks := indices.filter fun b =>
+      (cfg.blockAt b).ops.any fun | .mbarInit bid _ => bid == barId | _ => false
+    let mcUseBlks := indices.filter fun b =>
+      (cfg.blockAt b).ops.any fun
+        | .mbarArrive bid true _ | .mbarArriveExpectTx bid _ true => bid == barId
+        | .tmaCopyG2S _ bid isCg2 isMc => bid == barId && (isCg2 || isMc)
+        | .clcTryCancel _ bid true => bid == barId
+        | .tmemCommit bid isCg2 isMc => bid == barId && (isCg2 || isMc)
+        | _ => false
+    initBlks.flatMap fun iBlk =>
+      mcUseBlks.filterMap fun uBlk =>
+        if iBlk != uBlk && canReachAvoiding cfg iBlk uBlk [] then
+          some (uBlk, iBlk, cSyncs.filter (· != iBlk))
+        else none
+  let tmemSeedPairs :=
+    let stBlks := indices.filter fun b =>
+      (cfg.blockAt b).ops.foldl (fun dirty op =>
+        match op with
+        | .tmemStore _ => true
+        | .syncThreads | .clusterSync => false
+        | _ => dirty) false
+    let mmaBlks := indices.filter fun b =>
+      (cfg.blockAt b).ops.any fun | .tmemAsyncIssue _ _ => true | _ => false
+    stBlks.flatMap fun stBlk =>
+      mmaBlks.filterMap fun mBlk =>
+        if canReachAvoiding cfg stBlk mBlk [] then some (mBlk, stBlk, syncs.filter (· != stBlk)) else none
   let tmemProds := indices.filter fun b =>
     isCyclicBlockBool cfg b &&
     (cfg.blockAt b).ops.any fun
@@ -981,13 +1263,13 @@ def loopBackpressurePairs (cfg : ControlFlowCfg) : List (Nat × Nat × List Nat)
       | _ => false
   let tmemEmptyReady := cfg.blocks.flatMap fun blk =>
     blk.succs.filterMap fun
-      | (.mbarReady bid _ _, dst) => if !(bid ∈ committed) && bid ∈ sig then some dst else none
+      | (.mbarReady bid _ _ _ _, dst) => if !(bid ∈ committed) && bid ∈ sig then some dst else none
       | _ => none
   let tmemBp := syncs ++ tmemEmptyReady
   let tmemPairs := tmemProds.flatMap fun pBlk =>
     tmemCons.filterMap fun cBlk =>
       if pBlk != cBlk && canReachAvoiding cfg cBlk pBlk [] then some (pBlk, cBlk, tmemBp) else none
-  tmaPairs ++ tmemPairs
+  tmaPairs ++ warpWaitToWideRead ++ mcRankWaitPairs ++ reinitPairs ++ mcInitPublishPairs ++ tmemSeedPairs ++ tmemPairs
 
 /-- Column counts passed to all `tcgen05_alloc` operations in `cfg`. -/
 def tmemAllocSites (cfg : ControlFlowCfg) : List Nat :=
@@ -1009,7 +1291,8 @@ def exposedSharedReadBlocks (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     let (_, exposed) := (cfg.blockAt b).ops.foldl (fun (written, exp) op =>
       match op with
-      | .sharedWrite sid | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ =>
+      | .sharedWrite sid | .dsmemAccess sid | .cpAsyncIssue sid
+      | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ =>
           if sid == s then (true, exp) else (written, exp)
       | .sharedRead sid =>
           if sid == s && !written then (written, true) else (written, exp)
@@ -1020,7 +1303,8 @@ def exposedSharedReadBlocks (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
 def sharedWriterBlocks (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     ((cfg.blockAt b).ops.any fun
-      | .sharedWrite sid | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ => sid == s
+      | .sharedWrite sid | .dsmemAccess sid | .cpAsyncIssue sid
+      | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ => sid == s
       | _ => false) &&
     !(activeGuardAt cfg b).hasUnknown
 
@@ -1032,7 +1316,7 @@ def hasUniformBypassTo (cfg : ControlFlowCfg) (writers : List Nat) (sb : Nat) : 
     let reach0 := reachableNodesAvoiding cfg 0 writers
     reach0.any fun u =>
       match (cfg.blockAt u).succs with
-      | [(.uniform, d0), (.uniform, d1)] =>
+      | [(.uniform _, d0), (.uniform _, d1)] =>
           !isCyclicBlockBool cfg u &&
           ((canReachAvoiding cfg d0 sb writers && writers.any (canReachAvoiding cfg d1 · [])) ||
            (canReachAvoiding cfg d1 sb writers && writers.any (canReachAvoiding cfg d0 · [])))
@@ -1042,25 +1326,28 @@ def hasUniformBypassTo (cfg : ControlFlowCfg) (writers : List Nat) (sb : Nat) : 
 def warpDirectWriterBlocks (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     ((cfg.blockAt b).ops.any fun
-      | .sharedWrite sid | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ => sid == s
+      | .sharedWrite sid | .cpAsyncIssue sid
+      | .tmaCopyG2S sid _ _ _ | .clcTryCancel sid _ _ | .tmemAlloc sid _ _ => sid == s
       | _ => false) &&
     (activeGuardAt cfg b).isWarpConvergent cfg.blockDimX cfg.blockDimY
 
 /-- Blocks guaranteeing `SharedArray` `s` has been written before an upward-exposed `.sharedRead s`
     (either a direct warp-convergent writer block strictly dominating the read, or a non-`.unknown`
-    CTA writer followed by a CTA barrier with no uniform bypass or `.mbarReady` completion edge). -/
+    CTA writer followed by a CTA/named barrier with no uniform bypass or `.mbarReady` completion edge). -/
 def sharedInitDominators (cfg : ControlFlowCfg) (s : Nat) : List Nat :=
   let writers := sharedWriterBlocks cfg s
   let directWriters := warpDirectWriterBlocks cfg s
   if writers.isEmpty then directWriters
   else
-    let syncsAfterWrite := (syncBarrierBlocks cfg).filter fun sb =>
+    let namedSyncs := (List.range cfg.blocks.length).filter fun nb =>
+      (cfg.blockAt nb).ops.any fun | .namedBarrier _ _ _ => true | _ => false
+    let syncsAfterWrite := (syncBarrierBlocks cfg ++ namedSyncs).filter fun sb =>
       !hasUniformBypassTo cfg writers sb &&
       writers.any fun w => canReachAvoiding cfg 0 w [] && canReachAvoiding cfg w sb []
     let sig := signaledBarrierIds cfg
     let readyBlks := cfg.blocks.flatMap fun blk =>
       blk.succs.filterMap fun
-        | (.mbarReady bid _ wk, dst) => if bid ∈ sig && wk != .clusterRelaxed then some dst else none
+        | (.mbarReady bid _ wk _ _, dst) => if bid ∈ sig && wk != .clusterRelaxed then some dst else none
         | _ => none
     directWriters ++ writers ++ syncsAfterWrite ++ readyBlks
 
@@ -1081,7 +1368,25 @@ def pdlWaitBlocks (cfg : ControlFlowCfg) : List Nat :=
   (List.range cfg.blocks.length).filter fun b =>
     (cfg.blockAt b).ops.any (· == .gridDepWait)
 
-/-- Blocks in `cfg` where a global/TMA access or `gridDepTrigger` occurs before any intra-block `gridDepWait`
+/-- Dominator blocks establishing `grid::dependency::wait()` before an exposed PDL access at `pBlk`:
+    either a direct `gridDepWait` block covering `pBlk`'s active warps, or a CTA barrier `sb`
+    preceded on every CTA warp by a `gridDepWait` block. -/
+def pdlDominatorsFor (cfg : ControlFlowCfg) (pBlk : Nat) : List Nat :=
+  let waits := pdlWaitBlocks cfg
+  let pWarps := activeWarpsOfGuard cfg (activeGuardAt cfg pBlk)
+  let directWaits := waits.filter fun wBlk =>
+    let wWarps := activeWarpsOfGuard cfg (activeGuardAt cfg wBlk)
+    !pWarps.isEmpty && pWarps.all (· ∈ wWarps)
+  let nWarps := (cfg.blockDimX + 31) / 32
+  let syncedWaits := (syncBarrierBlocks cfg).filter fun sb =>
+    nWarps > 0 &&
+    (List.range nWarps).all fun w =>
+      waits.any fun wBlk =>
+        w ∈ activeWarpsOfGuard cfg (activeGuardAt cfg wBlk) &&
+        canReachAvoiding cfg wBlk sb []
+  directWaits ++ syncedWaits
+
+/-- Blocks in `cfg` where a global/TMA/`cp.async` access or `gridDepTrigger` occurs before any intra-block `gridDepWait`
     when Programmatic Dependent Launch (`hasGridDep cfg`) is active. -/
 def exposedPdlDepBlocks (cfg : ControlFlowCfg) : List Nat :=
   if !hasGridDep cfg then []
@@ -1090,35 +1395,194 @@ def exposedPdlDepBlocks (cfg : ControlFlowCfg) : List Nat :=
       let (_, exposed) := (cfg.blockAt b).ops.foldl (fun (waited, exp) op =>
         match op with
         | .gridDepWait => (true, exp)
-        | .gridDepTrigger | .globalMemAccess | .tmaCopyG2S _ _ _ _ | .tmaCopyS2G _ =>
+        | .gridDepTrigger | .globalMemAccess | .cpAsyncIssue _
+        | .tmaCopyG2S _ _ _ _ | .tmaCopyS2G _ =>
             if !waited then (waited, true) else (waited, exp)
         | _ => (waited, exp)) (false, false)
       exposed
 
-/-- Computable check that every 1-CTA `Barrier`'s arrival sites match its `mbarrier_init` thread count
-    (rejecting multi-thread arrivals on `count = 1` barriers and single non-cyclic leader arrivals on `count > 1` barriers). -/
-def validMbarArrivalCounts (cfg : ControlFlowCfg) : Bool :=
-  if cfg.clusterDimX != 1 then true
+/-- Simulate `cp.async` FIFO group queues across `cfg` and reject any `SharedArray` read/write/MMA
+    while an un-drained single-stage `cp.async` group targeting that `SharedArray` remains in flight. -/
+def validCpAsyncGroups (cfg : ControlFlowCfg) : Bool :=
+  let hasCp := cfg.blocks.any fun blk => blk.ops.any fun | .cpAsyncIssue _ => true | _ => false
+  if !hasCp then true
   else
+    let stepOps (st : List Nat × List (List Nat) × List Nat) (ops : List CfgOp) :
+        Option (List Nat × List (List Nat) × List Nat) :=
+      ops.foldl (fun acc op =>
+        match acc with
+        | none => none
+        | some (uncomm, grps, drained) =>
+            match op with
+            | .cpAsyncIssue s => some (insertSortedNat s uncomm, grps, drained.filter (· != s))
+            | .cpAsyncCommitGroup => some ([], uncomm :: grps, drained)
+            | .cpAsyncWaitGroup maxPending =>
+                let newlyDrained := (grps.drop maxPending).foldl (fun d g => unionSortedNat g d) drained
+                some (uncomm, grps.take maxPending, newlyDrained)
+            | .sharedRead s =>
+                if s ∈ uncomm || (grps.any (s ∈ ·) && !(s ∈ drained)) then none
+                else some (uncomm, grps, drained)
+            | .sharedWrite s =>
+                if s ∈ uncomm then none else some (uncomm, grps, drained)
+            | .tmemAsyncIssue smems _ =>
+                if smems.any (fun s => s ∈ uncomm || (grps.any (s ∈ ·) && !(s ∈ drained))) then none
+                else some (uncomm, grps, drained)
+            | _ => some (uncomm, grps, drained)) (some st)
+    let joinQ (a b : List Nat × List (List Nat) × List Nat) : List Nat × List (List Nat) × List Nat :=
+      let u := unionSortedNat a.1 b.1
+      let mx := max a.2.1.length b.2.1.length
+      let g := (List.range mx).map fun i => unionSortedNat (a.2.1.getD i []) (b.2.1.getD i [])
+      let d := interSortedNat a.2.2 b.2.2
+      (u, g, d)
+    let initMap : List (Option (List Nat × List (List Nat) × List Nat)) :=
+      match cfg.blocks.length with
+      | 0 => []
+      | n + 1 => some ([], [], []) :: List.replicate n none
+    let rec prop : Nat → List (Option (List Nat × List (List Nat) × List Nat)) → Bool
+      | 0, m =>
+          (List.range cfg.blocks.length).all fun b =>
+            match m.getD b none with
+            | none => true
+            | some q => (stepOps q (cfg.blockAt b).ops).isSome
+      | fuel + 1, m =>
+          let res := (List.range cfg.blocks.length).foldl (fun (ok, curM) b =>
+            if !ok then (false, curM)
+            else
+              match curM.getD b none with
+              | none => (true, curM)
+              | some q =>
+                  match stepOps q (cfg.blockAt b).ops with
+                  | none => (false, curM)
+                  | some outQ =>
+                      if (cfg.blockAt b).isReturn && !outQ.1.isEmpty then
+                        (false, curM)
+                      else
+                        let nextM := ((cfg.blockAt b).succs).foldl (fun m2 (_, dst) =>
+                          if dst ≥ cfg.blocks.length then m2
+                          else
+                            let merged := match m2.getD dst none with
+                              | none => outQ
+                              | some prev => joinQ prev outQ
+                            m2.set dst (some merged)) curM
+                        (true, nextM)) (true, m)
+          if !res.1 then false
+          else if res.2 == m then true
+          else prop fuel res.2
+    prop (2 * cfg.blocks.length + 2) initMap
+
+/-- Check that every named CTA barrier ID `id` used in `cfg` has participating warps summing to `threadCount`. -/
+def validNamedBarriers (cfg : ControlFlowCfg) : Bool :=
+  let usedIds := (List.range 16).filter fun id =>
+    cfg.blocks.any fun blk => blk.ops.any fun | .namedBarrier bid _ _ => bid == id | _ => false
+  usedIds.all fun id =>
+    let sites := (List.range cfg.blocks.length).filterMap fun b =>
+      (cfg.blockAt b).ops.findSome? fun
+        | .namedBarrier bid cnt al => if bid == id then some (b, cnt, al) else none
+        | _ => none
+    match sites with
+    | [] => true
+    | (_, cnt0, _) :: _ =>
+        sites.all (fun (_, c, _) => c == cnt0) &&
+        let allWarps := sites.foldl (fun acc (b, _, _) =>
+          unionSortedNat (activeWarpsOfGuard cfg (activeGuardAt cfg b)) acc) []
+        allWarps.length * 32 == cnt0
+
+/-- Computable check for `mbarrier` arrival counts (1-CTA & cluster peer fan-in), 1-slot cyclic
+    backpressure ordering, duplicate `(barId, slot, parity)` waits, `cp.async` FIFO groups, and named barriers. -/
+def validMbarArrivalCounts (cfg : ControlFlowCfg) : Bool :=
+  let indices := List.range cfg.blocks.length
+  let clusterFanInOk :=
+    cfg.clusterDimX ≤ 1 ||
     (List.range cfg.numBarriers).all fun barId =>
       let inits := cfg.blocks.flatMap fun blk =>
-        blk.ops.filterMap fun
-          | .mbarInit b c => if b == barId then some c else none
-          | _ => none
-      let arrBlks := (List.range cfg.blocks.length).filter fun blkIdx =>
-        (cfg.blockAt blkIdx).ops.any fun
-          | .mbarArrive b _ _ | .mbarArriveExpectTx b _ _ | .tmemCommit b _ _ => b == barId
-          | _ => false
-      let count1Ok :=
-        !(1 ∈ inits) ||
-        arrBlks.all fun b => (activeGuardAt cfg b).isSingleLeader cfg.blockDimX cfg.blockDimY
-      let countGt1Ok :=
-        match arrBlks with
-        | [b] =>
-            inits.isEmpty || !(inits.all (· > 1)) || isCyclicBlockBool cfg b ||
-            !(activeGuardAt cfg b).isSingleLeader cfg.blockDimX cfg.blockDimY
-        | _ => true
-      count1Ok && countGt1Ok
+        blk.ops.filterMap fun | .mbarInit b c => if b == barId then some c else none | _ => none
+      let fanIns := cfg.blocks.flatMap fun blk =>
+        blk.ops.filterMap fun | .mbarClusterFanIn b f => if b == barId then some f else none | _ => none
+      fanIns.isEmpty ||
+      inits.all fun c => fanIns.all fun f => c ≤ f * cfg.blockDimX * cfg.blockDimY
+  let ctaCountOk :=
+    if cfg.clusterDimX != 1 then true
+    else
+      (List.range cfg.numBarriers).all fun barId =>
+        let inits := cfg.blocks.flatMap fun blk =>
+          blk.ops.filterMap fun
+            | .mbarInit b c => if b == barId then some c else none
+            | _ => none
+        let arrBlks := indices.filter fun blkIdx =>
+          (cfg.blockAt blkIdx).ops.any fun
+            | .mbarArrive b _ _ | .mbarArriveExpectTx b _ _ | .tmemCommit b _ _ => b == barId
+            | _ => false
+        let count1Ok :=
+          !(1 ∈ inits) ||
+          arrBlks.all fun b => (activeGuardAt cfg b).isSingleLeader cfg.blockDimX cfg.blockDimY
+        let countGt1Ok :=
+          match arrBlks with
+          | [b] =>
+              inits.isEmpty || !(inits.all (· > 1)) || isCyclicBlockBool cfg b ||
+              !(activeGuardAt cfg b).isSingleLeader cfg.blockDimX cfg.blockDimY
+          | _ => true
+        count1Ok && countGt1Ok
+  let dupWaitKeyOk :=
+    let keyed := indices.flatMap fun u =>
+      ((cfg.blockAt u).succs).filterMap fun
+        | (.mbarReady barId _ _ _ key, w) => if key == 0 then none else some (u, barId, w, key)
+        | _ => none
+    let dupCands := keyed.filter fun (u, b1, _, k1) =>
+      keyed.any fun (v, b2, _, k2) => v != u && b1 == b2 && k1 == k2
+    if dupCands.isEmpty then true
+    else
+      let syncs := syncBarrierBlocks cfg
+      dupCands.all fun (u, barId, w, key) =>
+        canReachAvoiding cfg w u [] ||
+        let invals := mbarInvalBlocks cfg barId
+        let postInvalSyncs := syncs.filter fun sb => invals.any fun ib => canReachAvoiding cfg ib sb []
+        !(dupCands.any fun (v, bid2, _, key2) =>
+          v != u && bid2 == barId && key2 == key &&
+          canReachAvoiding cfg w v (invals ++ postInvalSyncs))
+  let singleSlotLoopOk :=
+    (List.range cfg.numBarriers).all fun barId =>
+      let initSites := (cfg.blocks.map fun blk =>
+        (blk.ops.filter fun | .mbarInit b _ => b == barId | _ => false).length).sum
+      let hasCycInit := indices.any fun b =>
+        ((cfg.blockAt b).ops.any fun | .mbarInit bid _ => bid == barId | _ => false) && isCyclicBlockBool cfg b
+      if initSites != 1 || hasCycInit then true
+      else
+        let cycWaitSrcs := indices.filter fun w =>
+          ((cfg.blockAt w).succs.any fun | (.mbarReady bid _ _ _ _, _) => bid == barId | _ => false) &&
+          isCyclicBlockBool cfg w
+        if cycWaitSrcs.isEmpty then true
+        else
+          let syncs := syncBarrierBlocks cfg
+          cycWaitSrcs.all fun wBlk =>
+            let wGuard := activeGuardAt cfg wBlk
+            let wOpt := wGuard.exactWarpOpt cfg.blockDimX cfg.blockDimY
+            if !wGuard.hasWarpFilter || wOpt.isNone then true
+            else
+              let candArrives := indices.filter fun aBlk =>
+                aBlk < wBlk &&
+                ((cfg.blockAt aBlk).ops.any fun | .mbarArrive bid _ _ => bid != barId | _ => false) &&
+                isCyclicBlockBool cfg aBlk &&
+                (activeGuardAt cfg aBlk).exactWarpOpt cfg.blockDimX cfg.blockDimY == wOpt
+              if candArrives.isEmpty then true
+              else
+                let ctaCfg : ControlFlowCfg :=
+                  { cfg with blocks := indices.map fun u => { cfg.blockAt u with succs := ctaSuccs cfg u } }
+                let fwdCfg : ControlFlowCfg :=
+                  { ctaCfg with blocks := indices.map fun u =>
+                      { ctaCfg.blockAt u with succs := (ctaCfg.blockAt u).succs.filter fun (_, v) => u < v } }
+                let preWaitArrives := candArrives.filter fun aBlk =>
+                  canReachAvoiding fwdCfg aBlk wBlk syncs
+                preWaitArrives.isEmpty ||
+                let sigBlks := (barSignalBlocks cfg barId).filter (isCyclicBlockBool cfg)
+                let prodWaits := indices.filter fun pw =>
+                  ((cfg.blockAt pw).succs.any fun | (.mbarReady bid _ _ _ _, _) => bid != barId | _ => false) &&
+                  isCyclicBlockBool cfg pw &&
+                  (activeGuardAt cfg pw).exactWarpOpt cfg.blockDimX cfg.blockDimY != wOpt
+                prodWaits.isEmpty ||
+                prodWaits.any fun pw =>
+                  ((ctaCfg.blockAt pw).succs.map Prod.snd).any fun nxt =>
+                    nxt != pw && canReachAvoiding ctaCfg nxt pw (syncs ++ sigBlks)
+  clusterFanInOk && ctaCountOk && dupWaitKeyOk && singleSlotLoopOk && validCpAsyncGroups cfg && validNamedBarriers cfg
 
 /-- Basic blocks executing 2-CTA `tcgen05_alloc_cg2` (`isCg2 = true`) without a preceding
     same-block `clusterSync` (requiring `cluster_sync()` on all paths from kernel entry `0`). -/

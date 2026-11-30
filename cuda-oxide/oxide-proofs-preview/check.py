@@ -41,6 +41,10 @@ REJECTED_BARRIERS = (
     ("RejectedSubwarpSyncMask.lean", "sub-warp divergent warp::sync_mask"),
     ("RejectedTmaS2GMissingFence.lean", "TMA S2G store without fence_proxy_async_shared_cta"),
     ("RejectedPdlMissingWait.lean", "PDL trigger_dependents / global access without grid::dependency::wait"),
+    ("RejectedParity1Wait.lean", "unpaired literal parity = 1 mbarrier wait before TMA tile read"),
+    ("RejectedMbarDoubleInit.lean", "second mbarrier_init without intervening mbarrier_inval"),
+    ("RejectedRelaxedClusterDsmem.lean", "relaxed cluster barrier arrive before cross-CTA DSMEM access"),
+    ("RejectedCpAsyncUndrainedRead.lean", "cp.async shared read while single group remains in flight"),
 )
 
 

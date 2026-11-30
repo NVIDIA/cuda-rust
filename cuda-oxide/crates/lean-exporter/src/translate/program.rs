@@ -16,9 +16,12 @@ use dialect_mir::types::{
     MirArrayType, MirDisjointSliceType, MirEnumType, MirPointerKind, MirPtrType, MirSliceType,
     MirStructType, MirTupleType,
 };
-use dialect_nvvm::ops::atomic::{
-    AtomicScope as NvvmAtomicScope, NvvmAtomicCmpxchgOp, NvvmAtomicLoadOp, NvvmAtomicOpInterface,
-    NvvmAtomicRmwOp, NvvmAtomicStoreOp,
+use dialect_nvvm::ops::{
+    ClusterBarrierModeAttr, ClusterBarrierOp,
+    atomic::{
+        AtomicScope as NvvmAtomicScope, NvvmAtomicCmpxchgOp, NvvmAtomicLoadOp,
+        NvvmAtomicOpInterface, NvvmAtomicRmwOp, NvvmAtomicStoreOp,
+    },
 };
 use pliron::{
     basic_block::BasicBlock,
@@ -35,7 +38,8 @@ use super::{
     ir_utils::{
         BlockGraph, attribute_field_index, decode_int_constant, int_attr_u64,
         is_mbarrier_shared_alloc, mir_type_elem_bytes, op_name, parse_tcgen05_cp_shape,
-        parse_tcgen05_ld_shape, ptr_pointee_elem_bytes, shared_alloc_elem_bytes,
+        parse_tcgen05_ld_shape, parse_tcgen05_st_shape, ptr_pointee_elem_bytes,
+        shared_alloc_elem_bytes,
     },
 };
 use crate::{
@@ -98,7 +102,7 @@ pub enum MirWaitKind {
 }
 
 /// Control-flow-only hardware instruction transcribed 1-to-1 into `Stmt.cfgNote`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirCfgNote {
     /// `mbarrier_init(&BAR, count_var)`.
     MbarInit(usize, usize),
@@ -124,14 +128,32 @@ pub enum MirCfgNote {
     TmemLoadWait,
     /// Consumer read of register produced by `tcgen05_ld` site `ld_id`.
     TmemLoadUse(usize),
-    /// `tcgen05_store_wait()`.
-    TmemStoreWait,
+    /// `tcgen05_st_*` (`drains_loads = true` when consuming unretired `tcgen05_ld` results).
+    TmemStore(bool),
+    /// `tcgen05_store_wait()` retiring `tcgen05_st_*` (and transitively `retired_ld_ids`).
+    TmemStoreWait(Vec<usize>),
     /// `tcgen05_fence_before_thread_sync()`.
     TmemFenceBeforeSync,
     /// `tcgen05_fence_after_thread_sync()`.
     TmemFenceAfterSync,
     /// Synchronous warp collective (`vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `mask_var`.
     WarpVoteSync(usize),
+    /// Cluster barrier arrival (`is_relaxed`).
+    ClusterArrive(bool),
+    /// Cluster barrier wait.
+    ClusterWait,
+    /// Hardware `elect.sync` with `mask_var`.
+    WarpElect(usize),
+    /// Named CTA barrier `barrier.cta.sync{.aligned}` `(bar_id, count_var, aligned)`.
+    NamedBarrier(u64, usize, bool),
+    /// Multicast CTA mask `mask_var`.
+    MulticastMask(usize),
+    /// Peer-CTA `mbarrier_arrive_cluster` `(bar_id, addr_var)`.
+    MbarClusterAddr(usize, usize),
+    /// `cp.async.commit_group`.
+    CpAsyncCommitGroup,
+    /// `cp.async.wait_group(max_pending_var)`.
+    CpAsyncWaitGroup(usize),
 }
 
 /// Transcribed `Rhs` of a `Stmt.assign` in `CudaOxide.Mir.Program`.
@@ -169,8 +191,8 @@ pub enum MirRhs {
     IntCast(u32, usize),
     /// Pointer element offset `base + idx`.
     PtrOffset(usize, usize),
-    /// Memory load `*ptr`.
-    Load(usize),
+    /// Memory load `*ptr` with optional post-`barrier.cta.sync` epoch.
+    Load(usize, Option<u64>),
     /// `mbarrier_try_wait*(&BAR[slot], parity)` poll on `(bar_id, slot_var, parity_var, wait_kind)`.
     MbarTryWait(usize, usize, usize, MirWaitKind),
     /// `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr_var)`.
@@ -179,7 +201,7 @@ pub enum MirRhs {
     /// packing `(addr_var, lbo_var, sbo_var, base_var, mode_var, swizzle_var)` 1-to-1.
     Tcgen05SmemDesc(usize, usize, usize, usize, usize, usize),
     /// Load base `TMEM` handle from shared-memory slot `ptr_var`.
-    LoadTmemBase(usize),
+    LoadTmemBase(usize, Option<u64>),
     /// Result-producing atomic memory access `(is_write, scope, ptr_var, opaque_id, uint_width)`.
     AtomicOp(bool, MirAtomicScope, usize, usize, u32),
     /// Arbitrary `width`-bit unsigned integer produced by an opaque operation `(var_id, width)`.
@@ -192,6 +214,8 @@ pub enum MirRhs {
     CtaUnary(usize),
     /// Two-operand pure combinational non-index op (floating-point comparison).
     CtaBin(usize, usize),
+    /// Hardware `elect.sync` warp-leader predicate.
+    WarpElectPred,
     /// Non-index float or aggregate value.
     OpaqueVal,
 }
@@ -201,16 +225,16 @@ pub enum MirRhs {
 pub enum MirStmt {
     /// SSA variable assignment `dst = rhs`.
     Assign(usize, MirRhs),
-    /// Memory store `*ptr = val`.
-    Store(usize, usize),
+    /// Memory store `*ptr = val` (`is_cp_async = true` for `cp.async.*`).
+    Store(usize, usize, bool),
     /// Atomic memory store `(scope, ptr_var, val_var)`.
     AtomicStore(MirAtomicScope, usize, usize),
     /// Assertion `mir.assert(cond)` with deterministic `assert_id`.
     AssertCond(usize, usize),
     /// CTA-wide `thread::sync_threads()` (`nvvm.barrier0`).
     SyncThreads,
-    /// Cluster-wide `cluster::cluster_sync()` (`nvvm.cluster_sync`).
-    ClusterSync,
+    /// Cluster-wide `cluster::cluster_sync()` (`from_barrier_wait = true` for `barrier.cluster.wait`).
+    ClusterSync(bool),
     /// Intra-warp `warp::sync_mask(mask_var)` (`nvvm.bar_warp_sync`).
     SyncWarp(usize),
     /// Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr_var`.
@@ -237,6 +261,8 @@ pub enum MirStmt {
     Tcgen05Cp(usize, usize, u64, u64, bool),
     /// Warp-restricted `tcgen05_ld*(ld_id, tmem_var, height_lanes, width_cols)`.
     Tcgen05Ld(usize, usize, u64, u64),
+    /// Blackwell `TMEM` access `(tmem_var, height_lanes, width_cols, warp_restricted)`.
+    TmemAccess(usize, u64, u64, bool),
     /// Control-flow-only instruction (`mbarInit`, `proxyFence`, `tmemCommit`, `gridDep*`, etc.).
     CfgNote(MirCfgNote),
 }
@@ -1330,6 +1356,10 @@ pub(super) fn translate_mir_program(
     };
 
     let mut pending_asserts: Vec<PendingAssert> = Vec::new();
+    let mut blk_after_named_bar: HashMap<usize, u64> = HashMap::new();
+    let mut unawaited_tmem_lds: HashSet<usize> = HashSet::new();
+    let mut pending_st_retired_lds: BTreeSet<usize> = BTreeSet::new();
+    let mut tmem_ld_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
 
     // Capture `opaque_ids` directly so every fallback oracle ID is allocated from the
     // monotonic `opaque_ids` map (strictly increasing in RPO definition order) and can
@@ -1370,6 +1400,7 @@ pub(super) fn translate_mir_program(
         }
 
         let mut stmts = Vec::new();
+        let mut cur_blk_named_bar: Option<u64> = blk_after_named_bar.get(&new_b).copied();
         if new_b == 0 {
             stmts.push(MirStmt::Assign(zero_slot_vid, MirRhs::ConstInt(64, 0)));
         }
@@ -1379,25 +1410,46 @@ pub(super) fn translate_mir_program(
             let opid = op_name(ctx, op_ptr);
             let op = op_ptr.deref(ctx);
 
-            // Track consumer reads of `tcgen05_ld_*` results before `tcgen05_load_wait()`.
+            // Track transitive register dependencies on `tcgen05_ld_*` results so
+            // `tcgen05_st_*` + `tcgen05_store_wait` retire consumed loads while unconsumed
+            // registers still require `tcgen05_load_wait`.
             let is_stack_bundle_store = opid == "mir.store"
                 && op
                     .operands()
                     .next()
                     .is_some_and(|pv| matches!(tags.get(&pv), Some(LocalTag::StackSlot)));
-            if !is_stack_bundle_store
-                && !matches!(
-                    opid.as_str(),
-                    "mir.extract_field"
-                        | "mir.construct_array"
-                        | "mir.construct_struct"
-                        | "mir.construct_tuple"
-                )
-            {
+            if opid.starts_with("mir.") && !matches!(opid.as_str(), "mir.store" | "mir.assert") {
+                let mut dep_set = BTreeSet::new();
                 for operand in op.operands() {
                     if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&operand).copied() {
-                        stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
+                        dep_set.insert(ld_id);
                     }
+                    if let Some(ds) = tmem_ld_deps.get(&operand) {
+                        dep_set.extend(ds.iter().copied());
+                    }
+                }
+                if !dep_set.is_empty() {
+                    for r_idx in 0..op.get_num_results() {
+                        tmem_ld_deps.insert(op.get_result(r_idx), dep_set.clone());
+                    }
+                }
+            }
+            if !is_stack_bundle_store
+                && !opid.starts_with("nvvm.tcgen05_st_")
+                && (matches!(opid.as_str(), "mir.store" | "mir.assert")
+                    || opid.starts_with("nvvm."))
+            {
+                let mut used_ids = BTreeSet::new();
+                for operand in op.operands() {
+                    if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&operand).copied() {
+                        used_ids.insert(ld_id);
+                    }
+                    if let Some(ds) = tmem_ld_deps.get(&operand) {
+                        used_ids.extend(ds.iter().copied());
+                    }
+                }
+                for ld_id in used_ids {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
                 }
             }
 
@@ -1438,12 +1490,23 @@ pub(super) fn translate_mir_program(
                     term = MirTerminator::Unreachable;
                 }
                 "mir.goto" if op.get_num_successors() == 1 => {
-                    let Some(&dst) =
-                        old_to_new.get(&graph.idx_of(op.get_successor(0)).unwrap_or(usize::MAX))
-                    else {
+                    let dst_old = graph.idx_of(op.get_successor(0)).unwrap_or(usize::MAX);
+                    let Some(&dst) = old_to_new.get(&dst_old) else {
                         term = MirTerminator::Unreachable;
                         continue;
                     };
+                    if dst > new_b
+                        && !loop_headers.contains(&dst)
+                        && graph
+                            .succs
+                            .iter()
+                            .filter(|ss| ss.contains(&dst_old))
+                            .count()
+                            == 1
+                        && let Some(nb) = cur_blk_named_bar
+                    {
+                        blk_after_named_bar.insert(dst, nb);
+                    }
                     let raw_ops: Vec<Value> = op.operands().collect();
                     let args = if dst == 0 {
                         raw_ops.iter().map(|v| val_ids[v]).collect()
@@ -1492,10 +1555,175 @@ pub(super) fn translate_mir_program(
                     }
                 }
                 "nvvm.barrier0" => {
+                    cur_blk_named_bar = None;
                     stmts.push(MirStmt::SyncThreads);
                 }
-                "nvvm.cluster_sync" | "nvvm.cluster_barrier" => {
-                    stmts.push(MirStmt::ClusterSync);
+                "nvvm.cluster_sync" => {
+                    cur_blk_named_bar = None;
+                    stmts.push(MirStmt::ClusterSync(false));
+                }
+                "nvvm.cluster_barrier" => {
+                    let mode = ClusterBarrierOp::new(op_ptr)
+                        .get_attr_nvvm_cluster_barrier_mode(ctx)
+                        .map(|r| r.clone())
+                        .unwrap_or(ClusterBarrierModeAttr::ArriveRelaxed);
+                    match mode {
+                        ClusterBarrierModeAttr::Arrive | ClusterBarrierModeAttr::ArriveAligned => {
+                            stmts.push(MirStmt::CfgNote(MirCfgNote::ClusterArrive(false)));
+                        }
+                        ClusterBarrierModeAttr::ArriveRelaxed
+                        | ClusterBarrierModeAttr::ArriveRelaxedAligned => {
+                            stmts.push(MirStmt::CfgNote(MirCfgNote::ClusterArrive(true)));
+                        }
+                        ClusterBarrierModeAttr::Wait | ClusterBarrierModeAttr::WaitAligned => {
+                            cur_blk_named_bar = None;
+                            stmts.push(MirStmt::ClusterSync(true));
+                        }
+                    }
+                }
+                "nvvm.elect_sync" if op.get_num_operands() == 1 && op.get_num_results() == 2 => {
+                    let mask_v = op.get_operand(0);
+                    let lane_res = op.get_result(0);
+                    let pred_res = op.get_result(1);
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::WarpElect(val_ids[&mask_v])));
+                    stmts.push(MirStmt::Assign(
+                        val_ids[&lane_res],
+                        MirRhs::OpaqueUint(opaque_ids[&lane_res], 32),
+                    ));
+                    stmts.push(MirStmt::Assign(val_ids[&pred_res], MirRhs::WarpElectPred));
+                }
+                "nvvm.barrier_cta_sync_count" | "nvvm.barrier_cta_sync_aligned_count"
+                    if op.get_num_operands() == 2 && op.get_num_results() == 0 =>
+                {
+                    let Some(&bar_id) = const_u64_vals.get(&op.get_operand(0)) else {
+                        return Err(reject(
+                            &opid,
+                            "`barrier_cta_sync` requires a compile-time constant barrier ID",
+                        ));
+                    };
+                    let cnt_v = op.get_operand(1);
+                    let aligned = opid == "nvvm.barrier_cta_sync_aligned_count";
+                    let cta_threads =
+                        u64::from(spec.block_size).saturating_mul(u64::from(spec.block_y));
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::NamedBarrier(
+                        bar_id,
+                        val_ids[&cnt_v],
+                        aligned,
+                    )));
+                    if const_u64_vals.get(&cnt_v).copied() == Some(cta_threads) {
+                        cur_blk_named_bar = None;
+                        stmts.push(MirStmt::SyncThreads);
+                    } else if bar_id < 16 {
+                        cur_blk_named_bar = Some(bar_id);
+                    }
+                }
+                "nvvm.cp_async_commit_group"
+                    if op.get_num_operands() == 0 && op.get_num_results() == 0 =>
+                {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::CpAsyncCommitGroup));
+                }
+                "nvvm.cp_async_wait_all"
+                    if op.get_num_operands() == 0 && op.get_num_results() == 0 =>
+                {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::CpAsyncWaitGroup(
+                        zero_slot_vid,
+                    )));
+                }
+                "nvvm.cp_async_wait_group"
+                    if op.get_num_operands() == 1 && op.get_num_results() == 0 =>
+                {
+                    let mp_v = op.get_operand(0);
+                    if !const_u64_vals.contains_key(&mp_v) {
+                        return Err(reject(
+                            &opid,
+                            "`cp_async_wait_group` requires a compile-time constant group count",
+                        ));
+                    }
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::CpAsyncWaitGroup(
+                        val_ids[&mp_v],
+                    )));
+                }
+                "nvvm.cp_async_ca_4"
+                | "nvvm.cp_async_ca_8"
+                | "nvvm.cp_async_ca_16"
+                | "nvvm.cp_async_cg_16"
+                | "nvvm.cp_async_ca_shared_global_4"
+                | "nvvm.cp_async_ca_shared_global_8"
+                | "nvvm.cp_async_ca_shared_global_16"
+                | "nvvm.cp_async_cg_shared_global_16"
+                    if op.get_num_operands() >= 2 && op.get_num_results() == 0 =>
+                {
+                    let (dst_v, src_v) = (op.get_operand(0), op.get_operand(1));
+                    let copy_bytes: u64 = if opid.ends_with("_4") {
+                        4
+                    } else if opid.ends_with("_8") {
+                        8
+                    } else {
+                        16
+                    };
+                    let Some(LocalTag::SharedPtr(sid, _)) = tags.get(&dst_v).copied() else {
+                        return Err(reject(
+                            &opid,
+                            "`cp.async` destination must derive from a verified `SharedArray`",
+                        ));
+                    };
+                    if !spec.no_oob_shared.contains(&sid) {
+                        return Err(reject(
+                            &opid,
+                            "`cp.async` destination `SharedArray` must be listed in `no_oob_idx(...)`",
+                        ));
+                    }
+                    let elem_bytes = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
+                    if elem_bytes == 0 || !copy_bytes.is_multiple_of(elem_bytes) {
+                        return Err(reject(
+                            &opid,
+                            format!(
+                                "`{opid}` {copy_bytes}B transfer is not a multiple of SharedArray {sid} element size ({elem_bytes}B)"
+                            ),
+                        ));
+                    }
+                    match tags.get(&src_v).copied() {
+                        Some(LocalTag::GlobalPtr(gp)) => {
+                            accessed_params.insert(gp);
+                            if let Some(pair) = ptr_assert_map.remove(&src_v)
+                                && !candidate_asserts.contains(&pair)
+                            {
+                                candidate_asserts.push(pair);
+                            }
+                            stmts.push(MirStmt::Assign(
+                                zero_slot_vid,
+                                MirRhs::Load(val_ids[&src_v], None),
+                            ));
+                            stmts.push(MirStmt::Assign(zero_slot_vid, MirRhs::ConstInt(64, 0)));
+                        }
+                        Some(LocalTag::UnverifiedPtr) => {
+                            stmts.push(MirStmt::CfgNote(MirCfgNote::UnverifiedGlobalAccess));
+                        }
+                        _ => {
+                            return Err(reject(
+                                &opid,
+                                "`cp.async` source must derive from a global slice or raw global pointer",
+                            ));
+                        }
+                    }
+                    accessed_shared.insert(sid);
+                    if let Some(pair) = ptr_assert_map.remove(&dst_v)
+                        && !candidate_asserts.contains(&pair)
+                    {
+                        candidate_asserts.push(pair);
+                    }
+                    let elems = copy_bytes / elem_bytes;
+                    let base_vid = val_ids[&dst_v];
+                    stmts.push(MirStmt::Store(base_vid, zero_slot_vid, true));
+                    for k in 1..elems {
+                        let k_vid = next_var_id;
+                        next_var_id += 1;
+                        let off_vid = next_var_id;
+                        next_var_id += 1;
+                        stmts.push(MirStmt::Assign(k_vid, MirRhs::ConstInt(64, u128::from(k))));
+                        stmts.push(MirStmt::Assign(off_vid, MirRhs::PtrOffset(base_vid, k_vid)));
+                        stmts.push(MirStmt::Store(off_vid, zero_slot_vid, true));
+                    }
                 }
                 "nvvm.grid_dependency_wait" => {
                     if !spec.uniform_barriers {
@@ -1558,7 +1786,7 @@ pub(super) fn translate_mir_program(
                             }
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
-                                MirRhs::Copy(val_ids[&ptr_v]),
+                                MirRhs::MapSharedRank(val_ids[&ptr_v], val_ids[&rank_v]),
                             ));
                         }
                         _ => {
@@ -1685,6 +1913,12 @@ pub(super) fn translate_mir_program(
                     };
                     let is_cluster = opid != "nvvm.mbarrier_arrive_shared";
                     let is_relaxed = opid == "nvvm.mbarrier_arrive_cluster_relaxed";
+                    if is_cluster {
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::MbarClusterAddr(
+                            bar_id,
+                            val_ids[&bar_v],
+                        )));
+                    }
                     stmts.push(MirStmt::MbarArrive(
                         bar_id,
                         slot_vid,
@@ -1910,6 +2144,17 @@ pub(super) fn translate_mir_program(
                         };
                         let is_cg2 = opid.ends_with("_cg2");
                         let is_multicast = opid.contains("multicast");
+                        if is_multicast && spec.cluster_dim_x > 1 {
+                            let mask_opt = op
+                                .operands()
+                                .skip(2)
+                                .find(|&v| mir_uint_width(ctx, v.get_type(ctx)) == 16);
+                            if let Some(mask_v) = mask_opt {
+                                stmts.push(MirStmt::CfgNote(MirCfgNote::MulticastMask(
+                                    val_ids[&mask_v],
+                                )));
+                            }
+                        }
                         stmts.push(MirStmt::TmaCopyG2S(
                             val_ids[&smem_v],
                             bar_id,
@@ -2051,7 +2296,10 @@ pub(super) fn translate_mir_program(
                                 bar_slot_vars.insert(res, sv);
                             }
                             tags.insert(res, LocalTag::ClusterBarrierAddr { bar_id, shared_opt });
-                            stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::OpaqueVal));
+                            stmts.push(MirStmt::Assign(
+                                val_ids[&res],
+                                MirRhs::CvtaShared(val_ids[&src]),
+                            ));
                         }
                         _ => {
                             return Err(reject(
@@ -2209,6 +2457,7 @@ pub(super) fn translate_mir_program(
                         ));
                     }
                     let ld_id = tmem_ld_id_map.get(&(old_b, op_idx)).copied().unwrap_or(0);
+                    unawaited_tmem_lds.insert(ld_id);
                     stmts.push(MirStmt::Tcgen05Ld(
                         ld_id,
                         val_ids[&tmem_v],
@@ -2222,6 +2471,7 @@ pub(super) fn translate_mir_program(
                     }
                 }
                 "nvvm.tcgen05_load_wait" => {
+                    unawaited_tmem_lds.clear();
                     stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadWait));
                 }
                 _ if opid.starts_with("nvvm.tcgen05_commit") => {
@@ -2251,14 +2501,61 @@ pub(super) fn translate_mir_program(
                     }
                     let is_cg2 = opid.ends_with("_cg2");
                     let is_multicast = opid.contains("multicast");
+                    if is_multicast && spec.cluster_dim_x > 1 && op.get_num_operands() >= 2 {
+                        let mask_v = op.get_operand(1);
+                        stmts.push(MirStmt::CfgNote(MirCfgNote::MulticastMask(
+                            val_ids[&mask_v],
+                        )));
+                    }
                     stmts.push(MirStmt::CfgNote(MirCfgNote::TmemCommit(
                         bar_id,
                         is_cg2,
                         is_multicast,
                     )));
                 }
+                _ if opid.starts_with("nvvm.tcgen05_st_")
+                    && op.get_num_operands() >= 2
+                    && op.get_num_results() == 0 =>
+                {
+                    let (height_lanes, width_cols) =
+                        parse_tcgen05_st_shape(&opid).ok_or_else(|| {
+                            reject(&opid, format!("unrecognized `tcgen05_st` shape `{opid}`"))
+                        })?;
+                    let tmem_v = op.get_operand(0);
+                    if !matches!(tags.get(&tmem_v), Some(LocalTag::TmemAddr)) {
+                        return Err(reject(
+                            &opid,
+                            "`tcgen05_st` destination operand must derive from an allocated `TMEM` base address",
+                        ));
+                    }
+                    let mut consumed = BTreeSet::new();
+                    for val_op in op.operands().skip(1) {
+                        if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&val_op).copied() {
+                            consumed.insert(ld_id);
+                        }
+                        if let Some(ds) = tmem_ld_deps.get(&val_op) {
+                            consumed.extend(ds.iter().copied());
+                        }
+                    }
+                    let drains_loads = consumed.iter().any(|id| unawaited_tmem_lds.contains(id));
+                    pending_st_retired_lds.extend(
+                        consumed
+                            .into_iter()
+                            .filter(|id| unawaited_tmem_lds.contains(id)),
+                    );
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemStore(drains_loads)));
+                    stmts.push(MirStmt::TmemAccess(
+                        val_ids[&tmem_v],
+                        height_lanes,
+                        width_cols,
+                        true,
+                    ));
+                }
                 "nvvm.tcgen05_store_wait" => {
-                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemStoreWait));
+                    let retired: Vec<usize> = std::mem::take(&mut pending_st_retired_lds)
+                        .into_iter()
+                        .collect();
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemStoreWait(retired)));
                 }
                 "nvvm.tcgen05_fence_before_thread_sync" => {
                     stmts.push(MirStmt::CfgNote(MirCfgNote::TmemFenceBeforeSync));
@@ -2391,7 +2688,7 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v]));
+                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v], false));
                         }
                         Some(LocalTag::SharedPtr(sid, _)) => {
                             let expected_eb = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
@@ -2410,7 +2707,7 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v]));
+                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v], false));
                         }
                         Some(LocalTag::DsmemSharedPtr(sid, _)) => {
                             let expected_eb = shared_decls.get(sid).map_or(0, |&(_, _, eb)| eb);
@@ -2429,7 +2726,7 @@ pub(super) fn translate_mir_program(
                             {
                                 candidate_asserts.push(pair);
                             }
-                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v]));
+                            stmts.push(MirStmt::Store(val_ids[&ptr_v], val_ids[&val_v], false));
                         }
                         _ => {
                             return Err(reject(
@@ -3171,7 +3468,7 @@ pub(super) fn translate_mir_program(
                             let lw = mir_uint_width(ctx, res.get_type(ctx));
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
-                                MirRhs::Load(val_ids[&ptr_v]),
+                                MirRhs::Load(val_ids[&ptr_v], None),
                             ));
                             if lw > 1 {
                                 stmts.push(MirStmt::Assign(
@@ -3201,13 +3498,13 @@ pub(super) fn translate_mir_program(
                                 tags.insert(res, LocalTag::TmemAddr);
                                 stmts.push(MirStmt::Assign(
                                     val_ids[&res],
-                                    MirRhs::LoadTmemBase(val_ids[&ptr_v]),
+                                    MirRhs::LoadTmemBase(val_ids[&ptr_v], cur_blk_named_bar),
                                 ));
                             } else {
                                 let lw = mir_uint_width(ctx, res.get_type(ctx));
                                 stmts.push(MirStmt::Assign(
                                     val_ids[&res],
-                                    MirRhs::Load(val_ids[&ptr_v]),
+                                    MirRhs::Load(val_ids[&ptr_v], cur_blk_named_bar),
                                 ));
                                 if lw > 1 {
                                     let rhs = if spec.no_data_race.contains(&sid) {
@@ -3239,7 +3536,7 @@ pub(super) fn translate_mir_program(
                             let lw = mir_uint_width(ctx, res.get_type(ctx));
                             stmts.push(MirStmt::Assign(
                                 val_ids[&res],
-                                MirRhs::Load(val_ids[&ptr_v]),
+                                MirRhs::Load(val_ids[&ptr_v], None),
                             ));
                             if lw > 1 {
                                 stmts.push(MirStmt::Assign(
@@ -3951,9 +4248,9 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             MirRhs::Copy(src)
             | MirRhs::NotBool(src)
             | MirRhs::IntCast(_, src)
-            | MirRhs::Load(src)
+            | MirRhs::Load(src, _)
             | MirRhs::CvtaShared(src)
-            | MirRhs::LoadTmemBase(src)
+            | MirRhs::LoadTmemBase(src, _)
             | MirRhs::AtomicOp(_, _, src, _, _)
             | MirRhs::CtaUint1(_, _, src)
             | MirRhs::CtaUnary(src) => out.push(*src),
@@ -3980,9 +4277,10 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
             | MirRhs::SharedBase(_)
             | MirRhs::OpaqueUint(_, _)
             | MirRhs::CtaConst
+            | MirRhs::WarpElectPred
             | MirRhs::OpaqueVal => {}
         },
-        MirStmt::Store(p, v)
+        MirStmt::Store(p, v, _)
         | MirStmt::AtomicStore(_, p, v)
         | MirStmt::MbarArriveExpectTx(_, p, v, _)
         | MirStmt::TmaCopyG2S(p, _, v, _, _)
@@ -4003,13 +4301,19 @@ fn push_stmt_read_regs(stmt: &MirStmt, out: &mut Vec<usize>) {
         | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
         | MirStmt::MbarArrive(_, r, _, _)
-        | MirStmt::Tcgen05Ld(_, r, _, _) => out.push(*r),
+        | MirStmt::Tcgen05Ld(_, r, _, _)
+        | MirStmt::TmemAccess(r, _, _, _) => out.push(*r),
         MirStmt::CfgNote(
             MirCfgNote::MbarInit(_, r)
             | MirCfgNote::TmaWaitGroupRead(r)
-            | MirCfgNote::WarpVoteSync(r),
+            | MirCfgNote::WarpVoteSync(r)
+            | MirCfgNote::WarpElect(r)
+            | MirCfgNote::NamedBarrier(_, r, _)
+            | MirCfgNote::MulticastMask(r)
+            | MirCfgNote::MbarClusterAddr(_, r)
+            | MirCfgNote::CpAsyncWaitGroup(r),
         ) => out.push(*r),
-        MirStmt::SyncThreads | MirStmt::ClusterSync | MirStmt::CfgNote(_) => {}
+        MirStmt::SyncThreads | MirStmt::ClusterSync(_) | MirStmt::CfgNote(_) => {}
     }
 }
 

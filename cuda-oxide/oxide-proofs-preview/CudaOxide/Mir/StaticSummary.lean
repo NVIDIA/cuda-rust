@@ -185,7 +185,7 @@ structure MirStaticSummary where
 def needsMirStaticSummary (f : MirFunc) : Bool :=
   f.blocks.any fun blk =>
     blk.stmts.any fun
-      | .assign _ (.loadTmemBase _ 0) => true
+      | .assign _ (.loadTmemBase _ 0 _) => true
       | .tmaCopyG2S _ _ _ 0 _ _ | .mbarArriveExpectTx .. | .tmemAlloc ..
       | .tmemDealloc .. | .tcgen05Mma .. | .syncWarp (some _) => true
       | _ => false
@@ -414,6 +414,13 @@ def MirFunc.hasValidBarSignal (f : MirFunc) (barId : Nat) : Bool :=
   match assocLookup barId (computeMirStaticSummary f).barTxBytes with
   | some tx => decide (0 < tx)
   | none => false
+
+/-- True when `f` synchronizes named CTA barrier `barId` (`0 <= barId < 16`). -/
+def MirFunc.hasNamedBarrier (f : MirFunc) (barId : Nat) : Bool :=
+  f.blocks.any fun blk =>
+    blk.stmts.any fun
+      | .cfgNote (.namedBarrier b _ _) => b == barId && b < 16
+      | _ => false
 
 /-- Resolve `tmaCopyG2S` element span from `spanHint` (when `> 0`) or `computeMirStaticSummary f`. -/
 def MirFunc.resolveTmaSpan (f : MirFunc) (ptr barId spanHint : Nat) : Nat :=

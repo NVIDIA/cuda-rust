@@ -267,7 +267,7 @@ def initialSymRegs (f : MirFunc) : SymRegList :=
 
 /-- SSA variables referenced inside a single `Rhs`. -/
 def rhsUsedVars : Rhs → List Nat
-  | .copy s | .notBool s | .intCast _ s | .load s | .cvtaShared s | .loadTmemBase s _ | .atomicOp _ _ s _ _ | .ctaUint1 _ _ s | .ctaUnary s => [s]
+  | .copy s | .notBool s | .intCast _ s | .load s _ | .cvtaShared s | .loadTmemBase s _ _ | .atomicOp _ _ s _ _ | .ctaUint1 _ _ s | .ctaUnary s => [s]
   | .mapSharedRank p r | .binOp _ _ p r | .checkedOvf _ _ p r | .cmpOp _ p r | .ptrOffset p r | .ctaBin p r => [p, r]
   | .tcgen05SmemDesc a lbo sbo base mode swz => [a, lbo, sbo, base, mode, swz]
   | .mbarTryWait _ sv pv _ => [sv, pv]
@@ -276,7 +276,7 @@ def rhsUsedVars : Rhs → List Nat
 /-- SSA variables referenced inside a single `Stmt`. -/
 def stmtUsedVars : Stmt → List Nat
   | .assign _ rhs => rhsUsedVars rhs
-  | .store p v | .atomicStore _ p v | .tmemAlloc p v _ _ | .tmemDealloc p v _ | .tcgen05Cp p v _ _ _ => [p, v]
+  | .store p v _ | .atomicStore _ p v | .tmemAlloc p v _ _ | .tmemDealloc p v _ | .tcgen05Cp p v _ _ _ => [p, v]
   | .assertCond _ c => [c]
   | .barrierSlotCheck p | .tmaCopyS2G p | .smemDescRead p _ | .tmemAccess p _ _ _ | .tcgen05Ld _ p _ _ => [p]
   | .tcgen05Mma tv iv dvs _ => tv :: iv :: dvs
@@ -285,8 +285,10 @@ def stmtUsedVars : Stmt → List Nat
   | .mbarArriveExpectTx _ sv tv _ => [sv, tv]
   | .tmaCopyG2S p _ sv _ _ _ | .clcTryCancel p _ sv _ => [p, sv]
   | .syncWarp (some mv) => [mv]
-  | .cfgNote (.mbarInit _ v) | .cfgNote (.tmaWaitGroupRead v) | .cfgNote (.warpVoteSync v) => [v]
-  | .syncThreads | .clusterSync | .syncWarp none | .cfgNote _ => []
+  | .cfgNote (.mbarInit _ v) | .cfgNote (.tmaWaitGroupRead v) | .cfgNote (.warpVoteSync v)
+  | .cfgNote (.warpElect v) | .cfgNote (.namedBarrier _ v _) | .cfgNote (.multicastMask v)
+  | .cfgNote (.mbarClusterAddr _ v) | .cfgNote (.cpAsyncWaitGroup v) => [v]
+  | .syncThreads | .clusterSync _ | .syncWarp none | .cfgNote _ => []
 
 /-- Collect variables read before being overwritten inside `stmts`. -/
 def upwardExposedVars : List Nat → List Stmt → List Nat

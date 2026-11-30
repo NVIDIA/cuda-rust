@@ -65,7 +65,19 @@ def IdxExpr.exclusiveUpperBound (e : IdxExpr) (bx by_ : Nat) : Option Nat :=
       if d == 0 then none
       else (a.exclusiveUpperBound bx by_).map fun ua => if 0 < ua then (ua - 1) / d + 1 else 1
   | .mod _ d => if d == 0 then none else some d
-  | .clusterCtaidX | .loopVar => none
+  | .clusterCtaidX | .loopVar | .bitXor _ _ => none
+
+/-- Compute the maximum number of CTAs in `0 .. cdx - 1` targeting the same peer rank under `rOpt`. -/
+def maxPeerFanIn (cdx : Nat) (rOpt : Option IdxExpr) : Nat :=
+  if cdx ≤ 1 then 1
+  else
+    match rOpt with
+    | none => cdx
+    | some e =>
+        let targets := (List.range cdx).map fun cr => e.eval 0 0 0 cr
+        if targets.any (· ≥ cdx) then cdx
+        else
+          (List.range cdx).foldl (fun mx r => max mx (targets.filter (· == r)).length) 1
 
 /-- Pointer provenance tracked purely inside Lean 4 while deriving `CfgOp`s from `MirFunc`. -/
 inductive CfgPtrOrigin where
@@ -73,28 +85,39 @@ inductive CfgPtrOrigin where
   | shared (sharedId : Nat)
   /-- Peer-CTA Distributed Shared Memory `SharedArray` `sharedId` (`map_shared_rank`). -/
   | dsmem (sharedId : Nat)
+  /-- Peer-CTA `Barrier` address mapped via `map_shared_rank(_, rankExpr)` (`mbarrier_arrive_cluster`). -/
+  | peerBar (rankOpt : Option IdxExpr)
   /-- Global slice / `DisjointSlice` pointer. -/
   | global
   deriving Repr, BEq, DecidableEq
 
 /-- Step one basic block's local + persistent `Assoc16` CFG maps and emit ordered `List CfgOp`. -/
-def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
-    (hdrEntryConsts : Assoc16 Nat)
-    (gC gM : Assoc16 Nat)
+def stepBlockCfgMaps16 (f : MirFunc) (hasPdl hasRelaxedArr : Bool) (isLocal : Nat → Bool)
+    (hdrEntryConsts hdrRoots : Assoc16 Nat)
+    (gC gM gCopy : Assoc16 Nat)
     (gPO : Assoc16 CfgPtrOrigin)
     (gCE : Assoc16 IdxExpr)
     (gCG : Assoc16 GuardExpr)
-    (gMB : Assoc16 (Nat × Bool × MbarWaitKind × Bool))
+    (gMB : Assoc16 (Nat × Bool × MbarWaitKind × Bool × Bool × Nat))
     (gPM : Assoc16 Bool)
+    (gUK : Assoc16 (Nat × Bool))
     (gCV : NatSet16)
     (stmts : List Stmt) :
     (List (Nat × CfgPtrOrigin) × List (Nat × IdxExpr) × List (Nat × GuardExpr) ×
-     List (Nat × (Nat × Bool × MbarWaitKind × Bool)) × List (Nat × Bool) × List Nat) ×
+     List (Nat × (Nat × Bool × MbarWaitKind × Bool × Bool × Nat)) × List (Nat × Bool) ×
+     List (Nat × (Nat × Bool)) × List Nat) ×
     (Assoc16 CfgPtrOrigin × Assoc16 IdxExpr × Assoc16 GuardExpr ×
-     Assoc16 (Nat × Bool × MbarWaitKind × Bool) × Assoc16 Bool × NatSet16) ×
+     Assoc16 (Nat × Bool × MbarWaitKind × Bool × Bool × Nat) × Assoc16 Bool ×
+     Assoc16 (Nat × Bool) × NatSet16) ×
     List CfgOp :=
+  let rootOf := fun (lCp : List (Nat × Nat)) (v0 : Nat) =>
+    let v1 := ((assocLookup v0 lCp).orElse fun _ => gCopy.lookup v0).getD v0
+    let v2 := ((assocLookup v1 lCp).orElse fun _ => gCopy.lookup v1).getD v1
+    let r1 := (hdrRoots.lookup v2).getD v2
+    let r2 := ((assocLookup r1 lCp).orElse fun _ => gCopy.lookup r1).getD r1
+    (hdrRoots.lookup r2).getD r2
   let (locOut, gOut, opsRev) := stmts.foldl
-    (fun ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), opsR) st =>
+    (fun ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), opsR) st =>
       let lkC := fun k => (assocLookup k lC).orElse fun _ => gC.lookup k
       let lkM := fun k => (assocLookup k lM).orElse fun _ => gM.lookup k
       let lkPO := fun k => (assocLookup k lPO).orElse fun _ => gp.lookup k
@@ -102,17 +125,18 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
       let lkCG := fun k => (assocLookup k lCG).orElse fun _ => gcg.lookup k
       let lkMB := fun k => (assocLookup k lMB).orElse fun _ => gmb.lookup k
       let lkPM := fun k => (assocLookup k lPM).orElse fun _ => gpm.lookup k
+      let lkUK := fun k => (assocLookup k lUK).orElse fun _ => guk.lookup k
       let hasCV := fun k => lCV.contains k || gcv.contains k
       match st with
       | .assign dst rhs =>
           let memOps : List CfgOp := match rhs with
-            | .load ptr =>
+            | .load ptr _ =>
                 match lkPO ptr with
                 | some (.shared sid) => [.sharedRead sid]
                 | some (.dsmem sid) => [.dsmemAccess sid]
                 | some .global => if hasPdl then [.globalMemAccess] else []
-                | none => []
-            | .loadTmemBase ptr _ =>
+                | _ => []
+            | .loadTmemBase ptr _ _ =>
                 match lkPO ptr with
                 | some (.shared sid) => [.sharedRead sid]
                 | _ => []
@@ -121,7 +145,7 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                 | some (.shared sid) => [if isW then .sharedWrite sid else .sharedRead sid]
                 | some (.dsmem sid) => [.dsmemAccess sid]
                 | some .global => if hasPdl then [.globalMemAccess] else []
-                | none => []
+                | _ => []
             | _ => []
           let cOpt : Option Nat := match rhs with
             | .constInt w v => some (fastWordMod w v)
@@ -136,6 +160,7 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
             | some c => some c
             | none =>
                 match rhs with
+                | .sreg .clusterCtaidX => some (f.clusterDimX - 1)
                 | .copy s => lkM s
                 | .intCast dw s =>
                     match lkM s with
@@ -143,15 +168,30 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                         let lim := fastPow2 dw
                         if dw == 0 || ub < lim then some ub else some (lim - 1)
                     | none => none
+                | .binOp .shl w l r =>
+                    match lkM l, lkM r with
+                    | some ml, some mr => if mr ≤ 32 then some (fastWordMod w (ml * (2 ^ mr))) else none
+                    | _, _ => none
+                | .binOp .bitXor _ l r =>
+                    match lkM l, lkC r with
+                    | some ml, some cr => if isExactPow2 (ml + 1) && cr ≤ ml then some ml else none
+                    | _, _ => none
+                | .binOp .bitOr w l r =>
+                    match lkM l, lkM r with
+                    | some ml, some mr =>
+                        let b := max ml mr
+                        let p2 := if b == 0 then 1 else if b < 2 then 2 else if b < 4 then 4 else if b < 8 then 8 else if b < 16 then 16 else 65536
+                        some (fastWordMod w (p2 - 1))
+                    | _, _ => none
                 | _ => none
           let pOpt : Option CfgPtrOrigin := match rhs with
             | .sharedBase sid => some (.shared sid)
             | .slicePtr _ => some .global
             | .copy s | .ptrOffset s _ => lkPO s
-            | .mapSharedRank s _ =>
+            | .mapSharedRank s rVar =>
                 match lkPO s with
                 | some (.shared sid) | some (.dsmem sid) => some (.dsmem sid)
-                | _ => none
+                | _ => some (.peerBar (lkCE rVar))
             | .cvtaShared s | .tcgen05SmemDesc s _ _ _ _ _ => lkPO s
             | .binOp op _ l r =>
                 match op with
@@ -178,7 +218,8 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                         if 64 ≤ dw then some e
                         else
                           let lim := fastPow2 dw
-                          if (e.exclusiveUpperBound f.blockDimX f.blockDimY).any (· ≤ lim) then some e
+                          if (e.exclusiveUpperBound f.blockDimX f.blockDimY).any (· ≤ lim)
+                              || e.hasClusterRank then some e
                           else some (.mod e lim)
                 | .binOp op w l r =>
                     let rawOpt : Option IdxExpr := match op with
@@ -188,6 +229,7 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                       | .rem => match lkCE l, lkC r with | some a, some d => if 0 < d then some (.mod a d) else none | _, _ => none
                       | .shr => match lkCE l, lkC r with | some a, some sh => if sh ≤ 32 then some (.div a (2 ^ sh)) else none | _, _ => none
                       | .shl => match lkCE l, lkC r with | some a, some sh => if sh ≤ 32 then some (.mul a (.const (2 ^ sh))) else none | _, _ => none
+                      | .bitXor => match lkCE l, lkCE r with | some a, some b => some (.bitXor a b) | _, _ => none
                       | .bitAnd =>
                           match lkCE l, lkC r with
                           | some a, some m => if isExactPow2 (m + 1) then some (.mod a (m + 1)) else none
@@ -197,9 +239,11 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                               | _, _ => none
                       | _ => none
                     rawOpt.filter fun expr =>
-                      decide (64 ≤ w) || (expr.exclusiveUpperBound f.blockDimX f.blockDimY).any (· ≤ fastPow2 w)
+                      decide (64 ≤ w) || expr.hasClusterRank ||
+                      (expr.exclusiveUpperBound f.blockDimX f.blockDimY).any (· ≤ fastPow2 w)
                 | _ => none
           let cgOpt : Option GuardExpr := match rhs with
+            | .warpElectPred => some .warpElect
             | .copy s => lkCG s
             | .notBool s => (lkCG s).map GuardExpr.negate
             | .cmpOp op l r =>
@@ -214,12 +258,32 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
                     | .ne => some (.ne el er)
                 | _, _ => none
             | _ => none
-          let mbOpt : Option (Nat × Bool × MbarWaitKind × Bool) := match rhs with
-            | .mbarTryWait barId _ parVar wk =>
-                let initParOpt := (lkC parVar).orElse fun _ => hdrEntryConsts.lookup parVar
-                some (barId, initParOpt == some 1, mirWaitKindToCfg wk, false)
+          let mbOpt : Option (Nat × Bool × MbarWaitKind × Bool × Bool × Nat) := match rhs with
+            | .mbarTryWait barId slotVar parVar wk =>
+                let litParOpt := lkC parVar
+                let initParOpt := litParOpt.orElse fun _ => hdrEntryConsts.lookup parVar
+                let isLit1 := litParOpt == some 1
+                let sRoot := rootOf lCp slotVar
+                let pRoot := rootOf lCp parVar
+                let spKey := (sRoot + 1) * 65536 + (pRoot + 1)
+                some (barId, initParOpt == some 1, mirWaitKindToCfg wk, false, isLit1, spKey)
             | .copy s => lkMB s
-            | .notBool s => (lkMB s).map fun (b, inf, wk, inv) => (b, inf, wk, !inv)
+            | .notBool s => (lkMB s).map fun (b, inf, wk, inv, l1, k) => (b, inf, wk, !inv, l1, k)
+            | _ => none
+          let ukOpt : Option (Nat × Bool) := match rhs with
+            | .copy s => lkUK s
+            | .notBool s => (lkUK s).map fun (bk, inv) => (bk, !inv)
+            | .cmpOp op l r =>
+                let rl := rootOf lCp l
+                let rr := match lkC r with | some c => 500000 + (c % 65536) | none => rootOf lCp r
+                let mkK := fun kind => 1 + kind * 67108864 + (rl % 4096) * 1048576 + (rr % 1048576)
+                match op with
+                | .eq => some (mkK 1, false)
+                | .ne => some (mkK 1, true)
+                | .lt => some (mkK 2, false)
+                | .ge => some (mkK 2, true)
+                | .le => some (mkK 3, false)
+                | .gt => some (mkK 3, true)
             | _ => none
           let pmOpt : Option Bool := match rhs with
             | .copy s => lkPM s
@@ -240,85 +304,99 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
             | .cmpOp .. => true
             | .copy s | .notBool s => hasCV s
             | _ => false
+          let cpOpt : Option Nat := match rhs with
+            | .copy s | .intCast _ s => some (rootOf lCp s)
+            | _ => none
           let opsR' := memOps.foldl (fun a op => op :: a) opsR
           if isLocal dst then
             let lC' := match cOpt with | some c => assocSet dst c lC | none => assocErase dst lC
             let lM' := match mOpt with | some m => assocSet dst m lM | none => assocErase dst lM
+            let lCp' := match cpOpt with | some r0 => assocSet dst r0 lCp | none => assocErase dst lCp
             let lPO' := match pOpt with | some p => assocSet dst p lPO | none => assocErase dst lPO
             let lCE' := match ceOpt with | some e => assocSet dst e lCE | none => assocErase dst lCE
             let lCG' := match cgOpt with | some g => assocSet dst g lCG | none => assocErase dst lCG
             let lMB' := match mbOpt with | some m => assocSet dst m lMB | none => assocErase dst lMB
             let lPM' := match pmOpt with | some p => assocSet dst p lPM | none => assocErase dst lPM
+            let lUK' := match ukOpt with | some u => assocSet dst u lUK | none => assocErase dst lUK
             let lCV' := if isCmpOrNot then (if lCV.contains dst then lCV else dst :: lCV) else (if lCV.contains dst then lCV.filter (· != dst) else lCV)
-            ((lC', lM', lPO', lCE', lCG', lMB', lPM', lCV'), (gp, gce, gcg, gmb, gpm, gcv), opsR')
+            ((lC', lM', lCp', lPO', lCE', lCG', lMB', lPM', lUK', lCV'), (gp, gce, gcg, gmb, gpm, guk, gcv), opsR')
           else
             let gp' := match pOpt with | some p => gp.insert dst p | none => gp
             let gce' := match ceOpt with | some e => gce.insert dst e | none => gce
             let gcg' := match cgOpt with | some g => gcg.insert dst g | none => gcg
             let gmb' := match mbOpt with | some m => gmb.insert dst m | none => gmb
             let gpm' := match pmOpt with | some p => gpm.insert dst p | none => gpm
+            let guk' := match ukOpt with | some u => guk.insert dst u | none => guk
             let gcv' := if isCmpOrNot then gcv.insert dst else gcv
-            ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp', gce', gcg', gmb', gpm', gcv'), opsR')
-      | .store ptr _ | .atomicStore _ ptr _ =>
+            ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp', gce', gcg', gmb', gpm', guk', gcv'), opsR')
+      | .store ptr _ isCpAsync =>
+          let op : List CfgOp := match lkPO ptr with
+            | some (.shared sid) => [if isCpAsync then .cpAsyncIssue sid else .sharedWrite sid]
+            | some (.dsmem sid) => [.dsmemAccess sid]
+            | some .global => if hasPdl then [.globalMemAccess] else []
+            | _ => []
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
+      | .atomicStore _ ptr _ =>
           let op : List CfgOp := match lkPO ptr with
             | some (.shared sid) => [.sharedWrite sid]
             | some (.dsmem sid) => [.dsmemAccess sid]
             | some .global => if hasPdl then [.globalMemAccess] else []
-            | none => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR)
+            | _ => []
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
       | .barrierSlotCheck _ | .assertCond _ _ | .clusterRankCheck _ =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), opsR)
       | .syncThreads =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), .syncThreads :: opsR)
-      | .clusterSync =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), .clusterSync :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), .syncThreads :: opsR)
+      | .clusterSync fromWait =>
+          let op : CfgOp := if fromWait then .clusterWait (!hasRelaxedArr) else .clusterSync
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op :: opsR)
       | .syncWarp maskOpt =>
           let full := match maskOpt with
             | none => true
             | some mv => ((lkC mv).getD 0) % 4294967296 == 4294967295
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.syncWarp full) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.syncWarp full) :: opsR)
       | .tmaCopyS2G ptr =>
           let op : List CfgOp := match lkPO ptr with
             | some (.shared sid) => [.tmaCopyS2G sid]
             | _ => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
       | .mbarArrive barId _ isRel isClust =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.mbarArrive barId isClust (!isRel)) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.mbarArrive barId isClust (!isRel)) :: opsR)
       | .mbarArriveExpectTx barId _ txVar isClust =>
           let tx := (lkM txVar).getD 0
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.mbarArriveExpectTx barId tx isClust) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.mbarArriveExpectTx barId tx isClust) :: opsR)
       | .tmaCopyG2S ptr barId _ _ isCg2 isMc =>
           let op : List CfgOp := match lkPO ptr with
             | some (.shared sid) => [.tmaCopyG2S sid barId isCg2 isMc]
             | _ => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
       | .clcTryCancel ptr barId _ isMc =>
           let op : List CfgOp := match lkPO ptr with
             | some (.shared sid) => [.clcTryCancel sid barId isMc]
             | _ => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
       | .tmemAlloc ptr colsVar isCg2 isLit =>
           let cols := if isLit then colsVar else (lkC colsVar).getD 0
           let op : List CfgOp := match lkPO ptr with
             | some (.shared sid) => [.tmemAlloc sid cols isCg2]
             | _ => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR)
       | .tmemDealloc _ colsVar isCg2 =>
           let cols := (lkC colsVar).getD 0
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.tmemDealloc cols isCg2) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.tmemDealloc cols isCg2) :: opsR)
       | .tcgen05Mma _ _ descVars isCg2 =>
           let sids := descVars.foldl (fun acc dv =>
             match lkPO dv with
             | some (.shared sid) => if acc.contains sid then acc else acc ++ [sid]
             | _ => acc) []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.tmemAsyncIssue sids isCg2) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.tmemAsyncIssue sids isCg2) :: opsR)
       | .tcgen05Cp _ descVar _ _ isCg2 =>
           let sids := match lkPO descVar with | some (.shared sid) => [sid] | _ => []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.tmemAsyncIssue sids isCg2) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.tmemAsyncIssue sids isCg2) :: opsR)
       | .tcgen05Ld ldId _ _ _ =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), (.tmemLoad ldId) :: opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), (.tmemLoad ldId) :: opsR)
       | .smemDescRead _ _ | .tmemAccess _ _ _ _ =>
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), opsR)
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), opsR)
       | .cfgNote note =>
           let op : List CfgOp := match note with
             | .mbarInit barId countVar => [.mbarInit barId ((lkC countVar).getD 0)]
@@ -333,15 +411,39 @@ def stepBlockCfgMaps16 (f : MirFunc) (hasPdl : Bool) (isLocal : Nat → Bool)
             | .tmemCommit barId isCg2 isMc => [.tmemCommit barId isCg2 isMc]
             | .tmemLoadWait => [.tmemLoadWait]
             | .tmemLoadUse ldId => [.tmemLoadUse ldId]
-            | .tmemStoreWait => [.tmemStoreWait]
+            | .tmemStore drainsLoads => [.tmemStore drainsLoads]
+            | .tmemStoreWait retIds => [.tmemStoreWait retIds]
             | .tmemFenceBeforeSync => [.tmemFenceBeforeSync]
             | .tmemFenceAfterSync => [.tmemFenceAfterSync]
             | .warpVoteSync maskVar =>
                 if ((lkC maskVar).getD 0) % 4294967296 == 4294967295 then [.warpSyncFull] else []
-          ((lC, lM, lPO, lCE, lCG, lMB, lPM, lCV), (gp, gce, gcg, gmb, gpm, gcv), op.foldl (fun a x => x :: a) opsR))
-    (([], [], [], [], [], [], [], []), (gPO, gCE, gCG, gMB, gPM, gCV), [])
-  let (_, _, lPO, lCE, lCG, lMB, lPM, lCV) := locOut
-  ((lPO, lCE, lCG, lMB, lPM, lCV), gOut, opsRev.reverse)
+            | .clusterArrive isRel => [.clusterArrive isRel]
+            | .clusterWait => [.clusterWait (!hasRelaxedArr)]
+            | .warpElect maskVar =>
+                [.warpElect (((lkC maskVar).getD 0) % 4294967296 == 4294967295)]
+            | .namedBarrier barId countVar aligned =>
+                [.namedBarrier barId ((lkC countVar).getD 0) aligned]
+            | .multicastMask maskVar =>
+                let mBound := match lkM maskVar with
+                  | some m => m
+                  | none =>
+                      match lkCE maskVar with
+                      | some expr =>
+                          (List.range (max 1 f.clusterDimX)).foldl
+                            (fun mx cr => max mx (expr.eval 0 0 0 cr)) 0
+                      | none => 18446744073709551615
+                [.multicastMaskCheck mBound]
+            | .mbarClusterAddr barId addrVar =>
+                if f.clusterDimX ≤ 1 then []
+                else
+                  let rOpt := match lkPO addrVar with | some (.peerBar ro) => ro | _ => none
+                  [.mbarClusterFanIn barId (maxPeerFanIn f.clusterDimX rOpt)]
+            | .cpAsyncCommitGroup => [.cpAsyncCommitGroup]
+            | .cpAsyncWaitGroup mpVar => [.cpAsyncWaitGroup ((lkC mpVar).getD 999999)]
+          ((lC, lM, lCp, lPO, lCE, lCG, lMB, lPM, lUK, lCV), (gp, gce, gcg, gmb, gpm, guk, gcv), op.foldl (fun a x => x :: a) opsR))
+    (([], [], [], [], [], [], [], [], [], []), (gPO, gCE, gCG, gMB, gPM, gUK, gCV), [])
+  let (_, _, _, lPO, lCE, lCG, lMB, lPM, lUK, lCV) := locOut
+  ((lPO, lCE, lCG, lMB, lPM, lUK, lCV), gOut, opsRev.reverse)
 
 /-- Strip empty `.always` trampolines (preserving `PosLoopExit` body blocks), collapse empty
     reconverging diamonds to full fixed point (`fixLoop (n + 2)` with `O(1)` `Assoc16` hop lookup),
@@ -468,8 +570,24 @@ def computeCfgConstMax (f : MirFunc) (isLocal : Nat → Bool)
           let mOpt : Option Nat := match cOpt with
             | some c => some c
             | none => match rhs with
+              | .sreg .clusterCtaidX => some (f.clusterDimX - 1)
               | .copy s => lkM s
               | .intCast dw s => match lkM s with | some ub => let lim := fastPow2 dw; if dw == 0 || ub < lim then some ub else some (lim - 1) | none => none
+              | .binOp .shl w l r =>
+                  match lkM l, lkM r with
+                  | some ml, some mr => if mr ≤ 32 then some (fastWordMod w (ml * (2 ^ mr))) else none
+                  | _, _ => none
+              | .binOp .bitXor _ l r =>
+                  match lkM l, lkC r with
+                  | some ml, some cr => if isExactPow2 (ml + 1) && cr ≤ ml then some ml else none
+                  | _, _ => none
+              | .binOp .bitOr w l r =>
+                  match lkM l, lkM r with
+                  | some ml, some mr =>
+                      let b := max ml mr
+                      let p2 := if b == 0 then 1 else if b < 2 then 2 else if b < 4 then 4 else if b < 8 then 8 else if b < 16 then 16 else 65536
+                      some (fastWordMod w (p2 - 1))
+                  | _, _ => none
               | _ => none
           if isLocal dst then
             ((match cOpt with | some c => assocSet dst c cm | none => assocErase dst cm,
@@ -544,21 +662,42 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
   let hasPdl := f.blocks.any fun blk => blk.stmts.any fun
     | .cfgNote .gridDepWait | .cfgNote .gridDepTrigger => true
     | _ => false
+  let hasRelaxedArr := f.blocks.any fun blk => blk.stmts.any fun
+    | .cfgNote (.clusterArrive true) => true
+    | _ => false
+  let gCopy : Assoc16 Nat := f.blocks.foldl (fun acc blk =>
+    blk.stmts.foldl (fun a st =>
+      match st with
+      | .assign dst (.copy s) | .assign dst (.intCast _ s) =>
+          if isLocal dst then a else a.insert dst s
+      | _ => a) acc) Assoc16.empty
+  let hdrRoots : Assoc16 Nat :=
+    if !hasLoopHdr then Assoc16.empty
+    else
+      let rPairs := f.blocks.zipIdx.flatMap fun (blk, hdr) =>
+        if !blk.isLoopHeader then []
+        else
+          blk.args.filterMap fun fa =>
+            let fwd := allEdges.filter fun e => e.1 == hdr && e.2.2.1 == fa.varId && e.2.2.2.1 < hdr
+            match fwd with
+            | [e0] => some (fa.varId, (gCopy.lookup e0.2.2.2.2.2).getD e0.2.2.2.2.2)
+            | _ => none
+      Assoc16.ofList rPairs
   let runCfgPass := fun (argPO : List (Nat × CfgPtrOrigin)) (argCE : List (Nat × IdxExpr)) =>
     let gPO0 := Assoc16.ofList (initPOList ++ argPO)
     let gCE0 := Assoc16.ofList argCE
-    let (resRev, gFinal) := f.blocks.foldl (fun (outs, (gp, gce, gcg, gmb, gpm, gcv)) blk =>
+    let (resRev, gFinal) := f.blocks.foldl (fun (outs, (gp, gce, gcg, gmb, gpm, guk, gcv)) blk =>
       let (locOut, gNext, ops) :=
-        stepBlockCfgMaps16 f hasPdl isLocal hdrEntryConsts gConstMap gMaxMap gp gce gcg gmb gpm gcv blk.stmts
+        stepBlockCfgMaps16 f hasPdl hasRelaxedArr isLocal hdrEntryConsts hdrRoots gConstMap gMaxMap gCopy gp gce gcg gmb gpm guk gcv blk.stmts
       ((locOut, ops) :: outs, gNext))
-      ([], (gPO0, gCE0, Assoc16.empty, Assoc16.empty, Assoc16.empty, NatSet16.empty))
+      ([], (gPO0, gCE0, Assoc16.empty, Assoc16.empty, Assoc16.empty, Assoc16.empty, NatSet16.empty))
     (resRev.reverse, gFinal)
   let (pass0, g0) := runCfgPass [] []
   let (finalPerBlk, gFinal) :=
     if nonEntryArgs.isEmpty then (pass0, g0)
     else
       let locMap0 := pass0.zipIdx.foldl (fun acc ((loc, _), b) => acc.insert b loc) Assoc16.empty
-      let dfltLoc := ([], [], [], [], [], [])
+      let dfltLoc := ([], [], [], [], [], [], [])
       let lkPOAt := fun b v => (assocLookup v ((locMap0.lookup b).getD dfltLoc).1).orElse fun _ => g0.1.lookup v
       let lkCEAt := fun b v => (assocLookup v ((locMap0.lookup b).getD dfltLoc).2.1).orElse fun _ => g0.2.1.lookup v
       let aPO1 := nonEntryArgs.filterMap fun aid =>
@@ -581,14 +720,15 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
                 if rest.all (fun e => lkCEAt e.2.2.2.1 e.2.2.2.2.2 == some ce0) then some (aid, ce0) else none
       if aPO1.isEmpty && aCE1.isEmpty then (pass0, g0)
       else runCfgPass aPO1 aCE1
-  let (_, _, gCG, gMB, gPM, gCV) := gFinal
+  let (_, _, gCG, gMB, gPM, gUK, gCV) := gFinal
   let uniSet := NatSet16.ofList uniConds
   let warpSet := NatSet16.ofList warpUniConds
   let hasTmem := f.blocks.any fun blk => blk.stmts.any fun | .tmemAlloc .. => true | _ => false
-  let rawBlocks : List CfgBlock := (f.blocks.zip finalPerBlk).zipIdx.map fun ((blk, ((_, _, lCG, lMB, lPM, lCV), ops)), b) =>
+  let rawBlocks : List CfgBlock := (f.blocks.zip finalPerBlk).zipIdx.map fun ((blk, ((_, _, lCG, lMB, lPM, lUK, lCV), ops)), b) =>
     let lkCG := fun k => (assocLookup k lCG).orElse fun _ => gCG.lookup k
     let lkMB := fun k => (assocLookup k lMB).orElse fun _ => gMB.lookup k
     let lkPM := fun k => (assocLookup k lPM).orElse fun _ => gPM.lookup k
+    let lkUK := fun k => (assocLookup k lUK).orElse fun _ => gUK.lookup k
     let hasCV := fun k => lCV.contains k || gCV.contains k
     match blk.term with
     | .ret => { ops := ops, isReturn := true }
@@ -596,23 +736,27 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
     | .goto dst _ => { ops := ops, succs := [(.always, dst)] }
     | .condBr cond tBlk _ fBlk _ =>
         let isCyc := blk.isLoopHeader || decide (tBlk ≤ b) || decide (fBlk ≤ b)
+        let (u0, u1) := match lkUK cond with
+          | some (bk, false) => (bk * 2, bk * 2 + 1)
+          | some (bk, true)  => (bk * 2 + 1, bk * 2)
+          | none => (0, 0)
         let (c0, c1) : BranchCond × BranchCond :=
           match lkMB cond with
-          | some (barId, initFree, wk, false) => (.mbarReady barId initFree wk, .mbarSpin barId)
-          | some (barId, initFree, wk, true)  => (.mbarSpin barId, .mbarReady barId initFree wk)
+          | some (barId, initFree, wk, false, l1, k) => (.mbarReady barId initFree wk l1 k, .mbarSpin barId)
+          | some (barId, initFree, wk, true, l1, k)  => (.mbarSpin barId, .mbarReady barId initFree wk l1 k)
           | none =>
               if blk.isLoopHeader && lkPM cond == some false && uniSet.contains cond then
-                (.uniform, .posLoopExit tBlk)
+                (.uniform 0, .posLoopExit tBlk)
               else if blk.isLoopHeader && lkPM cond == some true && uniSet.contains cond then
-                (.posLoopExit fBlk, .uniform)
+                (.posLoopExit fBlk, .uniform 0)
               else if isCyc && hasCV cond && uniSet.contains cond then
-                (.uniform, .uniform)
+                (.uniform u0, .uniform u1)
               else
                 match lkCG cond with
                 | some g => (.coord g, .coord g.negate)
                 | none =>
                     if uniSet.contains cond && (!hasTmem || isCyc) then
-                      (.uniform, .uniform)
+                      (.uniform u0, .uniform u1)
                     else if warpSet.contains cond then
                       (.warpUniform, .warpUniform)
                     else

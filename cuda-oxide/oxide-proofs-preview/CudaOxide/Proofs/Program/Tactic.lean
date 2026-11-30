@@ -495,6 +495,38 @@ elab "mir_mul_mono" : tactic => withMainContext do
             else if let some ple ← proveByOmega (← mkAppM ``LE.le #[b1, a2]) then
               k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_comm_left #[eqAB, ple])
 
+/-- Unpack `(row * 65536 + col) / 65536 = row + col / 65536` for 32-bit packed `TMEM` `(lane << 16) + col` addresses. -/
+theorem tmem_pack_div (a b : Nat) : (a * 65536 + b) / 65536 = a + b / 65536 := by
+  omega
+
+/-- Unpack `(col + row * 65536) / 65536 = row + col / 65536` for commuted 32-bit packed `TMEM` addresses. -/
+theorem tmem_pack_div_comm (a b : Nat) : (b + a * 65536) / 65536 = a + b / 65536 := by
+  omega
+
+/-- Unpack `(row * 65536 + col) % 65536 = col % 65536` for 32-bit packed `TMEM` `(lane << 16) + col` addresses. -/
+theorem tmem_pack_mod (a b : Nat) : (a * 65536 + b) % 65536 = b % 65536 := by
+  omega
+
+/-- Unpack `(col + row * 65536) % 65536 = col % 65536` for commuted 32-bit packed `TMEM` addresses. -/
+theorem tmem_pack_mod_comm (a b : Nat) : (b + a * 65536) % 65536 = b % 65536 := by
+  omega
+
+/-- Pure `(row * 65536) / 65536 = row` identity for zero-column `TMEM` addresses. -/
+theorem tmem_pack_div_zero (a : Nat) : (a * 65536) / 65536 = a := by
+  omega
+
+/-- Pure `(row * 65536) % 65536 = 0` identity for zero-column `TMEM` addresses. -/
+theorem tmem_pack_mod_zero (a : Nat) : (a * 65536) % 65536 = 0 := by
+  omega
+
+/-- Left-associated `((row * 65536 + b) + c) / 65536 = row + (b + c) / 65536` identity. -/
+theorem tmem_pack_div_assoc (a b c : Nat) : ((a * 65536 + b) + c) / 65536 = a + (b + c) / 65536 := by
+  omega
+
+/-- Left-associated `((row * 65536 + b) + c) % 65536 = (b + c) % 65536` identity. -/
+theorem tmem_pack_mod_assoc (a b c : Nat) : ((a * 65536 + b) + c) % 65536 = (b + c) % 65536 := by
+  omega
+
 open Lean Elab Tactic Meta in
 /-- Rewrite innermost `% 2^32` / `% 2^64` subterms to identity when `a < 2^w` holds linearly. -/
 elab "mir_word_mod" : tactic => withMainContext do
@@ -589,6 +621,15 @@ elab "mir_word_mod" : tactic => withMainContext do
       if !hmodIds.isEmpty then
         gClr ← gClr.tryClearMany hmodIds
         replaceMainGoal [gClr]
+  let d1 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_div
+  let d2 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_div_comm
+  let d3 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_div_zero
+  let d4 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_div_assoc
+  let m1 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod
+  let m2 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_comm
+  let m3 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_zero
+  let m4 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_assoc
+  try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$d1:ident, $d2:ident, $d3:ident, $d4:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident] at *)) catch _ => pure ()
 
 /-- Classical double-negation elimination as an unconditional equality for `simp only` (`0` typeclass search). -/
 theorem prop_not_not (p : Prop) : (¬¬p) = p := propext Classical.not_not
@@ -654,6 +695,9 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
                land_mask_1_rev, land_mask_3_rev, land_mask_7_rev, land_mask_15_rev,
                land_mask_31_rev, land_mask_63_rev, land_mask_127_rev, land_mask_255_rev,
                land_mask_65535_rev,
+               tmem_pack_div_assoc, tmem_pack_mod_assoc,
+               tmem_pack_div, tmem_pack_div_comm, tmem_pack_mod, tmem_pack_mod_comm,
+               tmem_pack_div_zero, tmem_pack_mod_zero,
                and_true, true_and, and_false, false_and,
                or_true, true_or, or_false, false_or, not_true_eq_false, not_false_eq_true,
                false_implies, true_implies, Bool.false_eq_true, Bool.true_eq_false,

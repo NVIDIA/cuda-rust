@@ -194,14 +194,32 @@ inductive MirCfgNote where
   | tmemLoadWait
   /-- Consumer read of the register result produced by `tcgen05_ld` site `ldId`. -/
   | tmemLoadUse (ldId : Nat)
-  /-- Warp-convergent `tcgen05_store_wait()`. -/
-  | tmemStoreWait
+  /-- Warp-convergent async `tcgen05_st_*` writing registers into `TMEM` (`drainsLoads` = consumes unretired `tcgen05_ld`). -/
+  | tmemStore (drainsLoads : Bool := false)
+  /-- Warp-convergent `tcgen05_store_wait()` retiring `tcgen05_st` (and transitively `retiredLdIds`). -/
+  | tmemStoreWait (retiredLdIds : List Nat := [])
   /-- `tcgen05_fence_before_thread_sync()`. -/
   | tmemFenceBeforeSync
   /-- `tcgen05_fence_after_thread_sync()`. -/
   | tmemFenceAfterSync
   /-- Synchronous warp vote/redux/match collective (`nvvm.vote_sync_*`, `redux_sync_*`, `match_*_sync`) with `maskVar`. -/
   | warpVoteSync (maskVar : Nat)
+  /-- Cluster barrier arrival `barrier_cluster_arrive*` (`isRelaxed = true` for `.relaxed` arrive). -/
+  | clusterArrive (isRelaxed : Bool := false)
+  /-- Cluster barrier wait `barrier_cluster_wait*`. -/
+  | clusterWait
+  /-- Hardware warp-leader election `elect.sync` with `maskVar`. -/
+  | warpElect (maskVar : Nat)
+  /-- Named CTA barrier `barrier.cta.sync{.aligned}` (`barId`, `countVar`, `aligned`). -/
+  | namedBarrier (barId countVar : Nat) (aligned : Bool := false)
+  /-- Cluster multicast CTA mask check on `maskVar` (`cp.async.bulk...multicast` / `tcgen05.commit...multicast`). -/
+  | multicastMask (maskVar : Nat)
+  /-- Peer-CTA `mbarrier_arrive_cluster` address provenance check on `(barId, addrVar)`. -/
+  | mbarClusterAddr (barId addrVar : Nat)
+  /-- `cp.async.commit_group` sealing prior `cp.async` copies into one FIFO group. -/
+  | cpAsyncCommitGroup
+  /-- `cp.async.wait_group(maxPendingVar)` / `cp.async.wait_all` (`0`). -/
+  | cpAsyncWaitGroup (maxPendingVar : Nat)
   deriving Repr, BEq, DecidableEq
 
 /-- Right-hand side of a single SSA assignment statement in `PostMem2Reg` MIR. -/
@@ -240,8 +258,8 @@ inductive Rhs where
   | intCast (dstWidth src : Nat)
   /-- Element pointer offset `base + idx` (`mir.ptr_offset`). -/
   | ptrOffset (base idx : Nat)
-  /-- Memory load from pointer variable `ptr` (`mir.load`). -/
-  | load (ptr : Nat)
+  /-- Memory load from pointer variable `ptr` (`mir.load`, with optional post-`barrier.cta.sync` epoch `namedOpt`). -/
+  | load (ptr : Nat) (namedOpt : Option Nat := none)
   /-- Hardware `mbarrier_try_wait*(&BAR[slot], parityVar)` poll with raw `parityVar` SSA ID and `waitKind`. -/
   | mbarTryWait (barId slotVar : Nat) (parityVar : Nat := 0) (waitKind : MirWaitKind := .ctaAcquire)
   /-- `.shared::cta` byte offset `cvta_generic_to_shared_offset(ptr)` (`nvvm.cvta_generic_to_shared_offset`). -/
@@ -250,7 +268,7 @@ inductive Rhs where
       packing `(addr, lbo, sbo, base, mode, swizzle)` SSA variables 1-to-1. -/
   | tcgen05SmemDesc (addr lbo sbo base mode swizzle : Nat)
   /-- Load the base `TMEM` handle from shared-memory slot `ptr` (`TMEM_ADDR[0]`, `colsHint = 0` resolves from `tmemAlloc`). -/
-  | loadTmemBase (ptr : Nat) (colsHint : Nat := 0)
+  | loadTmemBase (ptr : Nat) (colsHint : Nat := 0) (namedOpt : Option Nat := none)
   /-- Result-producing atomic memory access (`atomic_load`, `atomic_rmw`, `atomic_cmpxchg`, `packed_atomic_add`). -/
   | atomicOp (isWrite : Bool) (scope : AtomicScope) (ptr id width : Nat)
   /-- Arbitrary `width`-bit unsigned integer produced by an opaque call/extract (`id`, `width`). -/
@@ -263,6 +281,8 @@ inductive Rhs where
   | ctaUnary (src : Nat)
   /-- Two-operand pure combinational non-index op (floating-point comparison). -/
   | ctaBin (lhs rhs : Nat)
+  /-- Hardware `elect.sync` warp-leader predicate (`true` on elected lane `env.electLane(warp) % 32`). -/
+  | warpElectPred
   /-- Non-index floating-point or aggregate value (`fp16`, `bf16`, `fp32`, etc.). -/
   | opaqueVal
   deriving Repr, DecidableEq
@@ -271,16 +291,16 @@ inductive Rhs where
 inductive Stmt where
   /-- SSA variable definition `dst = rhs`. -/
   | assign (dst : Nat) (rhs : Rhs)
-  /-- Memory store `*ptr = val` (`mir.store`). -/
-  | store (ptr val : Nat)
+  /-- Memory store `*ptr = val` (`mir.store`, or `isCpAsync = true` for 1-to-1 `cp.async.*`). -/
+  | store (ptr val : Nat) (isCpAsync : Bool := false)
   /-- Atomic memory store `*ptr = val` with PTX scope `scope` (`nvvm.atomic_store`). -/
   | atomicStore (scope : AtomicScope) (ptr val : Nat)
   /-- Bounds or invariant assertion (`mir.assert`), carrying a deterministic `assertId`. -/
   | assertCond (assertId cond : Nat)
   /-- CTA-wide barrier `thread::sync_threads()` (`nvvm.barrier0`). -/
   | syncThreads
-  /-- Cluster-wide barrier `cluster::cluster_sync()` (`nvvm.cluster_sync` / `nvvm.cluster_barrier`). -/
-  | clusterSync
+  /-- Cluster-wide barrier `cluster::cluster_sync()` (`fromBarrierWait = true` for `barrier.cluster.wait`). -/
+  | clusterSync (fromBarrierWait : Bool := false)
   /-- Intra-warp barrier `warp::sync_mask(mask)` (`maskVarOpt = none` for literal `u32::MAX` in model tests). -/
   | syncWarp (maskVarOpt : Option Nat := none)
   /-- Bounds-checked slot reference on a `SharedArray<Barrier, N>` pointer `ptr`. -/

@@ -787,17 +787,25 @@ fn prepare_output_dir(output_dir: &Path) -> Result<(), PipelineError> {
     })
 }
 
+/// Active holder record for a single canonical pipeline lock file.
 struct HeldPipelineLock {
+    /// Thread currently holding the lock within this process.
     owner: std::thread::ThreadId,
+    /// Re-entrant nesting depth for `owner`.
     depth: usize,
+    /// Open lock file carrying the OS advisory exclusive lock.
     file: std::fs::File,
 }
 
+/// Per-path synchronization state coordinating threads inside one process.
 struct PipelineLockState {
+    /// Current in-process holder and OS file lock, if held.
     held: std::sync::Mutex<Option<HeldPipelineLock>>,
+    /// Wakes threads waiting for the in-process holder to release `held`.
     available: std::sync::Condvar,
 }
 
+/// Process-wide table mapping canonical lock-file paths to [`PipelineLockState`].
 static PIPELINE_OUTPUT_LOCKS: std::sync::LazyLock<
     std::sync::Mutex<
         std::collections::HashMap<std::path::PathBuf, std::sync::Arc<PipelineLockState>>,
@@ -814,6 +822,7 @@ static PIPELINE_OUTPUT_LOCKS: std::sync::LazyLock<
 /// one invocation from deleting or overwriting artifacts while another is
 /// linking or reading them.
 pub struct PipelineOutputLock {
+    /// Shared per-path lock state released when the outermost guard drops.
     state: std::sync::Arc<PipelineLockState>,
 }
 
@@ -836,7 +845,7 @@ impl Drop for PipelineOutputLock {
             }
             drop(active);
         }
-        self.state.available.notify_one();
+        self.state.available.notify_all();
     }
 }
 
@@ -1958,6 +1967,66 @@ static PLAIN: u32 = 2;
             1,
             "lock must serialize concurrent threads on the same output artifact"
         );
+
+        fs::remove_dir_all(&root).expect("clean up temp output dir");
+    }
+
+    #[test]
+    fn lock_pipeline_output_serializes_child_process() {
+        const CHILD_DIR_ENV: &str = "CUDA_OXIDE_LOCK_TEST_CHILD_DIR";
+
+        if let Ok(dir) = std::env::var(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(dir);
+            fs::write(root.join("child_waiting"), b"1").expect("mark child waiting");
+            let _guard =
+                lock_pipeline_output(&root, "shared_crate").expect("child lock acquisition");
+            assert!(
+                root.join("parent_released").exists(),
+                "child acquired OS file lock before parent released it"
+            );
+            fs::write(root.join("child_acquired"), b"1").expect("mark child acquired");
+            return;
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cuda_oxide_pipeline_proc_lock_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+
+        let guard = lock_pipeline_output(&root, "shared_crate").expect("parent lock");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("pipeline::tests::lock_pipeline_output_serializes_child_process")
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, &root)
+            .spawn()
+            .expect("spawn child lock process");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("child_waiting").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for child process to start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !root.join("child_acquired").exists(),
+            "child must block on OS file lock while parent holds guard"
+        );
+
+        fs::write(root.join("parent_released"), b"1").expect("mark parent releasing");
+        drop(guard);
+
+        let status = child.wait().expect("wait for child lock process");
+        assert!(status.success(), "child process failed: {status}");
+        assert!(root.join("child_acquired").exists());
 
         fs::remove_dir_all(&root).expect("clean up temp output dir");
     }

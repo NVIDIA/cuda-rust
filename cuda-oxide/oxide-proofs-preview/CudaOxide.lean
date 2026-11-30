@@ -7,6 +7,7 @@ import CudaOxide.Mir.Launch
 import CudaOxide.Mir.Scalar
 import CudaOxide.Mir.ControlFlow
 import CudaOxide.Mir.Program
+import CudaOxide.Mir.DeriveCfg
 import CudaOxide.Contracts.Access
 import CudaOxide.Contracts.ControlFlow
 import CudaOxide.Contracts.Program
@@ -28,23 +29,42 @@ from `PostMem2Reg` `dialect-mir` by `crates/lean-exporter`.
   ┌─────────────────────────────────────────────────────────────────────┐
   │ import CudaOxide                                                    │
   │                                                                     │
-  │ -- 1. Transcribe the kernel 1-to-1 using `Mir.Program` & `Mir.CF`   │
+  │ -- 1. Transcribe the kernel 1-to-1 into `Mir.Program.MirFunc`       │
   │ def mirFunc : CudaOxide.Mir.Program.MirFunc := ...                  │
-  │ def controlFlowCfg : CudaOxide.Mir.ControlFlow.ControlFlowCfg := .. │
   │                                                                     │
-  │ -- 2. State `Contracts.*` and prove them using `Proofs.*`           │
+  │ -- 2. Lean 4 derives `ControlFlowCfg` & proves `Contracts.*`        │
   │ theorem verify_no_oob_idx_param0 : MirNoOobGlobal mirFunc 0 := ...  │
   └──────────┬───────────────────────────┬──────────────────────────┬───┘
              │                           │                          │
              ▼                           ▼                          ▼
-  ┌─────────────────────┐     ┌─────────────────────┐    ┌─────────────────────┐
-  │ 1. `CudaOxide.Mir`  │     │ 2. `Contracts`      │    │ 3. `CudaOxide.Proofs│
-  │ (MIR & GPU Types)   │     │ (The Questions)     │    │ (The Answers)       │
-  ├─────────────────────┤     ├─────────────────────┤    ├─────────────────────┤
-  │ • `Mir.Program`     │     │ • `MirNoOobGlobal`  │    │ • `Program.Expr`    │
-  │ • `Mir.ControlFlow` │     │ • `MirNoOobShared`  │    │ • `Program.Exec`    │
-  │ • `Mir.Scalar`      │     │ • `MirNoSharedRace` │    │ • `Program.Invariant│
-  │ • `Mir.Launch`      │     │ • `UniformBarriers` │    │ • `Program.Vc`      │
-  └─────────────────────┘     └─────────────────────┘    └─────────────────────┘
+  ┌──────────────────────────┐  ┌─────────────────────┐  ┌──────────────────────┐
+  │ 1. `CudaOxide.Mir`       │  │ 2. `Contracts`      │  │ 3. `CudaOxide.Proofs`│
+  │ (MIR & GPU Types)        │  │ (The Questions)     │  │ (The Answers)        │
+  ├──────────────────────────┤  ├─────────────────────┤  ├──────────────────────┤
+  │ • `Mir.Program.Syntax`   │  │ • `MirNoOobGlobal`  │  │ • `Program.Expr`     │
+  │ • `Mir.StaticSummary`    │  │ • `MirNoOobShared`  │  │ • `Program.Exec`     │
+  │ • `Mir.Uniformity`       │  │ • `MirNoSharedRace` │  │ • `Program.Invariant`│
+  │ • `Mir.Program`          │  │ • `UniformBarriers` │  │ • `Program.Vc`       │
+  │ • `Mir.ControlFlow.Types`│  │ • `TmemLifecycleMir`│  │ • `Program.Tactic`   │
+  │ • `Mir.ControlFlow`      │  │                     │  │ • `ControlFlow.*`    │
+  │ • `Mir.DeriveCfg`        │  │                     │  │                      │
+  └──────────────────────────┘  └─────────────────────┘  └──────────────────────┘
+```
+
+## Computational Complexity Guardrail for Future Maintainers
+
+Any computable function invoked inside a `:= rfl` proof runs inside Lean 4's
+**uncompiled C++ kernel WHNF reducer** (~`100x` slower than compiled native code,
+retaining every intermediate closure inside `m_whnf_cache`). On persistent
+Blackwell kernels (`350+` basic blocks, `250+` SSA registers), quadratic helpers
+silently turn a 2-second check into a 20-minute CI timeout or `16 GB` OOM:
+
+```text
+  NEVER WRITE IN KERNEL WHNF (`:= rfl`)        ALWAYS WRITE INSTEAD
+  -------------------------------------------  -------------------------------------------
+  1. `tbl.getD b` / `blocks.getD b` in loops   Pattern-match `(blk :: bs, inv :: invs)`
+  2. Flat `List (Nat × α)` over SSA registers  16-bucket `Assoc16 α` / `NatSet16` (`k % 16`)
+  3. `2 ^ 64` repeated multiplication          `fastPow2` / `fastWordMod` constant table
+  4. Re-running passes across N theorems       Emit once (`symSummary`) + 16-block chunks
 ```
 -/

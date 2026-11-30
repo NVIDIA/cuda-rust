@@ -153,6 +153,7 @@ pub struct ModulePipelineRequest<'a> {
     trace: PipelineTrace,
     generated_marker_policy: GeneratedMarkerPolicy,
     cutlass_backend: Option<&'a CutlassBackendConfig>,
+    mlir_profile: Option<&'a str>,
     expected_kernels: &'a [String],
 }
 
@@ -180,8 +181,17 @@ impl<'a> ModulePipelineRequest<'a> {
             trace,
             generated_marker_policy: GeneratedMarkerPolicy::Required,
             cutlass_backend,
+            mlir_profile: None,
             expected_kernels,
         }
+    }
+
+    /// Attach an explicit MLIR export profile (`CUDA_OXIDE_MLIR_PROFILE`) to the pipeline request.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_mlir_profile(mut self, mlir_profile: Option<&'a str>) -> Self {
+        self.mlir_profile = mlir_profile;
+        self
     }
 
     pub(crate) fn for_standalone_ptx(
@@ -201,6 +211,7 @@ impl<'a> ModulePipelineRequest<'a> {
             trace: PipelineTrace::default(),
             generated_marker_policy: GeneratedMarkerPolicy::Optional,
             cutlass_backend: None,
+            mlir_profile: None,
             expected_kernels: &[],
         }
     }
@@ -303,12 +314,20 @@ pub fn compile_translated_module(
     }
     let backend = validated.options();
 
-    // Primitives must reject semantic source objects before preparation can
-    // fold away their operations or erase their pointee types.
-    if let Some(config) = request.cutlass_backend {
-        validate_cutlass_profile_name(&config.profile)?;
-        if config.profile == CutlassPrimitivesMlir22::NAME {
-            verify_source_for_backend(ctx, module, Some(config))?;
+    // Primitives and diagnostic profiles must reject semantic source objects before
+    // preparation can fold away their operations or erase their pointee types.
+    let precheck_profile = match (request.cutlass_backend, request.mlir_profile) {
+        (Some(c), _) => Some(c.profile.as_str()),
+        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
+        _ => None,
+    };
+    if let Some(profile) = precheck_profile {
+        validate_cutlass_profile_name(profile)?;
+        if matches!(
+            profile,
+            CutlassPrimitivesMlir22::NAME | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME
+        ) {
+            verify_source_for_backend(ctx, module, Some(profile))?;
         }
     }
     let promote_and_unroll = !request.debug_kind.variables_enabled();
@@ -334,6 +353,7 @@ pub fn compile_translated_module(
         module,
         MirPreparation {
             promote_and_unroll,
+            no_auto_unroll: backend.no_auto_unroll,
             verbose: request.trace.verbose,
             mir_pass_pipeline: backend.mir_pass_pipeline.as_deref(),
         },
@@ -352,23 +372,33 @@ pub fn compile_translated_module(
 
     // Check tensor origins, pipeline state, and operation ordering before
     // either backend lowers the CuTe operations.
-    verify_source_for_backend(ctx, module, request.cutlass_backend)?;
+    let effective_mlir_profile = match (request.cutlass_backend, request.mlir_profile) {
+        (Some(c), Some(explicit)) if explicit != c.profile => {
+            return Err(PipelineError::Export(format!(
+                "conflicting CUTLASS MLIR profiles `{explicit}` and `{}`",
+                c.profile
+            )));
+        }
+        (Some(c), _) => Some(c.profile.as_str()),
+        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
+        (None, _) if request.files.mlir.is_some() => Some(CUTLASS_FULL_CUTE_MLIR22_PROFILE),
+        (None, _) => None,
+    };
+    verify_source_for_backend(ctx, module, effective_mlir_profile)?;
 
-    // After the pinning above, `backend.target_arch` is exactly the target
+    // After the pinning above, `backend.target_arch` is the target
     // the rest of the pipeline will compile for (or `None`, in which case
     // materialization fails with its explicit-target requirement).
     materialize_iket(ctx, module, backend.target_arch.as_deref(), &backend.iket)?;
 
     // Export or compile the prepared module while CuTe operations are intact.
     // Skip MLIR translation unless a dump or the CUTLASS backend was requested.
-    let cutlass_rendered = if request.files.mlir.is_some() || request.cutlass_backend.is_some() {
+    let cutlass_rendered = if let Some(profile_name) = effective_mlir_profile {
         Some(render_live_cutlass_mlir(
             ctx,
             module,
             &validated,
-            request
-                .cutlass_backend
-                .map_or(CUTLASS_FULL_CUTE_MLIR22_PROFILE, |c| c.profile.as_str()),
+            profile_name,
         )?)
     } else {
         None
@@ -964,7 +994,9 @@ struct RenderedCutlassMlir {
 
 fn validate_cutlass_profile_name(name: &str) -> Result<(), PipelineError> {
     match name {
-        CUTLASS_FULL_CUTE_MLIR22_PROFILE | CutlassPrimitivesMlir22::NAME => Ok(()),
+        CUTLASS_FULL_CUTE_MLIR22_PROFILE
+        | CutlassPrimitivesMlir22::NAME
+        | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME => Ok(()),
         _ => Err(PipelineError::Export(format!(
             "unsupported CUTLASS MLIR profile `{name}`"
         ))),
@@ -974,11 +1006,14 @@ fn validate_cutlass_profile_name(name: &str) -> Result<(), PipelineError> {
 fn verify_source_for_backend(
     ctx: &Context,
     module: Ptr<Operation>,
-    cutlass: Option<&CutlassBackendConfig>,
+    profile_name: Option<&str>,
 ) -> Result<(), PipelineError> {
-    if let Some(config) = cutlass {
-        validate_cutlass_profile_name(&config.profile)?;
-        if config.profile == CutlassPrimitivesMlir22::NAME {
+    if let Some(profile) = profile_name {
+        validate_cutlass_profile_name(profile)?;
+        if matches!(
+            profile,
+            CutlassPrimitivesMlir22::NAME | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME
+        ) {
             let source = Operation::get_op::<ModuleOp>(module, ctx).ok_or_else(|| {
                 PipelineError::Export("primitives source must be builtin.module".into())
             })?;
@@ -1022,6 +1057,10 @@ fn render_live_cutlass_mlir(
     let profile: Result<Box<dyn MlirConsumerProfile>, _> = match profile_name {
         CutlassPrimitivesMlir22::NAME => CutlassPrimitivesMlir22::new(gpu_arch.clone())
             .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>),
+        cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME => {
+            cuda_oxide_mlir_export::CudaDeviceDiagMlir22::new(gpu_arch.clone())
+                .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>)
+        }
         _ => CutlassFullCuteMlir22::new(gpu_arch.clone())
             .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>),
     };
@@ -1359,14 +1398,22 @@ mod tests {
             .deref_mut(&ctx)
             .attributes
             .set("ghost".try_into().unwrap(), TypeAttr::new(ptr.into()));
-        let mut config = CutlassBackendConfig::new("/unopened/compiler.so".into());
-        config.profile = "cutlass-primitives-mlir22".into();
-        let error =
-            verify_source_for_backend(&ctx, module.get_operation(), Some(&config)).unwrap_err();
+        let error = verify_source_for_backend(
+            &ctx,
+            module.get_operation(),
+            Some("cutlass-primitives-mlir22"),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("cute.work_tile"), "{error}");
         assert!(verify_source_for_backend(&ctx, module.get_operation(), None).is_err());
-        config.profile = "cutlass-full-cute-mlir22".into();
-        assert!(verify_source_for_backend(&ctx, module.get_operation(), Some(&config)).is_err());
+        assert!(
+            verify_source_for_backend(
+                &ctx,
+                module.get_operation(),
+                Some("cutlass-full-cute-mlir22")
+            )
+            .is_err()
+        );
     }
 
     #[test]

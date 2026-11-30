@@ -31,17 +31,7 @@ def divRaceMir : MirFunc :=
                   .assign 13 (.load 12)], term := .goto 5 [] },
       { term := .ret } ] }
 
-/-- Matching `ControlFlowCfg` with `syncThreads` in block `1` under `tx < 32`. -/
-def divRaceCfg : ControlFlowCfg :=
-  { blockDimX := 64, blockDimY := 1, numShared := 1, numBarriers := 0
-  , blocks := [
-      { succs := [(.coord (.lt .tx (.const 32)), 1), (.coord (.ge .tx (.const 32)), 2)] },
-      { ops := [.syncThreads], succs := [(.coord (.eq .tx (.const 0)), 3), (.coord (.ne .tx (.const 0)), 2)] },
-      { succs := [(.coord (.eq .tx (.const 32)), 4), (.coord (.ne .tx (.const 32)), 5)] },
-      { ops := [.sharedWrite 0], succs := [(.always, 2)] },
-      { ops := [.sharedRead 0], succs := [(.always, 5)] },
-      { isReturn := true } ] }
-
+cfg_def_mir_control_flow divRaceMir
 mir_def_sym_table divRaceMir
 
 theorem divRaceMir_valid :
@@ -52,11 +42,11 @@ theorem divRaceEvents_eq :
     CudaOxide.Proofs.Program.collectSymMemEvents divRaceMir symTable = symMemEvents :=
   rfl
 
--- `vcNoSharedRace_of_table` requires `UniformBarriers divRaceCfg`, which fails on block `1` (`tx < 32`).
+-- `vcNoSharedRace_of_table` requires `UniformBarriers divRaceMir`, which fails on block `1` (`tx < 32`).
 theorem rejected_divergent_shared_race :
-    MirNoSharedRace divRaceMir divRaceCfg 0 := by
+    MirNoSharedRace divRaceMir 0 := by
   apply CudaOxide.Proofs.Program.vcNoSharedRace_of_table ?_ divRaceMir_valid divRaceEvents_eq (by mir_bind_shared_pairs)
   · mir_vc divRaceMir                                       -- Equal-phase pair check is empty,
-  · have h : checkUniformBarriersWith divRaceCfg (inferStateMap divRaceCfg) = true := by
+  · have h : CudaOxide.Proofs.ControlFlow.checkUniformBarriersMir divRaceMir cfgUniVars cfgRfPtrs cfgWarpVars cfgWarpRfPtrs cfgUniSums cfgWarpSums cfgSuccChunks cfgRets cfgDerived cfgAllEdges cfgUniConds cfgWarpUniConds cfgStateMap = true := by
       decide +revert; omega                                 -- BUT `UniformBarriers` fails on divergent block `1`!
-    exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_stateMap h
+    exact CudaOxide.Proofs.ControlFlow.uniform_barriers_of_stateMap h rfl rfl rfl rfl rfl rfl rfl

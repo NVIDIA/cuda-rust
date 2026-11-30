@@ -14,8 +14,9 @@ use crate::kernel::scope::{
     append_kernel_scope_parameter, explicit_kernel_scope, explicit_kernel_scope_bindings,
     find_closure_generic, find_closure_param, forwarding_inputs, inject_thread_index_scope,
     is_unchecked_indexing_config_marker, kernel_scope_binding, rewrite_thread_index_calls,
-    strip_grid_constant_config_markers, strip_unchecked_indexing_config_marker,
-    top_level_kernel_configuration_markers, unchecked_indexing_impl_clone,
+    strip_grid_constant_config_markers, strip_launch_bounds_config_markers,
+    strip_unchecked_indexing_config_marker, top_level_kernel_configuration_markers,
+    unchecked_indexing_impl_clone,
 };
 use crate::launch_attrs::validate_routed_launch_contract_requires;
 use crate::verify::validate_routed_verify_attrs;
@@ -78,6 +79,7 @@ pub(crate) fn generic_kernel_no_instantiation_tokens(
     let (implementation_attrs, entry_attrs, cfg_attrs) = route_generic_kernel_attrs(&input.attrs);
     let entry_config_markers = top_level_kernel_configuration_markers(&input);
     strip_grid_constant_config_markers(&mut input);
+    strip_launch_bounds_config_markers(&mut input);
     // The unchecked-indexing marker may only live in generated kernel entry
     // functions and their hidden unchecked twin, never in the user-named
     // implementation helper: a marker left in the helper would extend
@@ -267,6 +269,7 @@ pub(crate) fn route_generic_kernel_attrs(
             || attr_path_ends_with(attr, "launch_contract")
             || attr_path_ends_with(attr, "cluster_launch")
             || attr_path_ends_with(attr, "cooperative_launch")
+            || attr_path_ends_with(attr, "programmatic_dependent_launch")
             || attr_path_ends_with(attr, "verify")
     };
 
@@ -542,6 +545,7 @@ pub(crate) fn generic_kernel_instantiation_tokens(
     let (implementation_attrs, entry_attrs, _cfg_attrs) = route_generic_kernel_attrs(&input.attrs);
     let entry_config_markers = top_level_kernel_configuration_markers(&input);
     strip_grid_constant_config_markers(&mut input);
+    strip_launch_bounds_config_markers(&mut input);
     input.attrs.clear();
     // Same containment rule as the no-instantiation path: the marker never
     // stays in the re-emitted user-named helper; opted entries call a hidden

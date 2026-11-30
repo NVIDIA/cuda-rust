@@ -8,6 +8,8 @@
 //! CUDA Oxide represents a TMEM address as a packed `u32` token and a load as
 //! scalar register results. MLIR uses an address-space-6 pointer and a vector.
 //! Those carrier conversions must not rescale the packed TMEM row/column bits.
+//! A shared-memory operand descriptor is exported as the NVVM descriptor
+//! operation, so the consumer sees which shared address an MMA reads.
 //! This pack does not lower through PTX or expand high-level CuTe operations.
 
 use dialect_nvvm::ops::*;
@@ -43,6 +45,7 @@ pub fn register_nvvm_tcgen05_pack(
     registry.register_operation::<CvtaGenericToSharedOffsetOp>(SharedOffsetTranslation(false))?;
     registry
         .register_operation::<CvtaGenericToClusterSharedOffsetOp>(SharedOffsetTranslation(true))?;
+    registry.register_operation::<Tcgen05SmemDescriptorOp>(SmemDescriptorTranslation)?;
     /// Register a tensor-memory lifecycle instruction with group, arity, identity, and verifier.
     macro_rules! primitive {
         ($op:ty, $marker:literal, $kind:expr, $group:literal, $operands:literal) => {
@@ -266,6 +269,169 @@ impl OperationTranslation for SharedOffsetTranslation {
     }
 }
 
+/// Export tcgen05 shared-memory descriptor packing as `nvvm.tcgen05_mma_smem_desc_v2`.
+///
+/// The source operation has no catalog identity: it is the hand-written
+/// `nvvm.tcgen05_smem_descriptor`, checked by its own verifier. Its operands
+/// are byte values, the target operation takes the fields in 16-byte units.
+struct SmemDescriptorTranslation;
+
+impl OperationTranslation for SmemDescriptorTranslation {
+    /// Convert byte-unit `nvvm.tcgen05_smem_descriptor` operands into 16-byte-unit
+    /// `nvvm.tcgen05_mma_smem_desc_v2` MLIR operations.
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        input: OperationInput,
+        session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        Tcgen05SmemDescriptorOp::new(source)
+            .verify(ctx)
+            .map_err(|error| error.to_string())?;
+        let operand_types = [64, 32, 32, 8, 1, 8].map(MlirType::Integer);
+        if input.operands.len() != operand_types.len()
+            || input.results.len() != 1
+            || !input.attributes.is_empty()
+            || !input.regions.is_empty()
+            || !input.successors.is_empty()
+        {
+            return Err("tcgen05 shared-memory descriptor expects six operands, one result, and no attributes or control flow".into());
+        }
+        if input
+            .operands
+            .iter()
+            .zip(&operand_types)
+            .any(|(operand, ty)| operand.ty != *ty)
+            || input.results[0].ty != MlirType::Integer(64)
+        {
+            return Err(
+                "tcgen05 shared-memory descriptor expects (i64, i32, i32, i8, i1, i8) -> i64"
+                    .into(),
+            );
+        }
+        let [address, leading, stride, base_offset, leading_mode, swizzle]: [MlirValueUse; 6] =
+            input
+                .operands
+                .try_into()
+                .map_err(|_| "tcgen05 shared-memory descriptor expects six operands")?;
+        let location = input.location;
+        let mut operations = vec![];
+        let mut emit = |session: &mut TranslationSession<'_>,
+                        name: &str,
+                        operands: Vec<MlirValueUse>,
+                        value: Option<MlirAttribute>,
+                        ty: MlirType|
+         -> Result<MlirValueUse, String> {
+            let (result, result_use) = fresh(session, ty);
+            let mut target = operation(name, operands, vec![result], &location)?;
+            if let Some(value) = value {
+                target.properties.insert("value".into(), value);
+            }
+            operations.push(target);
+            Ok(result_use)
+        };
+        let integer = |value: i128, width: u32| {
+            Some(MlirAttribute::Integer {
+                value,
+                ty: MlirType::Integer(width),
+            })
+        };
+        // Bits 0-13: the shared start address in 16-byte units. The target
+        // operation keeps 15 bits of this field and of the leading-dimension
+        // offset. The source encoding keeps 14, so mask both to give the same
+        // descriptor for every input.
+        let i64_ty = MlirType::Integer(64);
+        let i32_ty = MlirType::Integer(32);
+        let four = emit(
+            session,
+            "arith.constant",
+            vec![],
+            integer(4, 64),
+            i64_ty.clone(),
+        )?;
+        let mask = emit(
+            session,
+            "arith.constant",
+            vec![],
+            integer(0x3FFF, 64),
+            i64_ty.clone(),
+        )?;
+        let units = emit(
+            session,
+            "arith.shrui",
+            vec![address, four],
+            None,
+            i64_ty.clone(),
+        )?;
+        let units = emit(session, "arith.andi", vec![units, mask], None, i64_ty)?;
+        let start = emit(session, "arith.trunci", vec![units], None, i32_ty.clone())?;
+        // Bits 16-29 and 32-45: the two byte offsets in 16-byte units. The
+        // stride field has 14 bits on both sides and needs no mask.
+        let four = emit(
+            session,
+            "arith.constant",
+            vec![],
+            integer(4, 32),
+            i32_ty.clone(),
+        )?;
+        let mask = emit(
+            session,
+            "arith.constant",
+            vec![],
+            integer(0x3FFF, 32),
+            i32_ty.clone(),
+        )?;
+        let leading = emit(
+            session,
+            "arith.shrui",
+            vec![leading, four.clone()],
+            None,
+            i32_ty.clone(),
+        )?;
+        let leading = emit(
+            session,
+            "arith.andi",
+            vec![leading, mask],
+            None,
+            i32_ty.clone(),
+        )?;
+        let stride = emit(session, "arith.shrui", vec![stride, four], None, i32_ty)?;
+        // Bits 46-48: the fixed descriptor version 0b001.
+        let version = emit(
+            session,
+            "arith.constant",
+            vec![],
+            integer(1, 8),
+            MlirType::Integer(8),
+        )?;
+        // Bit 53 is zero in the source encoding.
+        let k_segment = emit(
+            session,
+            "arith.constant",
+            vec![],
+            Some(MlirAttribute::Bool(false)),
+            MlirType::Integer(1),
+        )?;
+        operations.push(operation(
+            "nvvm.tcgen05_mma_smem_desc_v2",
+            vec![
+                start,
+                leading,
+                stride,
+                version,
+                base_offset,
+                leading_mode,
+                k_segment,
+                swizzle,
+            ],
+            input.results,
+            &location,
+        )?);
+        Ok(operations)
+    }
+}
+
 impl OperationTranslation for MmaTranslation {
     fn translate(
         &self,
@@ -437,6 +603,53 @@ impl OperationTranslation for MmaTranslation {
         );
         operations.push(target);
         Ok(operations)
+    }
+}
+
+/// Translate the raw `tcgen05_mma_f16` intrinsic into `nvvm.tcgen05.mma`.
+///
+/// Its five operands are those of the dense shared-A form: TMEM destination, descriptor A, descriptor B,
+/// instruction descriptor and enable-D. It carries no selectors, so the kind is FP16 and the collector is
+/// discarded.
+struct RawMmaF16Translation {
+    /// Canonical catalog identity required before emitting this intrinsic.
+    marker: &'static str,
+    /// CTA group of the instruction.
+    group: u32,
+    /// Check the source operation's operand contract.
+    verify: VerifyOperation,
+}
+
+impl OperationTranslation for RawMmaF16Translation {
+    /// Lower raw `tcgen05_mma_f16` / `_cg2` into dense shared-A FP16 `nvvm.tcgen05.mma`.
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        mut input: OperationInput,
+        session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        (self.verify)(ctx, source)?;
+        require_input(&mut input, self.marker, 5, 0)?;
+        let (cast, tmem) = tmem_pointer(session, input.operands[0].clone(), &input.location)?;
+        input.operands[0] = tmem;
+        let mut target = operation("nvvm.tcgen05.mma", input.operands, vec![], &input.location)?;
+        target.properties.insert(
+            "kind".into(),
+            MlirAttribute::dialect("#nvvm.tcgen05_mma_kind<f16>")?,
+        );
+        target
+            .properties
+            .insert("ctaGroup".into(), cta_group_value(self.group)?);
+        target.properties.insert(
+            "collectorOp".into(),
+            MlirAttribute::dialect("#nvvm.tcgen05_mma_collectorop<discard>")?,
+        );
+        target.properties.insert(
+            "operandSegmentSizes".into(),
+            MlirAttribute::DenseI32Array(vec![1, 1, 1, 1, 1, 0, 0]),
+        );
+        Ok(vec![cast, target])
     }
 }
 
@@ -755,7 +968,7 @@ fn tmem_pointer(
     ))
 }
 
-/// Convert the source address to CTA shared space before forming its native offset.
+/// Convert a shared, generic, or cluster-peer (`AS7`) barrier address to `AS3` while keeping peer-rank bits.
 fn shared_pointer(
     session: &mut TranslationSession<'_>,
     operations: &mut Vec<MlirOperation>,
@@ -766,8 +979,26 @@ fn shared_pointer(
     if pointer.ty == shared {
         return Ok(pointer);
     }
+    let cluster = MlirType::dialect("!llvm.ptr<7>")?;
+    if pointer.ty == cluster {
+        let (addr_res, addr_val) = fresh(session, MlirType::Integer(32));
+        operations.push(operation(
+            "llvm.ptrtoint",
+            vec![pointer],
+            vec![addr_res],
+            location,
+        )?);
+        let (ptr_res, ptr_val) = fresh(session, shared);
+        operations.push(operation(
+            "llvm.inttoptr",
+            vec![addr_val],
+            vec![ptr_res],
+            location,
+        )?);
+        return Ok(ptr_val);
+    }
     if pointer.ty != MlirType::dialect("!llvm.ptr")? {
-        return Err("TCGen05 allocation/commit needs a shared or generic pointer".into());
+        return Err("TCGen05 allocation/commit needs a shared, cluster, or generic pointer".into());
     }
     let (result, converted) = fresh(session, shared);
     operations.push(operation(
@@ -777,6 +1008,53 @@ fn shared_pointer(
         location,
     )?);
     Ok(converted)
+}
+
+/// Register diagnostic-only raw `cuda_device` `tcgen05` MMA and `.shared::cluster` commit operations.
+pub(crate) fn register_diag_tcgen05_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry.register_operation::<Tcgen05MmaF16Op>(RawMmaF16Translation {
+        marker: "v1:i0351",
+        group: 1,
+        verify: |ctx, source| {
+            Tcgen05MmaF16Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05MmaF16Cg2Op>(RawMmaF16Translation {
+        marker: "v1:i0362",
+        group: 2,
+        verify: |ctx, source| {
+            Tcgen05MmaF16Cg2Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05CommitSharedClusterOp>(PrimitiveTranslation {
+        marker: "v1:i0349",
+        kind: Primitive::Commit,
+        group: 1,
+        operands: 1,
+        verify: |ctx, source| {
+            Tcgen05CommitSharedClusterOp::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    registry.register_operation::<Tcgen05CommitSharedClusterCg2Op>(PrimitiveTranslation {
+        marker: "v1:i0364",
+        kind: Primitive::Commit,
+        group: 2,
+        operands: 1,
+        verify: |ctx, source| {
+            Tcgen05CommitSharedClusterCg2Op::new(source)
+                .verify(ctx)
+                .map_err(|error| error.to_string())
+        },
+    })?;
+    Ok(())
 }
 
 /// Allocate one SSA identifier and return matching result and operand handles.
@@ -937,6 +1215,15 @@ mod tests {
         render_module(&target).map_err(|error| error.to_string())
     }
 
+    /// Export the source fixture under `CudaDeviceDiagMlir22` for quarantined raw `cuda_device` ops.
+    fn translate_diag(ctx: &Context, module: &ModuleOp) -> Result<String, String> {
+        let profile = crate::CudaDeviceDiagMlir22::new("sm_100a").unwrap();
+        let target = profile
+            .translate_module(ctx, module)
+            .map_err(|error| error.to_string())?;
+        render_module(&target).map_err(|error| error.to_string())
+    }
+
     /// Check paired MMA retains collector fill/reuse/last-use order and TMEM scalar register order.
     #[test]
     fn split_n_collector_chain_and_tmem_register_order_survive_export() {
@@ -976,6 +1263,89 @@ mod tests {
             text.find("\"llvm.addrspacecast\"").unwrap() < text.find("\"llvm.ptrtoint\"").unwrap()
         );
         assert!(!text.contains("cuda_oxide_intrinsic_marker"));
+    }
+
+    /// Check the raw `tcgen05_mma_f16` intrinsic becomes the dense shared-A FP16 MMA and keeps its identity.
+    #[test]
+    fn raw_f16_mma_becomes_the_dense_shared_a_mma() {
+        let (mut ctx, module, first) = fixture();
+        let block = first.deref(&ctx).get_parent_block().unwrap();
+        let a = block.deref(&ctx).arguments().collect::<Vec<_>>();
+        let raw = Operation::new(
+            &mut ctx,
+            Tcgen05MmaF16Cg2Op::get_concrete_op_info(),
+            vec![],
+            vec![a[2], a[3], a[4], a[5], a[7]],
+            vec![],
+            0,
+        );
+        raw.deref_mut(&ctx).attributes.set(
+            "cuda_oxide_intrinsic_marker".try_into().unwrap(),
+            StringAttr::new("v1:i0362".into()),
+        );
+        raw.insert_before(&ctx, first);
+        assert!(translate(&ctx, &module).is_err());
+        let text = translate_diag(&ctx, &module).unwrap();
+        assert_eq!(text.matches("\"nvvm.tcgen05.mma\"").count(), 3, "{text}");
+        assert_eq!(
+            text.matches("#nvvm.tcgen05_mma_collectorop<discard>")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("(!llvm.ptr<6>, i64, i64, i32, i1) -> ()")
+                .count(),
+            3,
+            "{text}"
+        );
+        assert!(!text.contains("cta_1"), "{text}");
+
+        raw.deref_mut(&ctx).attributes.set(
+            "cuda_oxide_intrinsic_marker".try_into().unwrap(),
+            StringAttr::new("v1:i0351".into()),
+        );
+        assert!(
+            translate_diag(&ctx, &module)
+                .unwrap_err()
+                .contains("expected intrinsic marker v1:i0362")
+        );
+    }
+
+    /// Check the `.shared::cluster` commit maps to the same commit as the plain form and keeps its identity.
+    #[test]
+    fn shared_cluster_commit_becomes_the_plain_commit() {
+        let (mut ctx, module, first) = fixture();
+        let block = first.deref(&ctx).get_parent_block().unwrap();
+        let a = block.deref(&ctx).arguments().collect::<Vec<_>>();
+        let commit = Operation::new(
+            &mut ctx,
+            Tcgen05CommitSharedClusterCg2Op::get_concrete_op_info(),
+            vec![],
+            vec![a[0]],
+            vec![],
+            0,
+        );
+        commit.deref_mut(&ctx).attributes.set(
+            "cuda_oxide_intrinsic_marker".try_into().unwrap(),
+            StringAttr::new("v1:i0364".into()),
+        );
+        commit.insert_before(&ctx, first);
+        assert!(translate(&ctx, &module).is_err());
+        let text = translate_diag(&ctx, &module).unwrap();
+        // The fixture already holds one multicast commit.
+        assert_eq!(text.matches("\"nvvm.tcgen05.commit\"").count(), 2, "{text}");
+        assert!(!text.contains("cta_1"), "{text}");
+
+        commit.deref_mut(&ctx).attributes.set(
+            "cuda_oxide_intrinsic_marker".try_into().unwrap(),
+            StringAttr::new("v1:i0349".into()),
+        );
+        assert!(
+            translate_diag(&ctx, &module)
+                .unwrap_err()
+                .contains("expected intrinsic marker v1:i0364")
+        );
     }
 
     /// Reject MMA variants whose source selector contracts have no reviewed mapping.

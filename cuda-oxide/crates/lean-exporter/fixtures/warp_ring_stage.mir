@@ -156,6 +156,7 @@ builtin.module @safe_warp_ring {
         mir.assert (ok_ring_r) [] []: <(builtin.integer i1) -> ()>;
         ring_r_ptr = mir.ptr_offset (ring_r_ref, r_idx) [] []: <(mir.ptr <builtin.fp32 ,mutable:false,addrspace:3,kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.fp32 ,mutable:false,addrspace:3,kind:SharedRef>)>;
         _elem = mir.load (ring_r_ptr) [] []: <(mir.ptr <builtin.fp32 ,mutable:false,addrspace:3,kind:SharedRef>) -> (builtin.fp32)>;
+        nvvm.fence_proxy_async_shared_cta () [] []: <() -> ()>;
         mask_all = mir.constant () [] [value: builtin.integer <4294967295: i32>]: <() -> (builtin.integer i32)>;
         nvvm.bar_warp_sync (mask_all) [] []: <(builtin.integer i32) -> ()>;
         is_c_lane0 = mir.eq (lane_id, zero_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;

@@ -455,11 +455,39 @@ impl VerifiedSharedArrayRewriter {
         };
         let name = last.ident.to_string();
         match name.as_str() {
-            "fence_proxy_async_shared_cta" => {
+            "fence_proxy_async_shared_cta" | "fence_mbarrier_init_release_cluster" => {
                 call_expr.args.is_empty()
                     && (!self.barrier_statics.is_empty()
                         || self.uniform_barriers
                         || self.tmem_lifecycle)
+            }
+            "barrier_cluster_arrive"
+            | "barrier_cluster_arrive_aligned"
+            | "barrier_cluster_arrive_relaxed"
+            | "barrier_cluster_arrive_relaxed_aligned"
+            | "barrier_cluster_wait"
+            | "barrier_cluster_wait_aligned" => call_expr.args.is_empty() && self.uniform_barriers,
+            "barrier_cta_sync" | "barrier_cta_sync_aligned" => {
+                call_expr.args.len() == 2 && (self.uniform_barriers || self.tmem_lifecycle)
+            }
+            "cp_async_commit_group" | "cp_async_wait_all" => {
+                call_expr.args.is_empty() && self.uniform_barriers
+            }
+            "cp_async_wait_group" => call_expr.args.len() == 1 && self.uniform_barriers,
+            "cp_async_ca_4"
+            | "cp_async_ca_8"
+            | "cp_async_ca_16"
+            | "cp_async_cg_16"
+            | "cp_async_ca_zfill_4"
+            | "cp_async_ca_zfill_8"
+            | "cp_async_ca_zfill_16"
+            | "cp_async_cg_zfill_16"
+                if self.uniform_barriers =>
+            {
+                call_expr
+                    .args
+                    .first()
+                    .is_some_and(|dst| expr_targets_static(dst, &self.verified_shared))
             }
             "wait" | "trigger_dependents" => {
                 call_expr.args.is_empty()
@@ -561,7 +589,8 @@ impl VerifiedSharedArrayRewriter {
             _ if self.tmem_lifecycle
                 && (name.starts_with("tcgen05_mma")
                     || name.starts_with("tcgen05_cp")
-                    || name.starts_with("tcgen05_ld_")) =>
+                    || name.starts_with("tcgen05_ld_")
+                    || name.starts_with("tcgen05_st_")) =>
             {
                 true
             }

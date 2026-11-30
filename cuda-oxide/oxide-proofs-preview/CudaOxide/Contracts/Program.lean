@@ -58,13 +58,18 @@ def MirDisjointWrites (f : MirFunc) (paramId : Nat) : Prop :=
     ev₁.index = ev₂.index →                                 -- AND both compute the exact same element index,
     t₁ = t₂                                                 -- THEN they are the exact same GPU thread.
 
-/-- Hardware `mbarrier` completion ordering between a producer write released on `BAR[s]`
-    and a subsequent consumer access after `mbarrier_try_wait_parity(&BAR[s])` succeeded. -/
-def asyncOrdered (f : MirFunc) (env : InputEnv) (ev₁ ev₂ : MemEvent) : Prop :=
+/-- One-way hardware `mbarrier` or `barrier.cta.sync` ordering from producer `ev₁` to consumer `ev₂`. -/
+def asyncOrderedOneWay (f : MirFunc) (env : InputEnv) (ev₁ ev₂ : MemEvent) : Prop :=
   (∃ b s : Nat, ev₁.syncBar = some (b, s) ∧ ev₂.syncBar = none ∧   -- Either `ev₁` released `BAR[s]`
                 f.hasValidBarSignal b = true ∧ env.mbarFlag b s = true) ∨ -- and `BAR[s]` completed before `ev₂`, OR
-  (∃ b s : Nat, ev₂.syncBar = some (b, s) ∧ ev₁.syncBar = none ∧   -- `ev₂` released `BAR[s]`
-                f.hasValidBarSignal b = true ∧ env.mbarFlag b s = true)   -- and `BAR[s]` completed before `ev₁`.
+  (∃ nb : Nat, ev₁.syncBar = some (2000, nb + 1) ∧                 -- `ev₁` preceded `barrier.cta.sync(nb)`
+               ev₂.syncBar = some (2000, nb + 1) ∧                 -- and `ev₂` followed `barrier.cta.sync(nb)`
+               ev₁.isWrite = true ∧ ev₂.isWrite = false ∧
+               f.hasNamedBarrier nb = true)                        -- on a validated named barrier `nb`.
+
+/-- Symmetric hardware `mbarrier` / `barrier.cta.sync` completion ordering between `ev₁` and `ev₂`. -/
+def asyncOrdered (f : MirFunc) (env : InputEnv) (ev₁ ev₂ : MemEvent) : Prop :=
+  asyncOrderedOneWay f env ev₁ ev₂ ∨ asyncOrderedOneWay f env ev₂ ev₁
 
 /-- PTX ISA §8.4 morally-strong atomic serialization: `ev₁` and `ev₂` are both atomic
     operations (`atomicScope = some sc`) whose synchronization scopes include both

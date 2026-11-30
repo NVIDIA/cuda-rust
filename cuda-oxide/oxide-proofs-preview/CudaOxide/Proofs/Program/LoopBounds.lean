@@ -65,7 +65,7 @@ theorem hypImpliesLt_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat
       | none =>
           rw [hp] at hlt; dsimp only at hlt
           exact hypImpliesLt_sound hlt hhyp.2
-  | .lit _, _, _, hlt, _ | .mbarReady _ _, _, _, hlt, _
+  | .lit _, _, _, hlt, _ | .mbarReady _ _, _, _, hlt, _ | .warpElect _, _, _, hlt, _
   | .cmp .lt _ .tidX, _, _, hlt, _ | .cmp .lt _ .tidY, _, _, hlt, _
   | .cmp .lt _ .ctaidX, _, _, hlt, _ | .cmp .lt _ .ctaidY, _, _, hlt, _ | .cmp .lt _ (.nctaid _), _, _, hlt, _
   | .cmp .lt _ (.index1D _), _, _, hlt, _ | .cmp .lt _ (.paramScalar _), _, _, hlt, _
@@ -325,7 +325,7 @@ theorem hypBoundsBase64_sound {f : MirFunc} {env : InputEnv} {t : ThreadCtx} {ha
       rcases Bool.or_eq_true_iff.mp hok with hp | hq
       · exact hypBoundsBase64_sound hvalidIn hth hx hp hev.1
       · exact hypBoundsBase64_sound hvalidIn hth hx hq hev.2
-  | .lit _, _, hx, hok, hev | .mbarReady _ _, _, hx, hok, hev
+  | .lit _, _, hx, hok, hev | .mbarReady _ _, _, hx, hok, hev | .warpElect _, _, hx, hok, hev
   | .cmp _ _ _, _, hx, hok, hev | .not _, _, hx, hok, hev
   | .or _ _, _, hx, hok, hev | .ite _ _ _, _, hx, hok, hev =>
       atomBoundsBase64_sound hvalidIn hth hx hok hev

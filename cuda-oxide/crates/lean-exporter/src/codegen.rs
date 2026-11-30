@@ -134,7 +134,7 @@ pub fn proved_obligation_descriptions(spec: &KernelVerificationSpec) -> Vec<Stri
 
 /// Format a [`MirCfgNote`] into its `CudaOxide.Mir.Program.MirCfgNote` Lean constructor.
 fn format_cfg_note(note: &MirCfgNote) -> String {
-    match *note {
+    match note {
         MirCfgNote::MbarInit(b, cnt) => format!("(.mbarInit {b} {cnt})"),
         MirCfgNote::MbarInval(b) => format!("(.mbarInval {b})"),
         MirCfgNote::ProxyFenceAsyncShared => ".proxyFenceAsyncShared".to_string(),
@@ -147,10 +147,30 @@ fn format_cfg_note(note: &MirCfgNote) -> String {
         MirCfgNote::TmemCommit(b, cg2, mc) => format!("(.tmemCommit {b} {cg2} {mc})"),
         MirCfgNote::TmemLoadWait => ".tmemLoadWait".to_string(),
         MirCfgNote::TmemLoadUse(ld) => format!("(.tmemLoadUse {ld})"),
-        MirCfgNote::TmemStoreWait => ".tmemStoreWait".to_string(),
+        MirCfgNote::TmemStore(drains) => format!("(.tmemStore {drains})"),
+        MirCfgNote::TmemStoreWait(ids) => {
+            if ids.is_empty() {
+                ".tmemStoreWait".to_string()
+            } else {
+                let list = ids
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("(.tmemStoreWait [{list}])")
+            }
+        }
         MirCfgNote::TmemFenceBeforeSync => ".tmemFenceBeforeSync".to_string(),
         MirCfgNote::TmemFenceAfterSync => ".tmemFenceAfterSync".to_string(),
         MirCfgNote::WarpVoteSync(mv) => format!("(.warpVoteSync {mv})"),
+        MirCfgNote::ClusterArrive(is_rel) => format!("(.clusterArrive {is_rel})"),
+        MirCfgNote::ClusterWait => ".clusterWait".to_string(),
+        MirCfgNote::WarpElect(mv) => format!("(.warpElect {mv})"),
+        MirCfgNote::NamedBarrier(b, cnt, al) => format!("(.namedBarrier {b} {cnt} {al})"),
+        MirCfgNote::MulticastMask(mv) => format!("(.multicastMask {mv})"),
+        MirCfgNote::MbarClusterAddr(b, av) => format!("(.mbarClusterAddr {b} {av})"),
+        MirCfgNote::CpAsyncCommitGroup => ".cpAsyncCommitGroup".to_string(),
+        MirCfgNote::CpAsyncWaitGroup(mp) => format!("(.cpAsyncWaitGroup {mp})"),
     }
 }
 
@@ -173,7 +193,8 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::NotBool(s) => format!("(.notBool {s})"),
         MirRhs::IntCast(dw, s) => format!("(.intCast {dw} {s})"),
         MirRhs::PtrOffset(b, i) => format!("(.ptrOffset {b} {i})"),
-        MirRhs::Load(p) => format!("(.load {p})"),
+        MirRhs::Load(p, None) => format!("(.load {p})"),
+        MirRhs::Load(p, Some(nb)) => format!("(.load {p} (some {nb}))"),
         MirRhs::MbarTryWait(b, s, pv, wk) => {
             let wk_str = match wk {
                 MirWaitKind::CtaAcquire => ".ctaAcquire",
@@ -186,7 +207,8 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::Tcgen05SmemDesc(a, lbo, sbo, base, mode, swz) => {
             format!("(.tcgen05SmemDesc {a} {lbo} {sbo} {base} {mode} {swz})")
         }
-        MirRhs::LoadTmemBase(p) => format!("(.loadTmemBase {p})"),
+        MirRhs::LoadTmemBase(p, None) => format!("(.loadTmemBase {p})"),
+        MirRhs::LoadTmemBase(p, Some(nb)) => format!("(.loadTmemBase {p} 0 (some {nb}))"),
         MirRhs::AtomicOp(is_w, sc, p, id, w) => {
             format!("(.atomicOp {is_w} .{} {p} {id} {w})", sc.lean_name())
         }
@@ -195,6 +217,7 @@ fn format_mir_rhs(rhs: &MirRhs) -> String {
         MirRhs::CtaConst => ".ctaConst".to_string(),
         MirRhs::CtaUnary(s) => format!("(.ctaUnary {s})"),
         MirRhs::CtaBin(l, r) => format!("(.ctaBin {l} {r})"),
+        MirRhs::WarpElectPred => ".warpElectPred".to_string(),
         MirRhs::OpaqueVal => ".opaqueVal".to_string(),
     }
 }
@@ -259,13 +282,15 @@ fn render_mir_program_module(
             .iter()
             .map(|s| match s {
                 MirStmt::Assign(dst, rhs) => format!("(.assign {dst} {})", format_mir_rhs(rhs)),
-                MirStmt::Store(p, v) => format!("(.store {p} {v})"),
+                MirStmt::Store(p, v, false) => format!("(.store {p} {v})"),
+                MirStmt::Store(p, v, true) => format!("(.store {p} {v} true)"),
                 MirStmt::AtomicStore(sc, p, v) => {
                     format!("(.atomicStore .{} {p} {v})", sc.lean_name())
                 }
                 MirStmt::AssertCond(aid, c) => format!("(.assertCond {aid} {c})"),
                 MirStmt::SyncThreads => ".syncThreads".to_string(),
-                MirStmt::ClusterSync => ".clusterSync".to_string(),
+                MirStmt::ClusterSync(false) => ".clusterSync".to_string(),
+                MirStmt::ClusterSync(true) => "(.clusterSync true)".to_string(),
                 MirStmt::SyncWarp(mv) => format!("(.syncWarp (some {mv}))"),
                 MirStmt::BarrierSlotCheck(p) => format!("(.barrierSlotCheck {p})"),
                 MirStmt::TmaCopyS2G(p) => format!("(.tmaCopyS2G {p})"),
@@ -301,6 +326,9 @@ fn render_mir_program_module(
                 }
                 MirStmt::Tcgen05Ld(ld, tv, hl, wc) => {
                     format!("(.tcgen05Ld {ld} {tv} {hl} {wc})")
+                }
+                MirStmt::TmemAccess(tv, hl, wc, wr) => {
+                    format!("(.tmemAccess {tv} {hl} {wc} {wr})")
                 }
                 MirStmt::CfgNote(note) => format!("(.cfgNote {})", format_cfg_note(note)),
             })

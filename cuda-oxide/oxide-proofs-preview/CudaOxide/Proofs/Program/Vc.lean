@@ -153,7 +153,7 @@ theorem findMbarReadySlotFuel_sound {env : InputEnv} {t : ThreadCtx} {havoc : Na
                   rw [hnp] at hfind; dsimp only at hfind
                   exact findMbarReadySlotFuel_sound fuel (.not q) barId s hfind hnpq.2
           | _ => dsimp only [findMbarReadySlotFuel] at hfind; contradiction
-      | lit _ | cmp _ _ _ | ite _ _ _ =>
+      | lit _ | warpElect _ | cmp _ _ _ | ite _ _ _ =>
           dsimp only [findMbarReadySlotFuel] at hfind; contradiction
 
 /-- Soundness of `findMbarReadySlot`. -/
@@ -164,18 +164,23 @@ theorem findMbarReadySlot_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
     env.mbarFlag barId (s.eval env t havoc) = true :=
   findMbarReadySlotFuel_sound 32 hyp barId s hfind hhyp
 
-/-- Computable syntactic test checking whether `(s1, s2)` is unconditionally ordered on a constant `Barrier` slot. -/
+/-- Computable syntactic test checking whether `(s1, s2)` is unconditionally ordered on a constant `Barrier` slot or `barrier.cta.sync`. -/
 def symAsyncOrdered (f : MirFunc) (s1 s2 : SymMemEvent) : Bool :=
   match s1.syncBar, s2.syncBar with
   | some (b, .const c1), none =>
       f.hasValidBarSignal b && (findMbarReadySlot s2.pathCond b == some (.const c1))
   | none, some (b, .const c2) =>
       f.hasValidBarSignal b && (findMbarReadySlot s1.pathCond b == some (.const c2))
+  | some (b1, .const c1), some (b2, .const c2) =>
+      (b1 == 2000) && (b2 == 2000) && (c1 == c2) && decide (1 ≤ c1) &&
+      f.hasNamedBarrier (c1 - 1) &&
+      ((s1.isWrite && !s2.isWrite) || (!s1.isWrite && s2.isWrite))
   | _, _ => false
 
 /-- Soundness of `symAsyncOrdered`: returning `true` guarantees `asyncOrdered f env ev₁ ev₂`. -/
 theorem symAsyncOrdered_sound {f : MirFunc} {env : InputEnv} {t₁ t₂ : ThreadCtx}
     {h₁ h₂ : Nat → Nat} {s1 s2 : SymMemEvent} {ev₁ ev₂ : MemEvent}
+    (hw1 : s1.isWrite = ev₁.isWrite) (hw2 : s2.isWrite = ev₂.isWrite)
     (hord : symAsyncOrdered f s1 s2 = true)
     (hab1 : evalSyncBar env t₁ h₁ s1.syncBar = ev₁.syncBar)
     (hab2 : evalSyncBar env t₂ h₂ s2.syncBar = ev₂.syncBar)
@@ -194,7 +199,7 @@ theorem symAsyncOrdered_sound {f : MirFunc} {env : InputEnv} {t₁ t₂ : Thread
       simpa [SymInt.eval] using findMbarReadySlot_sound hfind hpc1
     rw [hb1] at hab1; rw [hb2] at hab2
     dsimp only [evalSyncBar, SymInt.eval] at hab1 hab2
-    exact Or.inr ⟨b, c2, hab2.symm, hab1.symm, harm, hflag⟩
+    exact Or.inr (Or.inl ⟨b, c2, hab2.symm, hab1.symm, harm, hflag⟩)
   · rename_i bs1
     rcases bs1 with ⟨b, slot1⟩
     cases slot1 <;> try contradiction
@@ -205,10 +210,29 @@ theorem symAsyncOrdered_sound {f : MirFunc} {env : InputEnv} {t₁ t₂ : Thread
       simpa [SymInt.eval] using findMbarReadySlot_sound hfind hpc2
     rw [hb1] at hab1; rw [hb2] at hab2
     dsimp only [evalSyncBar, SymInt.eval] at hab1 hab2
-    exact Or.inl ⟨b, c1, hab1.symm, hab2.symm, harm, hflag⟩
+    exact Or.inl (Or.inl ⟨b, c1, hab1.symm, hab2.symm, harm, hflag⟩)
   · rename_i bs1 bs2
     rcases bs1 with ⟨b1, sl1⟩; rcases bs2 with ⟨b2, sl2⟩
-    cases sl1 <;> cases sl2 <;> contradiction
+    cases sl1 <;> cases sl2 <;> try contradiction
+    rename_i c1 c2
+    dsimp only at hord
+    rcases Bool.and_eq_true_iff.mp hord with ⟨h12345, hdir⟩
+    rcases Bool.and_eq_true_iff.mp h12345 with ⟨h1234, hnb⟩
+    rcases Bool.and_eq_true_iff.mp h1234 with ⟨h123, hc1ge⟩
+    rcases Bool.and_eq_true_iff.mp h123 with ⟨h12, hcEqB⟩
+    rcases Bool.and_eq_true_iff.mp h12 with ⟨hb1B, hb2B⟩
+    have hge : 1 ≤ c1 := of_decide_eq_true hc1ge
+    have hsum : (c1 - 1) + 1 = c1 := by omega
+    rw [hb1, beq_iff_eq.mp hb1B] at hab1
+    rw [hb2, beq_iff_eq.mp hb2B, ← beq_iff_eq.mp hcEqB] at hab2
+    dsimp only [evalSyncBar, SymInt.eval] at hab1 hab2
+    rcases Bool.or_eq_true_iff.mp hdir with hw12 | hw21
+    · rcases Bool.and_eq_true_iff.mp hw12 with ⟨h1t, h2f⟩
+      rw [hw1] at h1t; rw [hw2, Bool.not_eq_true'] at h2f
+      exact Or.inl (Or.inr ⟨c1 - 1, by rw [hsum]; exact hab1.symm, by rw [hsum]; exact hab2.symm, h1t, h2f, hnb⟩)
+    · rcases Bool.and_eq_true_iff.mp hw21 with ⟨h1f, h2t⟩
+      rw [hw1, Bool.not_eq_true'] at h1f; rw [hw2] at h2t
+      exact Or.inr (Or.inr ⟨c1 - 1, by rw [hsum]; exact hab2.symm, by rw [hsum]; exact hab1.symm, h2t, h1f, hnb⟩)
 
 /-- Precomputable `SharedArray<Barrier, N>` `(slot₁, slot₂)` pair when one event signals
     `BAR[slot₁]` and the other event's `pathCond` awaits `BAR[slot₂]` on a signaled `Barrier`. -/
@@ -267,7 +291,7 @@ theorem symAsyncSlotGuard_sound {f : MirFunc} {s1 s2 : SymMemEvent}
           rw [hsameSlot] at hflag
           rw [hb1] at hab1; rw [hb2] at hab2
           dsimp only [evalSyncBar] at hab1 hab2
-          exact hnotOrd (Or.inr ⟨b, slot₂.eval env t₂ h₂, hab2.symm, hab1.symm, harm, hflag⟩)
+          exact hnotOrd (Or.inr (Or.inl ⟨b, slot₂.eval env t₂ h₂, hab2.symm, hab1.symm, harm, hflag⟩))
     · rw [if_neg harm] at hguard; exact hguard
   · rename_i bs1
     rcases bs1 with ⟨b, slot₁⟩
@@ -284,7 +308,7 @@ theorem symAsyncSlotGuard_sound {f : MirFunc} {s1 s2 : SymMemEvent}
           rw [← hsameSlot] at hflag
           rw [hb1] at hab1; rw [hb2] at hab2
           dsimp only [evalSyncBar] at hab1 hab2
-          exact hnotOrd (Or.inl ⟨b, slot₁.eval env t₁ h₁, hab1.symm, hab2.symm, harm, hflag⟩)
+          exact hnotOrd (Or.inl (Or.inl ⟨b, slot₁.eval env t₁ h₁, hab1.symm, hab2.symm, harm, hflag⟩))
     · rw [if_neg harm] at hguard; exact hguard
   · exact hguard
 
@@ -408,7 +432,7 @@ theorem symBool_normDisc_iff (env : InputEnv) (t : ThreadCtx) (havoc : Nat → N
   | .and p q => by
       simp only [SymBool.normDisc, SymBool.eval, Bool.and_eq_true,
                  symBool_normDisc_iff env t havoc p, symBool_normDisc_iff env t havoc q]
-  | .lit _ | .mbarReady _ _ | .not _ | .or _ _ | .ite _ _ _ => by simp [SymBool.normDisc, extractIteOneCond]
+  | .lit _ | .warpElect _ | .mbarReady _ _ | .not _ | .or _ _ | .ite _ _ _ => by simp [SymBool.normDisc, extractIteOneCond]
   | .cmp op l r => by
       dsimp only [SymBool.normDisc]
       cases hext : extractIteOneCond (.cmp op l r) with
@@ -424,6 +448,7 @@ theorem symBool_normDisc_iff (env : InputEnv) (t : ThreadCtx) (havoc : Nat → N
 /-- Propositional interpretation of `SymBool` (after `normDisc`) unfolding directly to `<, ≤, =, ≠, ∧, ∨, ¬`. -/
 def SymBool.holdsRaw (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymBool → Prop
   | .lit b => b = true
+  | .warpElect bdx => (t.ty * bdx + t.tx) % 32 = env.electLane ((t.ty * bdx + t.tx) / 32) % 32
   | .mbarReady barId slot => env.mbarFlag barId (slot.eval env t havoc) = true
   | .cmp op a b => evalCmpProp op (a.eval env t havoc) (b.eval env t havoc)
   | .not p => ¬(p.holdsRaw env t havoc)
@@ -440,6 +465,7 @@ def SymBool.holds (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) (p : Sy
 theorem symBool_eval_iff_holdsRaw (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) :
     ∀ p : SymBool, p.eval env t havoc = true ↔ p.holdsRaw env t havoc
   | .lit _ | .mbarReady _ _ => Iff.rfl
+  | .warpElect _ => decide_eq_true_iff
   | .cmp op a b => evalCmpOp_iff_prop op _ _
   | .not p => by
       simp only [SymBool.eval, SymBool.holdsRaw, Bool.not_eq_true']
@@ -721,7 +747,7 @@ theorem findEqTidX_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat} 
                 simp only [SymBool.eval, SymInt.eval, evalCmpOp_eq_true, evalCmpProp, hm] at he; exact he.symm
               · rw [if_neg hb2] at hf; contradiction
       · rw [if_neg hop] at hf; contradiction
-  | .lit _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
+  | .lit _, _, hf, _ | .warpElect _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
       contradiction
 
 theorem findEqWarp32_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat} :
@@ -745,7 +771,7 @@ theorem findEqWarp32_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat
             simp only [SymBool.eval, SymInt.eval, evalBinOp, evalCmpOp_eq_true, evalCmpProp] at he; exact he.symm
           · rw [if_neg hb] at hf; contradiction
       · rw [if_neg hop] at hf; contradiction
-  | .lit _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
+  | .lit _, _, hf, _ | .warpElect _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
       contradiction
 
 theorem findEqLane32_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat}
@@ -786,14 +812,53 @@ theorem findEqLane32_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat
               simp only [SymBool.eval, SymInt.eval, evalBinOp, wordMod, evalCmpOp_eq_true, evalCmpProp, hty0, Nat.zero_mul, Nat.zero_add] at he; exact he.symm
           · rw [if_neg hb] at hf; contradiction
       · rw [if_neg hop] at hf; contradiction
-  | .lit _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
+  | .lit _, _, hf, _ | .warpElect _, _, hf, _ | .mbarReady _ _, _, hf, _ | .not _, _, hf, _ | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by
       contradiction
+
+/-- Extract `some bdx` when `hyp` contains `SymBool.warpElect bdx` (including under `.not (.not p)`). -/
+def findWarpElect : SymBool → Option Nat
+  | .warpElect bdx => some bdx
+  | .not (.not p) => findWarpElect p
+  | .and p q => match findWarpElect p with | some b => some b | none => findWarpElect q
+  | _ => none
+
+theorem findWarpElect_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat} :
+    ∀ (hyp : SymBool) {bdx : Nat},
+      findWarpElect hyp = some bdx → hyp.eval env t havoc = true →
+      (t.ty * bdx + t.tx) % 32 = env.electLane ((t.ty * bdx + t.tx) / 32) % 32
+  | .warpElect _, _, hf, he => by
+      dsimp only [findWarpElect] at hf; injection hf with hb; subst hb
+      simpa only [SymBool.eval, decide_eq_true_eq] using he
+  | .not inner, _, hf, he => by
+      cases inner with
+      | not p =>
+          dsimp only [findWarpElect] at hf
+          have hpv : p.eval env t havoc = true := by
+            simp only [SymBool.eval] at he; cases hx : p.eval env t havoc <;> simp_all
+          exact findWarpElect_sound p hf hpv
+      | _ => contradiction
+  | .and p q, _, hf, he => by
+      dsimp only [findWarpElect] at hf; simp only [SymBool.eval, Bool.and_eq_true] at he
+      cases hp : findWarpElect p with
+      | some bp => rw [hp] at hf; injection hf with hb; subst hb; exact findWarpElect_sound p hp he.1
+      | none => rw [hp] at hf; exact findWarpElect_sound q hf he.2
+  | .lit _, _, hf, _ | .mbarReady _ _, _, hf, _ | .cmp _ _ _, _, hf, _
+  | .or _ _, _, hf, _ | .ite _ _ _, _, hf, _ => by contradiction
 
 /-- Computable syntactic test: do `s1` and `s2` execute exclusively on the exact same single CTA thread? -/
 def symPinsSameThread (f : MirFunc) (s1 s2 : SymMemEvent) : Bool :=
   match findPinnedSingleThread f s1.pathCond, findPinnedSingleThread f s2.pathCond with
   | some c1, some c2 => c1 == c2
-  | _, _ => false
+  | _, _ =>
+      f.blockDimY == 1 &&
+      match findWarpElect s1.pathCond, findWarpElect s2.pathCond with
+      | some b1, some b2 =>
+          b1 == f.blockDimX && b2 == f.blockDimX &&
+          (decide (f.blockDimX ≤ 32) ||
+            match findEqWarp32 s1.pathCond, findEqWarp32 s2.pathCond with
+            | some w1, some w2 => w1 == w2
+            | _, _ => false)
+      | _, _ => false
 
 theorem symPinsSameThread_sound {f : MirFunc} {env : InputEnv} {t₁ t₂ : ThreadCtx}
     {h₁ h₂ : Nat → Nat} {s1 s2 : SymMemEvent}
@@ -825,13 +890,42 @@ theorem symPinsSameThread_sound {f : MirFunc} {env : InputEnv} {t₁ t₂ : Thre
           omega
   unfold symPinsSameThread at hpin
   cases hp1 : findPinnedSingleThread f s1.pathCond <;>
-    cases hp2 : findPinnedSingleThread f s2.pathCond <;> rw [hp1, hp2] at hpin <;> try contradiction
-  rename_i c1 c2
-  have hcEq : c1 = c2 := beq_iff_eq.mp hpin
-  subst hcEq
-  obtain ⟨htx1, hty1⟩ := singlePin t₁ h₁ s1.pathCond c1 hT1 hp1 hpc1
-  obtain ⟨htx2, hty2⟩ := singlePin t₂ h₂ s2.pathCond c1 hT2 hp2 hpc2
-  cases t₁; cases t₂; simp_all
+    cases hp2 : findPinnedSingleThread f s2.pathCond <;> rw [hp1, hp2] at hpin
+  case some.some c1 c2 =>
+    have hcEq : c1 = c2 := beq_iff_eq.mp hpin
+    subst hcEq
+    obtain ⟨htx1, hty1⟩ := singlePin t₁ h₁ s1.pathCond c1 hT1 hp1 hpc1
+    obtain ⟨htx2, hty2⟩ := singlePin t₂ h₂ s2.pathCond c1 hT2 hp2 hpc2
+    cases t₁; cases t₂; simp_all
+  all_goals
+    dsimp only at hpin
+    rcases Bool.and_eq_true_iff.mp hpin with ⟨hby1B, hrest⟩
+    have hby1 : f.blockDimY = 1 := beq_iff_eq.mp hby1B
+    have hty1 : t₁.ty = 0 := by have := hT1.2.1; omega
+    have hty2 : t₂.ty = 0 := by have := hT2.2.1; omega
+    cases he1 : findWarpElect s1.pathCond <;> cases he2 : findWarpElect s2.pathCond <;>
+      rw [he1, he2] at hrest <;> try contradiction
+    rename_i b1 b2
+    dsimp only at hrest
+    rcases Bool.and_eq_true_iff.mp hrest with ⟨hb12, hwCase⟩
+    rcases Bool.and_eq_true_iff.mp hb12 with ⟨hb1E, hb2E⟩
+    have hl1 := findWarpElect_sound s1.pathCond he1 hpc1
+    have hl2 := findWarpElect_sound s2.pathCond he2 hpc2
+    rw [beq_iff_eq.mp hb1E, hty1, Nat.zero_mul, Nat.zero_add] at hl1
+    rw [beq_iff_eq.mp hb2E, hty2, Nat.zero_mul, Nat.zero_add] at hl2
+    have hsameW : t₁.tx / 32 = t₂.tx / 32 := by
+      rcases Bool.or_eq_true_iff.mp hwCase with hle32 | hwEqB
+      · have hle : f.blockDimX ≤ 32 := of_decide_eq_true hle32
+        have hx1 := hT1.1; have hx2 := hT2.1; omega
+      · cases hw1 : findEqWarp32 s1.pathCond <;> cases hw2 : findEqWarp32 s2.pathCond <;>
+          rw [hw1, hw2] at hwEqB <;> try contradiction
+        rw [findEqWarp32_sound s1.pathCond hw1 hpc1, findEqWarp32_sound s2.pathCond hw2 hpc2, beq_iff_eq.mp hwEqB]
+    rw [hsameW] at hl1
+    have htxEq : t₁.tx = t₂.tx := by
+      have d1 := Nat.div_add_mod t₁.tx 32
+      have d2 := Nat.div_add_mod t₂.tx 32
+      omega
+    cases t₁; cases t₂; simp_all
 
 /-- Upper-triangular pair enumeration `{(x_i, x_j) | i ≤ j}` avoiding symmetric `(s1, s2)` / `(s2, s1)` duplication. -/
 def upperTriPairs {α : Type} : List α → List (α × α)
@@ -892,7 +986,7 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
   by_cases hdisj : s1.phaseSpec.disjoint s2.phaseSpec = true
   · exact False.elim (phaseSpec_disjoint_sound hdisj hps1 hps2 hph)
   · by_cases haord : symAsyncOrdered f s1 s2 = true
-    · exact False.elim (hnotOrd (symAsyncOrdered_sound haord hab1 hab2 hpc1 hpc2))
+    · exact False.elim (hnotOrd (symAsyncOrdered_sound hw1 hw2 haord hab1 hab2 hpc1 hpc2))
     · by_cases hatm : symSharedAtomicOrdered s1 s2 = true
       · exact False.elim (hnotAt (symSharedAtomicOrdered_sound hbx hby hatm hasc1 hasc2))
       · by_cases hpin : symPinsSameThread f s1 s2 = true
@@ -951,7 +1045,7 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
             by_cases hdisj2 : s2.phaseSpec.disjoint s1.phaseSpec = true
             · exact False.elim (phaseSpec_disjoint_sound hdisj2 hps2 hps1 hph.symm)
             · by_cases haord2 : symAsyncOrdered f s2 s1 = true
-              · exact False.elim (hnotOrd2 (symAsyncOrdered_sound haord2 hab2 hab1 hpc2 hpc1))
+              · exact False.elim (hnotOrd2 (symAsyncOrdered_sound hw2 hw1 haord2 hab2 hab1 hpc2 hpc1))
               · by_cases hatm2 : symSharedAtomicOrdered s2 s1 = true
                 · exact False.elim (hnotAt2 (symSharedAtomicOrdered_sound hbx.symm hby.symm hatm2 hasc2 hasc1))
                 · by_cases hpin2 : symPinsSameThread f s2 s1 = true
@@ -1167,9 +1261,9 @@ structure SymRankEvent where
 def symRankEventsOfStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) :
     List Stmt → List SymRankEvent
   | [] => []
-  | .assign dst (.load _) :: rest =>
+  | .assign dst (.load _ _) :: rest =>
       symRankEventsOfStmts f pCond (sregs.setVar dst .unk) rest
-  | .assign dst (.loadTmemBase _ colsHint) :: rest =>
+  | .assign dst (.loadTmemBase _ colsHint _) :: rest =>
       symRankEventsOfStmts f pCond (sregs.setVar dst (.tmemPtr (f.resolveTmemCols colsHint) (.const 0))) rest
   | .assign dst rhs :: rest =>
       symRankEventsOfStmts f pCond (sregs.setVar dst (symEvalRhs f sregs rhs)) rest
@@ -1213,14 +1307,14 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
             · simp [hv]; exact symEvalRhs_correct f env t havoc regs sregs hmatch rhs
             · simp [hv]; exact hmatch v
           cases rhs with
-          | load ptr =>
+          | load ptr _ =>
               have hnext : ∀ v, ((sregs.setVar dst .unk).getVar v).matchesVal env t havoc ((regs.set dst .unk) v) := by
                 intro v; unfold RegFile.set; rw [getVar_setVar]
                 by_cases hv : (v == dst) = true <;> simp [hv, SymVal.matchesVal]; exact hmatch v
               obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
                 rest tl sfx (regs.set dst .unk) (sregs.setVar dst .unk) phases rv r hnext htl (by simpa [execStmts] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
-          | loadTmemBase ptr colsHint =>
+          | loadTmemBase ptr colsHint _ =>
               let cols := f.resolveTmemCols colsHint
               have hnext : ∀ v, ((sregs.setVar dst (.tmemPtr cols (.const 0))).getVar v).matchesVal env t havoc
                   ((regs.set dst (.tmemPtr cols 0)) v) := by
@@ -1231,7 +1325,7 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
               exact ⟨rev, hmem, hp, hrEq⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
           | sliceLen _ | sharedBase _ | mapSharedRank _ _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | atomicOp _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | warpElectPred | opaqueVal =>
               obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
                 rest tl sfx _ _ phases rv r hnextGen htl (by simpa [execStmts, evalRhs] using hr)
               exact ⟨rev, hmem, hp, hrEq⟩
@@ -1239,12 +1333,12 @@ theorem symRankEventsOfStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadC
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, List.Mem.tail _ hmem, hp, hrEq⟩
-      | store _ _ | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | assertCond _ _ | mbarArrive _ _ _ _ | mbarArriveExpectTx _ _ _ _ | cfgNote _
+      | store _ _ _ | atomicStore _ _ _ | barrierSlotCheck _ | tmaCopyS2G _ | assertCond _ _ | mbarArrive _ _ _ _ | mbarArriveExpectTx _ _ _ _ | cfgNote _
       | tmaCopyG2S _ _ _ _ _ _ | clcTryCancel _ _ _ _ | tmemAlloc _ _ _ _ | tmemDealloc _ _ _ | tcgen05Mma _ _ _ _ | tcgen05Cp _ _ _ _ _ | tcgen05Ld _ _ _ _ | smemDescRead _ _ | tmemAccess _ _ _ _ =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs phases rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, hmem, hp, hrEq⟩
-      | syncThreads | clusterSync =>
+      | syncThreads | clusterSync _ =>
           obtain ⟨rev, hmem, hp, hrEq⟩ := symRankEventsOfStmts_correct f env t havoc pCond term
             rest tl sfx regs sregs (phases.1 + 1, phases.2) rv r hmatch htl (by simpa [execStmts] using hr)
           exact ⟨rev, hmem, hp, hrEq⟩
@@ -1345,9 +1439,9 @@ theorem symBool_conj_true_elim {env : InputEnv} {t : ThreadCtx} {havoc : Nat →
 def findBlockGlobalWrite (f : MirFunc) (paramId : Nat) (pCond : SymBool) (sregs : SymRegList) :
     List Stmt → SymRegList × Option SymInt × Option SymBool
   | [] => (sregs, none, some (.lit true))
-  | .assign dst (.load _) :: rest =>
+  | .assign dst (.load _ _) :: rest =>
       findBlockGlobalWrite f paramId pCond (sregs.setVar dst .unk) rest
-  | .assign dst (.loadTmemBase _ colsHint) :: rest =>
+  | .assign dst (.loadTmemBase _ colsHint _) :: rest =>
       findBlockGlobalWrite f paramId pCond (sregs.setVar dst (.tmemPtr (f.resolveTmemCols colsHint) (.const 0))) rest
   | .assign dst rhs :: rest =>
       findBlockGlobalWrite f paramId pCond (sregs.setVar dst (symEvalRhs f sregs rhs)) rest
@@ -1357,7 +1451,7 @@ def findBlockGlobalWrite (f : MirFunc) (paramId : Nat) (pCond : SymBool) (sregs 
         | .bool cSym, some restSym => some (SymBool.conj cSym restSym)
         | _, _ => none
       (r', wOpt, curA)
-  | .store ptr _ :: rest =>
+  | .store ptr _ _ :: rest =>
       let sev := symSinglePtrEvent pCond (.any, .any) true (sregs.getVar ptr)
       let cur := if sev.space == .global && sev.bufId == paramId then sev.indexOpt else none
       let (r', later, aOpt) := findBlockGlobalWrite f paramId pCond sregs rest
@@ -1390,7 +1484,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
             · simp [hv]; exact symEvalRhs_correct f env t havoc regs sregs hmatch rhs
             · simp [hv]; exact hmatch v
           cases rhs with
-          | load ptr =>
+          | load ptr _ =>
               have hnext : ∀ v, ((sregs.setVar dst .unk).getVar v).matchesVal env t havoc ((regs.set dst .unk) v) := by
                 intro v; unfold RegFile.set; rw [getVar_setVar]
                 by_cases hv : (v == dst) = true <;> simp [hv, SymVal.matchesVal]; exact hmatch v
@@ -1398,7 +1492,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               exact ⟨hr, hnt, fun idxSym hs => by
                 obtain ⟨ev, hev, hprops⟩ := hw idxSym hs
                 exact ⟨ev, List.mem_append_right _ hev, hprops⟩⟩
-          | loadTmemBase ptr colsHint =>
+          | loadTmemBase ptr colsHint _ =>
               let cols := f.resolveTmemCols colsHint
               have hnext : ∀ v, ((sregs.setVar dst (.tmemPtr cols (.const 0))).getVar v).matchesVal env t havoc
                   ((regs.set dst (.tmemPtr cols 0)) v) := by
@@ -1417,7 +1511,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               exact ⟨ev, List.mem_append_right _ (by simpa [evalRhs] using hev), hprops⟩
           | copy _ | constInt _ _ | constBool _ | sreg _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
           | sliceLen _ | sharedBase _ | mapSharedRank _ _ | binOp _ _ _ _ | checkedOvf _ _ _ _ | cmpOp _ _ _ | notBool _ | intCast _ _
-          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
+          | ptrOffset _ _ | mbarTryWait _ _ _ _ | cvtaShared _ | tcgen05SmemDesc _ _ _ _ _ _ | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | warpElectPred | opaqueVal =>
               exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest _ _ phases hnextGen
       | assertCond aid cond =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite f paramId pCond sregs rest |> fun _ =>
@@ -1436,7 +1530,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
           dsimp only [stmtsNoTrap]
           rw [hmc]
           simpa using hnt restSym hrestA hrestTrue
-      | store ptr val =>
+      | store ptr val _ =>
           obtain ⟨hr, hnt, hw⟩ := findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs phases hmatch
           refine ⟨hr, hnt, fun idxSym hs => ?_⟩
           dsimp only [findBlockGlobalWrite] at hs
@@ -1482,7 +1576,7 @@ theorem findBlockGlobalWrite_sound (f : MirFunc) (paramId : Nat) (env : InputEnv
               | _ =>
                   simp only [sev, symSinglePtrEvent, hspv] at hcur
                   split at hcur <;> contradiction
-      | syncThreads | clusterSync =>
+      | syncThreads | clusterSync _ =>
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (phases.1 + 1, phases.2) hmatch
       | syncWarp maskVarOpt =>
           exact findBlockGlobalWrite_sound f paramId env t havoc pCond hpc term rest regs sregs (if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases) hmatch

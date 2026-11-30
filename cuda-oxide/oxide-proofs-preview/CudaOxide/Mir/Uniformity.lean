@@ -43,8 +43,8 @@ def Rhs.isUniWith (allowWarpDiv : Bool) (f : MirFunc)
   | .checkedOvf _ _ l r | .cmpOp _ l r | .ptrOffset l r | .ctaBin l r => isUni l && isUni r
   | .tcgen05SmemDesc a lbo sbo base mode swz =>
       isUni a && isUni lbo && isUni sbo && isUni base && isUni mode && isUni swz
-  | .load ptr => isRfPtr ptr && isUni ptr
-  | .index1D | .coord2DU32 | .mbarTryWait _ _ _ _ | .loadTmemBase _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .opaqueVal => false
+  | .load ptr _ => isRfPtr ptr && isUni ptr
+  | .index1D | .coord2DU32 | .mbarTryWait _ _ _ _ | .loadTmemBase _ _ _ | .atomicOp _ _ _ _ _ | .opaqueUint _ _ | .warpElectPred | .opaqueVal => false
 
 /-- Backward-compatible CTA-uniformity predicate (`allowWarpDiv = false`). -/
 def Rhs.isCtaUni (f : MirFunc) (isUni isRfPtr : Nat → Bool) (rhs : Rhs) : Bool :=

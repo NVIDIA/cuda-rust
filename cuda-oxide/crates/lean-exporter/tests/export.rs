@@ -3290,9 +3290,9 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             MirRhs::Copy(src)
             | MirRhs::NotBool(src)
             | MirRhs::IntCast(_, src)
-            | MirRhs::Load(src)
+            | MirRhs::Load(src, _)
             | MirRhs::CvtaShared(src)
-            | MirRhs::LoadTmemBase(src)
+            | MirRhs::LoadTmemBase(src, _)
             | MirRhs::AtomicOp(_, _, src, _, _)
             | MirRhs::CtaUint1(_, _, src)
             | MirRhs::CtaUnary(src) => vec![*src],
@@ -3316,9 +3316,10 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
             | MirRhs::SharedBase(_)
             | MirRhs::OpaqueUint(_, _)
             | MirRhs::CtaConst
+            | MirRhs::WarpElectPred
             | MirRhs::OpaqueVal => Vec::new(),
         },
-        MirStmt::Store(p, v)
+        MirStmt::Store(p, v, _)
         | MirStmt::AtomicStore(_, p, v)
         | MirStmt::MbarArriveExpectTx(_, p, v, _)
         | MirStmt::TmaCopyG2S(p, _, v, _, _)
@@ -3339,13 +3340,19 @@ fn mir_stmt_read_regs(stmt: &lean_exporter::translate::program::MirStmt) -> Vec<
         | MirStmt::TmaCopyS2G(r)
         | MirStmt::ClusterRankCheck(r)
         | MirStmt::MbarArrive(_, r, _, _)
-        | MirStmt::Tcgen05Ld(_, r, _, _) => vec![*r],
+        | MirStmt::Tcgen05Ld(_, r, _, _)
+        | MirStmt::TmemAccess(r, _, _, _) => vec![*r],
         MirStmt::CfgNote(
             MirCfgNote::MbarInit(_, r)
             | MirCfgNote::TmaWaitGroupRead(r)
-            | MirCfgNote::WarpVoteSync(r),
+            | MirCfgNote::WarpVoteSync(r)
+            | MirCfgNote::WarpElect(r)
+            | MirCfgNote::NamedBarrier(_, r, _)
+            | MirCfgNote::MulticastMask(r)
+            | MirCfgNote::MbarClusterAddr(_, r)
+            | MirCfgNote::CpAsyncWaitGroup(r),
         ) => vec![*r],
-        MirStmt::SyncThreads | MirStmt::ClusterSync | MirStmt::CfgNote(_) => Vec::new(),
+        MirStmt::SyncThreads | MirStmt::ClusterSync(_) | MirStmt::CfgNote(_) => Vec::new(),
     }
 }
 

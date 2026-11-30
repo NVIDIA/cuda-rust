@@ -140,14 +140,12 @@ theorem proxyMerge_mono : ∀ a c d : ProxyState,
   intro a c d; cases a <;> cases c <;> cases d <;> decide
 theorem proxyStepSync_mono : ∀ a c : ProxyState,
     ProxyState.subsumes a c = true →
-    ProxyState.subsumes (match a with | .needsSyncAndFence => .needsFence | o => o)
-      (match c with | .needsSyncAndFence => .needsFence | o => o) = true := by
+    ProxyState.subsumes a.stepSync c.stepSync = true := by
   intro a c; cases a <;> cases c <;> decide
-theorem proxyStepFence_mono : ∀ a c : ProxyState,
+theorem proxyStepFence_mono (wc : Bool) : ∀ a c : ProxyState,
     ProxyState.subsumes a c = true →
-    ProxyState.subsumes (match a with | .needsFence => .clean | o => o)
-      (match c with | .needsFence => .clean | o => o) = true := by
-  intro a c; cases a <;> cases c <;> decide
+    ProxyState.subsumes (a.stepFence wc) (c.stepFence wc) = true := by
+  intro a c; cases wc <;> cases a <;> cases c <;> decide
 theorem proxySub_clean_eq : ∀ c : ProxyState, ProxyState.subsumes .clean c = true → c = .clean := by
   intro c; cases c <;> decide
 
@@ -209,6 +207,21 @@ theorem tmemReadyStep_mono : ∀ (memA memC x mhA mhC trA trC : Bool),
     (!memA || memC) = true → (!mhC || mhA) = true → (!trA || trC) = true →
     (!(if (memA || x) && !mhA then true else trA) || (if (memC || x) && !mhC then true else trC)) = true := by
   intro memA memC x mhA mhC trA trC; cases memA <;> cases memC <;> cases x <;> cases mhA <;> cases mhC <;> cases trA <;> cases trC <;> decide
+
+theorem cleanDoneStep_mono : ∀ (mhA mhC empA empC : Bool),
+    (!mhC || mhA) = true → (!empA || empC) = true →
+    (!(!mhA && empA) || (!mhC && empC)) = true := by
+  intro mhA mhC empA empC; cases mhA <;> cases mhC <;> cases empA <;> cases empC <;> decide
+
+theorem uflStepSync_mono : ∀ (mhA mhC empA empC uflA uflC : Bool),
+    (!mhC || mhA) = true → (!empA || empC) = true → (!uflC || uflA) = true →
+    (!(if (!mhC && empC) = true then false else uflC) || (if (!mhA && empA) = true then false else uflA)) = true := by
+  intro mhA mhC empA empC uflA uflC; cases mhA <;> cases mhC <;> cases empA <;> cases empC <;> cases uflA <;> cases uflC <;> decide
+
+theorem uflStoreWait_mono : ∀ (hasRet empA empC uflA uflC : Bool),
+    (!empA || empC) = true → (!uflC || uflA) = true →
+    (!(if (hasRet && empC) = true then false else uflC) || (if (hasRet && empA) = true then false else uflA)) = true := by
+  intro hasRet empA empC uflA uflC; cases hasRet <;> cases empA <;> cases empC <;> cases uflA <;> cases uflC <;> decide
 
 theorem ite_none_some_iff {α : Type} {c : Bool} {x y : α} :
     (if (!c) = true then none else some x) = some y ↔ c = true ∧ x = y := by
@@ -404,14 +417,135 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           by simpa only [Bool.and_eq_true] using huflUpd⟩, hpl⟩, hcd⟩, hcd⟩, hrp⟩, hvp⟩,
           listSubsumes_map s2gProxyStepSync_mono hs2gp⟩,
           listSubsumes_map s2gWaitStepSync_mono hs2gw⟩, hs2gc⟩, hs2gd⟩
+  | clusterArrive _ =>                                    -- Case 2a: `barrier_cluster_arrive*` checks cluster launch + `.tr` guard
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hpre : (decide (cfg.clusterDimX ≤ 1) || blkGuard != .tr) = true
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+  | clusterWait ordered =>                                -- Case 2b: `barrier_cluster_wait` updates cluster sync state when `ordered`
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hpre : (decide (cfg.clusterDimX ≤ 1) || blkGuard != .tr) = true
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        cases ordered with
+        | false =>
+            simp only [Bool.not_false, ↓reduceIte] at hstep ⊢
+            injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+        | true =>
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hstep ⊢
+            injection hstep with hstep; subst hstep
+            refine ⟨_, rfl, ?_⟩
+            have hempImp : (!abs.pendingLoads.isEmpty || conc.pendingLoads.isEmpty) = true := by
+              cases ha : abs.pendingLoads.isEmpty
+              · simp
+              · simp [natSubset_isEmpty hpl ha]
+            have hcd := cleanDoneStep_mono abs.mmaHazard conc.mmaHazard abs.pendingLoads.isEmpty conc.pendingLoads.isEmpty hmh hempImp
+            have huflUpd := uflStepSync_mono abs.mmaHazard conc.mmaHazard abs.pendingLoads.isEmpty conc.pendingLoads.isEmpty abs.unFencedTmemLoad conc.unFencedTmemLoad hmh hempImp hufl
+            have hrep : listSubsumes (fun a c => !a || c)
+                (List.replicate abs.sharedClusterSynced.length true)
+                (List.replicate conc.sharedClusterSynced.length true) = true := by
+              rw [← hlenSC]; exact listSubsumes_refl (sub := fun a c => !a || c) (by decide) _
+            unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+            exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+              listSubsumes_map proxyStepSync_mono hsp, hpt⟩, hrep⟩,
+              listSubsumes_map proxyStepSync_mono hbp⟩,
+              listSubsumes_map mbarStepSync_mono hbs⟩, htp⟩, rfl⟩, rfl⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩,
+              by simpa only [Bool.and_eq_true] using huflUpd⟩, hpl⟩, hcd⟩, hcd⟩, hrp⟩, hvp⟩,
+              listSubsumes_map s2gProxyStepSync_mono hs2gp⟩,
+              listSubsumes_map s2gWaitStepSync_mono hs2gw⟩, hs2gc⟩, hs2gd⟩
+  | warpElect fullMask =>                                 -- Case 2c: `elect.sync` checks full mask + warp convergence + non-nested elect
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hpre : (!fullMask || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY || blkGuard.hasWarpElect) = true
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+  | namedBarrier id threadCount aligned =>                -- Case 2d: `barrier.cta.sync` checks thread count / alignment & advances sync state
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hp1 : (decide (id ≥ 16) || threadCount == 0 || threadCount % 32 != 0 || decide (threadCount > cfg.blockDimX * cfg.blockDimY) || !blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY) = true
+      · rw [if_pos hp1] at hstep; contradiction
+      · rw [if_neg hp1] at hstep ⊢
+        by_cases hp2 : (aligned && (activeWarpsOfGuard cfg blkGuard).length * 32 != threadCount) = true
+        · rw [if_pos hp2] at hstep; contradiction
+        · rw [if_neg hp2] at hstep ⊢
+          have hempImp : (!abs.pendingLoads.isEmpty || conc.pendingLoads.isEmpty) = true := by
+            cases ha : abs.pendingLoads.isEmpty
+            · simp
+            · simp [natSubset_isEmpty hpl ha]
+          have hcd := cleanDoneStep_mono abs.mmaHazard conc.mmaHazard abs.pendingLoads.isEmpty conc.pendingLoads.isEmpty hmh hempImp
+          have huflUpd := uflStepSync_mono abs.mmaHazard conc.mmaHazard abs.pendingLoads.isEmpty conc.pendingLoads.isEmpty abs.unFencedTmemLoad conc.unFencedTmemLoad hmh hempImp hufl
+          by_cases hcta : threadCount == cfg.blockDimX * cfg.blockDimY
+          · rw [if_pos hcta] at hstep ⊢
+            injection hstep with hstep; subst hstep
+            refine ⟨_, rfl, ?_⟩
+            unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+            exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+              listSubsumes_map proxyStepSync_mono hsp, hpt⟩, hsc⟩,
+              listSubsumes_map proxyStepSync_mono hbp⟩,
+              listSubsumes_map mbarStepSync_mono hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩,
+              by simpa only [Bool.and_eq_true] using huflUpd⟩, hpl⟩, hcd⟩, hcs⟩, hrp⟩, hvp⟩,
+              listSubsumes_map s2gProxyStepSync_mono hs2gp⟩,
+              listSubsumes_map s2gWaitStepSync_mono hs2gw⟩, hs2gc⟩, hs2gd⟩
+          · rw [if_neg hcta] at hstep ⊢
+            by_cases hcov : namedBarrierCoversTmemUsers cfg blkGuard threadCount = true
+            · rw [if_pos hcov] at hstep ⊢
+              injection hstep with hstep; subst hstep
+              refine ⟨_, rfl, ?_⟩
+              unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+              exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+                hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩,
+                by simpa only [Bool.and_eq_true] using huflUpd⟩, hpl⟩, hcd⟩, hcs⟩, hrp⟩, hvp⟩, hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
+            · rw [if_neg hcov] at hstep ⊢
+              injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+  | multicastMaskCheck maskMax =>                         -- Case 2e: Multicast mask `< 2 ^ clusterDimX`
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hpre : (decide (cfg.clusterDimX ≤ 1) || maskMax == 0 || decide (maskMax ≥ (1 <<< cfg.clusterDimX))) = true
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+  | mbarClusterFanIn _ _ =>                               -- Case 2f: Cluster peer-rank fan-in annotation
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hpre : cfg.clusterDimX ≤ 1
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
+  | cpAsyncIssue s =>                                     -- Case 2g: `cp.async` issue dirties `sharedProxy[s]` & `s2gProxy[s]`
+      dsimp only [stepOp] at hstep ⊢
+      rw [← hlenSP, ← hlenPT, ← hlenS2GW]
+      by_cases hpre : (decide (s ≥ abs.sharedProxy.length) || decide (s ≥ abs.sharedPendingTma.length) || decide (s ≥ abs.s2gWait.length)) = true
+      · rw [if_pos hpre] at hstep; contradiction
+      · rw [if_neg hpre] at hstep ⊢
+        by_cases hpend : (!(abs.sharedPendingTma.getD s []).isEmpty || abs.s2gWait.getD s .inFlight != .idle) = true
+        · rw [if_pos hpend] at hstep; contradiction
+        · rw [if_neg hpend] at hstep
+          have hpf := Bool.eq_false_iff.mpr hpend
+          simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq] at hpf
+          have hptS := listSubsumes_getD (sub := fun a c => natSubset c a) (d := []) (natSubset_refl []) s hpt
+          have hcEmp : (conc.sharedPendingTma.getD s []).isEmpty = true := natSubset_isEmpty hptS hpf.1
+          have hwSub := listSubsumes_getD (d := S2GWaitState.inFlight) rfl s hs2gw
+          rw [hpf.2] at hwSub
+          have hcWait := s2gWaitSub_idle_eq _ hwSub
+          injection hstep with hstep; subst hstep
+          simp only [hcEmp, hcWait, Bool.not_true, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+          refine ⟨_, rfl, ?_⟩
+          have hspS := proxyMerge_mono _ _ .needsSyncAndFence (listSubsumes_getD (d := .clean) rfl s hsp)
+          have hs2gpS := s2gProxyMerge_mono _ _ .dirty (listSubsumes_getD (d := .clean) rfl s hs2gp)
+          unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+          exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+            listSubsumes_set hspS s hsp, hpt⟩,
+            listSubsumes_set (sub := fun x y => !x || y) rfl s hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
+            listSubsumes_set hs2gpS s hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
+  | cpAsyncCommitGroup | cpAsyncWaitGroup _ =>            -- Case 2h: `cp.async` group commit/wait markers
+      dsimp only [stepOp] at hstep ⊢
+      injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
   | proxyFenceAsyncShared =>                              -- Case 3: `fence_proxy_async_shared_cta()` flushes generic writes to `.clean`
       dsimp only [stepOp] at hstep ⊢
       injection hstep with hstep; subst hstep
       refine ⟨_, rfl, ?_⟩
       unfold CtaState.subsumes; simp only [Bool.and_eq_true]
       exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
-        listSubsumes_map proxyStepFence_mono hsp, hpt⟩, hsc⟩,
-        listSubsumes_map proxyStepFence_mono hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
+        listSubsumes_map (proxyStepFence_mono _) hsp, hpt⟩, hsc⟩,
+        listSubsumes_map (proxyStepFence_mono _) hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
         listSubsumes_map (s2gProxyStepFence_mono _) hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
   | sharedRead s =>                                       -- Case 4: Generic-proxy shared read requires no pending TMA on `s`
       dsimp only [stepOp] at hstep ⊢
@@ -461,7 +595,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           simp only [hcEmp, hcWait, Bool.not_true, bne_self_eq_false, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
           refine ⟨_, rfl, ?_⟩
           have hspS := proxyMerge_mono _ _ (if blkGuard.isSingleLeader cfg.blockDimX cfg.blockDimY then .needsFence else .needsSyncAndFence) (listSubsumes_getD (d := .clean) rfl s hsp)
-          have hs2gpS := s2gProxyMerge_mono _ _ (if blkGuard.isSingleLeader cfg.blockDimX cfg.blockDimY then .syncedNeedFence else .dirty) (listSubsumes_getD (d := .clean) rfl s hs2gp)
+          have hs2gpS := s2gProxyMerge_mono _ _ (if blkGuard.isSingleLeader cfg.blockDimX cfg.blockDimY then .leaderNeedFence else .dirty) (listSubsumes_getD (d := .clean) rfl s hs2gp)
           unfold CtaState.subsumes; simp only [Bool.and_eq_true]
           exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
             listSubsumes_set hspS s hsp, hpt⟩,
@@ -852,7 +986,48 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
         have hcNotIn : ¬(ldId ∈ conc.pendingLoads) := fun hm => hin (natSubset_mem hpl hm)
         injection hstep with hstep; subst hstep
         rw [if_neg hcNotIn]; exact ⟨conc, rfl, hsub⟩
-  | tmemStoreWait =>                                      -- Case 18b: `tcgen05_store_wait()` checks warp convergence + allocated `TMEM`
+  | tmemStore drainsLoads =>                              -- Case 18a: `tcgen05_st` checks warp convergence + hazards & marks `unFencedTmemLoad`
+      dsimp only [stepOp] at hstep ⊢
+      by_cases hwc : (!blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY) = true
+      · rw [if_pos hwc] at hstep; contradiction
+      · rw [if_neg hwc] at hstep ⊢
+        by_cases hp1 : (abs.mmaHazard || abs.unFencedMbarWait || (!drainsLoads && (abs.unFencedTmemLoad || !abs.pendingLoads.isEmpty))) = true
+        · rw [if_pos hp1] at hstep; contradiction
+        · rw [if_neg hp1] at hstep
+          have hp1f := Bool.eq_false_iff.mpr hp1
+          simp only [Bool.or_eq_false_iff] at hp1f
+          have hcMh := hbFalse hmh hp1f.1.1
+          have hcUfw := hbFalse hufw hp1f.1.2
+          have hcDr : (!drainsLoads && (conc.unFencedTmemLoad || !conc.pendingLoads.isEmpty)) = false := by
+            cases drainsLoads
+            · have hdf := hp1f.2
+              simp only [Bool.not_false, Bool.true_and, Bool.or_eq_false_iff, Bool.not_eq_false'] at hdf
+              simp [hbFalse hufl hdf.1, natSubset_isEmpty hpl hdf.2]
+            · rfl
+          have hcp1 : (conc.mmaHazard || conc.unFencedMbarWait || (!drainsLoads && (conc.unFencedTmemLoad || !conc.pendingLoads.isEmpty))) = false := by
+            simp [hcMh, hcUfw, hcDr]
+          rw [hcp1]; simp only [Bool.false_eq_true, ↓reduceIte]
+          cases hap : abs.tmemPhase <;> rw [hap] at hstep htp <;> try contradiction
+          rename_i cols allocCg2
+          have hcp : conc.tmemPhase = .allocated cols allocCg2 := by
+            simp only [TmemPhase.subsumes, Bool.or_eq_true, beq_iff_eq] at htp
+            rcases htp with h1 | h2; contradiction; exact h2.symm
+          rw [hcp]; dsimp only at hstep ⊢
+          by_cases hacA : (!abs.allocClusterSynced) = true
+          · rw [if_pos hacA] at hstep; contradiction
+          · rw [if_neg hacA] at hstep
+            have haAc : abs.allocClusterSynced = true := by
+              cases h1 : abs.allocClusterSynced
+              · rw [h1] at hacA; contradiction
+              · rfl
+            have hcAc := hbImp hac haAc
+            rw [hcAc]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            injection hstep with hstep; subst hstep
+            refine ⟨_, rfl, ?_⟩
+            unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+            exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+              hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, tmemPhaseSub_refl _⟩, hcl⟩, by simp⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, by simp⟩, by simp⟩, hrp⟩, hvp⟩, hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
+  | tmemStoreWait retiredLdIds =>                         -- Case 18b: `tcgen05_store_wait()` checks warp convergence + retires `retiredLdIds`
       dsimp only [stepOp] at hstep ⊢
       by_cases hwc : (!blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY) = true
       · rw [if_pos hwc] at hstep; contradiction
@@ -864,7 +1039,20 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           rcases htp with h1 | h2; contradiction; exact h2.symm
         rw [hcp]; dsimp only at hstep ⊢
         injection hstep with hstep; subst hstep
-        exact ⟨conc, rfl, hsub⟩
+        refine ⟨_, rfl, ?_⟩
+        have hplRem := natSubset_filter (fun x => decide (x ∉ retiredLdIds)) hpl
+        have hempRem : (!(abs.pendingLoads.filter (· ∉ retiredLdIds)).isEmpty || (conc.pendingLoads.filter (· ∉ retiredLdIds)).isEmpty) = true := by
+          cases ha : (abs.pendingLoads.filter (· ∉ retiredLdIds)).isEmpty
+          · rfl
+          · rw [natSubset_isEmpty hplRem ha]; rfl
+        have huflUpd := uflStoreWait_mono (!retiredLdIds.isEmpty)
+          (abs.pendingLoads.filter (· ∉ retiredLdIds)).isEmpty
+          (conc.pendingLoads.filter (· ∉ retiredLdIds)).isEmpty
+          abs.unFencedTmemLoad conc.unFencedTmemLoad hempRem hufl
+        unfold CtaState.subsumes; simp only [Bool.and_eq_true]
+        exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
+          hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, tmemPhaseSub_refl _⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, by simp⟩, htr⟩, hufw⟩,
+          by simpa only [Bool.and_eq_true] using huflUpd⟩, hplRem⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩, hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
   | warpSyncFull =>                                       -- Case 18b': Full-warp `*.sync 0xFFFF_FFFF` checks 32-lane warp convergence
       dsimp only [stepOp] at hstep ⊢
       by_cases hwc : (!blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY) = true
@@ -1010,7 +1198,7 @@ theorem stepEdge_mono (cfg : ControlFlowCfg) (srcBlk : Nat) {abs conc nextAbs : 
   have hbImp : ∀ {x y : Bool}, (!x || y) = true → x = true → y = true := by decide
   have hbFalse : ∀ {x y : Bool}, (!x || y) = true → y = false → x = false := by decide
   cases cond with                                         -- Case-split on outgoing `BranchCond` edge
-  | always | coord _ | uniform | warpUniform | unknown => -- Case 1: Non-`mbarrier` branch preserves `CtaState` unchanged
+  | always | coord _ | uniform _ | warpUniform | unknown => -- Case 1: Non-`mbarrier` branch preserves `CtaState` unchanged
       dsimp only [stepEdge, stepEdgeWith] at hstep ⊢
       injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
   | posLoopExit bodyBlk =>
@@ -1037,16 +1225,16 @@ theorem stepEdge_mono (cfg : ControlFlowCfg) (srcBlk : Nat) {abs conc nextAbs : 
               subst heqA
               rcases mbarSub_validArrive va vc hge hva with rfl | rfl | rfl | rfl <;>
                 (dsimp only; exact ⟨conc, rfl, hsub⟩)
-  | mbarReady barId initFree waitKind =>                  -- Case 4: `mbarrier` ready edge checks scope & retires pending TMA/MMA on `barId`
+  | mbarReady barId initFree waitKind isLitParity1 _ =>   -- Case 4: `mbarrier` ready edge checks scope/parity & retires pending TMA/MMA on `barId`
       dsimp only [stepEdge, stepEdgeWith] at hstep ⊢
       by_cases hclScope : (decide (barId ∈ clusterSignaledBarrierIds cfg) && waitKind == .ctaAcquire) = true
       · rw [if_pos hclScope] at hstep; contradiction
       · rw [if_neg hclScope] at hstep ⊢
-        by_cases hrelTma : (waitKind == .clusterRelaxed && (abs.sharedPendingTma.any fun xs => decide (barId ∈ xs))) = true
+        by_cases hrelTma : ((waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) && (abs.sharedPendingTma.any fun xs => decide (barId ∈ xs))) = true
         · rw [if_pos hrelTma] at hstep; contradiction
         · rw [if_neg hrelTma] at hstep
-          have hrelC : (waitKind == .clusterRelaxed && (conc.sharedPendingTma.any fun xs => decide (barId ∈ xs))) = false := by
-            cases hwk : waitKind == .clusterRelaxed
+          have hrelC : ((waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) && (conc.sharedPendingTma.any fun xs => decide (barId ∈ xs))) = false := by
+            cases hwk : (waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk)))
             · rfl
             · have hf := Bool.eq_false_iff.mpr hrelTma
               rw [hwk] at hf
@@ -1068,9 +1256,9 @@ theorem stepEdge_mono (cfg : ControlFlowCfg) (srcBlk : Nat) {abs conc nextAbs : 
                     hge haReadyOk
                   refine ⟨_, ite_none_some_iff.mpr ⟨hcReadyOk, rfl⟩, ?_⟩
                   have hptNext : listSubsumes (fun a c => natSubset c a)
-                      (if waitKind == .clusterRelaxed then abs.sharedPendingTma else abs.sharedPendingTma.map (·.filter (· != barId)))
-                      (if waitKind == .clusterRelaxed then conc.sharedPendingTma else conc.sharedPendingTma.map (·.filter (· != barId))) = true := by
-                    cases waitKind == .clusterRelaxed
+                      (if (waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) then abs.sharedPendingTma else abs.sharedPendingTma.map (·.filter (· != barId)))
+                      (if (waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) then conc.sharedPendingTma else conc.sharedPendingTma.map (·.filter (· != barId))) = true := by
+                    cases (waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk)))
                     · exact listSubsumes_map (sub := fun a c => natSubset c a) (fun _ _ h => natSubset_filter (· != barId) h) hpt
                     · exact hpt
                   have hbsSet := listSubsumes_set (a := .completed) (c := .completed) rfl barId hbs
@@ -1078,11 +1266,15 @@ theorem stepEdge_mono (cfg : ControlFlowCfg) (srcBlk : Nat) {abs conc nextAbs : 
                     by_cases hm : barId ∈ abs.tmemCommitBars
                     · simp [hm, natSubset_mem hcb hm]
                     · simp [hm]
-                  have htcrUpd := tmemReadyStep_mono
-                    (decide (barId ∈ abs.tmemCommitBars))
-                    (decide (barId ∈ conc.tmemCommitBars))
-                    (decide (barId ∈ warpWaitSignaledBarsAt cfg srcBlk) && decide (barId ∈ committedTmemBarrierIds cfg))
-                    abs.mmaHazard conc.mmaHazard abs.tmemCommitReady conc.tmemCommitReady hmemImp hmh htcr
+                  have htcrUpd : (!(if !(waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) && (decide (barId ∈ abs.tmemCommitBars) || (decide (barId ∈ warpWaitSignaledBarsAt cfg srcBlk) && decide (barId ∈ committedTmemBarrierIds cfg))) && !abs.mmaHazard then true else abs.tmemCommitReady) ||
+                      (if !(waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk))) && (decide (barId ∈ conc.tmemCommitBars) || (decide (barId ∈ warpWaitSignaledBarsAt cfg srcBlk) && decide (barId ∈ committedTmemBarrierIds cfg))) && !conc.mmaHazard then true else conc.tmemCommitReady)) = true := by
+                    cases !(waitKind == .clusterRelaxed || (isLitParity1 && decide (barId ∈ unpairedLitParity1BarsAt cfg srcBlk)))
+                    · simpa using htcr
+                    · simpa [Bool.true_and] using tmemReadyStep_mono
+                        (decide (barId ∈ abs.tmemCommitBars))
+                        (decide (barId ∈ conc.tmemCommitBars))
+                        (decide (barId ∈ warpWaitSignaledBarsAt cfg srcBlk) && decide (barId ∈ committedTmemBarrierIds cfg))
+                        abs.mmaHazard conc.mmaHazard abs.tmemCommitReady conc.tmemCommitReady hmemImp hmh htcr
                   unfold CtaState.subsumes; simp only [Bool.and_eq_true]
                   exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
                     hsp, hptNext⟩, hsc⟩, hbp⟩, hbsSet⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩,

@@ -148,6 +148,15 @@ pub(crate) fn convert_field_addr(
         .downcast_ref::<MirEnumType>()
         .map(|enum_ty| enum_ty.name().to_string());
     if let Some(enum_name) = enum_name {
+        // A pointer projected from a packed parent can be less aligned than
+        // the enum's nominal ABI alignment. Preserve that stronger provenance
+        // over the pointee type's fallback alignment.
+        let enum_abi_align = mir_ptr_pointee
+            .deref(ctx)
+            .downcast_ref::<MirEnumType>()
+            .map(|enum_ty| enum_ty.abi_align())
+            .unwrap_or(0);
+
         let map = build_enum_slot_map(ctx, mir_ptr_pointee).map_err(anyhow_to_pliron)?;
         let Some(slot_entry) = map.field_slots.get(field_index).copied() else {
             return pliron::input_err_noloc!(
@@ -217,6 +226,23 @@ pub(crate) fn convert_field_addr(
                 )
             }
         };
+
+        // Prefer the alignment already proved by the incoming pointer. This
+        // matters when the enum itself lives inside a packed parent. Only a
+        // pointer without an address proof falls back to the enum ABI layout.
+        let base_align = ptr_operand
+            .defining_op()
+            .and_then(|defining_op| llvm::address_alignment(ctx, defining_op))
+            .map(u64::from)
+            .unwrap_or(enum_abi_align);
+
+        stamp_field_address_alignment(
+            ctx,
+            gep.get_operation(),
+            base_align,
+            map.field_offsets.get(field_index).copied(),
+        );
+
         rewriter.insert_operation(ctx, gep.get_operation());
         rewriter.replace_operation(ctx, op, gep.get_operation());
         return Ok(());
@@ -358,32 +384,25 @@ fn gcd_alignment(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Record on a field address what its alignment provably is.
+/// Record on a field address the alignment guaranteed by its base pointer.
 ///
 /// A load reads its alignment from its own result type, and a scalar records
-/// none -- so `p.x` on an `#[repr(C, align(8))]` struct would export with LLVM's
-/// default `align 4`, dropping the guarantee rustc gave the aggregate. That is
-/// what stops LoadStoreVectorizer from fusing two adjacent field reads into one
-/// wide access; a whole-element copy of the same struct already vectorizes,
-/// because there the load's result type *is* the aggregate.
+/// none. The address proof preserves alignment supplied by an aggregate layout
+/// or inherited from an earlier pointer projection. At byte offset `offset`,
+/// a base aligned to `base_align` guarantees `gcd(base_align, offset)`, and
+/// guarantees `base_align` itself at offset zero.
 ///
-/// The aggregate is aligned to `abi_align`, so its field at byte `offset` is
-/// aligned to `gcd(abi_align, offset)`, and to `abi_align` itself at offset
-/// zero. Both numbers are rustc's own layout, so this claims nothing the source
-/// did not already guarantee.
-///
-/// Stamps nothing when the aggregate records no alignment (`abi_align == 0`,
-/// which also stands for "layout unknown") or the field has no recorded offset.
-/// A wrong alignment here is a miscompile, so every uncertain case declines and
-/// leaves the previous, weaker-but-sound behaviour.
+/// Stamps nothing when the base alignment is unknown or the field has no
+/// recorded offset. A wrong alignment here is a miscompile, so every uncertain
+/// case declines and leaves the previous, weaker-but-sound behaviour.
 fn stamp_field_address_alignment(
     ctx: &mut Context,
     gep: Ptr<Operation>,
-    abi_align: u64,
+    base_align: u64,
     field_offset: Option<u64>,
 ) {
     if let Some(align) =
-        field_offset.and_then(|offset| field_alignment_from_base(abi_align, offset))
+        field_offset.and_then(|offset| field_alignment_from_base(base_align, offset))
     {
         llvm_export::ops::set_address_alignment(ctx, gep, align);
     }
@@ -1237,6 +1256,11 @@ mod tests {
         let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
         assert_eq!(geps.len(), 1, "one field_addr lowers to one GEP");
         let gep = &geps[0];
+        assert_eq!(
+            llvm::address_alignment(&ctx, gep.get_operation()),
+            Some(4),
+            "a slotless payload byte GEP must preserve the enum field alignment"
+        );
         // The MIR entry block and its arguments are the ORIGINALS (moved by
         // `inline_region`), so the enum pointer argument keeps its identity
         // through lowering and the GEP must be based directly on it.
@@ -1323,6 +1347,11 @@ mod tests {
         assert_eq!(geps.len(), 1, "one field_addr lowers to one GEP");
         let gep = &geps[0];
         assert_eq!(
+            llvm::address_alignment(&ctx, gep.get_operation()),
+            Some(4),
+            "a direct enum pointer must fall back to the enum ABI alignment"
+        );
+        assert_eq!(
             gep.get_operation().deref(&ctx).get_operand(0),
             base,
             "the GEP must address the ORIGINAL enum storage"
@@ -1354,6 +1383,121 @@ mod tests {
                 .get_type(&ctx),
             f32_ty,
             "the load reads the payload at its semantic type"
+        );
+    }
+
+    /// A packed parent can place an enum at an address weaker than the enum's
+    /// own ABI alignment. The payload projection must preserve the incoming
+    /// address proof instead of replacing it with the enum's nominal alignment.
+    ///
+    /// The payload is an 8-aligned aggregate. Without the enum GEP's address
+    /// proof, the following load would claim align 8 even though the packed
+    /// parent only guarantees align 4.
+    #[test]
+    fn enum_payload_base_alignment_propagation() {
+        let mut ctx = make_ctx();
+
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+
+        let payload_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "AlignedPayload".into(),
+            vec!["wide".into()],
+            vec![u64_ty],
+            vec![0],
+            vec![0],
+            8,
+            8,
+        )
+        .into();
+
+        let enum_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "AlignedEnum".into(),
+            u32_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::new_with_layout("Occupied".into(), vec![payload_ty], vec![8], vec![8]),
+                EnumVariant::unit("Empty".into()),
+            ],
+            0,
+            16,
+            8,
+        )
+        .into();
+
+        // The packed(4) parent places the enum at offset 4. Its address
+        // therefore proves align 4, weaker than the enum's ABI alignment of 8.
+        let outer_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Packed4Outer".into(),
+            vec!["prefix".into(), "value".into()],
+            vec![u32_ty, enum_ty],
+            vec![0, 1],
+            vec![0, 4],
+            20,
+            4,
+        )
+        .into();
+
+        let outer_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, outer_ty, false).into();
+        let enum_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, enum_ty, false).into();
+        let payload_ptr_ty: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, payload_ty, false).into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![outer_ptr_ty], vec![]);
+        let outer_ptr = block.deref(&ctx).get_argument(0);
+
+        let enum_addr = MirFieldAddrOp::build(&mut ctx, outer_ptr, enum_ptr_ty, 1)
+            .expect("packed parent enum field_addr build");
+        enum_addr.insert_at_back(block, &ctx);
+        let enum_ptr = enum_addr.deref(&ctx).get_result(0);
+
+        let payload_addr = MirFieldAddrOp::build(&mut ctx, enum_ptr, payload_ptr_ty, 0)
+            .expect("enum payload field_addr build");
+        payload_addr.insert_at_back(block, &ctx);
+        let payload_ptr = payload_addr.deref(&ctx).get_result(0);
+
+        let load = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![payload_ty],
+            vec![payload_ptr],
+            vec![],
+            0,
+        );
+        load.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("lowering packed-parent enum payload read failed");
+
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(
+            geps.len(),
+            2,
+            "the parent and enum field addresses must each lower to one GEP"
+        );
+
+        assert_eq!(
+            llvm::address_alignment(&ctx, geps[0].get_operation()),
+            Some(4),
+            "the packed parent's enum field address must prove align 4"
+        );
+        assert_eq!(
+            llvm::address_alignment(&ctx, geps[1].get_operation()),
+            Some(4),
+            "the enum payload GEP must preserve the incoming align-4 proof"
+        );
+
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert_eq!(loads.len(), 1, "the aggregate payload must be loaded once");
+        assert_eq!(
+            llvm::op_alignment(&ctx, loads[0].get_operation()),
+            Some(4),
+            "the aggregate load must not claim its natural align 8"
         );
     }
 }

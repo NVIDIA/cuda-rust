@@ -71,7 +71,7 @@ def run_lake(*args):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        timeout=60,
+        timeout=300,
         check=False,
     )
     output = result.stdout

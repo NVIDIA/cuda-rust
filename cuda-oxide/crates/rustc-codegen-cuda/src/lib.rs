@@ -789,6 +789,20 @@ impl CodegenBackend for CudaCodegenBackend {
                         dump_llvm_dialect: self.config.dump_llvm_dialect,
                     };
 
+                // Hold the cross-process pipeline lock across `generate_device_code`
+                // and `write_tile_export_descriptions` so parallel `rustc` runs
+                // for one crate (`--lib` and `--test`) serialize every shared
+                // `<output_dir>/<output_name>.*` file write and readback.
+                let _pipeline_output_lock = mir_importer::pipeline::lock_pipeline_output(
+                    &device_config.output_dir,
+                    &device_config.output_name,
+                )
+                .unwrap_or_else(|error| {
+                    tcx.dcx().fatal(format!(
+                        "[rustc_codegen_cuda] Device codegen failed: {error}"
+                    ))
+                });
+
                 // Run the cuda-oxide pipeline, catching backend panics and
                 // re-emitting them as a cuda-oxide diagnostic. A panic
                 // inside the pipeline (typically pliron's IR invariant

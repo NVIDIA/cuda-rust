@@ -74,6 +74,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Preserve `false` and the full `u8`/`u16`/`u32`/`u64` range when encoding
+  constants, scalar literals, and global initializers. Integer values outside
+  the Tile IR width now report a JIT error instead of becoming zero; scalar
+  literals outside the i32 range no longer panic during bounds tracking.
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.

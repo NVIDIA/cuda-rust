@@ -175,6 +175,10 @@ do
 done
 
 run_gpu_step \
+    "cutile GPU literal constant regressions" \
+    gpu_test tile cutile kernel_compiler --filter literal_constants_execute_on_gpu --ignored
+
+run_gpu_step \
     "cutile GPU integration test control_flow_ops runtime cases" \
     gpu_test tile cutile control_flow_ops --skip compile_
 

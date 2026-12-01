@@ -848,8 +848,18 @@ def barSignalBlocks (cfg : ControlFlowCfg) (barId : Nat) : List Nat :=
       | .mbarArriveExpectTx bid _ _ | .tmemCommit bid _ _ => bid == barId
       | _ => false
 
-/-- Collect acyclic `.uniform` split `(uniKey, armIdx)` pairs that strictly gate block `b`. -/
-def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List (Nat × Nat) :=
+/-- Lossless identity of an acyclic `.uniform` branch arm dominating a block. -/
+inductive UniGuardKey where
+  /-- Exact canonical comparison on globally immutable operands / constants. -/
+  | cmp (isOrd : Bool) (lhsIsConst : Bool) (lhsVal : Nat) (rhsIsConst : Bool) (rhsVal : Nat) (armSense : Bool)
+  /-- Exact globally immutable boolean condition variable (`condVarOpt = some cv`). -/
+  | condVar (varId : Nat) (armSense : Bool)
+  /-- Site-local identity for an opaque or multi-assigned `.uniform` split at CFG block `blkIdx`. -/
+  | block (blkIdx : Nat) (armSense : Bool)
+  deriving Repr, BEq, DecidableEq
+
+/-- Collect acyclic `.uniform` split guards (`UniGuardKey`) that strictly gate block `b`. -/
+def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List UniGuardKey :=
   let reach0 := reachableNodesAvoiding cfg 0 []
   if !reach0.contains b then []
   else
@@ -857,17 +867,22 @@ def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List (Nat × Nat) :=
       if u == b || !reach0.contains u || isCyclicBlockBool cfg u || canReachAvoiding cfg 0 b [u] then
         none
       else
-        match (cfg.blockAt u).condVarOpt, (cfg.blockAt u).succs with
-        | some cv, [(.uniform uk0, d0), (.uniform uk1, d1)] =>
-            if uk0 ≥ 2 && uk1 ≥ 2 then
-              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (uk0 / 2, uk0 % 2)
-              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (uk1 / 2, uk1 % 2)
-              else none
+        let blk := cfg.blockAt u
+        match blk.succs with
+        | [(.uniform uk0, d0), (.uniform uk1, d1)] =>
+            if d0 == d1 then none
             else
-              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (cv + 10000000, 0)
-              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (cv + 10000000, 1)
+              let pickArm (uk : UniBranchKey) (arm : Bool) : UniGuardKey :=
+                match uk with
+                | .cmp isOrd lc lv rc rv sense => .cmp isOrd lc lv rc rv sense
+                | .none =>
+                    match blk.condVarOpt with
+                    | some cv => .condVar cv arm
+                    | none => .block u arm
+              if !canReachAvoiding cfg d1 b [u] then some (pickArm uk0 false)
+              else if !canReachAvoiding cfg d0 b [u] then some (pickArm uk1 true)
               else none
-        | _, _ => none
+        | _ => none
 
 /-- True when `barId` is signaled either by a distinct warp outside `srcBlk`'s warp guard, or
     along an intra-warp path reachable from entry `0` strictly before `srcBlk`, with matching
@@ -884,7 +899,7 @@ def validWarpWaitSignal (cfg : ControlFlowCfg) (srcBlk barId : Nat) : Bool :=
       let sigGuard := activeGuardAt cfg sBlk
       let sigWarp := sigGuard.exactWarpOpt cfg.blockDimX cfg.blockDimY
       let sigUni := uniformGuardsAt cfg sBlk
-      let uniAgrees := sigUni.all (· ∈ waitUni)
+      let uniAgrees := sigUni.all waitUni.contains
       let otherWarp :=
         match waitWarp, sigWarp with
         | some wW, some wS => wW != wS

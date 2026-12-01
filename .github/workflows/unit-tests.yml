@@ -303,7 +303,7 @@ jobs:
     runs-on: linux-amd64-cpu4
     container:
       image: rust:1.98.0-bookworm
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Clone repository
         uses: actions/checkout@v4

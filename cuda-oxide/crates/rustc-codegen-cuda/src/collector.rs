@@ -917,6 +917,30 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
 /// never rewrote, which means a helper function is missing `#[device]`.
 const MISSING_DEVICE_STUB_MARKER: &str = "called outside #[kernel] / #[device]";
 
+/// Marker in the panic message of a cute-rs building block that is only
+/// lowered as part of an enclosing recognized CuTe operation (for example
+/// `Sm120EpilogueWarp128x128::store_atom` inside `store_tile`).
+///
+/// Such a function is a public `#[inline(always)]` method whose body is
+/// nothing but this panic. Inside the enclosing `__compiler` hook it is
+/// never compiled; called directly from a kernel, its panic is inlined and
+/// would lower to a trap that silently drops the rest of the block, which
+/// later surfaces as an unrelated CuTe verifier error or a kernel that
+/// aborts at run time. The message reads
+/// ``cute-rs `Api` executed outside recognized CuTe lowering; call `Wrapper` instead``.
+const CUTE_UNLOWERED_MARKER: &str = "executed outside recognized CuTe lowering";
+
+/// Extracts the API name and its lowering wrapper (if named) from a
+/// [`CUTE_UNLOWERED_MARKER`] panic message.
+fn cute_unlowered_names(text: &str) -> (&str, Option<&str>) {
+    let mut quoted = text.split('`').skip(1).step_by(2);
+    let api = quoted
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("this cute-rs operation");
+    (api, quoted.next().filter(|name| !name.is_empty()))
+}
+
 /// If `fn_path` names one of the Rust global-allocator entry points,
 /// returns the bare shim name (for use in the diagnostic), else `None`.
 ///
@@ -2962,6 +2986,21 @@ impl<'tcx> DeviceCollector<'tcx> {
         let user_call_span = call_span;
         let root_kind = ctx.root_kind();
 
+        if let Some((_, _, text)) = scan
+            .found
+            .iter()
+            .find(|(_, _, text)| text.contains(CUTE_UNLOWERED_MARKER))
+        {
+            self.report_cute_unlowered(
+                text,
+                user_call_span,
+                format!(
+                    "the call is in `{caller_path}`, reached from {root_kind} `{}`",
+                    ctx.root_name
+                ),
+            );
+        }
+
         if let Some((_, _, text)) = marker {
             let stub = stub_name_from_marker_message(text);
             let crate_name = self.tcx.crate_name(def_id.krate);
@@ -3051,6 +3090,32 @@ impl<'tcx> DeviceCollector<'tcx> {
             .emit()
     }
 
+    /// Reports a direct call to a cute-rs building block that is only
+    /// lowered inside an enclosing CuTe operation ([`CUTE_UNLOWERED_MARKER`]).
+    fn report_cute_unlowered(&self, text: &str, span: Span, location_note: String) -> ! {
+        let (api, wrapper) = cute_unlowered_names(text);
+        let help = match wrapper {
+            Some(wrapper) => format!("call `{wrapper}`, which lowers `{api}` as part of it"),
+            None => format!("call the cute-rs operation documented as lowering `{api}`"),
+        };
+        self.tcx
+            .dcx()
+            .struct_span_fatal(
+                span,
+                format!(
+                    "`{api}` cannot be called directly: it is only lowered as part of \
+                     an enclosing CuTe operation"
+                ),
+            )
+            .with_note(location_note)
+            .with_note(
+                "compiled on its own, its body is a placeholder panic, so the call \
+                 would trap and drop the code after it",
+            )
+            .with_help(help)
+            .emit()
+    }
+
     /// Diagnoses a missing `#[device]` annotation found through the panic
     /// machinery of a collected body (issue #76).
     ///
@@ -3109,6 +3174,34 @@ impl<'tcx> DeviceCollector<'tcx> {
                 .found
                 .iter()
                 .find(|(_, _, text)| text.contains(MISSING_DEVICE_STUB_MARKER));
+
+            // CuTe building block: a cute-rs placeholder that is only lowered
+            // inside an enclosing CuTe operation was inlined into this body.
+            if let Some((_, _, text)) = scan
+                .found
+                .iter()
+                .find(|(_, _, text)| text.contains(CUTE_UNLOWERED_MARKER))
+            {
+                let location_note = if func.export_name == ctx.root_name {
+                    format!(
+                        "the call is inside the body of {} `{}`",
+                        ctx.root_kind(),
+                        ctx.root_name
+                    )
+                } else {
+                    format!(
+                        "the call is in `{}`, reached from {} `{}`",
+                        self.tcx.def_path_str(func.instance.def_id()),
+                        ctx.root_kind(),
+                        ctx.root_name
+                    )
+                };
+                self.report_cute_unlowered(
+                    text,
+                    outermost_user_span(mir, term.source_info),
+                    location_note,
+                );
+            }
 
             // Any other panic message is fine: the message-building
             // statements are dead once the diverging call is dropped, so the
@@ -3309,6 +3402,30 @@ mod tests {
         assert!(is_spin_loop_expansion("::core_arch::x86::sse2::_mm_pause"));
         assert!(!is_spin_loop_expansion("::core_arch::x86::rdtsc::rdtsc"));
         assert!(!is_spin_loop_expansion("::hint::spin_loop"));
+    }
+
+    /// Read the API and its lowering wrapper out of a cute-rs placeholder message.
+    #[test]
+    fn cute_unlowered_names_reads_api_and_wrapper() {
+        let text = "internal error: entered unreachable code: cute-rs \
+                    `Sm120EpilogueWarp128x128::store_atom` executed outside recognized \
+                    CuTe lowering; call `Sm120EpilogueWarp128x128::store_tile` instead";
+        assert!(text.contains(super::CUTE_UNLOWERED_MARKER));
+        assert_eq!(
+            super::cute_unlowered_names(text),
+            (
+                "Sm120EpilogueWarp128x128::store_atom",
+                Some("Sm120EpilogueWarp128x128::store_tile")
+            )
+        );
+        assert_eq!(
+            super::cute_unlowered_names("cute-rs `X::y` executed outside recognized CuTe lowering"),
+            ("X::y", None)
+        );
+        assert_eq!(
+            super::cute_unlowered_names("executed outside recognized CuTe lowering"),
+            ("this cute-rs operation", None)
+        );
     }
 
     #[test]

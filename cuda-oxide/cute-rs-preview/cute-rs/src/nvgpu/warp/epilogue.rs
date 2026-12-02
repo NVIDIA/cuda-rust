@@ -298,6 +298,9 @@ impl Sm120EpilogueWarp128x128 {
     /// the same control-flow path. This view must have been created with the
     /// calling hardware warp and lane. No other warp may write the same atom
     /// at the same time.
+    ///
+    /// This is a building block of [`store_tile`](Self::store_tile) and is
+    /// only lowered as part of it: the compiler rejects a direct call.
     #[inline(always)]
     pub unsafe fn store_atom<const M_BAND: usize, const N_SLOT: usize>(&self, acc: FragmentC) {
         const {
@@ -306,7 +309,10 @@ impl Sm120EpilogueWarp128x128 {
         }
 
         let _ = (self.base, self.warp_id, self.lane, acc);
-        unreachable!("cute-rs epilogue atom store executed outside recognized device compilation")
+        unreachable!(
+            "cute-rs `Sm120EpilogueWarp128x128::store_atom` executed outside recognized CuTe lowering; \
+             call `Sm120EpilogueWarp128x128::store_tile` instead"
+        )
     }
 }
 

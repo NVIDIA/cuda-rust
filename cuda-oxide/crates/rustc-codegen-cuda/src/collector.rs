@@ -917,17 +917,9 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
 /// never rewrote, which means a helper function is missing `#[device]`.
 const MISSING_DEVICE_STUB_MARKER: &str = "called outside #[kernel] / #[device]";
 
-/// Marker in the panic message of a cute-rs building block that is only
-/// lowered as part of an enclosing recognized CuTe operation (for example
-/// `Sm120EpilogueWarp128x128::store_atom` inside `store_tile`).
-///
-/// Such a function is a public `#[inline(always)]` method whose body is
-/// nothing but this panic. Inside the enclosing `__compiler` hook it is
-/// never compiled; called directly from a kernel, its panic is inlined and
-/// would lower to a trap that silently drops the rest of the block, which
-/// later surfaces as an unrelated CuTe verifier error or a kernel that
-/// aborts at run time. The message reads
-/// ``cute-rs `Api` executed outside recognized CuTe lowering; call `Wrapper` instead``.
+/// Identifies cute-rs placeholders that must lower inside an enclosing CuTe
+/// operation; their message reads ``cute-rs `Api` executed outside recognized
+/// CuTe lowering; call `Wrapper` instead``.
 const CUTE_UNLOWERED_MARKER: &str = "executed outside recognized CuTe lowering";
 
 /// Extracts the API name and its lowering wrapper (if named) from a
@@ -3404,7 +3396,6 @@ mod tests {
         assert!(!is_spin_loop_expansion("::hint::spin_loop"));
     }
 
-    /// Read the API and its lowering wrapper out of a cute-rs placeholder message.
     #[test]
     fn cute_unlowered_names_reads_api_and_wrapper() {
         let text = "internal error: entered unreachable code: cute-rs \

@@ -212,6 +212,67 @@ theorem rowProduct2D_no_oob_x :
   mir_vc rowProduct2DMirFunc
 end RowProduct2D
 
+namespace Guarded2DWrite
+/-- A 2D row-major write with a runtime stride and bounds on both coordinates. -/
+def guarded2DMirFunc : CudaOxide.Mir.Program.MirFunc :=
+  { domain := 2
+  , blockDimX := 32
+  , blockDimY := 16
+  , params := [(.slice true), (.scalar 64), (.scalar 64)]
+  , requires := [
+      { cmp := .ge
+      , lhs := .sliceLen 0
+      , rhs := .mul (.scalar 1) (.scalar 2) } ]
+  , blocks := [
+      { args := [⟨0, 0⟩, ⟨1, 64⟩, ⟨2, 64⟩], stmts := [
+          (.assign 3 (.sreg .ctaidY)),
+          (.assign 4 (.sreg .tidY)),
+          (.assign 5 (.constInt 64 16)),
+          (.assign 6 (.binOp .mul 64 3 5)),
+          (.assign 7 (.binOp .add 64 6 4)),
+          (.assign 8 (.sreg .ctaidX)),
+          (.assign 9 (.sreg .tidX)),
+          (.assign 10 (.constInt 64 32)),
+          (.assign 11 (.binOp .mul 64 8 10)),
+          (.assign 12 (.binOp .add 64 11 9)),
+          (.assign 13 (.cmpOp .lt 7 1)),
+          (.assign 14 (.cmpOp .lt 12 2))
+        ], term := (.condBr 13 1 [] 3 []) },
+      { stmts := [], term := (.condBr 14 2 [] 3 []) },
+      { stmts := [
+          (.assign 15 (.binOp .mul 64 12 1)),
+          (.assign 16 (.binOp .add 64 15 7)),
+          (.assign 17 (.sliceLen 0)),
+          (.assign 18 (.cmpOp .lt 16 17)),
+          (.assertCond 0 18),
+          (.assign 19 (.slicePtr 0)),
+          (.assign 20 (.ptrOffset 19 16)),
+          (.assign 21 .opaqueVal),
+          (.store 20 21)
+        ], term := (.goto 3 []) },
+      { stmts := [], term := .ret }
+    ] }
+
+mir_def_sym_table guarded2DMirFunc
+
+theorem guarded2D_valid :
+    CudaOxide.Proofs.Program.validSymFunc guarded2DMirFunc symTable = true := rfl
+
+theorem guarded2D_events :
+    CudaOxide.Proofs.Program.collectSymMemEvents guarded2DMirFunc symTable = symMemEvents := rfl
+
+theorem guarded2D_no_oob :
+    CudaOxide.Contracts.Program.MirNoOobGlobal guarded2DMirFunc 0 := by
+  apply CudaOxide.Proofs.Program.vcNoOobGlobal_of_table guarded2D_valid guarded2D_events (by mir_bind_events)
+  mir_vc guarded2DMirFunc
+
+set_option maxHeartbeats 20000000 in
+theorem guarded2D_disjoint_writes :
+    CudaOxide.Contracts.Program.MirDisjointWrites guarded2DMirFunc 0 := by
+  apply CudaOxide.Proofs.Program.vcDisjointWrites_of_table guarded2D_valid guarded2D_events (by mir_bind_pairs)
+  mir_vc guarded2DMirFunc
+end Guarded2DWrite
+
 /-- Block-uniform early `return` (`if blockIdx_x >= m { return; }`) followed by a pre-barrier
     strided `while` loop (`succs := [(.unknown, 3), (.unknown, 1)]`) and `sync_threads()`
     satisfies `UniformBarriersCfg` (`rms_norm` / `ssmax_rows` control-flow shape). -/

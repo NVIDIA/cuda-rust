@@ -131,12 +131,12 @@ impl CutlassFullCuteMlir22 {
     /// Exact Pliron revision defining this profile's source IR contract.
     pub const PLIRON_REVISION: &'static str = "435536c8611af34c48c8f73d78e77894a05d103d";
 
-    /// Accept only sm_100a, sm_103a, sm_107a or sm_120a, whose mappings have been validated for this consumer.
+    /// Accept only sm_100a, sm_103a, sm_107a, sm_120a or sm_121a, whose mappings have been validated for this consumer.
     pub fn new(gpu_arch: impl Into<String>) -> Result<Self, ProfileError> {
         let gpu_arch = gpu_arch.into();
         if !matches!(
             gpu_arch.as_str(),
-            "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a"
+            "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a" | "sm_121a"
         ) {
             return Err(ProfileError::UnsupportedArchitecture(gpu_arch));
         }
@@ -204,6 +204,13 @@ impl MlirConsumerProfile for CutlassFullCuteMlir22 {
     }
 }
 
+/// SM12x consumer Blackwell targets: sm_120a and sm_121a (GB10) share the
+/// SM120 instruction set used here (PTX ISA: `mma` block scaling and the FP4
+/// `ldmatrix` formats are sm_120a and later in the sm_12x family; no tcgen05).
+pub(crate) fn is_sm12x(gpu_arch: &str) -> bool {
+    matches!(gpu_arch, "sm_120a" | "sm_121a")
+}
+
 /// Raw NVVM intrinsics bypass CuTe atom selection, so both profiles must check
 /// their architecture requirements before translating any operation.
 pub(crate) fn verify_nvvm_architecture(
@@ -214,10 +221,10 @@ pub(crate) fn verify_nvvm_architecture(
     let mut pending = vec![module.get_operation()];
     while let Some(ptr) = pending.pop() {
         let id = Operation::get_opid(ptr, ctx);
-        if gpu_arch == "sm_120a" && id.to_string().starts_with("nvvm.tcgen05") {
-            return Err(ProfileError::SourceValidation(
-                "TCGen05 is unsupported on sm_120a".into(),
-            ));
+        if is_sm12x(gpu_arch) && id.to_string().starts_with("nvvm.tcgen05") {
+            return Err(ProfileError::SourceValidation(format!(
+                "TCGen05 is unsupported on {gpu_arch}"
+            )));
         }
         if gpu_arch != "sm_107a"
             && id == dialect_cute::sm100_ops::CuteSm107BlockScaledGemmOp::get_opid_static()
@@ -226,7 +233,7 @@ pub(crate) fn verify_nvvm_architecture(
                 "SM107 MXF8F6F4 block-scaled MMA requires sm_107a".into(),
             ));
         }
-        if gpu_arch != "sm_120a"
+        if !is_sm12x(gpu_arch)
             && id == dialect_nvvm::ops::RegisterMmaOp::get_opid_static()
             && dialect_nvvm::ops::RegisterMmaOp::new(ptr)
                 .get_attr_nvvm_register_mma_kind(ctx)
@@ -234,7 +241,7 @@ pub(crate) fn verify_nvvm_architecture(
                 == Some(&dialect_nvvm::ops::RegisterMmaKindAttr::Mxf4)
         {
             return Err(ProfileError::SourceValidation(
-                "MXF4 register MMA requires sm_120a".into(),
+                "MXF4 register MMA requires sm_120a or sm_121a".into(),
             ));
         }
         for region in ptr.deref(ctx).regions() {
@@ -426,10 +433,10 @@ mod tests {
         assert!(profile.build_registry().unwrap().is_sealed());
     }
 
-    /// Accept each reviewed target, including B300 sm_103a and Rubin sm_107a.
+    /// Accept each reviewed target, including B300 sm_103a, Rubin sm_107a and GB10 sm_121a.
     #[test]
     fn profile_accepts_the_reviewed_architectures() {
-        for arch in ["sm_100a", "sm_103a", "sm_107a", "sm_120a"] {
+        for arch in ["sm_100a", "sm_103a", "sm_107a", "sm_120a", "sm_121a"] {
             assert_eq!(
                 CutlassFullCuteMlir22::new(arch)
                     .unwrap()

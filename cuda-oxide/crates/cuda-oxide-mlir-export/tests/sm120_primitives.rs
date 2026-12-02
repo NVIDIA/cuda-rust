@@ -277,6 +277,22 @@ fn sm100_rejects_sm120_mxf4() {
     );
 }
 
+/// Accept the SM120 MXF4 instruction on GB10 (sm_121a), which shares the SM12x instruction set.
+#[test]
+fn sm121_accepts_sm120_mxf4() {
+    let mut f = Fixture::new();
+    f.mma();
+    f.finish();
+    CutlassPrimitivesMlir22::new("sm_121a")
+        .unwrap()
+        .translate_module(&f.ctx, &f.module)
+        .unwrap();
+    CutlassFullCuteMlir22::new("sm_121a")
+        .unwrap()
+        .translate_module(&f.ctx, &f.module)
+        .unwrap();
+}
+
 /// Check packed FP16 operand lanes and scalar FP32 accumulator positions survive export.
 #[test]
 fn fp16_mma_preserves_packed_a_b_and_f32_accumulator_order() {
@@ -699,6 +715,23 @@ fn sm120_rejects_tcgen05_before_translation() {
         f.translate()
             .unwrap_err()
             .contains("TCGen05 is unsupported on sm_120a")
+    );
+}
+
+/// Reject SM100-only tensor-memory instructions on GB10 (sm_121a) as on sm_120a.
+#[test]
+fn sm121_rejects_tcgen05_before_translation() {
+    let mut f = Fixture::new();
+    f.append::<Tcgen05LoadWaitOp>("v1:i0357", vec![], vec![]);
+    f.finish();
+    let error = CutlassFullCuteMlir22::new("sm_121a")
+        .unwrap()
+        .translate_module(&f.ctx, &f.module)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("TCGen05 is unsupported on sm_121a"),
+        "{error}"
     );
 }
 

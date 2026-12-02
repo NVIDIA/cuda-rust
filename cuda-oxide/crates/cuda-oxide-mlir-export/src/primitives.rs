@@ -37,12 +37,12 @@ impl CutlassPrimitivesMlir22 {
     /// Stable profile identity included in manifests and build cache keys.
     pub const NAME: &'static str = "cutlass-primitives-mlir22";
 
-    /// Accept only the reviewed sm_100a, sm_103a, sm_107a and sm_120a primitive targets.
+    /// Accept only the reviewed sm_100a, sm_103a, sm_107a, sm_120a and sm_121a primitive targets.
     pub fn new(gpu_arch: impl Into<String>) -> Result<Self, ProfileError> {
         let gpu_arch = gpu_arch.into();
         if !matches!(
             gpu_arch.as_str(),
-            "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a"
+            "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a" | "sm_121a"
         ) {
             return Err(ProfileError::UnsupportedArchitecture(gpu_arch));
         }

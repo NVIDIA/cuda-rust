@@ -433,7 +433,7 @@ mod tests {
         assert!(profile.build_registry().unwrap().is_sealed());
     }
 
-    /// Accept each reviewed target, including B300 sm_103a, Rubin sm_107a and GB10 sm_121a.
+    /// Accept each reviewed target, including B300 sm_103a and Rubin sm_107a.
     #[test]
     fn profile_accepts_the_reviewed_architectures() {
         for arch in ["sm_100a", "sm_103a", "sm_107a", "sm_120a", "sm_121a"] {

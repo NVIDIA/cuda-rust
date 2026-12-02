@@ -702,36 +702,21 @@ fn sm120_rejects_tcgen05_before_translation() {
     let mut f = Fixture::new();
     f.append::<Tcgen05LoadWaitOp>("v1:i0357", vec![], vec![]);
     f.finish();
-    let error = CutlassFullCuteMlir22::new("sm_120a")
-        .unwrap()
-        .translate_module(&f.ctx, &f.module)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("TCGen05 is unsupported on sm_120a"),
-        "{error}"
-    );
+    for arch in ["sm_120a", "sm_121a"] {
+        let error = CutlassFullCuteMlir22::new(arch)
+            .unwrap()
+            .translate_module(&f.ctx, &f.module)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("TCGen05 is unsupported on {arch}")),
+            "{error}"
+        );
+    }
     assert!(
         f.translate()
             .unwrap_err()
             .contains("TCGen05 is unsupported on sm_120a")
-    );
-}
-
-/// Reject SM100-only tensor-memory instructions on GB10 (sm_121a) as on sm_120a.
-#[test]
-fn sm121_rejects_tcgen05_before_translation() {
-    let mut f = Fixture::new();
-    f.append::<Tcgen05LoadWaitOp>("v1:i0357", vec![], vec![]);
-    f.finish();
-    let error = CutlassFullCuteMlir22::new("sm_121a")
-        .unwrap()
-        .translate_module(&f.ctx, &f.module)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("TCGen05 is unsupported on sm_121a"),
-        "{error}"
     );
 }
 

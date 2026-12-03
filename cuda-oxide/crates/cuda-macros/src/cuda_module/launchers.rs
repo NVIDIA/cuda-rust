@@ -285,11 +285,42 @@ pub(super) fn generate_cuda_module_launch_contract_impl(
     })
 }
 
+/// Collects all real method names generated on `LoadedModule` so diagnostic-only
+/// `prepare_*` stubs never collide (`E0592`) with real launchers or sibling stubs.
+pub(super) fn collect_occupied_module_method_names<'a>(
+    kernels: impl IntoIterator<Item = &'a CudaModuleKernel>,
+    extra_names: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeSet<String> {
+    let mut occupied: std::collections::BTreeSet<String> = extra_names.into_iter().collect();
+    for kernel in kernels {
+        let base = kernel.fn_name.to_string();
+        let base = base.strip_prefix("r#").unwrap_or(&base);
+        occupied.insert(base.to_owned());
+        occupied.insert(format!("{base}_async"));
+        occupied.insert(format!("{base}_async_owned"));
+        if kernel.launch_contract.is_some() {
+            occupied.insert(format!("prepare_{base}"));
+            let has_type_params = kernel
+                .generics
+                .params
+                .iter()
+                .any(|param| matches!(param, GenericParam::Type(_)));
+            if has_type_params {
+                occupied.insert(format!("prepare_{base}_for"));
+            }
+        }
+    }
+    occupied
+}
+
+/// Generates `prepare_<kernel>` (and `prepare_<kernel>_for` for type-generic kernels) on
+/// `LoadedModule`, or non-colliding diagnostic stubs when `#[launch_contract]` is absent.
 pub(super) fn generate_cuda_module_prepare_launch_methods(
     kernel: &CudaModuleKernel,
+    occupied_names: &mut std::collections::BTreeSet<String>,
 ) -> Option<TokenStream2> {
     if kernel.launch_contract.is_none() {
-        return Some(generate_cuda_module_missing_contract_prepare_method(kernel));
+        return generate_cuda_module_missing_contract_prepare_methods(kernel, occupied_names);
     }
     let vis = &kernel.vis;
     let cfg_attrs = &kernel.cfg_attrs;
@@ -365,33 +396,135 @@ pub(super) fn generate_cuda_module_prepare_launch_methods(
     })
 }
 
-/// Emits a hidden `prepare_<kernel>` method for an uncontracted kernel.
+/// Emits hidden `prepare_<kernel>` (and `prepare_<kernel>_for`) diagnostic stubs for an
+/// uncontracted kernel unless another generated method already occupies that name.
 ///
-/// The method exists only to replace the confusing missing-method error with
-/// a diagnostic that explains how to opt into prepared launches. Its bound is
-/// intentionally unsatisfied, so the body cannot be called.
-fn generate_cuda_module_missing_contract_prepare_method(kernel: &CudaModuleKernel) -> TokenStream2 {
+/// Preserves the kernel's own generic parameters so turbofish calls (`prepare_map::<u32>(cfg)`)
+/// and witness calls (`prepare_map_for(&x, cfg)`) report the missing-contract message directly.
+fn generate_cuda_module_missing_contract_prepare_methods(
+    kernel: &CudaModuleKernel,
+    occupied_names: &mut std::collections::BTreeSet<String>,
+) -> Option<TokenStream2> {
     let vis = &kernel.vis;
     let cfg_attrs = &kernel.cfg_attrs;
     let fn_name = &kernel.fn_name;
+    let base = fn_name.to_string();
+    let base = base.strip_prefix("r#").unwrap_or(&base);
+    let prepare_key = format!("prepare_{base}");
+    let prepare_for_key = format!("prepare_{base}_for");
     let prepare_name = format_ident!("prepare_{}", fn_name);
+    let prepare_for_name = format_ident!("prepare_{}_for", fn_name);
+    let marker_ty = cuda_module_kernel_marker_type(kernel);
     let diagnostic_trait = cuda_module_prepare_contract_trait_name(kernel);
     let config = internal_ident("__cuda_oxide_config");
 
-    quote! {
-        #(#cfg_attrs)*
-        #[doc = "A diagnostic stub; this kernel needs a launch contract before it can be prepared."]
-        #[doc(hidden)]
-        #vis fn #prepare_name<__CudaOxideConfig>(
-            &self,
-            #config: __CudaOxideConfig,
-        ) -> !
-        where
-            __CudaOxideConfig: #diagnostic_trait,
-        {
-            unreachable!("an uncontracted kernel cannot be prepared")
+    let type_params: Vec<_> = kernel
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            GenericParam::Type(type_param) => Some(&type_param.ident),
+            GenericParam::Lifetime(_) | GenericParam::Const(_) => None,
+        })
+        .collect();
+
+    let prepare_stub = occupied_names.insert(prepare_key).then(|| {
+        if !type_params.is_empty() {
+            // Generic marker mentions type parameters, so `where #marker_ty: #diagnostic_trait`
+            // avoids `trivial_bounds` at the definition while preserving exact turbofish arity.
+            let mut generics = kernel.generics.clone();
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#marker_ty: #diagnostic_trait));
+            let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
+            quote! {
+                #(#cfg_attrs)*
+                #[doc = "A diagnostic stub; this kernel needs a launch contract before it can be prepared."]
+                #[doc(hidden)]
+                #[allow(clippy::multiple_bound_locations, clippy::too_many_arguments)]
+                #vis fn #prepare_name #impl_generics (
+                    &self,
+                    #config: <#marker_ty as #diagnostic_trait>::Config,
+                ) -> ::core::result::Result<(), ::cuda_core::LaunchContractError>
+                #where_clause
+                {
+                    let _ = &#config;
+                    unreachable!("an uncontracted kernel cannot be prepared")
+                }
+            }
+        } else {
+            // Non-type-generic kernels introduce a fresh `__CudaOxideConfig` parameter before any
+            // const parameters so the `where` bound is non-trivial at definition time.
+            let mut generics = kernel.generics.clone();
+            let config_param: GenericParam = syn::parse_quote!(__CudaOxideConfig);
+            let insert_idx = generics
+                .params
+                .iter()
+                .position(|p| matches!(p, GenericParam::Const(_)))
+                .unwrap_or(generics.params.len());
+            generics.params.insert(insert_idx, config_param);
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(__CudaOxideConfig: #diagnostic_trait));
+            let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
+            quote! {
+                #(#cfg_attrs)*
+                #[doc = "A diagnostic stub; this kernel needs a launch contract before it can be prepared."]
+                #[doc(hidden)]
+                #[allow(clippy::multiple_bound_locations, clippy::too_many_arguments)]
+                #vis fn #prepare_name #impl_generics (
+                    &self,
+                    #config: __CudaOxideConfig,
+                ) -> ::core::result::Result<(), ::cuda_core::LaunchContractError>
+                #where_clause
+                {
+                    let _ = &#config;
+                    unreachable!("an uncontracted kernel cannot be prepared")
+                }
+            }
         }
+    });
+
+    let prepare_for_stub = (!type_params.is_empty() && occupied_names.insert(prepare_for_key))
+        .then(|| {
+            let mut generics = kernel.generics.clone();
+            generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#marker_ty: #diagnostic_trait));
+            let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
+            let witness_params = type_params.iter().enumerate().map(|(index, ty)| {
+                let name = internal_ident(&format!("__cuda_oxide_type_witness_{index}"));
+                quote! { #name: &#ty }
+            });
+            quote! {
+                #(#cfg_attrs)*
+                #[doc = "A diagnostic stub; this kernel needs a launch contract before it can be prepared."]
+                #[doc(hidden)]
+                #[allow(clippy::multiple_bound_locations, clippy::too_many_arguments)]
+                #vis fn #prepare_for_name #impl_generics (
+                    &self,
+                    #(#witness_params,)*
+                    #config: <#marker_ty as #diagnostic_trait>::Config,
+                ) -> ::core::result::Result<(), ::cuda_core::LaunchContractError>
+                #where_clause
+                {
+                    let _ = &#config;
+                    unreachable!("an uncontracted kernel cannot be prepared")
+                }
+            }
+        });
+
+    if prepare_stub.is_none() && prepare_for_stub.is_none() {
+        return None;
     }
+
+    Some(quote! {
+        #prepare_stub
+        #prepare_for_stub
+    })
 }
 
 /// Names the hidden trait that gives each kernel a specific prepare diagnostic.
@@ -425,7 +558,15 @@ pub(super) fn generate_cuda_module_prepare_contract_diagnostic(
             note = "add `#[launch_contract(...)]` to the kernel to get a prepared launch",
             note = "or launch it directly with the unsafe `module.<kernel>(stream, LaunchConfig, args...)` method",
         )]
-        pub trait #diagnostic_trait: ::cuda_host::PrepareLaunchRequiresContract {}
+        pub trait #diagnostic_trait: ::cuda_host::PrepareLaunchRequiresContract {
+            /// Placeholder configuration type accepted at the failing call site.
+            type Config;
+        }
+
+        #(#cfg_attrs)*
+        impl #diagnostic_trait for ::cuda_host::PrepareLaunchUnimplementedWitness {
+            type Config = ();
+        }
     })
 }
 

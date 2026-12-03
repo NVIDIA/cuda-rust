@@ -667,6 +667,9 @@ fn launcher_adds_tile_libraries_to_the_compile_options() -> Result<(), Error> {
     if !test_tilelib_available() {
         return Ok(());
     }
+    // Another test installs this library as a process-wide default, which
+    // would make the last launch link and pass.
+    let _lock = crate::common::cache_test_lock();
     let input = || -> Result<_, Error> {
         let host: Vec<f32> = (0..32).map(|i| i as f32).collect();
         Ok(api::copy_host_vec_to_device(&Arc::new(host))

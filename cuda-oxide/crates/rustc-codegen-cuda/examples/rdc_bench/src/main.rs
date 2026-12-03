@@ -24,6 +24,8 @@
 //!
 //! `twice_in_app` and `twice_in_lib` are a link check, not a benchmark: both
 //! crates emit the same instance of a generic `#[device]` function.
+//! `hash_generic` is a link check for a generic kernel, whose module loads
+//! through the loader that merges all PTX bundles.
 //!
 //! Output: one `LOAD <module> <milliseconds>` line per module load, one
 //! `BENCH <kernel> <milliseconds>` line per kernel (median of the timed
@@ -117,6 +119,34 @@ pub mod kernels {
         }
     }
 }
+
+/// A module with a generic kernel. Such a module loads through the loader
+/// that merges the PTX of all bundles of the binary. In RDC mode that loader
+/// must take the linked image, because this crate's own PTX only declares
+/// `mix_device`.
+#[cuda_module]
+pub mod generic_kernels {
+    use super::*;
+
+    /// `R` calls of the library's `#[device]` helper per thread.
+    #[kernel]
+    pub fn hash_generic<const R: usize>(mut out: DisjointSlice<u32>) {
+        let idx = thread::index_1d();
+        let i = idx.get();
+        if let Some(slot) = out.get_mut(idx) {
+            let mut x = i as u32;
+            let mut k = 0u32;
+            while k < R as u32 {
+                x = mix_device(x, k);
+                k += 1;
+            }
+            *slot = x;
+        }
+    }
+}
+
+/// Rounds of the generic kernel `hash_generic`: a link check, not a benchmark.
+const GENERIC_ROUNDS: usize = 64;
 
 /// Number of threads, and of output elements, per launch.
 const N: usize = 1 << 22;
@@ -236,6 +266,37 @@ fn main() {
         sync,
     );
     report_hash("hash_in_lib", ms, &out);
+
+    // Link check: a generic kernel that calls a library `#[device]` function.
+    // Without a linked image, a module with generic kernels loads only from
+    // PTX bundles. A whole-program build with NVVM IR output has neither, so
+    // the check is skipped there and says so.
+    match generic_kernels::load(&ctx) {
+        Ok(generic_module) => {
+            // SAFETY: the launch shape and the buffer match the kernel.
+            unsafe {
+                generic_module.hash_generic::<GENERIC_ROUNDS>(stream.as_ref(), config, &mut out)
+            }
+            .expect("launch hash_generic");
+            sync();
+            let got = out.to_host_vec(&stream).expect("read output");
+            let bad = (0..N)
+                .step_by(CHECK_STRIDE)
+                .filter(|&i| got[i] != hash_reference(i as u32, GENERIC_ROUNDS as u32))
+                .count();
+            if bad != 0 {
+                println!("  FAILED: hash_generic: {bad} wrong elements");
+                failures += 1;
+            }
+        }
+        Err(error) if format!("{error:?}").contains("NoModules") => {
+            println!("  SKIPPED: hash_generic: no PTX bundle and no linked image ({error:?})");
+        }
+        Err(error) => {
+            println!("  FAILED: hash_generic: {error:?}");
+            failures += 1;
+        }
+    }
 
     // Link check: both crates emit `gen_twice::<u32>`; each kernel must run.
     for name in ["twice_in_app", "twice_in_lib"] {

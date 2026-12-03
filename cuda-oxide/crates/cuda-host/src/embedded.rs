@@ -186,11 +186,28 @@ fn artifact_bundles_containing(
 ///
 /// Bundles with non-PTX payloads (NVVM IR, LTOIR, cubin) are skipped; use
 /// `load_embedded_module` for those.
+///
+/// RDC mode: when the build linked the device code of all crates, the
+/// binary holds that image as one more bundle. It already is every crate's
+/// code in one module, joined by a real link, so it is loaded alone. A text
+/// merge of it with the per-crate bundles would define each kernel twice.
+/// The image of an NVVM IR build is a cubin; it is loaded as it is, which
+/// also gives a module with generic kernels a way to load in such a build.
 pub fn load_all_ptx_bundles_merged(
     ctx: &Arc<CudaContext>,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_from_current_exe()?;
-    let merged = merge_ptx_bundles(&bundles)?;
+    let image = bundles
+        .iter()
+        .find(|bundle| bundle.name == RDC_LINKED_IMAGE_BUNDLE);
+    if let Some(cubin) = image.and_then(|image| image.payload(ArtifactPayloadKind::Cubin)) {
+        return Ok(ctx.load_module_from_image(cubin)?);
+    }
+    let linked_image = image.filter(|image| image.payload(ArtifactPayloadKind::Ptx).is_some());
+    let merged = match linked_image {
+        Some(image) => merge_ptx_bundles(std::iter::once(image))?,
+        None => merge_ptx_bundles(&bundles)?,
+    };
 
     let module = ctx.load_module_from_image(merged.as_bytes())?;
     // Retain the merged module's `.entry` names (a few dozen bytes per

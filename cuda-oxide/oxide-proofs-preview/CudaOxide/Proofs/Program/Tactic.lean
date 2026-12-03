@@ -315,11 +315,11 @@ theorem mul_eq_of_comm_eq {a₁ b₁ a₂ b₂ : Nat} (ha : a₁ = b₂) (hb : b
 /-- One row's exclusive end is at or before the next row's start. -/
 theorem mul_row_gap_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
     r₁ * width + width ≤ r₂ * width := by
-  have hstep : r₁ + 1 ≤ r₂ := by omega
-  have hmul := Nat.mul_le_mul_right width hstep
-  have hrow : (r₁ + 1) * width = r₁ * width + width := by
+  have hstep : r₁ + 1 ≤ r₂ := by omega                          -- Strict `<` on `Nat` implies `r₁ + 1 ≤ r₂`
+  have hmul := Nat.mul_le_mul_right width hstep                  -- Multiply both sides by non-negative `width`
+  have hrow : (r₁ + 1) * width = r₁ * width + width := by       -- Expand `(r₁ + 1) * width` for linear arithmetic
     rw [Nat.add_mul, Nat.one_mul]
-  omega
+  omega                                                          -- Close `r₁ * width + width ≤ r₂ * width`
 
 /-- Commuted form of `mul_row_gap_of_lt`. -/
 theorem mul_row_gap_comm_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :

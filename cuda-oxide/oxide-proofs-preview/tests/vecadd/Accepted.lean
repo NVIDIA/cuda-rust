@@ -213,7 +213,7 @@ theorem rowProduct2D_no_oob_x :
 end RowProduct2D
 
 namespace Guarded2DWrite
-/-- A 2D row-major write with a runtime stride and bounds on both coordinates. -/
+/-- A 2D column-major write (`col * dim_x + row`) with runtime bounds on both coordinates. -/
 def guarded2DMirFunc : CudaOxide.Mir.Program.MirFunc :=
   { domain := 2
   , blockDimX := 32
@@ -255,18 +255,22 @@ def guarded2DMirFunc : CudaOxide.Mir.Program.MirFunc :=
 
 mir_def_sym_table guarded2DMirFunc
 
+/-- Symbolic invariant table for `guarded2DMirFunc` is inductive across the CFG. -/
 theorem guarded2D_valid :
     CudaOxide.Proofs.Program.validSymFunc guarded2DMirFunc symTable = true := rfl
 
+/-- Memory-event extraction on `guarded2DMirFunc` matches `symMemEvents`. -/
 theorem guarded2D_events :
     CudaOxide.Proofs.Program.collectSymMemEvents guarded2DMirFunc symTable = symMemEvents := rfl
 
+/-- Every guarded 2D runtime-stride write stays within `vec.len()`. -/
 theorem guarded2D_no_oob :
     CudaOxide.Contracts.Program.MirNoOobGlobal guarded2DMirFunc 0 := by
   apply CudaOxide.Proofs.Program.vcNoOobGlobal_of_table guarded2D_valid guarded2D_events (by mir_bind_events)
   mir_vc guarded2DMirFunc
 
 set_option maxHeartbeats 20000000 in
+/-- Distinct `(row, col)` threads write to disjoint elements of `vec`. -/
 theorem guarded2D_disjoint_writes :
     CudaOxide.Contracts.Program.MirDisjointWrites guarded2DMirFunc 0 := by
   apply CudaOxide.Proofs.Program.vcDisjointWrites_of_table guarded2D_valid guarded2D_events (by mir_bind_pairs)

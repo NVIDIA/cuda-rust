@@ -57,8 +57,11 @@ use pliron::r#type::Typed;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirPreparation<'a> {
-    /// Promote stack slots to SSA and run annotation-driven loop unrolling.
+    /// Promote stack slots to SSA and run loop unrolling.
     pub promote_and_unroll: bool,
+    /// Suppress automatic local-array loop unrolling while keeping explicit
+    /// `#[unroll]` / `#[unroll(N)]` annotations active.
+    pub no_auto_unroll: bool,
     /// Print preparation-pass progress notes to stderr. Threaded from the
     /// pipeline's `BackendOptions`; the scalarization passes read this flag
     /// instead of the environment (loop unrolling still checks
@@ -257,12 +260,19 @@ pub fn prepare_mir_module(
         verify_operation(ctx, module, "module post-second-mem2reg")?;
     }
 
-    let warnings = mir_transforms::unroll::unroll_annotated_loops(module, ctx, &mut analyses)
-        .map_err(|error| PipelineError::Verification {
-            name: "loop-unroll".to_string(),
-            message: error.disp(ctx).to_string(),
-            operation: None,
-        })?;
+    // `#[unroll]` loops, plus (unless disabled via `no_auto_unroll`) constant-trip
+    // loops whose unrolling promotes a small local array to registers instead of
+    // `.local` memory (`mir_transforms::auto_unroll`).
+    let warnings = if preparation.no_auto_unroll {
+        mir_transforms::unroll::unroll_annotated_loops(module, ctx, &mut analyses)
+    } else {
+        mir_transforms::unroll::unroll_annotated_and_automatic_loops(module, ctx, &mut analyses)
+    }
+    .map_err(|error| PipelineError::Verification {
+        name: "loop-unroll".to_string(),
+        message: error.disp(ctx).to_string(),
+        operation: None,
+    })?;
     verify_operation(ctx, module, "module post-unroll")?;
     mir_transforms::forward_compiler_result_bundles::forward_constant_projected_aggregates(
         module,
@@ -604,6 +614,7 @@ mod tests {
             module.get_operation(),
             MirPreparation {
                 promote_and_unroll: false,
+                no_auto_unroll: false,
                 verbose: false,
                 mir_pass_pipeline: Some("future-pass"),
             },
@@ -639,6 +650,7 @@ mod tests {
             module.get_operation(),
             MirPreparation {
                 promote_and_unroll: false,
+                no_auto_unroll: false,
                 verbose: false,
                 mir_pass_pipeline: None,
             },
@@ -659,6 +671,7 @@ mod tests {
             module.get_operation(),
             MirPreparation {
                 promote_and_unroll: true,
+                no_auto_unroll: false,
                 verbose: false,
                 mir_pass_pipeline: Some("missing-pass"),
             },
@@ -791,6 +804,7 @@ mod tests {
             module.get_operation(),
             MirPreparation {
                 promote_and_unroll: true,
+                no_auto_unroll: false,
                 verbose: false,
                 mir_pass_pipeline: None,
             },
@@ -844,6 +858,7 @@ mod tests {
             module_operation,
             MirPreparation {
                 promote_and_unroll: false,
+                no_auto_unroll: false,
                 verbose: false,
                 mir_pass_pipeline: None,
             },

@@ -95,6 +95,32 @@ mod ltoir_cache;
 pub mod tiling;
 pub mod type_id;
 
+/// Private seal module preventing external implementations of [`PrepareLaunchRequiresContract`].
+mod prepare_launch_diagnostic_seal {
+    /// Seals [`super::PrepareLaunchRequiresContract`] against downstream impls.
+    pub trait Sealed {}
+}
+
+/// Internal witness type implementing [`PrepareLaunchRequiresContract`] so `rustc`
+/// suppresses its `"this trait has no implementations, consider adding one"` hint.
+#[doc(hidden)]
+pub struct PrepareLaunchUnimplementedWitness(());
+
+impl prepare_launch_diagnostic_seal::Sealed for PrepareLaunchUnimplementedWitness {}
+
+/// Diagnostic bound for the hidden `prepare_*` methods generated for kernels
+/// without `#[launch_contract]`.
+#[doc(hidden)]
+#[allow(private_bounds)]
+pub trait PrepareLaunchRequiresContract: prepare_launch_diagnostic_seal::Sealed {
+    /// Placeholder configuration type accepted at the failing call site.
+    type Config;
+}
+
+impl PrepareLaunchRequiresContract for PrepareLaunchUnimplementedWitness {
+    type Config = ();
+}
+
 pub use kernel_family::{
     KernelFamily, KernelFamilyBuildError, KernelFamilyId, KernelProblem, KernelSelectionCache,
     KernelSelectionError, KernelSelectionResult, KernelSelector, KernelVariant,

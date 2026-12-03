@@ -101,6 +101,42 @@ fn concrete_kernel_signature_is_generated_from_launcher_arguments() {
     );
 }
 
+/// Verify uncontracted kernels emit non-colliding `prepare_*` and `prepare_*_for` diagnostic stubs.
+#[test]
+fn uncontracted_kernel_prepare_method_has_a_call_site_diagnostic() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            pub fn block_sum() {}
+
+            #[kernel]
+            pub fn map<T: Copy>(x: *mut T) {}
+        }
+    };
+    let expanded = expand_to_compact_string(module);
+
+    assert!(
+        expanded.contains("pubtrait__cuda_oxide_prepare_contract_required_for_block_sum"),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains("kernel`block_sum`hasno`#[launch_contract]`,soithasno`prepare_*`method"),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains("pubfnprepare_block_sum<__CudaOxideConfig>(")
+            && expanded.contains(
+                "where__CudaOxideConfig:__cuda_oxide_prepare_contract_required_for_block_sum"
+            ),
+        "{expanded}"
+    );
+    assert!(
+        expanded.contains("pubfnprepare_map<T:Copy>(")
+            && expanded.contains("pubfnprepare_map_for<T:Copy>("),
+        "{expanded}"
+    );
+}
+
 #[test]
 fn grid_constant_launch_safety_is_independent_of_source_safety_and_geometry() {
     let module: ItemMod = parse_quote! {

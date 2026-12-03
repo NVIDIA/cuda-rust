@@ -35,7 +35,7 @@ use pliron::{
 /// `CutlassFullCuteMlir22` and `CutlassPrimitivesMlir22`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaDeviceDiagMlir22 {
-    /// Validated CUDA target architecture (`sm_90a`, `sm_100a`, `sm_103a`, `sm_107a`, or `sm_120a`)
+    /// Validated CUDA target architecture (`sm_90a`, `sm_100a`, `sm_103a`, `sm_107a`, `sm_120a`, or `sm_121a`)
     /// recorded in the export manifest and checked against NVVM architecture floors.
     gpu_arch: String,
 }
@@ -51,7 +51,7 @@ impl CudaDeviceDiagMlir22 {
         let gpu_arch = gpu_arch.into();
         if !matches!(
             gpu_arch.as_str(),
-            "sm_90a" | "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a"
+            "sm_90a" | "sm_100a" | "sm_103a" | "sm_107a" | "sm_120a" | "sm_121a"
         ) {
             return Err(ProfileError::UnsupportedArchitecture(gpu_arch));
         }

@@ -627,6 +627,17 @@ fn validate_requires_operand(expr: &Expr, params: &[CudaModuleParam]) -> syn::Re
             "nested comparisons are not supported in requires: each relation is exactly one \
                  comparison; split it into multiple comma-separated relations instead",
         )),
+        Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_)) => {
+            let op = &binary.op;
+            Err(syn::Error::new_spanned(
+                binary,
+                format!(
+                    "operator `{}` is intentionally excluded from requires (to avoid integer-truncation traps, `/ 0` mismatches, and solver limits); rewrite divisibility or scaled bounds with `*` (for example `k == 4 * kpack` or `input.len() >= 2 * n`); {}",
+                    quote! { #op },
+                    requires_grammar_help(params)
+                ),
+            ))
+        }
         Expr::Binary(binary) => {
             let op = &binary.op;
             Err(syn::Error::new_spanned(

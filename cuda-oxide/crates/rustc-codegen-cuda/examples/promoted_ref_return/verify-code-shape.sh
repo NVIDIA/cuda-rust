@@ -86,10 +86,84 @@ for helper in "${helpers[@]}"; do
 done
 
 # `PAIR` and `&PAIR.1` are one rustc allocation, so they share one read-only
-# global, and `second` points 4 bytes into it
-require_shape_count "read-only PAIR global" 1 \
-    '^@__device_global[A-Za-z0-9_]* = addrspace\(1\) constant \[8 x i8\] c"\\03\\00\\00\\00\\04\\00\\00\\00"'
-if ! symbol_body "${llvm_ir}" llvm second | grep -Eq 'getelementptr inbounds i8, ptr addrspace\(1\) @__device_global[A-Za-z0-9_]*, i64 4'; then
+# global, and `second` returns a pointer 4 bytes into it (directly or through
+# same-space identity pointer bitcasts emitted for pointee-changing MIR casts)
+pair_global_pattern='^@__device_global[A-Za-z0-9_]* = addrspace\(1\) constant \[8 x i8\] c"\\03\\00\\00\\00\\04\\00\\00\\00"'
+require_shape_count "read-only PAIR global" 1 "${pair_global_pattern}"
+pair_global="$(grep -E "${pair_global_pattern}" "${llvm_ir}" | awk '{print $1}')"
+if ! symbol_body "${llvm_ir}" llvm second | python3 -c '
+import re, sys
+
+pair_global = sys.argv[1].strip()
+if not pair_global.startswith("@"):
+    sys.exit(1)
+
+meta = r"(?:\s*,\s*![A-Za-z0-9_.-]+\s+![^,\s]+)*"
+assign_re = re.compile(r"^(%[^\s,=]+)\s*=\s*(.+)$")
+bitcast_as1_re = re.compile(
+    r"^bitcast\s+ptr\s+addrspace\(1\)\s+([@%][^\s,]+)\s+to\s+ptr\s+addrspace\(1\)"
+    + meta
+    + r"$"
+)
+gep_re = re.compile(
+    r"^getelementptr\s+inbounds\s+i8,\s*ptr\s+addrspace\(1\)\s+([@%][^\s,]+),\s*i64\s+4"
+    + meta
+    + r"$"
+)
+addrspacecast_re = re.compile(
+    r"^addrspacecast\s+ptr\s+addrspace\(1\)\s+([@%][^\s,]+)\s+to\s+ptr"
+    + meta
+    + r"$"
+)
+bitcast_gen_re = re.compile(
+    r"^bitcast\s+ptr\s+([@%][^\s,]+)\s+to\s+ptr" + meta + r"$"
+)
+ret_any_re = re.compile(r"^ret(?:\s|$)")
+ret_ptr_re = re.compile(r"^ret\s+ptr\s+([@%][^\s,]+)" + meta + r"$")
+
+base_as1 = {pair_global}
+offset4_as1 = set()
+offset4_generic = set()
+returns = []
+
+for raw_line in sys.stdin:
+    line = raw_line.split(";", 1)[0].strip()
+    if not line:
+        continue
+    m = assign_re.match(line)
+    if m:
+        dst, rhs = m.group(1), m.group(2)
+        base_as1.discard(dst)
+        offset4_as1.discard(dst)
+        offset4_generic.discard(dst)
+        bm = bitcast_as1_re.match(rhs)
+        if bm:
+            if bm.group(1) in base_as1:
+                base_as1.add(dst)
+            if bm.group(1) in offset4_as1:
+                offset4_as1.add(dst)
+            continue
+        gm = gep_re.match(rhs)
+        if gm:
+            if gm.group(1) in base_as1:
+                offset4_as1.add(dst)
+            continue
+        am = addrspacecast_re.match(rhs)
+        if am:
+            if am.group(1) in offset4_as1:
+                offset4_generic.add(dst)
+            continue
+        gbm = bitcast_gen_re.match(rhs)
+        if gbm:
+            if gbm.group(1) in offset4_generic:
+                offset4_generic.add(dst)
+        continue
+    if ret_any_re.match(line):
+        rm = ret_ptr_re.match(line)
+        returns.append(bool(rm and rm.group(1) in offset4_generic))
+
+sys.exit(0 if returns and all(returns) else 1)
+' "${pair_global}"; then
     echo "error: second does not point 4 bytes into PAIR's global" >&2
     exit 1
 fi

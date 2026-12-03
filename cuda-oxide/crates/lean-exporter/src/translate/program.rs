@@ -3018,7 +3018,7 @@ pub(super) fn translate_mir_program(
                         return Err(reject(
                             "mir.call",
                             format!(
-                                "unmodeled function call `{callee}` in verified kernel; inline the helper (`#[inline(always)]`) or remove `#[verify]`"
+                                "unmodeled function call `{callee}` in verified kernel; remove `#[device]` so it compiles as a private `#[inline(always)] fn` helper (or inline with `macro_rules!`), or remove `#[verify]`"
                             ),
                         ));
                     }

@@ -39,7 +39,7 @@ elab "mir_def_sym_table " f:ident : command => do
     let ns ← getCurrNamespace                             -- Read current namespace (`CudaOxide.Generated`)
     let fExpr ← Term.elabTerm (← `($f:ident)) (some (mkConst ``MirFunc)) -- Resolve `mirFunc` identifier to an `Expr`
     let fVal ← unsafe evalExpr MirFunc (mkConst ``MirFunc) fExpr -- Evaluate `mirFunc` into a native compiled value
-    let tblVal := inferSymTable fVal                      -- Run `inferSymTable` once in compiled native code
+    let tblVal := stabilizeSymTable fVal (inferSymTable fVal) -- Infer + stabilize `symTable` in compiled native code
     let invTy := mkConst ``SymBlockInv
     let mut invConsts : Array Expr := #[]
     for h : i in [0 : tblVal.length] do                   -- Emit one small `symInv_i` constant per basic block
@@ -312,6 +312,21 @@ theorem mul_eq_of_comm_eq {a₁ b₁ a₂ b₂ : Nat} (ha : a₁ = b₂) (hb : b
     a₁ * b₁ = a₂ * b₂ := by
   subst ha; subst hb; exact Nat.mul_comm a₁ b₁
 
+/-- One row's exclusive end is at or before the next row's start. -/
+theorem mul_row_gap_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
+    r₁ * width + width ≤ r₂ * width := by
+  have hstep : r₁ + 1 ≤ r₂ := by omega                          -- Strict `<` on `Nat` implies `r₁ + 1 ≤ r₂`
+  have hmul := Nat.mul_le_mul_right width hstep                  -- Multiply both sides by non-negative `width`
+  have hrow : (r₁ + 1) * width = r₁ * width + width := by       -- Expand `(r₁ + 1) * width` for linear arithmetic
+    rw [Nat.add_mul, Nat.one_mul]
+  omega                                                          -- Close `r₁ * width + width ≤ r₂ * width`
+
+/-- Commuted form of `mul_row_gap_of_lt`. -/
+theorem mul_row_gap_comm_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
+    width * r₁ + width ≤ width * r₂ := by
+  simpa only [Nat.mul_comm width r₁, Nat.mul_comm width r₂] using
+    (mul_row_gap_of_lt h : r₁ * width + width ≤ r₂ * width)
+
 open Lean Elab Tactic Meta in
 /-- Injects `Nat.mul_le_mul_right` / `Nat.mul_le_mul_left` monotonicity facts, 32x32->64
     non-overflow bounds (`mul_lt_u64_of_u32`), `Nat.and_le_left`/`right` bounds on residual
@@ -327,12 +342,19 @@ elab "mir_mul_mono" : tactic => withMainContext do
   let collect (e : Expr) : MetaM Unit := do               -- Walk an expression tree recording unique `*`, `&`, `|`, `^` apps
     e.forEach fun sub => do
       if !sub.hasLooseBVars then
-        if sub.isAppOfArity ``HMul.hMul 6 then
-          let args := sub.getAppArgs
-          if !args[4]!.hasLooseBVars && !args[5]!.hasLooseBVars
-              && args[4]!.nat?.isNone && args[5]!.nat?.isNone then
-            pushUniq mulRef args[4]! args[5]!
-        else if sub.isAppOfArity ``HAnd.hAnd 6 then
+        let mulArgs :=
+          if sub.isAppOfArity ``HMul.hMul 6 then
+            let args := sub.getAppArgs
+            some (args[4]!, args[5]!)
+          else if sub.isAppOfArity ``Nat.mul 2 then
+            let args := sub.getAppArgs
+            some (args[0]!, args[1]!)
+          else
+            none
+        if let some (a, b) := mulArgs then
+          if !a.hasLooseBVars && !b.hasLooseBVars && a.nat?.isNone && b.nat?.isNone then
+            pushUniq mulRef a b
+        if sub.isAppOfArity ``HAnd.hAnd 6 then
           let args := sub.getAppArgs
           if !args[4]!.hasLooseBVars && !args[5]!.hasLooseBVars then
             pushUniq andRef args[4]! args[5]!
@@ -353,6 +375,7 @@ elab "mir_mul_mono" : tactic => withMainContext do
   let orTerms  ← orRef.get
   let xorTerms ← xorRef.get
   let proveByOmega (prop : Expr) : TacticM (Option Expr) := do -- Helper: speculatively try proving `prop` with `omega`
+    let saved ← getGoals
     try
       let sg ← mkFreshExprMVar prop
       let mut mvid := sg.mvarId!
@@ -369,12 +392,29 @@ elab "mir_mul_mono" : tactic => withMainContext do
           if heavy then
             dropIds := dropIds.push decl.fvarId
       mvid ← mvid.tryClearMany dropIds
-      let saved ← getGoals
       setGoals [mvid]
       evalTactic (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
       setGoals saved
-      pure (some (← instantiateMVars sg))
-    catch _ => pure none
+      if solved then pure (some (← instantiateMVars sg)) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
+  let proveByOmegaCmp (prop : Expr) : TacticM (Option Expr) := do
+    match ← proveByOmega prop with
+    | some pf => pure (some pf)
+    | none =>
+        let saved ← getGoals
+        try
+          let sg ← mkFreshExprMVar prop
+          setGoals [sg.mvarId!]
+          evalTactic (← `(tactic| omega))
+          let solved := (← getGoals).isEmpty
+          setGoals saved
+          if solved then pure (some (← instantiateMVars sg)) else pure none
+        catch _ =>
+          setGoals saved
+          pure none
   let mut k := 0
   for i in [:andTerms.size] do                            -- Pass 1 (`a &&& b`): add `a &&& b ≤ a` and `a &&& b ≤ b`
     let (a, b) := andTerms[i]!
@@ -388,14 +428,17 @@ elab "mir_mul_mono" : tactic => withMainContext do
     replaceMainGoal [g2']
   let zeroNat := toExpr (0 : Nat)
   let proveReduced (pr : Expr) : TacticM (Option Expr) := do
+    let saved ← getGoals
     try
       let sg ← mkFreshExprMVar pr
-      let saved ← getGoals
       setGoals [sg.mvarId!]
       evalTactic (← `(tactic| (simp only [Nat.reducePow]; omega)))
+      let solved := (← getGoals).isEmpty
       setGoals saved
-      pure (some sg)
-    catch _ => pure none
+      if solved then pure (some (← instantiateMVars sg)) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
   for i in [:orTerms.size] do                             -- Pass 2 (`a ||| b`): add `a ||| b = a + b` when bits are disjoint
     let (a, b) := orTerms[i]!
     let mut matched := false
@@ -470,29 +513,35 @@ elab "mir_mul_mono" : tactic => withMainContext do
           if let some eqA ← proveByOmega (← mkAppM ``Eq #[a1, a2]) then
             if i < j then
               k := k + 1; assertFact "hmulEq" k (← mkAppM ``mul_eq_of_eq #[eqA, eqB])
-          else if let some plt ← proveByOmega (← mkAppM ``LT.lt #[a1, a2]) then
-            k := k + 1; assertFact "hmulLt" k (← mkAppM ``mul_lt_right_of_eq #[eqB, plt])
-          else if let some ple ← proveByOmega (← mkAppM ``LE.le #[a1, a2]) then
+          else if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[a1, a2]) then
+            k := k + 1
+            assertFact "hmulLt" k (← mkAppM ``mul_lt_right_of_eq #[eqB, plt])
+            assertFact "hmulGap" k
+              (← mkAppOptM ``mul_row_gap_of_lt #[some a1, some a2, some b1, some plt])
+          else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[a1, a2]) then
             k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_right_of_eq #[eqB, ple])
         if let some eqA ← proveByOmega (← mkAppM ``Eq #[a1, a2]) then
           if !(← proveByOmega (← mkAppM ``Eq #[b1, b2])).isSome then
-            if let some plt ← proveByOmega (← mkAppM ``LT.lt #[b1, b2]) then
-              k := k + 1; assertFact "hmulLt" k (← mkAppM ``mul_lt_left_of_eq #[eqA, plt])
-            else if let some ple ← proveByOmega (← mkAppM ``LE.le #[b1, b2]) then
+            if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[b1, b2]) then
+              k := k + 1
+              assertFact "hmulLt" k (← mkAppM ``mul_lt_left_of_eq #[eqA, plt])
+              assertFact "hmulGap" k
+                (← mkAppOptM ``mul_row_gap_comm_of_lt #[some b1, some b2, some a1, some plt])
+            else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, b2]) then
               k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_left_of_eq #[eqA, ple])
         if let some eqBA ← proveByOmega (← mkAppM ``Eq #[b1, a2]) then
           if let some eqAB ← proveByOmega (← mkAppM ``Eq #[a1, b2]) then
             if i < j then
               k := k + 1; assertFact "hmulComm" k (← mkAppM ``mul_eq_of_comm_eq #[eqAB, eqBA])
-          else if let some plt ← proveByOmega (← mkAppM ``LT.lt #[a1, b2]) then
+          else if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[a1, b2]) then
             k := k + 1; assertFact "hmulLt" k (← mkAppM ``mul_lt_comm_right #[eqBA, plt])
-          else if let some ple ← proveByOmega (← mkAppM ``LE.le #[a1, b2]) then
+          else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[a1, b2]) then
             k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_comm_right #[eqBA, ple])
         if let some eqAB ← proveByOmega (← mkAppM ``Eq #[a1, b2]) then
           if !(← proveByOmega (← mkAppM ``Eq #[b1, a2])).isSome then
-            if let some plt ← proveByOmega (← mkAppM ``LT.lt #[b1, a2]) then
+            if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[b1, a2]) then
               k := k + 1; assertFact "hmulLt" k (← mkAppM ``mul_lt_comm_left #[eqAB, plt])
-            else if let some ple ← proveByOmega (← mkAppM ``LE.le #[b1, a2]) then
+            else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, a2]) then
               k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_comm_left #[eqAB, ple])
 
 /-- Unpack `(row * 65536 + col) / 65536 = row + col / 65536` for 32-bit packed `TMEM` `(lane << 16) + col` addresses. -/
@@ -531,6 +580,7 @@ open Lean Elab Tactic Meta in
 /-- Rewrite innermost `% 2^32` / `% 2^64` subterms to identity when `a < 2^w` holds linearly. -/
 elab "mir_word_mod" : tactic => withMainContext do
   let proveByOmega (prop : Expr) : TacticM (Option Expr) := do
+    let saved ← getGoals
     try
       let sg ← mkFreshExprMVar prop
       let mut mvid := sg.mvarId!
@@ -547,12 +597,14 @@ elab "mir_word_mod" : tactic => withMainContext do
           if heavy then
             dropIds := dropIds.push decl.fvarId
       mvid ← mvid.tryClearMany dropIds
-      let saved ← getGoals
       setGoals [mvid]
       evalTactic (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
       setGoals saved
-      pure (some (← instantiateMVars sg))
-    catch _ => pure none
+      if solved then pure (some (← instantiateMVars sg)) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
   let mut k := 0
   for _ in [:12] do
     if (← getGoals).isEmpty then break
@@ -640,6 +692,18 @@ open Lean Elab Tactic Meta in
 partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
   if fuel == 0 then return
   if (← getGoals).isEmpty then return
+  let runToCompletion (tac : TSyntax `tactic) : TacticM Bool := do
+    let saved ← saveState
+    try
+      evalTactic tac
+      if (← getGoals).isEmpty then
+        pure true
+      else
+        restoreState saved
+        pure false
+    catch _ =>
+      restoreState saved
+      pure false
   let rawTgt ← withMainContext do instantiateMVars (← getMainTarget)
   if rawTgt.isConstOf ``True then
     evalTactic (← `(tactic| exact True.intro))
@@ -734,7 +798,7 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
           if dTy.isAppOfArity ``Eq 3 then
             needsMod ← hasDeepWordMod dTy
     if !needsMod then
-      if (← try evalTactic (← `(tactic| omega)); pure true catch _ => pure false) then return -- Step 5: Fast-path linear `omega` before `And` splitting
+      if (← runToCompletion (← `(tactic| omega))) then return -- Step 5: Fast-path linear `omega` before `And` splitting
     for d in (← getLCtx) do                               -- Step 6: Split any `P ∧ Q` hypothesis into separate facts
       if !d.isImplementationDetail then
         let dTy ← whnfR (← instantiateMVars d.type)
@@ -810,11 +874,13 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
           if !dropIds.isEmpty then
             g ← g.tryClearMany dropIds
             replaceMainGoal [g]
-          if (← try evalTactic (← `(tactic| (mir_word_mod; omega))); pure true catch _ => pure false) then
+          if (← runToCompletion (← `(tactic| (mir_word_mod; omega)))) then
+            pure true
+          else if (← runToCompletion (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))) then
             pure true
           else
-            evalTactic (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))
-            pure true
+            restoreState saved
+            pure false
         catch _ =>
           restoreState saved
           pure false
@@ -837,8 +903,96 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
             solveVcGoals (fuel - 1) iteFuel
           setGoals []
           return
-    if (← try evalTactic (← `(tactic| (mir_mul_mono; omega))); pure true catch _ => pure false) then return
-    if (← try evalTactic (← `(tactic| (mir_word_mod; omega))); pure true catch _ => pure false) then return
+    if (← runToCompletion (← `(tactic| (mir_mul_mono; omega)))) then return
+    if (← runToCompletion (← `(tactic| (mir_word_mod; omega)))) then return
+    if (← runToCompletion (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))) then
+      return
+    if needsMod then
+      let tryMulOrderSplit : TacticM Bool := withMainContext do
+        let mulRef ← IO.mkRef (#[] : Array (Expr × Expr))
+        let pushUniq (a b : Expr) : MetaM Unit :=
+          mulRef.modify fun acc =>
+            if acc.any (fun (x, y) => x == a && y == b) then acc else acc.push (a, b)
+        let collect (e : Expr) : MetaM Unit := do
+          e.forEach fun sub => do
+            if !sub.hasLooseBVars then
+              let mulArgs :=
+                if sub.isAppOfArity ``HMul.hMul 6 then
+                  let args := sub.getAppArgs
+                  some (args[4]!, args[5]!)
+                else if sub.isAppOfArity ``Nat.mul 2 then
+                  let args := sub.getAppArgs
+                  some (args[0]!, args[1]!)
+                else
+                  none
+              if let some (a, b) := mulArgs then
+                if !a.hasLooseBVars && !b.hasLooseBVars
+                    && a.nat?.isNone && b.nat?.isNone then
+                  pushUniq a b
+        collect (← instantiateMVars (← getMainTarget))
+        for decl in (← getLCtx) do
+          if !decl.isImplementationDetail then
+            collect (← instantiateMVars decl.type)
+        let mulTerms ← mulRef.get
+        let proveByOmega (prop : Expr) : TacticM Bool := do
+          let sg ← mkFreshExprMVar prop
+          let saved := (← getGoals)
+          setGoals [sg.mvarId!]
+          let solved ← try
+            evalTactic (← `(tactic| omega))
+            pure (← getGoals).isEmpty
+          catch _ =>
+            pure false
+          setGoals saved
+          pure solved
+        let hasHypothesis (prop : Expr) : MetaM Bool := do
+          for decl in (← getLCtx) do
+            if !decl.isImplementationDetail then
+              if (← isDefEq (← inferType decl.toExpr) prop) then
+                return true
+          return false
+        let threadCtxRefs (root : Expr) : MetaM (Array FVarId) := do
+          let refs ← IO.mkRef (#[] : Array FVarId)
+          root.forEach fun sub => do
+            if let .fvar id := sub then
+              let ty ← inferType sub
+              if ty.isConstOf ``CudaOxide.Mir.Program.ThreadCtx then
+                refs.modify fun xs => if xs.contains id then xs else xs.push id
+          refs.get
+        for i in [:mulTerms.size] do
+          let (a1, b1) := mulTerms[i]!
+          for j in [i + 1:mulTerms.size] do
+            let (a2, b2) := mulTerms[j]!
+            let candidate ←
+              if b1 == b2 && a1 != a2 && b1.nat?.isNone
+                  && (← threadCtxRefs a1).size == 1
+                  && (← threadCtxRefs a2).size == 1
+                  && (← threadCtxRefs a1) != (← threadCtxRefs a2) then
+                pure (some (a1, a2))
+              else if a1 == a2 && b1 != b2 && a1.nat?.isNone
+                  && (← threadCtxRefs b1).size == 1
+                  && (← threadCtxRefs b2).size == 1
+                  && (← threadCtxRefs b1) != (← threadCtxRefs b2) then
+                pure (some (b1, b2))
+              else
+                pure none
+            if let some (x, y) := candidate then
+              let hxy ← mkAppM ``LT.lt #[x, y]
+              let hyx ← mkAppM ``LT.lt #[y, x]
+              let heq ← mkAppM ``Eq #[x, y]
+              if !(← hasHypothesis hxy) && !(← hasHypothesis hyx) && !(← hasHypothesis heq)
+                  && !(← proveByOmega hxy) && !(← proveByOmega hyx) && !(← proveByOmega heq) then
+                let orderProof ← mkAppM ``Nat.lt_trichotomy #[x, y]
+                let orderType ← inferType orderProof
+                let g ← getMainGoal
+                let g' ← g.assert (Name.mkSimple s!"hmul_order_{fuel}") orderType orderProof
+                let (_, g'') ← g'.intro1P
+                replaceMainGoal [g'']
+                return true
+        pure false
+      if (← tryMulOrderSplit) then
+        solveVcGoals (fuel - 1) iteFuel
+        return
     evalTactic (← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega)))
 
 /-- Invoke `solveVcGoals` with structural fuel `512` and `ite` case-split fuel `16`. -/

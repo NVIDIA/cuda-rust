@@ -9,10 +9,12 @@ TFLOPS of FP16 MMA, while the same chip's scalar FP16 throughput is roughly
 deep learning, HPC, and signal processing workloads do — tensor cores are
 where the performance lives.
 
-cuda-oxide provides access to two generations of matrix accelerators:
-**WGMMA** on Hopper (SM 90) and **tcgen05** on Blackwell (SM 100). This
-chapter covers both, their programming models, and how they connect to the
-TMA and barrier machinery from the previous chapters.
+cuda-oxide provides three matrix accelerator programming models:
+warp-level **mma.sync** through `cuda_device::wmma`, **WGMMA** on Hopper
+(SM 90), and **tcgen05** on datacenter Blackwell (SM 100a). Consumer and
+workstation Blackwell GPUs (SM 12x, such as SM 120) use the warp-level
+`wmma` API rather than tcgen05. This chapter explains the programming
+models and how the newer accelerators connect to TMA and barriers.
 
 :::{seealso}
 [CUDA Programming Guide — Warpgroup Level Matrix Operations](https://docs.nvidia.com/cuda/cuda-programming-guide/#warpgroup-level-matrix-operations)
@@ -38,6 +40,42 @@ The evolution across generations follows a clear trend: operands move closer
 to the compute units, the issuing scope widens, and the programmer writes
 fewer instructions for larger tiles. cuda-oxide tracks this evolution with
 generation-specific APIs rather than a one-size-fits-all abstraction.
+
+---
+
+## Warp-level MMA (SM 75+, including SM 12x)
+
+The `cuda_device::wmma` module exposes warp-synchronous `mma.sync`
+instructions alongside `ldmatrix` and `movmatrix`. All 32 lanes of a warp
+execute the same instruction with register-distributed operand and
+accumulator fragments, requiring neither warpgroup descriptors nor Tensor
+Memory (TMEM).
+
+Consumer and workstation Blackwell GPUs (`sm_120a` and GB10 `sm_121a`) use
+this warp-level path rather than `tcgen05`, including both Ampere-era
+shapes (`mma_m16n8k16_f32_f16`, `mma_m16n8k16_f32_bf16`,
+`mma_m16n8k16_s32_s8` on SM 80+) and SM 12x block-scaled FP8/FP6/FP4
+shapes (`mma_m16n8k64_mxf8f6f4_f32_*`, `mma_m16n8k64_mxf4_f32`). Higher-level
+tiled SM 12x kernels can also be written with [`cute-rs`](../cute/overview.md).
+
+### cuda-oxide API sketch
+
+```rust
+use cuda_device::wmma::{ldmatrix_x2_trans, ldmatrix_x4, mma_m16n8k16_f32_f16};
+
+// Load a 16x16 FP16 A tile (4 u32 regs/lane) and 16x8 FP16 B tile (2 u32 regs/lane)
+let a_frag: [u32; 4] = unsafe { ldmatrix_x4(smem_a_row_ptr) };
+let b_frag: [u32; 2] = unsafe { ldmatrix_x2_trans(smem_b_col_ptr) };
+
+// Accumulate a 16x8x16 tile across all 32 lanes (4 f32 accumulators/lane)
+let acc: [f32; 4] = unsafe { mma_m16n8k16_f32_f16([0.0; 4], a_frag, b_frag) };
+```
+
+`ldmatrix` converges the warp but is not a memory fence: synchronize shared
+memory writes before loading, and keep all 32 lanes participating in both
+`ldmatrix` and `mma_*`. See the [PTX MMA fragment layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
+and `crates/cuda-device/src/wmma.rs` for lane-to-element mappings and safety
+contracts.
 
 ---
 
@@ -336,15 +374,16 @@ CG2 and CG1 (standard) must not be mixed in the same kernel.
 
 :::{tip}
 tcgen05 is only available on **Blackwell datacenter** GPUs (SM 100a).
-Consumer Blackwell (SM 120) uses the older `mma.sync` instruction set.
-Check the target architecture before reaching for the tcgen05 API.
+Consumer and workstation Blackwell (SM 12x) use `mma.sync` through
+`cuda_device::wmma`. Check the target architecture before reaching for
+the tcgen05 API.
 :::
 
 ---
 
 ## Choosing the right accelerator
 
-| Feature           | WGMMA (Hopper)          | tcgen05 (Blackwell DC)  | mma.sync (Ampere/consumer) |
+| Feature           | WGMMA (Hopper)          | tcgen05 (Blackwell DC)  | mma.sync (including SM 12x) |
 | :---------------- | :---------------------- | :---------------------- | :------------------------- |
 | Issue model       | Warpgroup (128 threads) | Single thread           | Warp (32 threads)          |
 | Accumulator       | Registers               | TMEM (dedicated)        | Registers                  |
@@ -352,7 +391,7 @@ Check the target architecture before reaching for the tcgen05 API.
 | Async execution   | Yes (commit+barrier)    | Yes (commit+barrier)    | Synchronous                |
 | TMA integration   | Native                  | Native + multicast CG2  | Manual loads               |
 | Cluster support   | Yes                     | Yes + CG2               | No                         |
-| Minimum SM        | 90 (Hopper)             | 100a (Blackwell DC)     | 80 (Ampere)                |
+| Minimum SM        | 90 (Hopper)             | 100a (Blackwell DC)     | 75 or 80+ (shape-dependent) |
 
 For most users, the choice is determined by the target GPU. If you are
 writing a library that targets multiple architectures, you will need

@@ -28,7 +28,7 @@ pub mod partition;
 use core::marker::PhantomData;
 use core::ops::{Add, Div, Index, IndexMut, Mul, Neg, Sub};
 
-use cuda_device::DisjointSlice;
+use cuda_device::{DisjointSlice, Index1D, LinearTiles, ThreadIndex};
 
 use crate::atom::vector::{assume, load_tile, store_tile};
 
@@ -1115,6 +1115,68 @@ impl<'a, T: Copy + TensorElement<T>> TensorMut<'a, T, Contiguous1D, T> {
     pub fn from_disjoint_slice(storage: &'a mut DisjointSlice<'_, T>) -> Self {
         let len = storage.len();
         unsafe { make_tensor_write(storage.as_mut_ptr(), len) }
+    }
+
+    /// Safely store every in-bounds lane of `values` into this thread's exclusive `TILE`-element
+    /// partition of a [`LinearTiles`] [`DisjointSlice`], without `unsafe` blocks in kernel code.
+    #[inline(always)]
+    pub fn write_disjoint_tile<const TILE: usize>(
+        storage: &'a mut DisjointSlice<'_, T, LinearTiles<TILE>>,
+        thread: ThreadIndex<'_, Index1D>,
+        values: RegisterTile<T, TILE>,
+    ) -> bool {
+        const { assert!(TILE > 0) };
+        let len = storage.len();
+        let tid = thread.get();
+        let valid =
+            core::mem::size_of::<T>() != 0 && thread.is_valid() && tid.checked_mul(TILE).is_some();
+        let base = tid.saturating_mul(TILE);
+        let mut tile =
+            unsafe { make_tensor_write(storage.as_mut_ptr(), len) }.local_tile::<TILE>(tid);
+        if !valid {
+            return false;
+        }
+        let arr = values.into_array();
+        let mut all_written = true;
+        let mut i = 0;
+        while i < TILE {
+            cuda_device::thread::__unroll_config(0);
+            if let Some(abs) = base.checked_add(i)
+                && abs < len
+            {
+                // SAFETY: `i < TILE` places `abs` inside this thread's exclusive
+                // `[tid * TILE .. (tid + 1) * TILE)` partition, and `abs < len` checks bounds.
+                unsafe { tile.store_at(abs, arr[i]) };
+            } else {
+                all_written = false;
+            }
+            i += 1;
+        }
+        all_written
+    }
+
+    /// Safely write one element at this thread's unique 1D hardware index.
+    ///
+    /// Returns `true` when `index` is valid for a 1D launch and in bounds of
+    /// `storage`.
+    #[inline(always)]
+    pub fn write_disjoint(
+        storage: &'a mut DisjointSlice<'_, T>,
+        index: ThreadIndex<'_, Index1D>,
+        value: T,
+    ) -> bool {
+        let len = storage.len();
+        let i = index.get();
+        let valid = core::mem::size_of::<T>() != 0 && index.is_valid() && i < len;
+        let mut tile = unsafe { make_tensor_write(storage.as_mut_ptr(), len) }.local_tile::<1>(i);
+        if valid {
+            // SAFETY: `i < len` was checked above and `ThreadIndex<'_, Index1D>`
+            // owns index `i` exclusively across threads of the 1D launch.
+            unsafe { tile.store_at(i, value) };
+            true
+        } else {
+            false
+        }
     }
 
     /// Write one value at its index in the original contiguous tensor.

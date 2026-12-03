@@ -722,6 +722,134 @@ def validSymFuncHeader (f : MirFunc) (tbl : List SymBlockInv) : Bool :=
   decide (inv0.warpPhaseSpec == .exact 0) &&
   decide (inv0.regs == initSR)
 
+/-- Greatest-fixpoint stabilizer run in compiled native `MetaM` after `inferSymTable`:
+    whenever a backedge or join leaves a non-inductive outer register, loop-header `BlockArg`,
+    or `pathCond` entry in `tbl`, widens only the offending entries to `.unk` / `.lit true`
+    until `validSymFunc f tbl = true` (certified independently by `validSymFunc`). -/
+def stabilizeSymTable (f : MirFunc) (initTbl : List SymBlockInv) : List SymBlockInv :=
+  if validSymFunc f initTbl then initTbl
+  else
+    let sum := computeMirStaticSummary f
+    let n := f.blocks.length
+    let rec step (fuel : Nat) (tbl : List SymBlockInv) : List SymBlockInv :=
+      if validSymFunc f tbl then tbl
+      else match fuel with
+      | 0 => tbl
+      | fuel' + 1 =>
+          let tbl' := (List.range n).foldl (fun acc b =>
+            if b == 0 then acc
+            else
+              let inv := acc.getD b {}
+              if !inv.reachable then acc
+              else
+                let blk := f.blockAt b
+                let effC := inv.effCond
+                let (outRegs, outPss, _, _, _) :=
+                  symExecStmtsWith f sum effC inv.regs (inv.phaseSpec, inv.warpPhaseSpec) blk.term blk.stmts
+                let relaxEdge := fun (curAcc : List SymBlockInv) (edgeCond : SymBool) (dst : Nat) (args : List Nat) =>
+                  if dst == 0 || dst ≥ n then curAcc
+                  else
+                    let dstBlk := f.blockAt dst
+                    let dstInv := curAcc.getD dst {}
+                    if !dstInv.reachable then curAcc
+                    else
+                      let passedRegs := bindSymBlockArgs outRegs outRegs dstBlk.args args
+                      let ps' := if dstInv.phaseSpec.subsumes outPss.1 then dstInv.phaseSpec else .any
+                      let wps' := if dstInv.warpPhaseSpec.subsumes outPss.2 then dstInv.warpPhaseSpec else .any
+                      if !dstBlk.isLoopHeader then
+                        let pc' := if symImpliesVal edgeCond dstInv.pathCond true then dstInv.pathCond else .lit true
+                        let regs' := ((List.range dstInv.regs.length).zip dstInv.regs).map fun (v, d) =>
+                          match d with
+                          | .unk => .unk
+                          | _ => if symValEquivUnder edgeCond d (passedRegs.getVar v) then d else .unk
+                        curAcc.set dst { dstInv with pathCond := pc', regs := regs', phaseSpec := ps', warpPhaseSpec := wps', loopBounds := [] }
+                      else
+                        let hdrArgIds := dstBlk.args.map BlockArg.varId
+                        let maxArg := hdrArgIds.foldl max 0
+                        let padded :=
+                          if dstInv.regs.length > maxArg then dstInv.regs
+                          else dstInv.regs.setVar maxArg (dstInv.regs.getVar maxArg)
+                        let pc' :=
+                          if dstInv.pathCond.disjointHavoc hdrArgIds && symImpliesVal edgeCond dstInv.pathCond true then
+                            dstInv.pathCond
+                          else .lit true
+                        let lbs' := dstInv.loopBounds.filter fun (vid, w, lim) =>
+                          hdrArgIds.contains vid && decide (0 < w) &&
+                          (padded.getVar vid == .int (.havoc vid w)) &&
+                          match passedRegs.getVar vid with
+                          | .int e => symIntFitsWidth f w e && symIntBoundedUnder f edgeCond e lim
+                          | _ => false
+                        let regs1 := dstBlk.args.foldl (fun r fa =>
+                          let cur := r.getVar fa.varId
+                          if cur == .unk then r
+                          else
+                            let ok := decide (1 < fa.width) &&
+                              cur == .int (.havoc fa.varId fa.width) &&
+                              match passedRegs.getVar fa.varId with
+                              | .int e => symIntFitsWidth f fa.width e
+                              | _ => false
+                            if ok then r else r.setVar fa.varId .unk) padded
+                        let regs2 : SymRegList := ((List.range regs1.length).zip regs1).map fun (v, d) =>
+                          if hdrArgIds.contains v then d
+                          else match d with
+                            | .unk => .unk
+                            | _ =>
+                                if d.disjointHavoc hdrArgIds && symValEquivUnder edgeCond d (passedRegs.getVar v) then d
+                                else .unk
+                        let lbs2 := lbs'.filter fun (vid, w, _) => regs2.getVar vid == .int (.havoc vid w)
+                        curAcc.set dst { dstInv with pathCond := pc', regs := regs2, phaseSpec := ps', warpPhaseSpec := wps', loopBounds := lbs2 }
+                match blk.term with
+                | .goto dst args => relaxEdge acc effC dst args
+                | .condBr cv tBlk tArgs fBlk fArgs =>
+                    let (tC, fC) := match outRegs.getVar cv with
+                      | .bool cSym => (SymBool.conj effC cSym, SymBool.conj effC (.not cSym))
+                      | _ => (effC, effC)
+                    relaxEdge (relaxEdge acc tC tBlk tArgs) fC fBlk fArgs
+                | .ret | .unreachable => acc) tbl
+          -- Also check `b = 0` outgoing edges into `dst > 0`:
+          let b0 := f.blockAt 0
+          let inv0 := tbl'.getD 0 {}
+          let (out0, pss0, _, _, _) :=
+            symExecStmtsWith f sum inv0.effCond inv0.regs (inv0.phaseSpec, inv0.warpPhaseSpec) b0.term b0.stmts
+          let relax0 := fun (curAcc : List SymBlockInv) (edgeCond : SymBool) (dst : Nat) (args : List Nat) =>
+            if dst == 0 || dst ≥ n then curAcc
+            else
+              let dstBlk := f.blockAt dst
+              let dstInv := curAcc.getD dst {}
+              if !dstInv.reachable || !dstBlk.isLoopHeader then curAcc
+              else
+                let hdrArgIds := dstBlk.args.map BlockArg.varId
+                let maxArg := hdrArgIds.foldl max 0
+                let padded :=
+                  if dstInv.regs.length > maxArg then dstInv.regs
+                  else dstInv.regs.setVar maxArg (dstInv.regs.getVar maxArg)
+                let passedRegs := bindSymBlockArgs out0 out0 dstBlk.args args
+                let regs1 := dstBlk.args.foldl (fun r fa =>
+                  let cur := r.getVar fa.varId
+                  if cur == .unk then r
+                  else
+                    let ok := decide (1 < fa.width) &&
+                      cur == .int (.havoc fa.varId fa.width) &&
+                      match passedRegs.getVar fa.varId with
+                      | .int e => symIntFitsWidth f fa.width e
+                      | _ => false
+                    if ok then r else r.setVar fa.varId .unk) padded
+                let pc' :=
+                  if dstInv.pathCond.disjointHavoc hdrArgIds && symImpliesVal edgeCond dstInv.pathCond true then
+                    dstInv.pathCond
+                  else .lit true
+                curAcc.set dst { dstInv with pathCond := pc', regs := regs1 }
+          let tbl'' := match b0.term with
+            | .goto dst args => relax0 tbl' inv0.effCond dst args
+            | .condBr cv tBlk tArgs fBlk fArgs =>
+                let (tC, fC) := match out0.getVar cv with
+                  | .bool cSym => (SymBool.conj inv0.effCond cSym, SymBool.conj inv0.effCond (.not cSym))
+                  | _ => (inv0.effCond, inv0.effCond)
+                relax0 (relax0 tbl' tC tBlk tArgs) fC fBlk fArgs
+            | .ret | .unreachable => tbl'
+          if tbl'' == tbl then tbl'' else step fuel' tbl''
+    step 12 initTbl
+
 /-- Single-block step of `validSymFunc` at basic block `b` using precomputed `sum`. -/
 def validSymBlockAtWith (f : MirFunc) (sum : MirStaticSummary) (tbl : List SymBlockInv) (b : Nat) : Bool :=
   let inv := tbl.getD b {}

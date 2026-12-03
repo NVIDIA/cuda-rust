@@ -183,6 +183,7 @@ mod kernels {
                     k += 1;
                 }
 
+                fence_proxy_async_shared_cta();
                 warp::sync_mask(u32::MAX);
                 if lane_id == 0 {
                     let _ = mbarrier_arrive(&raw const EMPTY_BAR[c_stage]);

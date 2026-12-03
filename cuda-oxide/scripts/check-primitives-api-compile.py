@@ -194,6 +194,9 @@ def verify_ir(text, log, evidence):
     issues = [line for line in mma if '"nvvm.tcgen05.mma"' in line]
     require(len(issues) == 8, "expected exactly eight MMA issues")
     require([re.search(r"collectorop<([^>]+)>", line).group(1) for line in issues] == ["fill", "use", "lastuse", "discard"] * 2, "collector sequence changed")
+    desc_ops = [line for line in text.splitlines() if '"nvvm.tcgen05_mma_smem_desc_v2"' in line]
+    require(len(desc_ops) == 3, "expected three tcgen05 shared-memory descriptor operations in module")
+    require("Tcgen05SmemDescriptorBuilder__build" not in text, "residual builder call remained in exported MLIR")
     require(events(mma) == ["nvvm.tcgen05.mma"] * 8 + ["nvvm.tcgen05.ld", "nvvm.tcgen05.wait"], "MMA probe acquired hidden instructions or lost explicit wait")
     constants = dict(re.findall(r'(%v\d+) = "arith.constant"\(\) <\{value = (-?\d+) : i\d+', text))
     operands = lambda line: re.search(r'"[^\"]+"\(([^)]*)\)', line).group(1).split(", ")

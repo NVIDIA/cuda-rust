@@ -518,6 +518,52 @@ fn cooperative_launch_with_arguments_is_rejected() {
 }
 
 #[test]
+fn programmatic_dependent_launch_routes_plain_and_cluster_kernels() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch]
+            pub fn pdl_plain(mut out: DisjointSlice<u32>) {}
+
+            #[kernel]
+            #[cluster_launch(2, 1, 1)]
+            #[programmatic_dependent_launch]
+            pub fn pdl_cluster(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let expanded = expand_cuda_module(module)
+        .expect("expansion succeeded")
+        .to_string();
+    assert!(
+        expanded.contains("launch_kernel_pdl"),
+        "expected launch_kernel_pdl for plain #[programmatic_dependent_launch] kernel:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION")
+            && expanded.contains("CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION"),
+        "expected combined cluster + PDL attributes on cuLaunchKernelEx:\n{expanded}"
+    );
+}
+
+#[test]
+fn programmatic_dependent_launch_with_arguments_is_rejected() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch(1)]
+            pub fn pdl_bad(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let error = expand_cuda_module(module).expect_err("expected expansion to fail");
+    assert!(
+        error
+            .to_string()
+            .contains("programmatic_dependent_launch takes no arguments"),
+        "unexpected error message: {error}"
+    );
+}
+
+#[test]
 fn nested_inline_module_kernels_generate_namespace_local_launchers() {
     let module: ItemMod = parse_quote! {
         mod kernels {
@@ -1433,7 +1479,7 @@ fn uncontracted_async_launch_methods_are_always_unsafe() {
 }
 
 #[test]
-fn cuda_module_host_methods_keep_policy_expression_bounds() {
+fn cuda_module_host_methods_keep_declared_bounds() {
     let module: ItemMod = parse_quote! {
         mod kernels {
             #[kernel]
@@ -1447,14 +1493,16 @@ fn cuda_module_host_methods_keep_policy_expression_bounds() {
     };
     let expanded = expand_to_compact_string(module);
 
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
-    assert!(expanded.contains("[();(P::MIN_BLOCKS)asusize]:"));
-    assert!(expanded.contains("[();(P::UNROLL)asusize]:"));
+    // Host methods keep only the kernel's declared bounds, whatever policy
+    // expressions its launch bounds and unroll factors use.
+    assert!(!expanded.contains("(P::MAX_THREADS)asusize"));
+    assert!(!expanded.contains("(P::MIN_BLOCKS)asusize"));
+    assert!(!expanded.contains("(P::UNROLL)asusize"));
     assert!(expanded.contains("pubfnconfigured<P:Policy>"));
 }
 
 #[test]
-fn nested_cuda_module_host_methods_keep_policy_expression_bounds() {
+fn nested_cuda_module_host_methods_keep_declared_bounds() {
     let module: ItemMod = parse_quote! {
         mod kernels {
             pub mod stage {
@@ -1474,9 +1522,11 @@ fn nested_cuda_module_host_methods_keep_policy_expression_bounds() {
 
     assert!(expanded.contains("pubmodstage"));
     assert!(expanded.contains("from_parent(parent:&super::LoadedModule"));
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
-    assert!(expanded.contains("[();(P::MIN_BLOCKS)asusize]:"));
-    assert!(expanded.contains("[();(P::UNROLL)asusize]:"));
+    // Host methods keep only the kernel's declared bounds, whatever policy
+    // expressions its launch bounds and unroll factors use.
+    assert!(!expanded.contains("(P::MAX_THREADS)asusize"));
+    assert!(!expanded.contains("(P::MIN_BLOCKS)asusize"));
+    assert!(!expanded.contains("(P::UNROLL)asusize"));
     assert!(expanded.contains("pubfnconfigured<P:Policy>"));
 }
 
@@ -1501,7 +1551,10 @@ fn launch_contract_carries_deferred_launch_bounds_into_host_spec() {
         "{expanded}"
     );
     assert!(expanded.contains("BlockRequirement::MaxThreads(__cuda_oxide_max_threads)"));
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
+    assert!(
+        !expanded.contains("(P::MAX_THREADS)asusize"),
+        "the host contract keeps only the kernel's declared bounds: {expanded}"
+    );
 }
 
 #[test]

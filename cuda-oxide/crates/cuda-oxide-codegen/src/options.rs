@@ -125,6 +125,9 @@ pub struct BackendOptions {
     pub no_opt: bool,
     /// Suppress `llc -fp-contract=fast` (fmul+fadd fusion to fma).
     pub no_fma: bool,
+    /// Disable automatic full unrolling of constant-trip loops that promote
+    /// small local arrays (`CUDA_OXIDE_NO_AUTO_UNROLL`).
+    pub no_auto_unroll: bool,
     /// Pointer widths of the produced PTX (`CUDA_OXIDE_NO_SHORT_PTR`).
     pub ptx_pointer_width: PtxPointerWidth,
     /// Print progress and tool-selection notes to stderr.
@@ -161,6 +164,7 @@ impl Default for BackendOptions {
             device_arch_hint: None,
             no_opt: false,
             no_fma: false,
+            no_auto_unroll: false,
             ptx_pointer_width: PtxPointerWidth::Short,
             verbose: false,
             llc_override: None,
@@ -206,6 +210,8 @@ impl BackendOptions {
             }),
             no_opt: std::env::var("CUDA_OXIDE_NO_OPT").is_ok(),
             no_fma: std::env::var("CUDA_OXIDE_NO_FMA").is_ok(),
+            no_auto_unroll: std::env::var_os(mir_transforms::auto_unroll::NO_AUTO_UNROLL_ENV)
+                .is_some(),
             ptx_pointer_width: PtxPointerWidth::from_env(),
             verbose: std::env::var("CUDA_OXIDE_VERBOSE").is_ok(),
             llc_override: std::env::var("CUDA_OXIDE_LLC").ok().map(PathBuf::from),

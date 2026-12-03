@@ -39,6 +39,72 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Expr, ExprCall, ExprLit, ItemFn, Lit, Token, Type, UnOp};
 
+/// Evaluate a closure-reduce identity expression (`args[2]`) to a float value.
+/// Handles numeric literals (optionally negated) and the named floating-point
+/// constants that spell monoid identities (`f32::NEG_INFINITY` for a max,
+/// `f32::INFINITY` for a min). Returns `None` for spellings we cannot evaluate
+/// so the caller can fall back to zero.
+fn reduce_identity_f64(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => reduce_identity_f64(&u.expr).map(|v| -v),
+        Expr::Lit(l) => match &l.lit {
+            Lit::Float(f) => f.base10_parse::<f64>().ok(),
+            Lit::Int(i) => i.base10_parse::<f64>().ok(),
+            _ => None,
+        },
+        Expr::Path(p) => match p.path.segments.last()?.ident.to_string().as_str() {
+            // `NEG_INFINITY`/`LEAST` spell a max's identity; `INFINITY`/`GREATEST`
+            // a min's. `half`'s f16/bf16 spell neutral elements as associated
+            // consts (`f16::ZERO`, `f16::ONE`) rather than float literals.
+            "NEG_INFINITY" | "LEAST" => Some(f64::NEG_INFINITY),
+            "INFINITY" | "GREATEST" => Some(f64::INFINITY),
+            "ZERO" => Some(0.0),
+            "ONE" => Some(1.0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate a closure-reduce identity expression to an integer value. Handles
+/// integer literals (optionally negated) and the `MIN`/`MAX` associated
+/// constants of the operand's integer type (so `i32::MIN` spells a max's
+/// identity). Returns `None` for spellings we cannot evaluate.
+fn reduce_identity_i64(expr: &Expr, elem_ty: &str) -> Option<i64> {
+    match expr {
+        Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => {
+            reduce_identity_i64(&u.expr, elem_ty).map(|v| v.wrapping_neg())
+        }
+        Expr::Lit(l) => match &l.lit {
+            Lit::Int(i) => i.base10_parse::<i64>().ok(),
+            _ => None,
+        },
+        Expr::Path(p) => {
+            let (min, max): (i64, i64) = match elem_ty {
+                "i8" => (i8::MIN as i64, i8::MAX as i64),
+                "i16" => (i16::MIN as i64, i16::MAX as i64),
+                "i32" => (i32::MIN as i64, i32::MAX as i64),
+                "i64" => (i64::MIN, i64::MAX),
+                "u8" => (0, u8::MAX as i64),
+                "u16" => (0, u16::MAX as i64),
+                "u32" => (0, u32::MAX as i64),
+                // u64::MAX has the same 64-bit pattern as i64 -1; the encoder
+                // narrows by width, so this spells all-ones for u64.
+                "u64" => (0, u64::MAX as i64),
+                _ => return None,
+            };
+            match p.path.segments.last()?.ident.to_string().as_str() {
+                "ZERO" => Some(0),
+                "ONE" => Some(1),
+                "MIN" | "LEAST" => Some(min),
+                "MAX" | "GREATEST" => Some(max),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 const NESTED_MUTABLE_ACCESS_OFFSET_META: &str = "nested_mutable_access_offset";
 
 // ---------------------------------------------------------------------------
@@ -2256,7 +2322,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         Ok(Some(TileRustValue::new_compound(values, return_type)))
     }
 
-    fn compile_reduce_op(
+    pub(crate) fn compile_reduce_op(
         &self,
         module: &mut Module,
         block_id: BlockId,
@@ -2290,18 +2356,65 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let elem_compiled_ty = self
             .compile_type(&elem_rust_ty_parsed, generic_args, &HashMap::new())?
             .unwrap();
-        let return_type_inner =
-            match super::tile_rust_type::TileRustType::from_scalar_tile(&elem_rust_ty) {
-                Some(t) => t,
-                None => {
-                    let ty =
-                        syn::parse_str::<syn::Type>(&format!("Tile<{}, {{[]}}>", elem_rust_ty))
-                            .unwrap();
-                    self.compile_type(&ty, generic_args, &HashMap::new())?
-                        .unwrap()
-                }
-            };
-        let result_ir_ty = elem_ir_ty.clone();
+        // Reduction dimension (args[1]). Honor it and emit a result whose shape
+        // is the operand shape with that dimension removed, instead of assuming
+        // a full reduction to a scalar.
+        let dim = parse_expr_as_i32(&call_expr.args[1], generic_args);
+        let operand_shape = match &operand_value.ty.type_instance {
+            TypeInstance::StructuredType(inst) => inst.shape.clone(),
+            _ => {
+                return self
+                    .jit_error_result(&call_expr.args[0].span(), "reduce operand must be a tile");
+            }
+        };
+        if dim < 0 || dim as usize >= operand_shape.len() {
+            return self.jit_error_result(
+                &call_expr.args[1].span(),
+                &format!(
+                    "reduce dim {dim} out of range for rank {}",
+                    operand_shape.len()
+                ),
+            );
+        }
+        let mut reduced_shape = operand_shape;
+        reduced_shape.remove(dim as usize);
+
+        let (result_ir_ty, return_type_inner) = if reduced_shape.is_empty() {
+            // Full reduction collapses to a scalar tile.
+            let return_type_inner =
+                match super::tile_rust_type::TileRustType::from_scalar_tile(&elem_rust_ty) {
+                    Some(t) => t,
+                    None => {
+                        let ty =
+                            syn::parse_str::<syn::Type>(&format!("Tile<{}, {{[]}}>", elem_rust_ty))
+                                .unwrap();
+                        self.compile_type(&ty, generic_args, &HashMap::new())?
+                            .unwrap()
+                    }
+                };
+            (elem_ir_ty.clone(), return_type_inner)
+        } else {
+            let result_ir_ty = super::_type::make_tile_type(
+                &elem_ty_str,
+                &reduced_shape.iter().map(|&s| s as i64).collect::<Vec<_>>(),
+            )
+            .expect("failed to build reduced tile type for reduce result");
+            let return_type_inner =
+                match super::tile_rust_type::TileRustType::from_tile(&elem_rust_ty, &reduced_shape)
+                {
+                    Some(t) => t,
+                    None => {
+                        let ty = syn::parse_str::<syn::Type>(&format!(
+                            "Tile<{}, {{{:?}}}>",
+                            elem_rust_ty, reduced_shape
+                        ))
+                        .unwrap();
+                        self.compile_type(&ty, generic_args, &HashMap::new())?
+                            .unwrap()
+                    }
+                };
+            (result_ir_ty, return_type_inner)
+        };
         let operand_tile = operand_value.value.unwrap();
 
         let (reduce_block_id, reduce_block_args) =
@@ -2382,28 +2495,85 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             .operand(reduction_result)
             .build(module);
         append_op(module, reduce_block_id, yield_op_id);
+
+        // Structural guard for a user-supplied combine: a reduction combines two
+        // partials, so a combine that references only one of them is a
+        // per-element transform, not a reduction. Associativity and
+        // commutativity for the typed `reduce_axis` surface are certified before
+        // this point; this guards the low-level `reduce_dim` primitive, where no
+        // certification runs. Compiler-synthesized reductions (no closure) are
+        // skipped.
+        if has_closure {
+            let op_ids = module.block(reduce_block_id).ops.clone();
+            let mut uses_arg0 = false;
+            let mut uses_arg1 = false;
+            for op_id in op_ids {
+                for operand in &module.op(op_id).operands {
+                    uses_arg0 |= *operand == arg0;
+                    uses_arg1 |= *operand == arg1;
+                }
+            }
+            if !(uses_arg0 && uses_arg1) {
+                return self.jit_error_result(
+                    &call_expr.args[3].span(),
+                    "reduce combine must use both operands; it looks like a per-element \
+                     transform rather than a reduction. Map the tile first, then reduce.",
+                );
+            }
+        }
+
         let region_id = module.alloc_region(Region {
             blocks: vec![reduce_block_id],
         });
         let elem_scalar =
             super::_type::scalar_from_name(&elem_ty_str).unwrap_or(cutile_ir::ir::ScalarType::I32);
-        let identities_attr = if elem_scalar.is_float() {
-            Attribute::Array(vec![Attribute::Float(
-                0.0,
-                cutile_ir::ir::Type::Scalar(elem_scalar),
-            )])
-        } else {
-            Attribute::Array(vec![Attribute::Integer(
-                0,
-                cutile_ir::ir::Type::Scalar(elem_scalar),
-            )])
+        let scalar_ir_ty = cutile_ir::ir::Type::Scalar(elem_scalar);
+        // Honor the caller's identity (args[2]): numeric literals (optionally
+        // negated) and the named constants that spell monoid identities
+        // (`f32::NEG_INFINITY`, `i32::MIN`, ...). A trait associated-const
+        // identity (`<Max as Monoid<f32>>::IDENTITY`) is first resolved to the
+        // impl's initializer, then evaluated. Fall back to zero otherwise.
+        let resolved_identity: Expr;
+        let identity_expr: &Expr = match &call_expr.args[2] {
+            Expr::Path(p) if p.qself.is_some() => {
+                let qself = p.qself.as_ref().unwrap();
+                let segs = &p.path.segments;
+                match (
+                    segs.get(qself.position),
+                    segs.get(qself.position.wrapping_sub(1)),
+                ) {
+                    (Some(const_seg), Some(trait_seg)) => {
+                        match self.modules.resolve_qualified_assoc_const(
+                            &qself.ty,
+                            trait_seg,
+                            &const_seg.ident.to_string(),
+                        ) {
+                            Some(item_const) => {
+                                resolved_identity = item_const.expr;
+                                &resolved_identity
+                            }
+                            None => &call_expr.args[2],
+                        }
+                    }
+                    _ => &call_expr.args[2],
+                }
+            }
+            _ => &call_expr.args[2],
         };
+        let identity_attr = if elem_scalar.is_float() {
+            let value = reduce_identity_f64(identity_expr).unwrap_or(0.0);
+            Attribute::Float(value, scalar_ir_ty.clone())
+        } else {
+            let value = reduce_identity_i64(identity_expr, &elem_rust_ty).unwrap_or(0);
+            Attribute::Integer(value, scalar_ir_ty.clone())
+        };
+        let identities_attr = Attribute::Array(vec![identity_attr]);
 
         let (op_id, results) = OpBuilder::new(Opcode::Reduce, self.ir_location(&call_expr.span()))
             .result(result_ir_ty)
             .operand(operand_tile)
             .region(region_id)
-            .attr("dim", Attribute::i32(0))
+            .attr("dim", Attribute::i32(dim as i64))
             .attr("identities", identities_attr)
             .build(module);
         append_op(module, block_id, op_id);
@@ -2414,7 +2584,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         )))
     }
 
-    fn compile_scan_op(
+    pub(crate) fn compile_scan_op(
         &self,
         module: &mut Module,
         block_id: BlockId,
@@ -2447,9 +2617,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             .type_instance
             .get_rust_element_instance_ty()
             .unwrap();
-        let elem_rust_ty = syn::parse2::<Type>(elem_rust_ty.parse().unwrap()).unwrap();
+        let elem_rust_ty_parsed = syn::parse2::<Type>(elem_rust_ty.parse().unwrap()).unwrap();
         let elem_compiled_ty = self
-            .compile_type(&elem_rust_ty, generic_args, &HashMap::new())?
+            .compile_type(&elem_rust_ty_parsed, generic_args, &HashMap::new())?
             .unwrap();
 
         let (scan_block_id, scan_block_args) =
@@ -2535,17 +2705,54 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         });
         let elem_scalar_scan =
             super::_type::scalar_from_name(&elem_ty_str).unwrap_or(cutile_ir::ir::ScalarType::I32);
-        let identities_attr = if elem_scalar_scan.is_float() {
-            Attribute::Array(vec![Attribute::Float(
-                0.0,
-                cutile_ir::ir::Type::Scalar(elem_scalar_scan),
-            )])
-        } else {
-            Attribute::Array(vec![Attribute::Integer(
-                0,
-                cutile_ir::ir::Type::Scalar(elem_scalar_scan),
-            )])
+        let scalar_ir_ty = cutile_ir::ir::Type::Scalar(elem_scalar_scan);
+        // Honor the caller's identity (args[3]): numeric literals (optionally
+        // negated), the named constants that spell monoid identities
+        // (`f32::NEG_INFINITY`, `i32::MIN`, ...), and a trait associated-const
+        // identity (`<Sum as Monoid<f32>>::IDENTITY`) resolved to the impl's
+        // initializer. Fall back to zero when none of these match.
+        let resolved_identity: Expr;
+        let identity_expr: &Expr = match &call_expr.args[3] {
+            Expr::Path(p) if p.qself.is_some() => {
+                let qself = p.qself.as_ref().unwrap();
+                let segs = &p.path.segments;
+                match (
+                    segs.get(qself.position),
+                    segs.get(qself.position.wrapping_sub(1)),
+                ) {
+                    (Some(const_seg), Some(trait_seg)) => {
+                        match self.modules.resolve_qualified_assoc_const(
+                            &qself.ty,
+                            trait_seg,
+                            &const_seg.ident.to_string(),
+                        ) {
+                            Some(item_const) => {
+                                resolved_identity = item_const.expr;
+                                &resolved_identity
+                            }
+                            None => &call_expr.args[3],
+                        }
+                    }
+                    _ => &call_expr.args[3],
+                }
+            }
+            _ => &call_expr.args[3],
         };
+        let identity_attr = if elem_scalar_scan.is_float() {
+            Attribute::Float(
+                reduce_identity_f64(identity_expr).unwrap_or(0.0),
+                scalar_ir_ty.clone(),
+            )
+        } else {
+            Attribute::Integer(
+                // Use the Rust element type (e.g. `u32`), not the signless IR
+                // spelling, so unsigned bounds (`u32::MAX`) are not truncated to
+                // the signed range.
+                reduce_identity_i64(identity_expr, &elem_rust_ty).unwrap_or(0),
+                scalar_ir_ty.clone(),
+            )
+        };
+        let identities_attr = Attribute::Array(vec![identity_attr]);
         let reverse = super::shared_utils::extract_zst_type_name(&call_expr.args[2], "reverse")?;
         let reverse_value = match reverse.as_str() {
             "Forward" => false,
@@ -2558,11 +2765,12 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             }
         };
 
+        let dim = parse_expr_as_i32(&call_expr.args[1], generic_args);
         let (op_id, results) = OpBuilder::new(Opcode::Scan, self.ir_location(&call_expr.span()))
             .result(result_ir_ty)
             .operand(operand_tile)
             .region(region_id)
-            .attr("dim", Attribute::i32(0))
+            .attr("dim", Attribute::i32(dim as i64))
             .attr("reverse", Attribute::Bool(reverse_value))
             .attr("identities", identities_attr)
             .build(module);

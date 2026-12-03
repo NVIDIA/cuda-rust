@@ -762,6 +762,339 @@ pub mod core {
         }
     }
 
+    // ---- Algebraic reduce traits ----
+    //
+    // A monoid names a reduction's combine and its neutral element. `Semigroup`
+    // supplies the associative `combine`; `Monoid` adds the `IDENTITY`, which is
+    // a function of both the operation (the impl) and the element type `E`.
+    // `reduce_dim` takes the identity and a closure that calls `combine`; the
+    // catalog below provides the standard operations over the element types.
+
+    /// Associative binary operation over `E` (law promised, not checked).
+    pub trait Semigroup<E> {
+        fn combine(a: E, b: E) -> E;
+    }
+
+    /// A `Semigroup` with a neutral element. The identity depends on both the
+    /// operation (the impl) and the element type `E`.
+    pub trait Monoid<E>: Semigroup<E> {
+        const IDENTITY: E;
+    }
+
+    /// Numeric element types: the element types over which the arithmetic/
+    /// ordered monoids (`Sum`, `Prod`, `Max`, `Min`) are defined. Carries the
+    /// monoid identities so those catalog impls can be generic over `E`.
+    pub trait Numeric: ElementType + ops::Add<Output = Self> + ops::Mul<Output = Self> {
+        /// Multiplicative identity (identity of `Prod`).
+        const ONE: Self;
+        /// Least value (identity of `Max`): `NEG_INFINITY` for floats, type min for ints.
+        const LEAST: Self;
+        /// Greatest value (identity of `Min`): `INFINITY` for floats, type max for ints.
+        const GREATEST: Self;
+    }
+    impl Numeric for f16 {
+        const ONE: Self = f16::ONE;
+        const LEAST: Self = f16::NEG_INFINITY;
+        const GREATEST: Self = f16::INFINITY;
+    }
+    impl Numeric for bf16 {
+        const ONE: Self = bf16::ONE;
+        const LEAST: Self = bf16::NEG_INFINITY;
+        const GREATEST: Self = bf16::INFINITY;
+    }
+    impl Numeric for f32 {
+        const ONE: Self = 1.0;
+        const LEAST: Self = f32::NEG_INFINITY;
+        const GREATEST: Self = f32::INFINITY;
+    }
+    impl Numeric for f64 {
+        const ONE: Self = 1.0;
+        const LEAST: Self = f64::NEG_INFINITY;
+        const GREATEST: Self = f64::INFINITY;
+    }
+    impl Numeric for i8 {
+        const ONE: Self = 1;
+        const LEAST: Self = i8::MIN;
+        const GREATEST: Self = i8::MAX;
+    }
+    impl Numeric for i16 {
+        const ONE: Self = 1;
+        const LEAST: Self = i16::MIN;
+        const GREATEST: Self = i16::MAX;
+    }
+    impl Numeric for i32 {
+        const ONE: Self = 1;
+        const LEAST: Self = i32::MIN;
+        const GREATEST: Self = i32::MAX;
+    }
+    impl Numeric for i64 {
+        const ONE: Self = 1;
+        const LEAST: Self = i64::MIN;
+        const GREATEST: Self = i64::MAX;
+    }
+    impl Numeric for u8 {
+        const ONE: Self = 1;
+        const LEAST: Self = u8::MIN;
+        const GREATEST: Self = u8::MAX;
+    }
+    impl Numeric for u16 {
+        const ONE: Self = 1;
+        const LEAST: Self = u16::MIN;
+        const GREATEST: Self = u16::MAX;
+    }
+    impl Numeric for u32 {
+        const ONE: Self = 1;
+        const LEAST: Self = u32::MIN;
+        const GREATEST: Self = u32::MAX;
+    }
+    impl Numeric for u64 {
+        const ONE: Self = 1;
+        const LEAST: Self = u64::MIN;
+        const GREATEST: Self = u64::MAX;
+    }
+
+    // ---- Monoid catalog (named ops over the element types) -----------------
+    // Each op's `combine` lowers the scalar operation into the reduce region;
+    // `IDENTITY` spells its neutral element, which the compiler const-evaluates.
+    /// Maximum (identity: least value).
+    pub struct Max;
+    impl<E: Numeric> Semigroup<E> for Max {
+        fn combine(a: E, b: E) -> E {
+            max(a, b)
+        }
+    }
+    impl<E: Numeric> Monoid<E> for Max {
+        const IDENTITY: E = E::LEAST;
+    }
+    /// Minimum (identity: greatest value).
+    pub struct Min;
+    impl<E: Numeric> Semigroup<E> for Min {
+        fn combine(a: E, b: E) -> E {
+            min(a, b)
+        }
+    }
+    impl<E: Numeric> Monoid<E> for Min {
+        const IDENTITY: E = E::GREATEST;
+    }
+    /// Sum (identity: zero).
+    pub struct Sum;
+    impl<E: Numeric> Semigroup<E> for Sum {
+        fn combine(a: E, b: E) -> E {
+            a + b
+        }
+    }
+    impl<E: Numeric> Monoid<E> for Sum {
+        const IDENTITY: E = E::ZERO;
+    }
+    /// Product (identity: one).
+    pub struct Prod;
+    impl<E: Numeric> Semigroup<E> for Prod {
+        fn combine(a: E, b: E) -> E {
+            a * b
+        }
+    }
+    impl<E: Numeric> Monoid<E> for Prod {
+        const IDENTITY: E = E::ONE;
+    }
+    /// Bitwise AND over integers. Identity is all-ones.
+    pub struct BitAnd;
+    impl Semigroup<i8> for BitAnd {
+        fn combine(a: i8, b: i8) -> i8 {
+            a & b
+        }
+    }
+    impl Monoid<i8> for BitAnd {
+        const IDENTITY: i8 = -1;
+    }
+    impl Semigroup<i16> for BitAnd {
+        fn combine(a: i16, b: i16) -> i16 {
+            a & b
+        }
+    }
+    impl Monoid<i16> for BitAnd {
+        const IDENTITY: i16 = -1;
+    }
+    impl Semigroup<i32> for BitAnd {
+        fn combine(a: i32, b: i32) -> i32 {
+            a & b
+        }
+    }
+    impl Monoid<i32> for BitAnd {
+        const IDENTITY: i32 = -1;
+    }
+    impl Semigroup<i64> for BitAnd {
+        fn combine(a: i64, b: i64) -> i64 {
+            a & b
+        }
+    }
+    impl Monoid<i64> for BitAnd {
+        const IDENTITY: i64 = -1;
+    }
+    impl Semigroup<u8> for BitAnd {
+        fn combine(a: u8, b: u8) -> u8 {
+            a & b
+        }
+    }
+    impl Monoid<u8> for BitAnd {
+        const IDENTITY: u8 = u8::MAX;
+    }
+    impl Semigroup<u16> for BitAnd {
+        fn combine(a: u16, b: u16) -> u16 {
+            a & b
+        }
+    }
+    impl Monoid<u16> for BitAnd {
+        const IDENTITY: u16 = u16::MAX;
+    }
+    impl Semigroup<u32> for BitAnd {
+        fn combine(a: u32, b: u32) -> u32 {
+            a & b
+        }
+    }
+    impl Monoid<u32> for BitAnd {
+        const IDENTITY: u32 = u32::MAX;
+    }
+    impl Semigroup<u64> for BitAnd {
+        fn combine(a: u64, b: u64) -> u64 {
+            a & b
+        }
+    }
+    impl Monoid<u64> for BitAnd {
+        const IDENTITY: u64 = u64::MAX;
+    }
+    /// Bitwise OR over integers. Identity is zero.
+    pub struct BitOr;
+    impl Semigroup<i8> for BitOr {
+        fn combine(a: i8, b: i8) -> i8 {
+            a | b
+        }
+    }
+    impl Monoid<i8> for BitOr {
+        const IDENTITY: i8 = 0;
+    }
+    impl Semigroup<i16> for BitOr {
+        fn combine(a: i16, b: i16) -> i16 {
+            a | b
+        }
+    }
+    impl Monoid<i16> for BitOr {
+        const IDENTITY: i16 = 0;
+    }
+    impl Semigroup<i32> for BitOr {
+        fn combine(a: i32, b: i32) -> i32 {
+            a | b
+        }
+    }
+    impl Monoid<i32> for BitOr {
+        const IDENTITY: i32 = 0;
+    }
+    impl Semigroup<i64> for BitOr {
+        fn combine(a: i64, b: i64) -> i64 {
+            a | b
+        }
+    }
+    impl Monoid<i64> for BitOr {
+        const IDENTITY: i64 = 0;
+    }
+    impl Semigroup<u8> for BitOr {
+        fn combine(a: u8, b: u8) -> u8 {
+            a | b
+        }
+    }
+    impl Monoid<u8> for BitOr {
+        const IDENTITY: u8 = 0;
+    }
+    impl Semigroup<u16> for BitOr {
+        fn combine(a: u16, b: u16) -> u16 {
+            a | b
+        }
+    }
+    impl Monoid<u16> for BitOr {
+        const IDENTITY: u16 = 0;
+    }
+    impl Semigroup<u32> for BitOr {
+        fn combine(a: u32, b: u32) -> u32 {
+            a | b
+        }
+    }
+    impl Monoid<u32> for BitOr {
+        const IDENTITY: u32 = 0;
+    }
+    impl Semigroup<u64> for BitOr {
+        fn combine(a: u64, b: u64) -> u64 {
+            a | b
+        }
+    }
+    impl Monoid<u64> for BitOr {
+        const IDENTITY: u64 = 0;
+    }
+    /// Bitwise XOR over integers. Identity is zero.
+    pub struct BitXor;
+    impl Semigroup<i8> for BitXor {
+        fn combine(a: i8, b: i8) -> i8 {
+            a ^ b
+        }
+    }
+    impl Monoid<i8> for BitXor {
+        const IDENTITY: i8 = 0;
+    }
+    impl Semigroup<i16> for BitXor {
+        fn combine(a: i16, b: i16) -> i16 {
+            a ^ b
+        }
+    }
+    impl Monoid<i16> for BitXor {
+        const IDENTITY: i16 = 0;
+    }
+    impl Semigroup<i32> for BitXor {
+        fn combine(a: i32, b: i32) -> i32 {
+            a ^ b
+        }
+    }
+    impl Monoid<i32> for BitXor {
+        const IDENTITY: i32 = 0;
+    }
+    impl Semigroup<i64> for BitXor {
+        fn combine(a: i64, b: i64) -> i64 {
+            a ^ b
+        }
+    }
+    impl Monoid<i64> for BitXor {
+        const IDENTITY: i64 = 0;
+    }
+    impl Semigroup<u8> for BitXor {
+        fn combine(a: u8, b: u8) -> u8 {
+            a ^ b
+        }
+    }
+    impl Monoid<u8> for BitXor {
+        const IDENTITY: u8 = 0;
+    }
+    impl Semigroup<u16> for BitXor {
+        fn combine(a: u16, b: u16) -> u16 {
+            a ^ b
+        }
+    }
+    impl Monoid<u16> for BitXor {
+        const IDENTITY: u16 = 0;
+    }
+    impl Semigroup<u32> for BitXor {
+        fn combine(a: u32, b: u32) -> u32 {
+            a ^ b
+        }
+    }
+    impl Monoid<u32> for BitXor {
+        const IDENTITY: u32 = 0;
+    }
+    impl Semigroup<u64> for BitXor {
+        fn combine(a: u64, b: u64) -> u64 {
+            a ^ b
+        }
+    }
+    impl Monoid<u64> for BitXor {
+        const IDENTITY: u64 = 0;
+    }
+
     #[cuda_tile::variadic_impl(N = 6)]
     impl<E: ElementType, const D: [i32; N]> ops::BitOr<Tile<E, D>> for Tile<E, D> {
         type Output = Tile<E, D>;
@@ -2056,6 +2389,321 @@ pub mod core {
         identity: E,
         f: F,
     ) -> Tile<E, S>
+    where
+        F: Fn(E, E) -> E,
+    {
+        unreachable!()
+    }
+
+    /// Result shape of reducing along axis `DIM`: the operand shape with that
+    /// axis removed. Implemented per (rank, dim) over the generated `Tile_N`
+    /// types (standalone const args), so the reduced shape is a type-level
+    /// function of (operand shape, DIM), checked by the compiler.
+    pub trait ReduceAlong<const DIM: i32> {
+        type Reduced;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32> ReduceAlong<0> for Tile_2<E, D0, D1> {
+        type Reduced = Tile_1<E, D1>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32> ReduceAlong<1> for Tile_2<E, D0, D1> {
+        type Reduced = Tile_1<E, D0>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32> ReduceAlong<0>
+        for Tile_3<E, D0, D1, D2>
+    {
+        type Reduced = Tile_2<E, D1, D2>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32> ReduceAlong<1>
+        for Tile_3<E, D0, D1, D2>
+    {
+        type Reduced = Tile_2<E, D0, D2>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32> ReduceAlong<2>
+        for Tile_3<E, D0, D1, D2>
+    {
+        type Reduced = Tile_2<E, D0, D1>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32, const D3: i32> ReduceAlong<0>
+        for Tile_4<E, D0, D1, D2, D3>
+    {
+        type Reduced = Tile_3<E, D1, D2, D3>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32, const D3: i32> ReduceAlong<1>
+        for Tile_4<E, D0, D1, D2, D3>
+    {
+        type Reduced = Tile_3<E, D0, D2, D3>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32, const D3: i32> ReduceAlong<2>
+        for Tile_4<E, D0, D1, D2, D3>
+    {
+        type Reduced = Tile_3<E, D0, D1, D3>;
+    }
+    impl<E: ElementType, const D0: i32, const D1: i32, const D2: i32, const D3: i32> ReduceAlong<3>
+        for Tile_4<E, D0, D1, D2, D3>
+    {
+        type Reduced = Tile_3<E, D0, D1, D2>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+        > ReduceAlong<0> for Tile_5<E, D0, D1, D2, D3, D4>
+    {
+        type Reduced = Tile_4<E, D1, D2, D3, D4>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+        > ReduceAlong<1> for Tile_5<E, D0, D1, D2, D3, D4>
+    {
+        type Reduced = Tile_4<E, D0, D2, D3, D4>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+        > ReduceAlong<2> for Tile_5<E, D0, D1, D2, D3, D4>
+    {
+        type Reduced = Tile_4<E, D0, D1, D3, D4>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+        > ReduceAlong<3> for Tile_5<E, D0, D1, D2, D3, D4>
+    {
+        type Reduced = Tile_4<E, D0, D1, D2, D4>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+        > ReduceAlong<4> for Tile_5<E, D0, D1, D2, D3, D4>
+    {
+        type Reduced = Tile_4<E, D0, D1, D2, D3>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<0> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D1, D2, D3, D4, D5>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<1> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D0, D2, D3, D4, D5>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<2> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D0, D1, D3, D4, D5>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<3> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D0, D1, D2, D4, D5>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<4> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D0, D1, D2, D3, D5>;
+    }
+    impl<
+            E: ElementType,
+            const D0: i32,
+            const D1: i32,
+            const D2: i32,
+            const D3: i32,
+            const D4: i32,
+            const D5: i32,
+        > ReduceAlong<5> for Tile_6<E, D0, D1, D2, D3, D4, D5>
+    {
+        type Reduced = Tile_5<E, D0, D1, D2, D3, D4>;
+    }
+
+    /// A monoid usable as a tile combine operand: an associative operation with
+    /// an identity. [`TileScan::scan_axis`] accepts any `Monoidal`;
+    /// [`TileReduce::reduce_axis`] additionally requires [`CommutativeMonoidal`].
+    ///
+    /// Two kinds of operand satisfy it. A bare combine closure (`|a, b| a + b`)
+    /// is accepted via the blanket impls below, and the compiler **certifies**
+    /// it: it proves associativity (and commutativity, for `reduce_axis`) and
+    /// solves the identity, rejecting the combine otherwise. A named `Monoid`
+    /// impl (the catalog `Sum`/`Max`/… or your own type) is the **vouch**: it is
+    /// trusted and bypasses certification, which is the escape hatch for monoids
+    /// the certifier cannot prove.
+    pub trait Monoidal<E: ElementType> {}
+    /// A commutative monoid: a [`Monoidal`] whose operation is also commutative,
+    /// so it is valid under the unordered tree reduction `reduce_axis` performs.
+    pub trait CommutativeMonoidal<E: ElementType>: Monoidal<E> {}
+
+    // A bare combine closure is admitted as an operand; the compiler certifies
+    // the laws it claims (so the trait membership is vacuous here, and the
+    // certifier is the real gate). Named `Monoid` impls below are the vouched
+    // (uncertified) operands.
+    impl<E: ElementType, F: Fn(E, E) -> E> Monoidal<E> for F {}
+    impl<E: ElementType, F: Fn(E, E) -> E> CommutativeMonoidal<E> for F {}
+    // Named catalog monoids are commutative. (Each opts in explicitly; a blanket
+    // over `Monoid` would collide with the inline impls under coherence.)
+    impl<E: ElementType> Monoidal<E> for Max where Max: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for Max where Max: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for Min where Min: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for Min where Min: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for Sum where Sum: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for Sum where Sum: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for Prod where Prod: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for Prod where Prod: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for BitAnd where BitAnd: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for BitAnd where BitAnd: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for BitOr where BitOr: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for BitOr where BitOr: Monoid<E> {}
+    impl<E: ElementType> Monoidal<E> for BitXor where BitXor: Monoid<E> {}
+    impl<E: ElementType> CommutativeMonoidal<E> for BitXor where BitXor: Monoid<E> {}
+
+    /// Reduce a tile along `DIM` with a commutative monoid:
+    /// `t.reduce_axis::<DIM>(op)`, where `op` is a bare combine closure (which
+    /// the compiler certifies is a commutative monoid and whose identity it
+    /// solves) or a named `Monoid` (the catalog `Sum`/`Max`/… or your own type,
+    /// which is vouched, not certified). The result is
+    /// `<Self as ReduceAlong<DIM>>::Reduced` — the reduced shape, inferred and
+    /// checked, so a wrong result type is a compile error.
+    ///
+    /// ```
+    /// use cutile::core::{TileReduce, Tile_1, Tile_2};
+    /// fn ok(t: Tile_2<f32, 4, 8>) -> Tile_1<f32, 4> {
+    ///     t.reduce_axis::<1>(|a, b| a + b)
+    /// }
+    /// ```
+    /// A named catalog monoid works the same way:
+    /// ```
+    /// use cutile::core::{Max, TileReduce, Tile_1, Tile_2};
+    /// fn row_max(t: Tile_2<f32, 4, 8>) -> Tile_1<f32, 4> {
+    ///     t.reduce_axis::<1>(Max)
+    /// }
+    /// ```
+    /// The result shape is checked: naming the wrong reduced shape is an error.
+    /// ```compile_fail
+    /// use cutile::core::{TileReduce, Tile_1, Tile_2};
+    /// fn bad(t: Tile_2<f32, 4, 8>) -> Tile_1<f32, 8> {
+    ///     t.reduce_axis::<1>(|a, b| a + b)
+    /// }
+    /// ```
+    /// An out-of-range axis is a compile error: a rank-2 tile has no
+    /// `ReduceAlong<2>` impl, so there is no result shape to name.
+    /// ```compile_fail
+    /// use cutile::core::{Max, TileReduce, Tile_1, Tile_2};
+    /// fn out_of_range(t: Tile_2<f32, 4, 8>) -> Tile_1<f32, 4> {
+    ///     t.reduce_axis::<2>(Max)
+    /// }
+    /// ```
+    pub trait TileReduce<E: ElementType> {
+        fn reduce_axis<const DIM: i32>(
+            self,
+            op: impl CommutativeMonoidal<E>,
+        ) -> <Self as ReduceAlong<DIM>>::Reduced
+        where
+            Self: ReduceAlong<DIM> + Sized;
+    }
+    #[cuda_tile::variadic_impl(N = 6)]
+    impl<E: ElementType, const D: [i32; N]> TileReduce<E> for Tile<E, D> {
+        fn reduce_axis<const DIM: i32>(
+            self,
+            op: impl CommutativeMonoidal<E>,
+        ) -> <Self as ReduceAlong<DIM>>::Reduced
+        where
+            Self: ReduceAlong<DIM> + Sized,
+        {
+            let _ = op;
+            unreachable!()
+        }
+    }
+
+    /// Prefix-scan a tile along `DIM` with a monoid:
+    /// `t.scan_axis::<DIM>(op, dir)`, where `op` is a bare combine closure
+    /// (certified associative, identity solved) or a named `Monoid` (vouched),
+    /// and `dir` is `reverse::Forward` or `reverse::Reverse`. The result has the
+    /// same shape as the input, so the return type is `Self`. Scan is
+    /// order-preserving, so commutativity is not required.
+    ///
+    /// ```
+    /// use cutile::core::{reverse, TileScan, Tile_2};
+    /// fn ok(t: Tile_2<f32, 4, 8>) -> Tile_2<f32, 4, 8> {
+    ///     t.scan_axis::<1>(|a, b| a + b, reverse::Forward)
+    /// }
+    /// ```
+    pub trait TileScan<E: ElementType>: Sized {
+        fn scan_axis<const DIM: i32>(self, op: impl Monoidal<E>, dir: impl reverse::Mode) -> Self;
+    }
+    #[cuda_tile::variadic_impl(N = 6)]
+    impl<E: ElementType, const D: [i32; N]> TileScan<E> for Tile<E, D> {
+        fn scan_axis<const DIM: i32>(self, op: impl Monoidal<E>, dir: impl reverse::Mode) -> Self {
+            let _ = (op, dir);
+            unreachable!()
+        }
+    }
+
+    /// Generic reduce along `dim` with closure `f` and `identity`, collapsing
+    /// that axis: a rank-`N` tile reduces to rank `M = N - 1`. Prefer this over
+    /// [`reduce`] when the reduced axis should be dropped from the result shape.
+    /// The closure body lowers to a Tile IR region at compile time.
+    #[cuda_tile::op(name="cuda_tile.reduce", since="V13_2", params=["operand"])]
+    #[cuda_tile::variadic_op(N = 6, M = 6)]
+    pub fn reduce_dim<E: ElementType, const S: [i32; N], const R: [i32; M], F>(
+        operand: Tile<E, S>,
+        dim: i32,
+        identity: E,
+        f: F,
+    ) -> Tile<E, R>
     where
         F: Fn(E, E) -> E,
     {

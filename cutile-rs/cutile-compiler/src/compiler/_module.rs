@@ -1432,6 +1432,100 @@ impl CUDATileModules {
         Ok(selected)
     }
 
+    /// Resolve a qualified associated-function call
+    /// `<SelfTy as Trait<Args>>::method` to the concrete impl method.
+    ///
+    /// The method-call spelling (`recv.method(..)`) already resolves trait
+    /// impls through [`Self::get_impl_item_fn`]; the qualified-call spelling
+    /// otherwise mis-resolves to the trait *declaration*, whose signature
+    /// carries the trait's own type parameter (e.g. `E`) with no binding. We
+    /// select the impl by self type and, when a self type carries several
+    /// impls of the same trait (`Semigroup<f32>` and `Semigroup<i32>` for
+    /// `Max`), disambiguate by the trait arguments spelled in the path.
+    pub fn resolve_qualified_assoc_fn(
+        &self,
+        self_ty: &syn::Type,
+        trait_seg: &syn::PathSegment,
+        method_name: &str,
+    ) -> Option<(String, ImplItemFn)> {
+        let self_name = get_type_ident(self_ty)?.to_string();
+        let trait_name = trait_seg.ident.to_string();
+        let want_args = trait_seg.arguments.to_token_stream().to_string();
+
+        let impls = self
+            .name_resolver
+            .trait_impls()
+            .get(&(trait_name, self_name))?
+            .clone();
+
+        let mut candidates: Vec<(String, ImplItemFn)> = Vec::new();
+        for (module_name, item_impl) in &impls {
+            let Some(method) = find_impl_method(item_impl, method_name) else {
+                continue;
+            };
+            // Exact match on the trait's type arguments wins immediately.
+            if let Some((_, trait_path, _)) = &item_impl.trait_ {
+                if let Some(impl_trait_seg) = trait_path.segments.last() {
+                    if impl_trait_seg.arguments.to_token_stream().to_string() == want_args {
+                        return Some((module_name.clone(), method.clone()));
+                    }
+                }
+            }
+            candidates.push((module_name.clone(), method.clone()));
+        }
+        // No trait-argument match (e.g. the path spelled no arguments): accept
+        // the method only when it is unambiguous.
+        match candidates.len() {
+            1 => candidates.pop(),
+            _ => None,
+        }
+    }
+
+    /// Resolve a qualified associated-const reference
+    /// `<SelfTy as Trait<Args>>::CONST` to the impl's initializer expression
+    /// (e.g. `<Max as Monoid<f32>>::IDENTITY` -> `f32::NEG_INFINITY`).
+    /// Disambiguated by the trait arguments spelled in the path, like
+    /// [`Self::resolve_qualified_assoc_fn`].
+    pub fn resolve_qualified_assoc_const(
+        &self,
+        self_ty: &syn::Type,
+        trait_seg: &syn::PathSegment,
+        const_name: &str,
+    ) -> Option<syn::ImplItemConst> {
+        let self_name = get_type_ident(self_ty)?.to_string();
+        let trait_name = trait_seg.ident.to_string();
+        let want_args = trait_seg.arguments.to_token_stream().to_string();
+
+        let impls = self
+            .name_resolver
+            .trait_impls()
+            .get(&(trait_name, self_name))?
+            .clone();
+
+        let mut candidates: Vec<syn::ImplItemConst> = Vec::new();
+        for (_module_name, item_impl) in &impls {
+            let found = item_impl.items.iter().find_map(|it| match it {
+                ImplItem::Const(c) if c.ident == const_name => Some(c.clone()),
+                _ => None,
+            });
+            let Some(item_const) = found else {
+                continue;
+            };
+            if let Some((_, trait_path, _)) = &item_impl.trait_ {
+                if let Some(seg) = trait_path.segments.last() {
+                    if seg.arguments.to_token_stream().to_string() == want_args {
+                        return Some(item_const);
+                    }
+                }
+            }
+            candidates.push(item_const);
+        }
+        match candidates.len() {
+            1 => candidates.pop(),
+            _ => None,
+        }
+    }
+
     pub fn get_struct_field_type(&self, struct_name: &str, field_name: &str) -> Option<Type> {
         self.name_resolver
             .get_struct_field_type(struct_name, field_name)

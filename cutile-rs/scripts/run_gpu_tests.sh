@@ -210,6 +210,18 @@ run_gpu_step \
     "cutile GPU aggregate tests" \
     gpu_test tile cutile gpu
 
+# The monoid-typed reduce_axis/scan_axis execution checks are `#[ignore]`d so the
+# CPU suite builds them without a device; here they run against a real GPU.
+for test_target in \
+    reduce_axis \
+    monoid_catalog \
+    scan_lowering
+do
+    run_gpu_step \
+        "cutile monoid reduce/scan GPU execution ${test_target}" \
+        gpu_test tile cutile "$test_target" --ignored
+done
+
 # Submission-lifetime tests: their own binary, single-threaded. Each test gates
 # a stream with a blocking host function, and any context-wide synchronize in
 # the same process (a first-use module load, a cache eviction's module unload,

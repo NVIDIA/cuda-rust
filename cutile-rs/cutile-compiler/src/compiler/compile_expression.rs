@@ -3773,6 +3773,44 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                     option_type,
                                 )));
                             }
+                            // A qualified associated-function call,
+                            // `<SelfTy as Trait<Args>>::method(..)`, resolves to
+                            // the concrete impl method. `resolve_function` below
+                            // ignores the `qself` and would land on the trait
+                            // declaration (whose signature carries the trait's
+                            // own unbound type parameter), so handle it here.
+                            if let Some(qself) = &path_expr.qself {
+                                let segs = &path_expr.path.segments;
+                                if let (Some(method_seg), Some(trait_seg)) = (
+                                    segs.get(qself.position),
+                                    segs.get(qself.position.wrapping_sub(1)),
+                                ) {
+                                    if let Some((module_name, impl_method)) =
+                                        self.modules.resolve_qualified_assoc_fn(
+                                            &qself.ty,
+                                            trait_seg,
+                                            &method_seg.ident.to_string(),
+                                        )
+                                    {
+                                        let fn_item = syn::ItemFn {
+                                            attrs: impl_method.attrs.clone(),
+                                            vis: impl_method.vis.clone(),
+                                            sig: impl_method.sig.clone(),
+                                            block: Box::new(impl_method.block.clone()),
+                                        };
+                                        return Ok(self.inline_function_call(
+                                            module,
+                                            block_id,
+                                            &module_name,
+                                            &fn_item,
+                                            call_expr,
+                                            generic_vars,
+                                            ctx,
+                                            return_type,
+                                        )?);
+                                    }
+                                }
+                            }
                             // Resolved by its path in the scope of the module
                             // whose source holds the call: see
                             // `resolve_function`.
@@ -3877,6 +3915,25 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         generic_vars,
                         ctx,
                         return_type.clone(),
+                    )? {
+                        return Ok(Some(value));
+                    }
+                    if let Some(value) = self.compile_reduce_method(
+                        module,
+                        block_id,
+                        method_call_expr,
+                        generic_vars,
+                        ctx,
+                        return_type.clone(),
+                    )? {
+                        return Ok(Some(value));
+                    }
+                    if let Some(value) = self.compile_scan_method(
+                        module,
+                        block_id,
+                        method_call_expr,
+                        generic_vars,
+                        ctx,
                     )? {
                         return Ok(Some(value));
                     }

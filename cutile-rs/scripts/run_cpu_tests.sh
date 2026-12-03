@@ -80,12 +80,15 @@ for test_target in \
     load_tile_like_examples \
     macro_submodule \
     memory_and_atomic_ops \
+    monoid_catalog \
     num_tiles_jit \
     optimization_hints \
     partition_index_schedules \
     pointer_padding \
+    reduce_axis \
     reduce_scan_ops \
     registry_phase_a \
+    scan_lowering \
     span_source_location \
     trait_dispatch_probe \
     tile_ir_capabilities \

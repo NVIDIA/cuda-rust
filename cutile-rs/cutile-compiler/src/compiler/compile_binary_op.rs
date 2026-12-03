@@ -409,8 +409,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         // until after the exact-bounds early-return check, so we replicate that:
         // build now, check bounds, append only if we actually need the op.
         let (op_id, results) = match operand_cuda_tile_element_type.as_ref() {
-            "i1" | "i4" | "i8" | "i32" | "i64" => {
-                // TODO (hme): Add i4, i8, i16 support, as needed.
+            "i1" | "i4" | "i8" | "i16" | "i32" | "i64" => {
+                // The arm is width-agnostic (result type and signedness carry the
+                // width/signedness), so every integer width routes here.
                 if let Some(comparison_predicate) =
                     get_cmp_predicate_attr_ir(tile_rust_arithmetic_op)?
                 {

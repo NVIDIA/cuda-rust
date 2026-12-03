@@ -40,6 +40,23 @@ struct InstallSpec {
     compiler_library_sha256: &'static str,
 }
 
+/// Compile-time check that a pinned SHA-256 digest is 64 lowercase ASCII hex digits.
+/// Prevents truncated or malformed release hashes from shipping undetected on untested host architectures.
+const fn is_valid_sha256_hex(digest: &str) -> bool {
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 64 {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 const OFFICIAL_X86_64: InstallSpec = InstallSpec {
     version: CUTLASS_VERSION,
     platform: "x86_64-cu13",
@@ -54,8 +71,17 @@ const OFFICIAL_AARCH64: InstallSpec = InstallSpec {
     platform: "aarch64-cu13",
     archive_name: "cutlass-install-aarch64-cu13-4.8.1.tar.gz",
     archive_url: "https://github.com/NVIDIA/cutlass/releases/download/v4.8.1/cutlass-install-aarch64-cu13-4.8.1.tar.gz",
-    archive_sha256: "f49a346f32deda4612f0c328f0e0cd14663060a335c2e34ec3bc3633d1f9cf",
+    archive_sha256: "f49a346f32deda4612f2f0c328f0e0cd14663060a335c2e34ec3bc3633d1f9cf",
     compiler_library_sha256: "2b5585de761ee91d1b170d2b7f6b98da573e2165c46dfc7232ae339467120b1f",
+};
+
+const _: () = {
+    assert!(is_valid_sha256_hex(OFFICIAL_X86_64.archive_sha256));
+    assert!(is_valid_sha256_hex(OFFICIAL_X86_64.compiler_library_sha256));
+    assert!(is_valid_sha256_hex(OFFICIAL_AARCH64.archive_sha256));
+    assert!(is_valid_sha256_hex(
+        OFFICIAL_AARCH64.compiler_library_sha256
+    ));
 };
 
 fn official_spec_for(os: &str, arch: &str) -> Option<InstallSpec> {
@@ -1052,6 +1078,30 @@ mod tests {
             "aarch64-cu13"
         );
         assert!(official_spec_for("macos", "aarch64").is_none());
+    }
+
+    #[test]
+    fn official_specs_have_valid_64_char_sha256_digests() {
+        for spec in [OFFICIAL_X86_64, OFFICIAL_AARCH64] {
+            assert!(
+                is_valid_sha256_hex(spec.archive_sha256),
+                "invalid archive_sha256 for {}: {}",
+                spec.platform,
+                spec.archive_sha256
+            );
+            assert!(
+                is_valid_sha256_hex(spec.compiler_library_sha256),
+                "invalid compiler_library_sha256 for {}: {}",
+                spec.platform,
+                spec.compiler_library_sha256
+            );
+        }
+        assert!(!is_valid_sha256_hex(
+            "f49a346f32deda4612f0c328f0e0cd14663060a335c2e34ec3bc3633d1f9cf"
+        ));
+        assert!(!is_valid_sha256_hex(
+            "F49A346F32DEDA4612F2F0C328F0E0CD14663060A335C2E34EC3BC3633D1F9CF"
+        ));
     }
 
     #[test]

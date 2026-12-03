@@ -527,43 +527,56 @@ def S2GProxyState.stepFence (warpConv : Bool) : S2GProxyState → S2GProxyState
   | .dirty => if warpConv then .fencedNeedSync else .dirty
   | o => o
 
-/-- Read-completion state of an async TMA `S2G` transfer from a `SharedArray`. -/
+/-- Read-completion and FIFO group-age state of an async TMA `S2G` transfer from a `SharedArray`. -/
 inductive S2GWaitState where
   /-- No un-awaited TMA `S2G` read hazard on this `SharedArray`. -/
   | idle
-  /-- Warp/CTA leader called `cp_async_bulk_wait_group_read`; needs `sync_mask` / `sync_threads` before peer writes. -/
+  /-- Warp/CTA leader retired this `SharedArray`'s group via `cp_async_bulk_wait_group_read`; needs `sync_mask` / `sync_threads` before peer writes. -/
   | waitedNeedSync
-  /-- TMA `S2G` read is in flight; overwriting this `SharedArray` without `wait_group_read` + sync is a race. -/
-  | inFlight
+  /-- Committed, and at least one subsequent bulk group was committed after it (`wait_group_read(0)` or `wait_group_read(1)` retires it). -/
+  | committedOnePlusNewer
+  /-- Committed in the most recent bulk group with zero newer groups committed after it (only `wait_group_read(0)` retires it). -/
+  | committedZeroNewer
+  /-- `cp_async_bulk_tensor_*_s2g` issued on this `SharedArray`; `cp_async_bulk_commit_group` has not executed yet. -/
+  | uncommitted
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
 instance : LawfulBEq S2GWaitState where
   rfl := by intro a; cases a <;> rfl
   eq_of_beq := by intro a b; cases a <;> cases b <;> decide
 
+/-- Linear hazard rank on `S2GWaitState` (`0` = `.idle` bottom, `4` = `.uncommitted` top). -/
+def S2GWaitState.rank : S2GWaitState → Nat
+  | .idle => 0
+  | .waitedNeedSync => 1
+  | .committedOnePlusNewer => 2
+  | .committedZeroNewer => 3
+  | .uncommitted => 4
+
 /-- Join (worst-case read hazard) of two `S2GWaitState` values. -/
 def S2GWaitState.merge (a b : S2GWaitState) : S2GWaitState :=
-  match a, b with
-  | .inFlight, _ | _, .inFlight => .inFlight
-  | .waitedNeedSync, _ | _, .waitedNeedSync => .waitedNeedSync
-  | .idle, .idle => .idle
+  if a.rank ≥ b.rank then a else b
 
-/-- Subsumption order on `S2GWaitState` (`.inFlight` top, `.idle` bottom). -/
+/-- Subsumption order on `S2GWaitState` (`.uncommitted` top, `.idle` bottom). -/
 def S2GWaitState.subsumes (abs conc : S2GWaitState) : Bool :=
-  match abs, conc with
-  | .inFlight, _ => true
-  | .waitedNeedSync, .waitedNeedSync | .waitedNeedSync, .idle => true
-  | .idle, .idle => true
-  | _, _ => false
+  decide (conc.rank ≤ abs.rank)
 
 /-- Step `S2GWaitState` across a full-warp or CTA barrier. -/
 def S2GWaitState.stepSync : S2GWaitState → S2GWaitState
   | .waitedNeedSync => .idle
   | o => o
 
-/-- Step `S2GWaitState` across `cp_async_bulk_wait_group_read`. -/
-def S2GWaitState.stepWait : S2GWaitState → S2GWaitState
-  | .inFlight => .waitedNeedSync
+/-- Step `S2GWaitState` across `cp_async_bulk_commit_group()` (advances FIFO bulk-group age). -/
+def S2GWaitState.stepCommit : S2GWaitState → S2GWaitState
+  | .uncommitted => .committedZeroNewer
+  | .committedZeroNewer => .committedOnePlusNewer
+  | o => o
+
+/-- Step `S2GWaitState` across `cp_async_bulk_wait_group_read(maxPending)`. -/
+def S2GWaitState.stepWait (maxPending : Nat) : S2GWaitState → S2GWaitState
+  | .committedZeroNewer => if maxPending == 0 then .waitedNeedSync else .committedZeroNewer
+  | .committedOnePlusNewer =>
+      if maxPending == 0 || maxPending == 1 then .waitedNeedSync else .committedOnePlusNewer
   | o => o
 
 /-- Lifecycle state of a 64-bit shared-memory `Barrier` (`mbarrier`). -/

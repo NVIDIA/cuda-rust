@@ -491,7 +491,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
   | .cpAsyncIssue s =>
       if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length || s ≥ st.s2gWait.length then
         none
-      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .inFlight != .idle then
+      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .uncommitted != .idle then
         none
       else
         let merged := ProxyState.merge (st.sharedProxy.getD s .clean) .needsSyncAndFence
@@ -527,7 +527,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
   | .sharedWrite s =>
       if s ≥ st.sharedProxy.length || s ≥ st.sharedPendingTma.length || s ≥ st.s2gWait.length then
         none
-      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .inFlight != .idle then
+      else if !(st.sharedPendingTma.getD s []).isEmpty || st.s2gWait.getD s .uncommitted != .idle then
         none
       else
         let dirty : ProxyState := if leaderClean then .needsFence else .needsSyncAndFence
@@ -582,7 +582,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
           || barId ≥ st.barState.length then
         none
       else if st.sharedProxy.getD sharedId .needsFence != .clean
-          || st.s2gWait.getD sharedId .inFlight != .idle
+          || st.s2gWait.getD sharedId .uncommitted != .idle
           || st.barProxy.getD barId .needsFence != .clean then
         none
       else if !barArmedOk then
@@ -604,21 +604,24 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
       else
         some
           { st with
-            s2gWait := st.s2gWait.set sharedId .inFlight
+            s2gWait := st.s2gWait.set sharedId .uncommitted
             s2gNeedsCommit := true
             s2gPendingDrain := true }
   | .tmaBulkCommitGroup =>
       if !blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY then
         none
       else
-        some { st with s2gNeedsCommit := false }
+        some
+          { st with
+            s2gWait := st.s2gWait.map S2GWaitState.stepCommit
+            s2gNeedsCommit := false }
   | .tmaBulkWaitGroupRead maxPending =>
       if !blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY || st.s2gNeedsCommit then
         none
       else
         some
           { st with
-            s2gWait := st.s2gWait.map S2GWaitState.stepWait
+            s2gWait := st.s2gWait.map (S2GWaitState.stepWait maxPending)
             s2gPendingDrain := if maxPending == 0 then false else st.s2gPendingDrain }
   | .clcTryCancel sharedId barId isMc =>
       if cfg.clusterDimX < 1 || (isMc && cfg.clusterDimX ≤ 1)

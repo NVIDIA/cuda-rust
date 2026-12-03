@@ -11,7 +11,7 @@ use core::{cell::UnsafeCell, marker::PhantomData};
 // and launch-contract macros. Reexports do not introduce new storage markers.
 /// Canonical sixteen-byte aligned register-word carrier for vector memory accesses.
 pub use cuda_device::vector::U32x4;
-pub use cuda_device::{CuSimd, DisjointSlice, DynamicSharedArray, SharedArray};
+pub use cuda_device::{CuSimd, DisjointSlice, DynamicSharedArray, LinearTiles, SharedArray};
 
 /// Convert a generic shared pointer to its 64-bit CTA-shared byte offset.
 ///

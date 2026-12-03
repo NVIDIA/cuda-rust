@@ -39,23 +39,23 @@ use pliron::value::Value;
 /// `[N x i8]` padding slots and stripped ZSTs (ZST-ness is decided on the
 /// converted LLVM field type, like the value-level sites).
 ///
-/// Taking the address of a ZST field emits a distinct zero-offset `i8` GEP
-/// off the base pointer (a ZST field lives at byte 0 of the struct), the
-/// same idiom the union branch uses. It must NOT forward the base SSA value
-/// itself: a 1:1 `replace_operation_with_values` that aliases the op's
-/// result to an already-existing value records the result's pointee type
-/// (the ZST field's own zero-field type) onto that value's conversion type
-/// history, so a sibling `field_addr` on the same base would later resolve
-/// the base's pointee to the ZST type instead of the struct and fail with
-/// "field_addr index N out of bounds for struct with 0 fields". The
-/// distinct GEP result leaves the base pointer's recorded pointee intact
-/// and carries the field's pointee type on its own result, which is what
-/// nested projections through the field address look up.
+/// The aggregate layout comes from `MirFieldAddrOp`'s own build-time-stamped,
+/// verifier-checked `aggregate_ty` attribute, never from `OperandsInfo` type
+/// history. Sibling pointer casts or value-forwarded coercions off the same
+/// base slot can otherwise mutate or obscure operand history, whereas
+/// `aggregate_ty` rides the operation itself (matching `mir.set_discriminant`
+/// and `mir.array_element_addr`).
+///
+/// Taking the address of a ZST field still emits a distinct zero-offset `i8`
+/// GEP off the base pointer (a ZST field lives at byte 0 of the struct), the
+/// same idiom the union branch uses: keeping a distinct SSA value leaves the
+/// base pointer's identity, alignment metadata, and downstream projection
+/// history unambiguous.
 pub(crate) fn convert_field_addr(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
     op: Ptr<Operation>,
-    operands_info: &OperandsInfo,
+    _operands_info: &OperandsInfo,
 ) -> Result<()> {
     let ptr_operand = op.deref(ctx).get_operand(0);
 
@@ -65,13 +65,15 @@ pub(crate) fn convert_field_addr(
         None => return pliron::input_err_noloc!("MirFieldAddrOp missing field_index attribute"),
     };
 
-    let mir_ptr_pointee =
-        match operands_info.lookup_most_recent_of_type::<MirPtrType>(ctx, ptr_operand) {
-            Some(r) => r.pointee,
-            None => {
-                return pliron::input_err_noloc!("MirFieldAddrOp operand must be pointer type");
-            }
-        };
+    let mir_ptr_pointee = field_addr_op
+        .get_attr_aggregate_ty(ctx)
+        .map(|attr| attr.get_type(ctx))
+        .ok_or_else(|| {
+            pliron::input_error_noloc!(
+                "MirFieldAddrOp missing verified aggregate_ty attribute; \
+                 field address has no aggregate layout to derive from"
+            )
+        })?;
 
     let union_field = mir_ptr_pointee
         .deref(ctx)
@@ -143,20 +145,11 @@ pub(crate) fn convert_field_addr(
     // held by a differently typed field of another variant, a byte offset into
     // the enum. Both give the address of the same storage, which is what makes
     // a write through the returned pointer land in the enum rather than a copy.
-    let enum_name = mir_ptr_pointee
+    let enum_info = mir_ptr_pointee
         .deref(ctx)
         .downcast_ref::<MirEnumType>()
-        .map(|enum_ty| enum_ty.name().to_string());
-    if let Some(enum_name) = enum_name {
-        // A pointer projected from a packed parent can be less aligned than
-        // the enum's nominal ABI alignment. Preserve that stronger provenance
-        // over the pointee type's fallback alignment.
-        let enum_abi_align = mir_ptr_pointee
-            .deref(ctx)
-            .downcast_ref::<MirEnumType>()
-            .map(|enum_ty| enum_ty.abi_align())
-            .unwrap_or(0);
-
+        .map(|enum_ty| (enum_ty.name().to_string(), enum_ty.abi_align()));
+    if let Some((enum_name, enum_abi_align)) = enum_info {
         let map = build_enum_slot_map(ctx, mir_ptr_pointee).map_err(anyhow_to_pliron)?;
         let Some(slot_entry) = map.field_slots.get(field_index).copied() else {
             return pliron::input_err_noloc!(
@@ -227,15 +220,15 @@ pub(crate) fn convert_field_addr(
             }
         };
 
-        // Prefer the alignment already proved by the incoming pointer. This
-        // matters when the enum itself lives inside a packed parent. Only a
-        // pointer without an address proof falls back to the enum ABI layout.
+        // The enum may be nested in a packed parent, so its incoming pointer
+        // can have a weaker alignment than the enum's nominal ABI alignment.
+        // Preserve a proven address alignment from the defining operation;
+        // only pointers without such a proof fall back to the enum ABI layout.
         let base_align = ptr_operand
             .defining_op()
             .and_then(|defining_op| llvm::address_alignment(ctx, defining_op))
             .map(u64::from)
             .unwrap_or(enum_abi_align);
-
         stamp_field_address_alignment(
             ctx,
             gep.get_operation(),
@@ -261,7 +254,7 @@ pub(crate) fn convert_field_addr(
             StructLayoutInfo::of_tuple(tuple_ty)
         } else {
             return pliron::input_err_noloc!(
-                "MirFieldAddrOp pointer must point to a struct, tuple, union or enum type, got {}",
+                "MirFieldAddrOp aggregate_ty must be a struct, tuple, union or enum type, got {}",
                 mir_ptr_pointee.deref(ctx).disp(ctx)
             );
         }
@@ -1386,6 +1379,711 @@ mod tests {
         );
     }
 
+    /// Reproducer for the `read_unaligned(addr_of!(p))` followed by `p.f1`
+    /// pattern: casting a struct slot pointer to a one-field `Unaligned<S>`
+    /// wrapper before a sibling `mir.field_addr` on the original slot must not
+    /// overwrite the aggregate layout used to address `S.f1`.
+    #[test]
+    fn field_addr_after_unaligned_ptr_cast_uses_stamped_aggregate_ty() {
+        use dialect_mir::attributes::{MirCastKindAttr, MirPointerKindAuthorityAttr};
+        use dialect_mir::types::MirPointerKind;
+        use llvm_export::ops::GepIndex;
+
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let struct_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "FourU32".into(),
+            vec!["f0".into(), "f1".into(), "f2".into(), "f3".into()],
+            vec![u32_ty, u32_ty, u32_ty, u32_ty],
+            vec![0, 1, 2, 3],
+            vec![0, 4, 8, 12],
+            16,
+            4,
+        )
+        .into();
+        let unaligned_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "UnalignedFourU32".into(),
+            vec!["0".into()],
+            vec![struct_ty],
+            vec![0],
+            vec![0],
+            16,
+            1,
+        )
+        .into();
+
+        let slot_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, struct_ty, true).into();
+        let raw_s_ptr_ty: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, struct_ty, false, MirPointerKind::RawConst)
+                .into();
+        let raw_unaligned_ptr_ty: TypeHandle = MirPtrType::get_generic_with_kind(
+            &mut ctx,
+            unaligned_ty,
+            false,
+            MirPointerKind::RawConst,
+        )
+        .into();
+        let field_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![], vec![u32_ty]);
+        let alloca = Operation::new(
+            &mut ctx,
+            mir::MirAllocaOp::get_concrete_op_info(),
+            vec![slot_ptr_ty],
+            vec![],
+            vec![],
+            0,
+        );
+        alloca.insert_at_back(block, &ctx);
+        let slot = alloca.deref(&ctx).get_result(0);
+
+        // Model `addr_of!(p)` (Erased -> RawConst<S>) followed by `read_unaligned`
+        // (`*const S` -> `*const Unaligned<S>` + load).
+        let to_raw = Operation::new(
+            &mut ctx,
+            mir::MirCastOp::get_concrete_op_info(),
+            vec![raw_s_ptr_ty],
+            vec![slot],
+            vec![],
+            0,
+        );
+        let to_raw_cast = mir::MirCastOp::new(to_raw);
+        to_raw_cast.set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+        to_raw_cast.set_pointer_kind_authority(&mut ctx, MirPointerKindAuthorityAttr::RawAddress);
+        to_raw.insert_at_back(block, &ctx);
+        let raw_s_ptr = to_raw.deref(&ctx).get_result(0);
+
+        let to_unaligned = Operation::new(
+            &mut ctx,
+            mir::MirCastOp::get_concrete_op_info(),
+            vec![raw_unaligned_ptr_ty],
+            vec![raw_s_ptr],
+            vec![],
+            0,
+        );
+        let to_unaligned_cast = mir::MirCastOp::new(to_unaligned);
+        to_unaligned_cast.set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+        to_unaligned_cast
+            .set_pointer_kind_authority(&mut ctx, MirPointerKindAuthorityAttr::RustCast);
+        to_unaligned.insert_at_back(block, &ctx);
+        let unaligned_ptr = to_unaligned.deref(&ctx).get_result(0);
+
+        let unaligned_load = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![unaligned_ty],
+            vec![unaligned_ptr],
+            vec![],
+            0,
+        );
+        unaligned_load.insert_at_back(block, &ctx);
+
+        // Sibling field projection on the original slot pointer (`p.f1`).
+        let field_addr =
+            MirFieldAddrOp::build(&mut ctx, slot, field_ptr_ty, 1).expect("field_addr build");
+        field_addr.insert_at_back(block, &ctx);
+        let field_ptr = field_addr.deref(&ctx).get_result(0);
+
+        let load_f1 = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![u32_ty],
+            vec![field_ptr],
+            vec![],
+            0,
+        );
+        load_f1.insert_at_back(block, &ctx);
+        let f1_val = load_f1.deref(&ctx).get_result(0);
+        append_mir_return(&mut ctx, block, vec![f1_val]);
+
+        let expected_llvm_struct = convert_type(&mut ctx, struct_ty).expect("struct llvm type");
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("field_addr after read_unaligned ptr cast must lower cleanly");
+
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(geps.len(), 1, "one field_addr must lower to one GEP");
+        let gep = &geps[0];
+        assert_eq!(
+            gep.src_elem_type(&ctx),
+            expected_llvm_struct,
+            "GEP must index into the four-field struct S, not Unaligned<S>"
+        );
+        assert!(
+            matches!(
+                gep.indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(1)]
+            ),
+            "field f1 must resolve to struct slot 1"
+        );
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, gep.get_operation()),
+            Some(4),
+            "field f1 must retain S's 4-byte alignment, not Unaligned<S>'s align 1"
+        );
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert_eq!(loads.len(), 2, "must lower both Unaligned<S> and f1 loads");
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+            Some(1),
+            "Unaligned<S> load must keep align 1"
+        );
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, loads[1].get_operation()),
+            Some(4),
+            "sibling field f1 load must keep align 4"
+        );
+
+        let module_op = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module, &ctx)
+            .expect("lowered module op");
+        let ptx_ir = llvm_export::export::export_module_to_string(&ctx, &module_op)
+            .expect("PTX LLVM IR export must succeed");
+        assert!(
+            ptx_ir.contains("getelementptr inbounds { i32, i32, i32, i32 }, ptr"),
+            "PTX LLVM IR must GEP into {{ i32, i32, i32, i32 }}:\n{ptx_ir}"
+        );
+        let legacy_ir = llvm_export::export::export_module_to_string_with_config(
+            &ctx,
+            &module_op,
+            &llvm_export::export::NvvmExportConfig::new(
+                llvm_export::export::NvvmIrDialect::LegacyLlvm7,
+            ),
+        )
+        .expect("legacy typed-pointer NVVM IR export must succeed");
+        assert!(
+            legacy_ir.contains("getelementptr inbounds { i32, i32, i32, i32 }"),
+            "legacy NVVM IR must GEP into {{ i32, i32, i32, i32 }}:\n{legacy_ir}"
+        );
+    }
+
+    /// Silent miscompilation guard: when a struct slot pointer is cast to a
+    /// different struct that ALSO has enough fields for `field_index` to stay
+    /// in bounds, a sibling `mir.field_addr` on the original slot must still
+    /// compute its slot, padding offset, and alignment from its stamped
+    /// `aggregate_ty` rather than silently indexing the cast target's layout.
+    #[test]
+    fn field_addr_after_same_arity_ptr_cast_keeps_original_layout_and_alignment() {
+        use dialect_mir::attributes::MirCastKindAttr;
+        use llvm_export::ops::GepIndex;
+
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u16_ty: TypeHandle = IntegerType::get(&ctx, 16, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+
+        // Padded 2-field struct: `{ i8, [7 x i8], i64 }`, decl field 1 -> LLVM slot 2, align 8.
+        let padded_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "PaddedPair".into(),
+            vec!["a".into(), "b".into()],
+            vec![u8_ty, u64_ty],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            8,
+        )
+        .into();
+        // Compact 2-field struct: `{ i16, i16 }`, decl field 1 -> LLVM slot 1, align 2.
+        let compact_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "CompactPair".into(),
+            vec!["x".into(), "y".into()],
+            vec![u16_ty, u16_ty],
+            vec![0, 1],
+            vec![0, 2],
+            4,
+            2,
+        )
+        .into();
+
+        let padded_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, padded_ty, true).into();
+        let compact_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, compact_ty, true).into();
+        let u64_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u64_ty, true).into();
+        let u16_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u16_ty, true).into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![padded_ptr_ty], vec![]);
+        let base = block.deref(&ctx).get_argument(0);
+
+        let cast = Operation::new(
+            &mut ctx,
+            mir::MirCastOp::get_concrete_op_info(),
+            vec![compact_ptr_ty],
+            vec![base],
+            vec![],
+            0,
+        );
+        mir::MirCastOp::new(cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+        cast.insert_at_back(block, &ctx);
+        let cast_ptr = cast.deref(&ctx).get_result(0);
+
+        // Project field 1 off the original pointer (`PaddedPair`, slot 2) AND
+        // field 1 off the cast pointer (`CompactPair`, slot 1).
+        let orig_field =
+            MirFieldAddrOp::build(&mut ctx, base, u64_ptr_ty, 1).expect("orig field_addr build");
+        orig_field.insert_at_back(block, &ctx);
+
+        let cast_field = MirFieldAddrOp::build(&mut ctx, cast_ptr, u16_ptr_ty, 1)
+            .expect("cast field_addr build");
+        cast_field.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        let expected_padded_llvm = convert_type(&mut ctx, padded_ty).expect("padded llvm type");
+        let expected_compact_llvm = convert_type(&mut ctx, compact_ty).expect("compact llvm type");
+        crate::lower_mir_to_llvm(&mut ctx, module).expect("lowering failed");
+
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(geps.len(), 2, "each field_addr must lower to its own GEP");
+
+        assert_eq!(
+            geps[0].src_elem_type(&ctx),
+            expected_padded_llvm,
+            "original base projection must keep PaddedPair's LLVM struct"
+        );
+        assert!(
+            matches!(
+                geps[0].indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(2)]
+            ),
+            "PaddedPair.b must resolve to LLVM slot 2 after the 7-byte padding slot"
+        );
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, geps[0].get_operation()),
+            Some(8),
+            "PaddedPair.b must keep 8-byte alignment"
+        );
+
+        assert_eq!(
+            geps[1].src_elem_type(&ctx),
+            expected_compact_llvm,
+            "cast pointer projection must use CompactPair's LLVM struct"
+        );
+        assert!(
+            matches!(
+                geps[1].indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(1)]
+            ),
+            "CompactPair.y must resolve to LLVM slot 1"
+        );
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, geps[1].get_operation()),
+            Some(2),
+            "CompactPair.y must keep 2-byte alignment"
+        );
+    }
+
+    /// Casting an enum, tuple, or union base pointer to a one-field `Unaligned`
+    /// struct before a sibling `mir.field_addr` must still dispatch to the
+    /// enum/tuple/union layout recorded in `aggregate_ty`.
+    #[test]
+    fn field_addr_on_enum_tuple_and_union_survives_unaligned_ptr_cast() {
+        use dialect_mir::attributes::MirCastKindAttr;
+        use dialect_mir::types::MirUnionType;
+        use llvm_export::ops::GepIndex;
+
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let i8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Signless).into();
+
+        // Enum with two payload fields (indices 0 and 1); index 1 fails against
+        // a 1-field `Unaligned` wrapper if operand history is used.
+        let enum_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "TwoPayloadEnum".into(),
+            u32_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::unit("V0".into()),
+                EnumVariant::new_with_layout(
+                    "V1".into(),
+                    vec![u32_ty, u64_ty],
+                    vec![4, 8],
+                    vec![4, 8],
+                ),
+            ],
+            0,
+            16,
+            8,
+        )
+        .into();
+        let tuple_ty: TypeHandle = MirTupleType::get_with_layout(
+            &mut ctx,
+            vec![u8_ty, u32_ty],
+            vec![1, 0],
+            vec![4, 0],
+            8,
+            4,
+        )
+        .into();
+        let union_ty: TypeHandle = MirUnionType::get(
+            &mut ctx,
+            "PairUnion".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u64_ty],
+            8,
+            8,
+        )
+        .into();
+
+        let make_unaligned = |ctx: &mut Context, name: &str, inner: TypeHandle, size: u64| {
+            TypeHandle::from(MirStructType::get_with_full_layout(
+                ctx,
+                name.into(),
+                vec!["0".into()],
+                vec![inner],
+                vec![0],
+                vec![0],
+                size,
+                1,
+            ))
+        };
+        let unaligned_enum = make_unaligned(&mut ctx, "UnalignedEnum", enum_ty, 16);
+        let unaligned_tuple = make_unaligned(&mut ctx, "UnalignedTuple", tuple_ty, 8);
+        let unaligned_union = make_unaligned(&mut ctx, "UnalignedUnion", union_ty, 8);
+
+        let enum_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, enum_ty, true).into();
+        let tuple_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, tuple_ty, true).into();
+        let union_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, union_ty, true).into();
+        let unaligned_enum_ptr: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, unaligned_enum, true).into();
+        let unaligned_tuple_ptr: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, unaligned_tuple, true).into();
+        let unaligned_union_ptr: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, unaligned_union, true).into();
+        let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+        let u64_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u64_ty, true).into();
+
+        let (module, block) = build_kernel(
+            &mut ctx,
+            vec![enum_ptr_ty, tuple_ptr_ty, union_ptr_ty],
+            vec![],
+        );
+        let enum_base = block.deref(&ctx).get_argument(0);
+        let tuple_base = block.deref(&ctx).get_argument(1);
+        let union_base = block.deref(&ctx).get_argument(2);
+
+        for (base, unaligned_ptr_ty) in [
+            (enum_base, unaligned_enum_ptr),
+            (tuple_base, unaligned_tuple_ptr),
+            (union_base, unaligned_union_ptr),
+        ] {
+            let cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![unaligned_ptr_ty],
+                vec![base],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            cast.insert_at_back(block, &ctx);
+        }
+
+        let enum_field =
+            MirFieldAddrOp::build(&mut ctx, enum_base, u64_ptr_ty, 1).expect("enum field_addr");
+        enum_field.insert_at_back(block, &ctx);
+        let tuple_field =
+            MirFieldAddrOp::build(&mut ctx, tuple_base, u32_ptr_ty, 1).expect("tuple field_addr");
+        tuple_field.insert_at_back(block, &ctx);
+        let union_field =
+            MirFieldAddrOp::build(&mut ctx, union_base, u64_ptr_ty, 1).expect("union field_addr");
+        union_field.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        let expected_enum_map = build_enum_slot_map(&mut ctx, enum_ty).expect("enum slot map");
+        let expected_enum_slot = expected_enum_map.field_slots[1].expect("u64 owns a slot");
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("enum/tuple/union field_addr after Unaligned cast must lower");
+
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(geps.len(), 3, "three field_addrs must lower to three GEPs");
+
+        assert_eq!(
+            geps[0].src_elem_type(&ctx),
+            expected_enum_map.llvm_struct_ty
+        );
+        assert!(
+            matches!(
+                geps[0].indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(slot)] if *slot == expected_enum_slot
+            ),
+            "enum payload field 1 must target its own LLVM slot"
+        );
+        assert!(
+            matches!(
+                geps[1].indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(0)]
+            ),
+            "reordered tuple (u8, u32) field 1 (u32) must target memory slot 0"
+        );
+        assert_eq!(geps[2].src_elem_type(&ctx), i8_ty);
+        assert!(
+            matches!(geps[2].indices(&ctx).as_slice(), [GepIndex::Constant(0)]),
+            "union field 1 must lower to a zero-offset i8 GEP"
+        );
+    }
+
+    /// Direct unit test proving `convert_field_addr` reads `aggregate_ty`
+    /// directly and is completely independent of `OperandsInfo`: it succeeds
+    /// identically when `OperandsInfo` is poisoned with a 1-field `Unaligned`
+    /// pointer type or completely empty.
+    #[test]
+    fn convert_field_addr_reads_aggregate_ty_ignoring_poisoned_and_empty_history() {
+        use llvm_export::ops::GepIndex;
+        use pliron::irbuild::inserter::OpInsertionPoint;
+
+        for poisoned in [true, false] {
+            let mut ctx = make_ctx();
+            let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+            let struct_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "FourU32".into(),
+                vec!["f0".into(), "f1".into(), "f2".into(), "f3".into()],
+                vec![u32_ty, u32_ty, u32_ty, u32_ty],
+                vec![0, 1, 2, 3],
+                vec![0, 4, 8, 12],
+                16,
+                4,
+            )
+            .into();
+            let unaligned_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "UnalignedFourU32".into(),
+                vec!["0".into()],
+                vec![struct_ty],
+                vec![0],
+                vec![0],
+                16,
+                1,
+            )
+            .into();
+
+            let struct_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, struct_ty, true).into();
+            let unaligned_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, unaligned_ty, false).into();
+            let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![struct_ptr_ty], vec![]);
+            let base = block.deref(&ctx).get_argument(0);
+            let field_addr =
+                MirFieldAddrOp::build(&mut ctx, base, u32_ptr_ty, 1).expect("field_addr build");
+            field_addr.insert_at_back(block, &ctx);
+
+            let llvm_ptr_ty: TypeHandle = llvm_types::PointerType::get(&ctx, 0).into();
+            let mut rewriter = DialectConversionRewriter::default();
+            rewriter.set_value_type(&ctx, base, llvm_ptr_ty);
+            rewriter.set_insertion_point(OpInsertionPoint::BeforeOperation(field_addr));
+
+            let operands_info = if poisoned {
+                OperandsInfo::new(vec![(base, vec![struct_ptr_ty, unaligned_ptr_ty])])
+            } else {
+                OperandsInfo::default()
+            };
+
+            let expected_llvm_struct = convert_type(&mut ctx, struct_ty).expect("struct llvm ty");
+            convert_field_addr(&mut ctx, &mut rewriter, field_addr, &operands_info)
+                .expect("convert_field_addr must ignore operand history and use aggregate_ty");
+
+            let body = vec![block];
+            let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+            assert_eq!(geps.len(), 1);
+            assert_eq!(geps[0].src_elem_type(&ctx), expected_llvm_struct);
+            assert!(matches!(
+                geps[0].indices(&ctx).as_slice(),
+                [GepIndex::Constant(0), GepIndex::Constant(1)]
+            ));
+            assert_eq!(
+                llvm_export::ops::address_alignment(&ctx, geps[0].get_operation()),
+                Some(4)
+            );
+            let _ = module;
+        }
+    }
+
+    /// Direct unit test proving `convert_field_addr` fails closed when the
+    /// verified `aggregate_ty` attribute is absent instead of falling back to
+    /// `OperandsInfo`.
+    #[test]
+    fn convert_field_addr_missing_aggregate_ty_fails_closed() {
+        use dialect_mir::attributes::FieldIndexAttr;
+        use pliron::irbuild::inserter::OpInsertionPoint;
+
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let struct_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Pair".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u32_ty],
+            vec![0, 1],
+            vec![0, 4],
+            8,
+            4,
+        )
+        .into();
+        let struct_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, struct_ty, true).into();
+        let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+
+        let (_module, block) = build_kernel(&mut ctx, vec![struct_ptr_ty], vec![]);
+        let base = block.deref(&ctx).get_argument(0);
+        let field_addr = Operation::new(
+            &mut ctx,
+            MirFieldAddrOp::get_concrete_op_info(),
+            vec![u32_ptr_ty],
+            vec![base],
+            vec![],
+            0,
+        );
+        MirFieldAddrOp::new(field_addr).set_attr_field_index(&ctx, FieldIndexAttr(1));
+        field_addr.insert_at_back(block, &ctx);
+
+        let mut rewriter = DialectConversionRewriter::default();
+        rewriter.set_insertion_point(OpInsertionPoint::BeforeOperation(field_addr));
+        let operands_info = OperandsInfo::new(vec![(base, vec![struct_ptr_ty])]);
+        let error = convert_field_addr(&mut ctx, &mut rewriter, field_addr, &operands_info)
+            .expect_err("missing aggregate_ty must fail closed even when OperandsInfo has a type");
+        assert!(
+            error.to_string().contains("aggregate_ty"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// Even when `PtrToPtr` propagates a proved `align 8` address alignment
+    /// from an over-aligned parent field onto its `llvm.bitcast`, loading
+    /// `Unaligned<S>` (`abi_align = 1`) through that bitcast must still clamp
+    /// to `align 1` (`abi.min(proved) = 1.min(8) = 1`) while a sibling
+    /// `field_addr` on the inner struct keeps its own layout and alignment.
+    #[test]
+    fn read_unaligned_on_aligned_field_keeps_align_one_after_bitcast() {
+        use dialect_mir::attributes::MirCastKindAttr;
+        use llvm_export::ops::GepIndex;
+
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let inner_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "InnerFourU32".into(),
+            vec!["f0".into(), "f1".into(), "f2".into(), "f3".into()],
+            vec![u32_ty, u32_ty, u32_ty, u32_ty],
+            vec![0, 1, 2, 3],
+            vec![0, 4, 8, 12],
+            16,
+            4,
+        )
+        .into();
+        let outer_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "AlignedOuter".into(),
+            vec!["pad".into(), "inner".into()],
+            vec![u64_ty, inner_ty],
+            vec![0, 1],
+            vec![0, 8],
+            24,
+            8,
+        )
+        .into();
+        let unaligned_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "UnalignedInnerFourU32".into(),
+            vec!["0".into()],
+            vec![inner_ty],
+            vec![0],
+            vec![0],
+            16,
+            1,
+        )
+        .into();
+
+        let outer_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, outer_ty, true).into();
+        let inner_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, inner_ty, true).into();
+        let unaligned_ptr_ty: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, unaligned_ty, true).into();
+        let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![outer_ptr_ty], vec![u32_ty]);
+        let outer_ptr = block.deref(&ctx).get_argument(0);
+
+        let inner_field =
+            MirFieldAddrOp::build(&mut ctx, outer_ptr, inner_ptr_ty, 1).expect("outer.inner");
+        inner_field.insert_at_back(block, &ctx);
+        let inner_ptr = inner_field.deref(&ctx).get_result(0);
+
+        let to_unaligned = Operation::new(
+            &mut ctx,
+            mir::MirCastOp::get_concrete_op_info(),
+            vec![unaligned_ptr_ty],
+            vec![inner_ptr],
+            vec![],
+            0,
+        );
+        mir::MirCastOp::new(to_unaligned).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+        to_unaligned.insert_at_back(block, &ctx);
+        let unaligned_ptr = to_unaligned.deref(&ctx).get_result(0);
+
+        let unaligned_load = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![unaligned_ty],
+            vec![unaligned_ptr],
+            vec![],
+            0,
+        );
+        unaligned_load.insert_at_back(block, &ctx);
+
+        let f1_field = MirFieldAddrOp::build(&mut ctx, inner_ptr, u32_ptr_ty, 1).expect("inner.f1");
+        f1_field.insert_at_back(block, &ctx);
+        let f1_ptr = f1_field.deref(&ctx).get_result(0);
+
+        let f1_load = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![u32_ty],
+            vec![f1_ptr],
+            vec![],
+            0,
+        );
+        f1_load.insert_at_back(block, &ctx);
+        let f1_val = f1_load.deref(&ctx).get_result(0);
+        append_mir_return(&mut ctx, block, vec![f1_val]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("read_unaligned on aligned field + sibling field_addr must lower");
+
+        let body = kernel_blocks(&ctx, module);
+        let bitcasts = find_all::<llvm::BitcastOp>(&ctx, &body);
+        assert_eq!(bitcasts.len(), 1);
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, bitcasts[0].get_operation()),
+            Some(8),
+            "bitcast inherits the aligned outer.inner GEP address alignment (8)"
+        );
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert_eq!(loads.len(), 2);
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+            Some(1),
+            "Unaligned<S> load must clamp abi_align(1).min(proved(8)) == 1"
+        );
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, loads[1].get_operation()),
+            Some(4),
+            "sibling inner.f1 load must retain align 4"
+        );
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(geps.len(), 2);
+        assert!(matches!(
+            geps[1].indices(&ctx).as_slice(),
+            [GepIndex::Constant(0), GepIndex::Constant(1)]
+        ));
+    }
+
     /// A packed parent can place an enum at an address weaker than the enum's
     /// own ABI alignment. The payload projection must preserve the incoming
     /// address proof instead of replacing it with the enum's nominal alignment.
@@ -1500,4 +2198,5 @@ mod tests {
             "the aggregate load must not claim its natural align 8"
         );
     }
+
 }

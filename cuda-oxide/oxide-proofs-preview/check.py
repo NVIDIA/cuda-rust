@@ -31,6 +31,7 @@ REJECTED = (
     ("RejectedCrossBlockCtaAtomic.lean", "CTA-scoped BlockAtomic on global slice across blocks"),
     ("tests/program/RejectedCrossWarpSyncMaskRace.lean", "cross-warp shared-memory race across sync_mask alone"),
     ("tests/program/Rejected2DNon32RowSyncMaskRace.lean", "2D non-multiple-of-32 row cross-warp sync_mask race"),
+    ("tests/program/Rejected2DRuntimeStrideSwappedBounds.lean", "2D runtime-stride write collision under swapped coordinate bounds"),
 )
 # Refused by the CTA state machine: `decide` evaluates `checkUniformBarriersWith` to `false`.
 REJECTED_BARRIERS = (
@@ -45,6 +46,7 @@ REJECTED_BARRIERS = (
     ("RejectedMbarDoubleInit.lean", "second mbarrier_init without intervening mbarrier_inval"),
     ("RejectedRelaxedClusterDsmem.lean", "relaxed cluster barrier arrive before cross-CTA DSMEM access"),
     ("RejectedCpAsyncUndrainedRead.lean", "cp.async shared read while single group remains in flight"),
+    ("RejectedTmaS2GUndrainedWrite.lean", "TMA S2G shared overwrite while single group remains in flight under wait_group_read(1)"),
 )
 
 

@@ -140,7 +140,7 @@ for name, type_name, before, after in diverging:
     )
 
 # A zero-sized value has no stack slot, so its retained drop glue must get
-# rustc's dangling address for the type (`align as *mut T`) rather than
+# the dangling aligned address (`align as *mut T`) rather than `.local`
 # storage: no alloca in the kernel feeds the call, and the PTX entry keeps no
 # `.local` frame.
 def require_dangling_glue_argument(body, type_name, align, name):

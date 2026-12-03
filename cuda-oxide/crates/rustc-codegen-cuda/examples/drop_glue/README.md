@@ -56,9 +56,9 @@ destructor the proof should accept, and two for zero-sized types (#1755).
   the drop lowers to a plain branch.
 - `zst_drop_probe` and `aligned_zst_drop_probe`: a zero-sized type, the
   second `#[repr(align(64))]`, whose destructor contains `loop {}`. A
-  zero-sized local has no stack slot, so, as in rustc, its drop glue gets
-  the dangling address `align as *mut T` (`NonNull::dangling()`) instead of
-  storage.
+  zero-sized local has no stack slot, so `cuda-oxide` materializes the
+  dangling aligned address `align as *mut T` (`NonNull::dangling()`) instead
+  of allocating `.local` stack storage.
 
 Each probe writes a sentinel before the drop and a different value after
 it. `verify-code-shape.sh` first asserts the importer's decision in the

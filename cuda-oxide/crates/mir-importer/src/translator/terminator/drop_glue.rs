@@ -354,9 +354,9 @@ fn compute_drop_place_address(
     ))
 }
 
-/// Emits the address rustc gives a zero-sized place that has no storage:
-/// `align as *mut T` (`NonNull::dangling()`), reborrowed as `&mut *ptr` when
-/// the drop shim takes `&mut T`. The result has type `pointer_ty`.
+/// Emits an allocation-free dangling address for a zero-sized place with no
+/// stack slot: `align as *mut T` (`NonNull::dangling()`), reborrowed as
+/// `&mut *ptr` when the drop shim takes `&mut T`. The result has type `pointer_ty`.
 ///
 /// Taking a reference to the value instead (`mir.ref`) lowers to an
 /// `alloca {}` plus a store, which forces a `.local` stack frame for a

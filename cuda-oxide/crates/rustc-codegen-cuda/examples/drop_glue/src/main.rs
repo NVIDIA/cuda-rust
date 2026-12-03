@@ -69,23 +69,25 @@ impl Drop for RecursiveDrop {
     }
 }
 
-// Zero-sized types get no stack slot, but their retained drop glue still
-// needs a non-null, aligned `*mut Self` (#1755). The looping body keeps the
-// proof from erasing the drop, so the address has to be materialized. The
-// `align(64)` variant checks that the address follows the type's alignment.
+/// Zero-sized unit type whose non-returning destructor forces drop glue to
+/// remain live without allocating a stack slot (#1755).
 struct ZstLoopingDrop;
 
 impl Drop for ZstLoopingDrop {
+    /// Non-returning body so the drop-elision proof cannot erase the drop call.
     #[allow(clippy::empty_loop)]
     fn drop(&mut self) {
         loop {}
     }
 }
 
+/// Over-aligned (`64`-byte) zero-sized unit type verifying that the synthesized
+/// dangling drop address honors the type's ABI alignment rather than `1`.
 #[repr(align(64))]
 struct AlignedZstLoopingDrop;
 
 impl Drop for AlignedZstLoopingDrop {
+    /// Non-returning body keeping the `64`-byte-aligned ZST drop glue live.
     #[allow(clippy::empty_loop)]
     fn drop(&mut self) {
         loop {}

@@ -176,7 +176,7 @@ pub fn install_official() -> Result<InstallOutcome, String> {
     eprintln!(
         "NVIDIA's CUTLASS compiler bundle is proprietary software governed by the NVIDIA EULA:"
     );
-    eprintln!("  https://docs.nvidia.com/cutlass/media/docs/pythonDSL/license.html");
+    eprintln!("  {}", cutlass_eula_url(&spec));
     eprintln!(
         "Downloading NVIDIA CUTLASS compiler {} ({})...",
         spec.version, spec.platform
@@ -204,6 +204,17 @@ pub fn resolve_official() -> Result<Option<ResolvedCutlass>, String> {
         return Ok(None);
     };
     resolve_at(&install_dir(&managed_root, spec), spec)
+}
+
+/// Build the version-pinned NVIDIA EULA documentation URL for `spec`.
+///
+/// Pins the URL to `spec.version` (rather than `/latest/`) so the printed
+/// license notice always matches the exact CUTLASS compiler release installed.
+fn cutlass_eula_url(spec: &InstallSpec) -> String {
+    format!(
+        "https://docs.nvidia.com/cutlass/{}/media/docs/pythonDSL/license.html",
+        spec.version
+    )
 }
 
 pub fn print_install_outcome(outcome: &InstallOutcome) {
@@ -1080,6 +1091,22 @@ mod tests {
             "aarch64-cu13"
         );
         assert!(official_spec_for("macos", "aarch64").is_none());
+    }
+
+    /// Verify the printed EULA URL is pinned to the exact installed CUTLASS release
+    /// rather than floating on `/latest/` or hitting the retired unversioned path.
+    #[test]
+    fn eula_url_pins_the_installed_cutlass_version() {
+        for spec in [OFFICIAL_X86_64, OFFICIAL_AARCH64] {
+            let url = cutlass_eula_url(&spec);
+            assert_eq!(
+                url,
+                format!(
+                    "https://docs.nvidia.com/cutlass/{CUTLASS_VERSION}/media/docs/pythonDSL/license.html"
+                )
+            );
+            assert!(!url.contains("/latest/"), "{url}");
+        }
     }
 
     /// Verify all pinned official SHA-256 digests are 64 lowercase hex digits

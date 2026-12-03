@@ -393,6 +393,8 @@ pub struct CudaCodegenConfig {
     pub ptx_output_dir: Option<std::path::PathBuf>,
     /// Exact output path for the optional prepared CUTLASS MLIR module.
     pub mlir_output: Option<std::path::PathBuf>,
+    /// Optional explicit MLIR export profile (`CUDA_OXIDE_MLIR_PROFILE`) used when dumping MLIR on the native backend.
+    pub mlir_profile: Option<String>,
     /// Parsed device backend selection, or the configuration error to report.
     pub device_backend: Result<mir_importer::DeviceBackend, String>,
     /// When set, emit device code only for these normalized local crate names.
@@ -425,6 +427,10 @@ impl CudaCodegenConfig {
                 .ok()
                 .map(std::path::PathBuf::from),
             mlir_output: std::env::var_os("CUDA_OXIDE_MLIR_OUTPUT").map(std::path::PathBuf::from),
+            mlir_profile: std::env::var("CUDA_OXIDE_MLIR_PROFILE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             device_backend: device_backend_from_env(),
             device_codegen_crates: parse_device_codegen_crates(
                 std::env::var(reserved_oxide_symbols::DEVICE_CODEGEN_CRATE_ENV)
@@ -450,6 +456,7 @@ impl Default for CudaCodegenConfig {
             dump_llvm_dialect: false,
             ptx_output_dir: None,
             mlir_output: None,
+            mlir_profile: None,
             device_backend: Ok(mir_importer::DeviceBackend::Native),
             device_codegen_crates: None,
         }
@@ -774,12 +781,27 @@ impl CodegenBackend for CudaCodegenBackend {
                         }),
                         output_name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
                         mlir_output: self.config.mlir_output.clone(),
+                        mlir_profile: self.config.mlir_profile.clone(),
                         device_backend: device_backend.clone(),
                         verbose: self.config.verbose,
                         dump_rustc_mir: self.config.dump_rustc_mir,
                         dump_mir_dialect: self.config.dump_mir_dialect,
                         dump_llvm_dialect: self.config.dump_llvm_dialect,
                     };
+
+                // Hold the cross-process pipeline lock across `generate_device_code`
+                // and `write_tile_export_descriptions` so parallel `rustc` runs
+                // for one crate (`--lib` and `--test`) serialize every shared
+                // `<output_dir>/<output_name>.*` file write and readback.
+                let _pipeline_output_lock = mir_importer::pipeline::lock_pipeline_output(
+                    &device_config.output_dir,
+                    &device_config.output_name,
+                )
+                .unwrap_or_else(|error| {
+                    tcx.dcx().fatal(format!(
+                        "[rustc_codegen_cuda] Device codegen failed: {error}"
+                    ))
+                });
 
                 // Run the cuda-oxide pipeline, catching backend panics and
                 // re-emitting them as a cuda-oxide diagnostic. A panic
@@ -1098,6 +1120,7 @@ fn write_device_artifact_object(
     let package_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let legacy_anchor =
         reserved_oxide_symbols::artifact_anchor_symbol(&bundle_name, &package_version);
+    let fallback_symbols = local_foreign_fn_link_symbols(tcx);
     let object = if use_target_specific_anchor {
         let binary_name = std::env::var("CARGO_BIN_NAME").ok();
         let target_anchor = reserved_oxide_symbols::artifact_anchor_symbol_v2(
@@ -1106,16 +1129,46 @@ fn write_device_artifact_object(
             output_name,
             binary_name.as_deref(),
         );
-        oxide_artifacts::build_host_object_for_target_with_legacy_anchor(
+        oxide_artifacts::build_host_object_for_target_with_fallbacks(
             &blob,
             host_target,
             &target_anchor,
-            &legacy_anchor,
+            Some(&legacy_anchor),
+            &fallback_symbols,
         )?
     } else {
-        oxide_artifacts::build_host_object_for_target(&blob, host_target, Some(&legacy_anchor))?
+        oxide_artifacts::build_host_object_for_target_with_fallbacks(
+            &blob,
+            host_target,
+            &legacy_anchor,
+            None,
+            &fallback_symbols,
+        )?
     };
     write_artifact_object(output_dir, output_name, host_target, &object, "embed")
+}
+
+/// Collects the link symbol names of `extern "C"` functions declared in this
+/// crate so Windows COFF artifact objects can emit `/alternatename` fallbacks
+/// for device-only extern declarations (both `#[device] extern "C"` and bare
+/// `extern "C"` libdevice/LTOIR functions).
+fn local_foreign_fn_link_symbols(tcx: TyCtxt<'_>) -> Vec<String> {
+    let mut symbols = std::collections::BTreeSet::new();
+    for id in tcx.hir_crate_items(()).foreign_items() {
+        let def_id = id.owner_id.to_def_id();
+        if matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Fn) {
+            let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+            let name = tcx.symbol_name(instance).name;
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.' | b'@'))
+            {
+                symbols.insert(name.to_string());
+            }
+        }
+    }
+    symbols.into_iter().collect()
 }
 
 fn embedded_compile_options(
@@ -1354,8 +1407,9 @@ fn write_artifact_object(
         .join(&safe_output_name)
         .join(sanitize_path_component(host_target));
     std::fs::create_dir_all(&object_dir)?;
+    let object_extension = embedded_object_extension(host_target);
     let object_path = object_dir.join(format!(
-        "{safe_output_name}.{}.{artifact_id}.{kind}.o",
+        "{safe_output_name}.{}.{artifact_id}.{kind}.{object_extension}",
         std::process::id(),
     ));
     // `SHF_GNU_RETAIN` sits in the ELF `SHF_MASKOS` range (`0x0ff00000`), which
@@ -1369,6 +1423,16 @@ fn write_artifact_object(
     }
     std::fs::write(&object_path, &patched)?;
     Ok(object_path)
+}
+
+/// Returns the relocatable object file extension (`"obj"` on Windows, `"o"` elsewhere)
+/// expected by the host linker for embedded device-artifact objects.
+fn embedded_object_extension(host_target: &str) -> &'static str {
+    if host_target.to_ascii_lowercase().contains("windows") {
+        "obj"
+    } else {
+        "o"
+    }
 }
 
 fn sanitize_path_component(name: &str) -> String {

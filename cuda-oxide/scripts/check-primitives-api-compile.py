@@ -194,6 +194,9 @@ def verify_ir(text, log, evidence):
     issues = [line for line in mma if '"nvvm.tcgen05.mma"' in line]
     require(len(issues) == 8, "expected exactly eight MMA issues")
     require([re.search(r"collectorop<([^>]+)>", line).group(1) for line in issues] == ["fill", "use", "lastuse", "discard"] * 2, "collector sequence changed")
+    desc_ops = [line for line in text.splitlines() if '"nvvm.tcgen05_mma_smem_desc_v2"' in line]
+    require(len(desc_ops) == 3, "expected three tcgen05 shared-memory descriptor operations in module")
+    require("Tcgen05SmemDescriptorBuilder__build" not in text, "residual builder call remained in exported MLIR")
     require(events(mma) == ["nvvm.tcgen05.mma"] * 8 + ["nvvm.tcgen05.ld", "nvvm.tcgen05.wait"], "MMA probe acquired hidden instructions or lost explicit wait")
     constants = dict(re.findall(r'(%v\d+) = "arith.constant"\(\) <\{value = (-?\d+) : i\d+', text))
     operands = lambda line: re.search(r'"[^\"]+"\(([^)]*)\)', line).group(1).split(", ")
@@ -366,7 +369,9 @@ def main():
     common = ["cargo", "build", "--offline", "--target", host, "--message-format=json-render-diagnostics"]
     cli = artifact(run(common + ["-p", "cargo-oxide", "--target-dir", str(tools / "cli")], env, run_dir / "cli.log"), "cargo-oxide")
     backend = artifact(run(common + ["--manifest-path", "crates/rustc-codegen-cuda/Cargo.toml", "--lib", "--target-dir", str(tools / "backend")], env, run_dir / "backend.log"), "rustc_codegen_cuda", ".so")
-    compiler = Path(env.get("CUDA_OXIDE_CUTLASS_COMPILER", str(Path.home() / ".cargo/cuda-oxide/toolchains/cutlass/4.7.0/x86_64-cu13/lib/libCutlassCompiler.so")))
+    import platform as _platform
+    plat_dir = "aarch64-cu13" if _platform.machine() == "aarch64" else "x86_64-cu13"
+    compiler = Path(env.get("CUDA_OXIDE_CUTLASS_COMPILER", str(Path.home() / f".cargo/cuda-oxide/toolchains/cutlass/4.8.1/{plat_dir}/lib/libCutlassCompiler.so")))
     if not compiler.is_file():
         raise RuntimeError(f"pinned CUTLASS compiler not installed: {compiler}")
     mlir = evidence / "primitives.mlir"

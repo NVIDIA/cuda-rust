@@ -390,8 +390,9 @@ fn is_cute_recognition_stub_identity(
 use oxide_tile_export::TileExportDesc;
 use reserved_oxide_symbols::{
     device_base_name, device_extern_base_name, is_current_device_symbol, is_current_kernel_symbol,
-    is_device_extern_symbol, is_device_symbol, is_kernel_symbol, is_legacy_kernel_symbol,
-    is_ptx_merge_required_marker, is_tile_export_meta_symbol, kernel_base_name,
+    is_device_extern_symbol, is_device_symbol, is_exported_device_symbol, is_kernel_symbol,
+    is_legacy_kernel_symbol, is_ptx_merge_required_marker, is_tile_export_meta_symbol,
+    kernel_base_name,
 };
 
 /// Sanitize a symbol name for use as a PTX identifier.
@@ -821,7 +822,7 @@ fn is_ptx_asm_marker_path(fn_path: &str) -> bool {
         || has_arity_suffix(fn_path, "cuda_device::ptx::__ptx_asm_void_")
 }
 
-/// Returns true for the hidden `__unroll_config::<FACTOR>` and
+/// Returns true for the hidden `__unroll_config(factor)` and
 /// `__nounroll_config` marker functions.
 ///
 /// `#[unroll]` / `#[unroll(N)]` / `#[nounroll]` on a loop makes the `#[kernel]`
@@ -858,17 +859,47 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
             | "cuda_device::thread::__launch_contract_config"
             | "cuda_device::__launch_contract_block_config"
             | "cuda_device::thread::__launch_contract_block_config"
+            | "cuda_device::__launch_contract_requires_step_config"
+            | "cuda_device::thread::__launch_contract_requires_step_config"
+            | "cuda_device::__verify_no_oob_idx_config"
+            | "cuda_device::thread::__verify_no_oob_idx_config"
+            | "cuda_device::__verify_disjoint_writes_config"
+            | "cuda_device::thread::__verify_disjoint_writes_config"
+            | "cuda_device::__verify_writes_all_elems_config"
+            | "cuda_device::thread::__verify_writes_all_elems_config"
+            | "cuda_device::__verify_no_oob_shared_config"
+            | "cuda_device::thread::__verify_no_oob_shared_config"
+            | "cuda_device::__verify_no_data_race_config"
+            | "cuda_device::thread::__verify_no_data_race_config"
+            | "cuda_device::__verify_no_global_race_config"
+            | "cuda_device::thread::__verify_no_global_race_config"
+            | "cuda_device::__verify_uniform_barriers_config"
+            | "cuda_device::thread::__verify_uniform_barriers_config"
+            | "cuda_device::__verify_tmem_lifecycle_config"
+            | "cuda_device::thread::__verify_tmem_lifecycle_config"
             | "cuda_device::__grid_constant_config"
             | "cuda_device::thread::__grid_constant_config"
             | "cuda_device::__unchecked_indexing_config"
             | "cuda_device::thread::__unchecked_indexing_config"
     ) || fn_path.strip_prefix("cuda_device::").is_some_and(|path| {
-        path.starts_with("__launch_bounds_config::<")
-            || path.starts_with("thread::__launch_bounds_config::<")
-            || path.starts_with("__launch_contract_config::<")
+        path.starts_with("__launch_contract_config::<")
             || path.starts_with("thread::__launch_contract_config::<")
             || path.starts_with("__launch_contract_block_config::<")
             || path.starts_with("thread::__launch_contract_block_config::<")
+            || path.starts_with("__launch_contract_requires_step_config::<")
+            || path.starts_with("thread::__launch_contract_requires_step_config::<")
+            || path.starts_with("__verify_no_oob_idx_config::<")
+            || path.starts_with("thread::__verify_no_oob_idx_config::<")
+            || path.starts_with("__verify_disjoint_writes_config::<")
+            || path.starts_with("thread::__verify_disjoint_writes_config::<")
+            || path.starts_with("__verify_writes_all_elems_config::<")
+            || path.starts_with("thread::__verify_writes_all_elems_config::<")
+            || path.starts_with("__verify_no_oob_shared_config::<")
+            || path.starts_with("thread::__verify_no_oob_shared_config::<")
+            || path.starts_with("__verify_no_data_race_config::<")
+            || path.starts_with("thread::__verify_no_data_race_config::<")
+            || path.starts_with("__verify_no_global_race_config::<")
+            || path.starts_with("thread::__verify_no_global_race_config::<")
             || path.starts_with("__grid_constant_config::<")
             || path.starts_with("thread::__grid_constant_config::<")
             || path.starts_with("__unchecked_indexing_config::<")
@@ -1311,12 +1342,16 @@ pub fn collect_device_functions<'tcx>(
         }
     }
 
-    // Find standalone device function roots (Phase 2: device functions without kernels).
-    // Only scan when there are NO kernels — when kernels exist, device functions are
-    // already collected transitively via the call graph walk. Tile export
-    // implementations were rooted above and are skipped here so their export
-    // names are not computed twice.
-    if !has_kernels {
+    // Find standalone and explicitly exported device function roots (Phase 2).
+    // When kernels exist, ordinary `#[device]` helpers are collected transitively
+    // via the call-graph walk, while `#[device(export)]` and
+    // `#[device(export_name = "...")]` functions (`is_exported_device_symbol`)
+    // remain roots so external callers (C++ interop, dynamic parallelism,
+    // function tables, or OptiX callable programs) can resolve them as
+    // `.visible .func` definitions alongside kernels. Tile export implementations
+    // were rooted above and are skipped here so their export names are not
+    // computed twice.
+    {
         for cgu in cgus {
             for (item, _data) in cgu.items() {
                 if let MonoItem::Fn(instance) = item
@@ -1330,6 +1365,9 @@ pub fn collect_device_functions<'tcx>(
 
                     // Skip closures inside device functions
                     if raw_name.contains("{closure") || raw_name.contains("::closure") {
+                        continue;
+                    }
+                    if has_kernels && !is_exported_device_symbol(&raw_name) {
                         continue;
                     }
 
@@ -2465,6 +2503,13 @@ impl<'tcx> DeviceCollector<'tcx> {
         // Filter out problematic modules (intentional skip, not an error)
         let path = self.tcx.def_path_str(def_id);
 
+        // `tcgen05_smem_descriptor` has a real body for host code and constant
+        // evaluation. mir-importer replaces every device call to it with the
+        // descriptor operation, so the body never enters device codegen.
+        if path == "cuda_device::tcgen05::tcgen05_smem_descriptor" {
+            return CollectDecision::SkipIntentional;
+        }
+
         // Skip formatting and panic machinery (uses FnPtr types we can't translate)
         if path.contains("::fmt::") || path.contains("::panicking::") {
             return CollectDecision::SkipIntentional;
@@ -3269,7 +3314,8 @@ mod tests {
     #[test]
     fn unroll_markers_match_only_cuda_device_marker_names() {
         for path in [
-            "cuda_device::__unroll_config::<4>",
+            "cuda_device::__unroll_config",
+            "cuda_device::thread::__unroll_config",
             "cuda_device::thread::__unroll_config::<0>",
             "cuda_device::__nounroll_config",
             "cuda_device::thread::__nounroll_config",
@@ -3280,6 +3326,7 @@ mod tests {
             "cuda_device::thread::__nounroll_config_helper",
             "cuda_device::__unroll_configure::<4>",
             "my_kernels::__nounroll_config",
+            "my_kernels::cuda_device::__unroll_config",
             "my_kernels::cuda_device::__unroll_config::<4>",
             "cuda_device::thread::inner::__nounroll_config",
         ] {
@@ -3739,5 +3786,36 @@ mod tests {
             let ascii = "a".repeat(count);
             assert_eq!(truncate_path_for_box(&ascii, 48).chars().count(), 48);
         }
+    }
+}
+
+#[cfg(test)]
+mod exported_device_tests {
+    use super::unsupported_codegen_protocol_root;
+    use reserved_oxide_symbols::{
+        device_base_name, device_export_symbol, device_symbol, is_exported_device_symbol,
+    };
+
+    #[test]
+    fn exported_device_functions_use_explicit_marker_not_name_prefixes() {
+        let exported = format!("my_crate::shaders::{}", device_export_symbol("shade"));
+        let custom = format!(
+            "my_crate::shaders::{}",
+            device_export_symbol("__direct_callable__shade")
+        );
+        let unexported_optix_name = format!(
+            "my_crate::shaders::{}",
+            device_symbol("__direct_callable__shade")
+        );
+
+        assert!(is_exported_device_symbol(&exported));
+        assert!(is_exported_device_symbol(&custom));
+        assert!(!is_exported_device_symbol(&format!("{exported}::closure")));
+        assert!(!is_exported_device_symbol(&unexported_optix_name));
+        assert_eq!(device_base_name(&exported), Some("shade"));
+        assert_eq!(device_base_name(&custom), Some("__direct_callable__shade"));
+        assert!(!unsupported_codegen_protocol_root(&device_export_symbol(
+            "shade"
+        )));
     }
 }

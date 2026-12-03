@@ -197,7 +197,7 @@ impl<T: Copy, const N: usize> RegisterTile<T, N> {
         let mut values = [first; N];
         let mut i = 1;
         while i < N {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             values[i] = f(i);
             i += 1;
         }
@@ -229,7 +229,7 @@ impl<T: Copy, const N: usize> RegisterTile<T, N> {
         let mut accumulator = initial;
         let mut i = 0;
         while i < N {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             accumulator = f(accumulator, self.0[i]);
             i += 1;
         }
@@ -512,6 +512,13 @@ impl BitcastNumeric<crate::numeric::BFloat16, 8, 1> for u128 {
     #[inline(always)]
     fn bitcast_tile(tile: RegisterTile<crate::numeric::BFloat16, 8>) -> RegisterTile<u128, 1> {
         __compiler::register_tile_bitcast::<crate::numeric::BFloat16, u128, 8, 1>(&tile)
+    }
+}
+
+impl BitcastNumeric<crate::numeric::BFloat16, 16, 8> for u32 {
+    #[inline(always)]
+    fn bitcast_tile(tile: RegisterTile<crate::numeric::BFloat16, 16>) -> RegisterTile<u32, 8> {
+        __compiler::register_tile_bitcast::<crate::numeric::BFloat16, u32, 16, 8>(&tile)
     }
 }
 

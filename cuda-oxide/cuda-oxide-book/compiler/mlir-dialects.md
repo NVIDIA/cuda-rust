@@ -303,16 +303,16 @@ they become `call` instructions to `@llvm.nvvm.*` intrinsics.
 
 ### Architecture Coverage
 
-At catalog SHA-256 `63b19efb` (the stamp in every `ops/generated/` file
-header), the dialect holds 589 operations across 42 modules, and they come
+At catalog SHA-256 `e4d998bd` (the stamp in every `ops/generated/` file
+header), the dialect holds 592 operations across 42 modules, and they come
 from two different places. The split is the first thing to know about it,
 because it decides where -- and whether -- you would add one. If the header
-stamp no longer starts with `63b19efb`, the counts on this page predate the
+stamp no longer starts with `e4d998bd`, the counts on this page predate the
 catalog you are reading.
 
 **Hand-written**, directly under `cuda-oxide/crates/dialect-nvvm/src/ops/`. These are the
 ops with bespoke verification or lowering that the intrinsic catalog does not
-describe. There are seven modules and 29 operations:
+describe. There are seven modules and 30 operations:
 
 | Module    | Description                                                 | Ops |
 | :-------- | :---------------------------------------------------------- | --: |
@@ -321,13 +321,13 @@ describe. There are seven modules and 29 operations:
 | `cluster` | Cluster index and cluster-count registers                   |   2 |
 | `debug`   | `assertfail`, `vprintf`                                     |   2 |
 | `grid`    | Cooperative `grid_sync`                                     |   1 |
-| `memory`  | Generic-to-shared address conversion and global stores     |   2 |
+| `memory`  | Generic-to-shared conversion, `tcgen05` descriptors, and global stores |   3 |
 | `wgmma`   | Warpgroup MMA descriptors; bf16/f16 at m64n64k16, bf16/f16 at m64n128k16, tf32 at m64n64k8 |  16 |
 
 **Generated**, under `ops/generated/`, from `intrinsics/catalog.json` by
 `cuda-intrinsics-gen`. Every file there opens with `// @generated ... DO NOT
 EDIT.`, and editing one by hand is undone by the next generator run. This is
-the large majority -- 35 modules and 562 operations, resolved from 1058 catalog
+the large majority -- 35 modules and 562 operations, resolved from 1066 catalog
 entries, since several intrinsics can share one structural op:
 
 | Area                        | Modules                                                                       | Ops |

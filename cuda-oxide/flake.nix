@@ -58,6 +58,104 @@
         # Pinned Rust toolchain (from rust-toolchain.toml)
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
+        # Pinned Lean 4 toolchain (from oxide-proofs-preview/lean-toolchain)
+        leanToolchainSpec = pkgs.lib.strings.trim (builtins.readFile ./oxide-proofs-preview/lean-toolchain);
+        leanVersion =
+          let
+            matched = builtins.match "leanprover/lean4:v([0-9]+\\.[0-9]+\\.[0-9]+)" leanToolchainSpec;
+          in
+          if matched != null then
+            builtins.head matched
+          else
+            throw "Unsupported Lean toolchain '${leanToolchainSpec}' in oxide-proofs-preview/lean-toolchain";
+
+        leanArchives = {
+          "4.33.1" = {
+            "x86_64-linux" = {
+              platform = "linux";
+              hash = "sha256-iQr9GFNw+FZmAluIORSrT0szkTb4yWFntpz7Yq7K8jU=";
+            };
+            "aarch64-linux" = {
+              platform = "linux_aarch64";
+              hash = "sha256-9zU6iyqHQchFWFI+RQVW+aHEXjyvz1Q5nOaMaiTFXwc=";
+            };
+          };
+        };
+
+        leanArchive =
+          leanArchives.${leanVersion}.${system}
+            or (throw "Missing Lean ${leanVersion} archive pin for ${system} in cuda-oxide/flake.nix (update leanArchives after bumping oxide-proofs-preview/lean-toolchain)");
+
+        leanToolchain = pkgs.stdenv.mkDerivation {
+          pname = "lean4";
+          version = leanVersion;
+
+          src = pkgs.fetchurl {
+            url = "https://github.com/leanprover/lean4/releases/download/v${leanVersion}/lean-${leanVersion}-${leanArchive.platform}.tar.zst";
+            inherit (leanArchive) hash;
+          };
+
+          nativeBuildInputs = [
+            pkgs.patchelf
+            pkgs.zstd
+          ];
+
+          dontConfigure = true;
+          dontBuild = true;
+          # Keep Lean's bundled RUNPATH ($ORIGIN/../lib:$ORIGIN/../lib/lean) intact;
+          # rewriting RPATH breaks libleanshared_*.so resolution.
+          dontPatchELF = true;
+          dontStrip = true;
+
+          installPhase = ''
+            runHook preInstall
+
+            mkdir -p "$out/libexec/lean" "$out/bin"
+            cp -a . "$out/libexec/lean/"
+
+            dynamic_linker="$(cat "$NIX_CC/nix-support/dynamic-linker")"
+            for bin in "$out/libexec/lean/bin"/*; do
+              if [ -f "$bin" ] && [ ! -L "$bin" ]; then
+                patchelf --set-interpreter "$dynamic_linker" "$bin" 2>/dev/null || true
+              fi
+            done
+            patchShebangs "$out/libexec/lean/bin"
+
+            # Mirror nixpkgs' elan toolchain fixups while keeping Lean's bundled
+            # clang / ld.lld / llvm-ar out of the devShell PATH.
+            rm -f "$out/libexec/lean/bin/llvm-ar"
+            ln -s "${pkgs.stdenv.cc}/bin/ar" "$out/libexec/lean/bin/llvm-ar"
+
+            printf '%s\n' \
+              "#!${pkgs.runtimeShell}" \
+              "exec \"${pkgs.stdenv.cc}/bin/cc\" \"\$@\" -L\"$out/libexec/lean/lib\"" \
+              > "$out/libexec/lean/bin/cc"
+            chmod 0755 "$out/libexec/lean/bin/cc"
+
+            mv "$out/libexec/lean/bin/leanc" "$out/libexec/lean/bin/leanc.orig"
+            printf '%s\n' \
+              "#!${pkgs.runtimeShell}" \
+              "LEAN_CC=\"''${LEAN_CC:-${pkgs.stdenv.cc}/bin/cc}\" exec -a \"\$0\" \"$out/libexec/lean/bin/leanc.orig\" \"\$@\" -L\"$out/libexec/lean/lib\"" \
+              > "$out/libexec/lean/bin/leanc"
+            chmod 0755 "$out/libexec/lean/bin/leanc"
+
+            mv "$out/libexec/lean/bin/lake" "$out/libexec/lean/bin/lake.orig"
+            printf '%s\n' \
+              "#!${pkgs.runtimeShell}" \
+              "LEAN_CC=\"''${LEAN_CC:-$out/libexec/lean/bin/cc}\" exec -a \"\$0\" \"$out/libexec/lean/bin/lake.orig\" \"\$@\"" \
+              > "$out/libexec/lean/bin/lake"
+            chmod 0755 "$out/libexec/lean/bin/lake"
+
+            for tool in lean lake leanc leanchecker leanir leanmake leantar cadical; do
+              if [ -e "$out/libexec/lean/bin/$tool" ]; then
+                ln -s "../libexec/lean/bin/$tool" "$out/bin/$tool"
+              fi
+            done
+
+            runHook postInstall
+          '';
+        };
+
         # cuda
         cudaSymlinked = pkgs.symlinkJoin {
           name = "cuda-symlinked";
@@ -180,6 +278,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             rustToolchain
+            leanToolchain
 
             llvmPkgs.clang
             llvmPkgs.libclang
@@ -242,6 +341,7 @@
             echo "🦀 cuda-oxide dev environment loaded"
             echo " ✓ CUDA $(nvcc  --version | grep 'release'      | awk '{print $6}' | cut -c 2-)"
             echo " ✓ Rust $(rustc --version |                       awk '{print $2}')"
+            echo " ✓ Lean $(lean  --version |                       awk '{print $3}' | tr -d ',')"
           '';
         };
       }

@@ -23,7 +23,7 @@ major version is older than the toolkit's (a 12.x driver with a 13.x build)
 fails the same way with a "driver too old" message.
 
 :::{note}
-cuda-oxide currently targets **Linux only**. Windows is not supported.
+This page covers **Linux** setup. For native **Windows (`x86_64-pc-windows-msvc`)** setup, see [Windows Setup](windows.md).
 :::
 
 ---
@@ -32,7 +32,7 @@ cuda-oxide currently targets **Linux only**. Windows is not supported.
 
 The repository includes a cuda-oxide devcontainer in `cuda-oxide/.devcontainer/`.
 Using it is the quickest way to get a reproducible development environment with
-CUDA Toolkit 13.0, LLVM 21, Clang 21, and the pinned Rust toolchain already
+CUDA Toolkit 13.0, LLVM 21, Clang 21, Lean 4, and the pinned Rust toolchain already
 installed.
 
 The host does not need the CUDA Toolkit installed. It does need:
@@ -68,15 +68,15 @@ If the host driver is too old, GPU commands such as `nvidia-smi`,
 container. Update the host NVIDIA driver rather than installing a different
 CUDA Toolkit in the container.
 
-If you use the devcontainer, you can skip the manual CUDA, LLVM, Clang, and
-Rust setup sections below.
+If you use the devcontainer, you can skip the manual CUDA, LLVM, Clang, Rust,
+and Lean 4 setup sections below.
 
 ---
 
 ## Nix / flake.nix
 
 The repository also ships `cuda-oxide/flake.nix`, providing a reproducible dev shell
-(CUDA 13, Clang/libclang, and the pinned Rust toolchain with LLVM 23 `llvm-tools`). Requires
+(CUDA 13, Clang/libclang, Lean 4, and the pinned Rust toolchain with LLVM 23 `llvm-tools`). Requires
 [Nix](https://nixos.org/download/) with flakes enabled, an NVIDIA driver on
 the host, and Linux (x86\_64 or aarch64).
 
@@ -108,8 +108,8 @@ nix flake init -t 'github:NVIDIA/cuda-rust?dir=cuda-oxide'
 nix develop
 ```
 
-If you use the Nix flake, you can skip the manual CUDA, LLVM, Clang, and
-Rust setup sections below.
+If you use the Nix flake, you can skip the manual CUDA, LLVM, Clang, Rust, and
+Lean 4 setup sections below.
 
 ---
 
@@ -180,8 +180,9 @@ for the supported driver ranges and PTX limitation.
 
 ## Official CUTLASS compiler (optional)
 
-The high-level CuTe translation backend uses NVIDIA's official CUTLASS 4.7
-compiler library. Install the repository-pinned archive with:
+The high-level CuTe translation backend uses NVIDIA's official CUTLASS 4.8.1
+compiler library (`x86_64` and `aarch64` Linux with CUDA 13). Install the
+repository-pinned archive with:
 
 ```bash
 cargo oxide toolchain install cutlass
@@ -198,7 +199,32 @@ CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir \
 Set `CUDA_OXIDE_CUTLASS_COMPILER` to an absolute
 `libCutlassCompiler.so` path only when intentionally overriding the managed
 installation. The CuTe chapter's [Build with the CUTLASS Compiler](../cute/build-with-cutlass.md)
-page lists the two supported targets, the options and the failure rules.
+page lists the four validated targets (`sm_100a`, `sm_103a`, `sm_107a`, and
+`sm_120a`), the options, and the failure rules.
+
+---
+
+(installation-lean-verifier)=
+
+## Lean 4 verifier (optional)
+
+Kernels annotated with `#[verify(...)]` (preview; see [Provably Safe Kernels](../gpu-safety/verified-kernels.md)) run compile-time safety proofs in Lean 4 against `cuda-oxide/oxide-proofs-preview/`, which pins `leanprover/lean4:v4.33.1` in `cuda-oxide/oxide-proofs-preview/lean-toolchain`. Kernels without `#[verify(...)]` do not need Lean 4.
+
+Both the Dev Container and `nix develop` shell preinstall this toolchain. On a manual host setup, install [Elan](https://github.com/leanprover/elan) (Lean's toolchain manager) with the pinned version:
+
+```bash
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain leanprover/lean4:v4.33.1
+export PATH="$HOME/.elan/bin:$PATH"
+```
+
+Verify that `lake` resolves the toolchain:
+
+```bash
+lake --version
+```
+
+`cargo-oxide` and `lean-exporter` check `PATH` first and fall back to `$ELAN_HOME/bin/lake` or `~/.elan/bin/lake`, and automatically build `cuda-oxide/oxide-proofs-preview/` via `lake build` on first use (or during `cargo oxide setup` / `cargo oxide update`).
 
 ---
 
@@ -358,9 +384,11 @@ The full set, as `cargo oxide --help` reports it:
 | `sanitize` | Build and run an example or project under NVIDIA Compute Sanitizer |
 | `build` | Build an example or project (compile only, don't run) |
 | `fuzz-schedule` | Find schedule-sensitive failures by perturbing an example's generated PTX |
+| `tilelib` | Package a crate's `#[tile_export]` functions as a cuTile tile library |
 | `test` | Run Cargo tests through the cuda-oxide backend |
 | `emit-ltoir` | Compile a crate's device code to a binary LTOIR artifact in one step |
 | `pipeline` | Show the full compilation pipeline (MIR -> PTX/NVVM IR) with verbose output |
+| `lean-export` | Export a kernel's MIR and generated Lean 4 safety proofs |
 | `debug` | Build with debug info and launch `cuda-gdb` |
 | `list` | List the examples bundled with the cuda-oxide workspace |
 | `inspect` | Build an example or project and print the generated PTX |
@@ -446,4 +474,5 @@ If everything is configured correctly, this compiles a Rust kernel to PTX, launc
 - `'stddef.h' file not found` when building host `cuda-bindings` -- install clang dev headers: `sudo apt install clang-21` (or `libclang-common-21-dev`).
 - `cuda.h not found` -- Set `CUDA_TOOLKIT_PATH` to your CUDA install root, or ensure `/usr/local/cuda/include/cuda.h` exists.
 - `rust-src` / `llvm-tools` component missing -- Run `rustup component add rust-src llvm-tools --toolchain 1.99.1`.
+- `could not locate \`lake\` on PATH or at ~/.elan/bin/lake` -- compiling a `#[verify(...)]` kernel requires Lean 4; install it via Elan (see {ref}`Lean 4 verifier <installation-lean-verifier>`), or use `nix develop` / the Dev Container.
 :::

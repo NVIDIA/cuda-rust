@@ -28,6 +28,7 @@ const COMMANDS_SOURCE: &str = concat!(
     include_str!("fmt.rs"),
     include_str!("host_cargo.rs"),
     include_str!("interop.rs"),
+    include_str!("lean_export.rs"),
     include_str!("ltoir.rs"),
     include_str!("materialize.rs"),
     include_str!("passthrough.rs"),
@@ -2363,6 +2364,52 @@ fn inspect_oxide_config_rejects_bad_toml_and_arch() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// `short-pointers = false` becomes `[env] CUDA_OXIDE_NO_SHORT_PTR=1`;
+/// `true` (the default) adds nothing; a non-boolean or a second spelling
+/// through `[env]` is rejected.
+#[test]
+fn short_pointers_config_becomes_the_backend_env() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time before unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "cargo_oxide_config_short_pointers_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    let cargo_dir = root.join(".cargo");
+    std::fs::create_dir_all(&cargo_dir).unwrap();
+    let config = cargo_dir.join("cuda-oxide.toml");
+    let env_of = |text: &str| {
+        std::fs::write(&config, text).unwrap();
+        match inspect_oxide_config(&root) {
+            OxideConfigInspection::Valid { config, .. } => Ok(config.env),
+            OxideConfigInspection::Invalid { errors, .. } => Err(errors),
+            OxideConfigInspection::Missing => panic!("config was written"),
+        }
+    };
+
+    assert_eq!(
+        env_of("short-pointers = false\n").unwrap(),
+        [("CUDA_OXIDE_NO_SHORT_PTR".to_string(), "1".to_string())]
+    );
+    assert!(env_of("short-pointers = true\n").unwrap().is_empty());
+    let errors = env_of("short-pointers = \"no\"\n").unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.contains("must be a boolean")),
+        "{errors:?}"
+    );
+    for value in ["false", "true"] {
+        let errors = env_of(&format!(
+            "short-pointers = {value}\n[env]\nCUDA_OXIDE_NO_SHORT_PTR = \"1\"\n"
+        ))
+        .unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("sets both")), "{errors:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// `default-arch` load-time validation must be exactly as permissive as
 /// the consumers: `parse_nvvm_arch` (NVVM path) accepts `sm_XX`,
 /// `compute_XX`, and bare `XX`, so none of those may fail the load.
@@ -3686,6 +3733,13 @@ fn passthrough_fingerprint_tracks_the_managed_cutlass_library_digest() {
         "changing only the profile must rebuild device code"
     );
     assert_eq!(primitives_profile, fingerprint(&environment));
+    environment.insert(
+        "CUDA_OXIDE_MLIR_PROFILE".into(),
+        b"cuda-device-diag-mlir22".to_vec(),
+    );
+    let diag_profile = fingerprint(&environment);
+    assert_ne!(full_profile, diag_profile);
+    assert_ne!(primitives_profile, diag_profile);
     let before = fingerprint(&environment);
     environment.insert(
         CUTLASS_DIGEST_FINGERPRINT_ENV.to_owned(),
@@ -4079,17 +4133,23 @@ fn format_sm_arch_uses_cuda_target_spelling() {
     assert_eq!(format_sm_arch((10, 1)), "sm_101a");
     assert_eq!(format_sm_arch((10, 3)), "sm_103a");
     assert_eq!(format_sm_arch((12, 0)), "sm_120a"); // consumer Blackwell
+    assert_eq!(format_sm_arch((12, 1)), "sm_121a"); // GB10 / DGX Spark
 }
 
 #[test]
 fn parse_compute_cap_accepts_real_nvidia_smi_output() {
     assert_eq!(parse_compute_cap("12.0\n"), Some((12, 0)));
+    assert_eq!(parse_compute_cap("12.1\n"), Some((12, 1)));
     assert_eq!(parse_compute_cap("7.5\n"), Some((7, 5)));
     assert_eq!(parse_compute_cap("10.3"), Some((10, 3)));
     // End-to-end with format_sm_arch: the values the backend sees.
     assert_eq!(
         format_sm_arch(parse_compute_cap("12.0\n").unwrap()),
         "sm_120a"
+    );
+    assert_eq!(
+        format_sm_arch(parse_compute_cap("12.1\n").unwrap()),
+        "sm_121a"
     );
     assert_eq!(format_sm_arch(parse_compute_cap("7.5\n").unwrap()), "sm_75");
 }
@@ -4479,7 +4539,7 @@ fn setup_outside_the_workspace_refreshes_from_the_dependency_after_a_build_free_
         "backend = \"missing/librustc_codegen_cuda.so\"\n",
     )
     .unwrap();
-    let pinned = root.join(".cargo/missing/librustc_codegen_cuda.so");
+    let pinned = root.join(".cargo").join("missing/librustc_codegen_cuda.so");
 
     let mut ctx = setup_context_in(&root).expect("fixture is a standalone project");
     assert!(!ctx.is_workspace);
@@ -6165,7 +6225,7 @@ fn tilelib_relu_descriptions() -> Vec<oxide_tile_export::TileExportDesc> {
             version: oxide_tile_export::CURRENT_VERSION,
             decl: "relu".into(),
             symbol: "relu_impl".into(),
-            shape: vec![128],
+            shape: Some(vec![128]),
             params: vec![
                 param("x", TileAccess::In, true),
                 param("relu_out", TileAccess::Out, false),
@@ -6177,7 +6237,7 @@ fn tilelib_relu_descriptions() -> Vec<oxide_tile_export::TileExportDesc> {
             version: oxide_tile_export::CURRENT_VERSION,
             decl: "scale_in_place".into(),
             symbol: "scale_in_place_impl".into(),
-            shape: vec![128],
+            shape: Some(vec![128]),
             params: vec![
                 param("x", TileAccess::InOut, false),
                 param("factor", TileAccess::In, true),
@@ -6189,7 +6249,7 @@ fn tilelib_relu_descriptions() -> Vec<oxide_tile_export::TileExportDesc> {
             version: oxide_tile_export::CURRENT_VERSION,
             decl: "warp_sum".into(),
             symbol: "warp_sum_impl".into(),
-            shape: vec![128],
+            shape: Some(vec![128]),
             params: vec![
                 param("x", TileAccess::In, true),
                 param("warp_sum_out", TileAccess::Out, false),
@@ -6294,7 +6354,7 @@ cuda_tile.module @tilelib_relu {
 
 #[test]
 fn tilelib_relu_descriptions_print_as_the_upstream_modules() {
-    let library = TileLibrary::from_descriptions(&tilelib_relu_descriptions())
+    let library = TileLibrary::from_descriptions(&tilelib_relu_descriptions(), false)
         .unwrap()
         .library("tilelib_relu");
     library.verify().unwrap();
@@ -6333,36 +6393,36 @@ fn fragmaps_follow_the_synchronization_and_the_footprint() {
     // One invocation per element; a footprint of F gives N/F invocations of
     // F contiguous elements.
     assert_eq!(
-        fragmap(TileSync::None, 128, 1).unwrap(),
+        oxide_tilebc::describe::fragmap(TileSync::None, 128.into(), 1).unwrap(),
         Layout::flat(&[128, 1, 1], &[1, 0, 0])
     );
     assert_eq!(
-        fragmap(TileSync::None, 128, 4).unwrap(),
+        oxide_tilebc::describe::fragmap(TileSync::None, 128.into(), 4).unwrap(),
         Layout::flat(&[32, 1, 4], &[4, 0, 1])
     );
     // A warp per invocation: 32 participants, one element each, or F
     // contiguous elements each with adjacent lanes adjacent in the tile.
     assert_eq!(
-        fragmap(TileSync::Warp, 128, 1).unwrap(),
+        oxide_tilebc::describe::fragmap(TileSync::Warp, 128.into(), 1).unwrap(),
         Layout::flat(&[4, 32, 1], &[32, 1, 0])
     );
     assert_eq!(
-        fragmap(TileSync::Warp, 256, 4).unwrap(),
+        oxide_tilebc::describe::fragmap(TileSync::Warp, 256.into(), 4).unwrap(),
         Layout::flat(&[2, 32, 4], &[128, 4, 1])
     );
     // The footprint must divide the tile size.
     assert!(
-        fragmap(TileSync::None, 128, 3)
+        oxide_tilebc::describe::fragmap(TileSync::None, 128.into(), 3)
             .unwrap_err()
             .contains("does not divide")
     );
     assert!(
-        fragmap(TileSync::Warp, 64, 4)
+        oxide_tilebc::describe::fragmap(TileSync::Warp, 64.into(), 4)
             .unwrap_err()
             .contains("multiple of 128")
     );
     assert!(
-        fragmap(TileSync::None, 128, 0)
+        oxide_tilebc::describe::fragmap(TileSync::None, 128.into(), 0)
             .unwrap_err()
             .contains("positive")
     );
@@ -6376,7 +6436,7 @@ fn fragmaps_follow_the_synchronization_and_the_footprint() {
         param.footprint = 4;
         param.by_value = false;
     }
-    let library = TileLibrary::from_descriptions(&descriptions)
+    let library = TileLibrary::from_descriptions(&descriptions, false)
         .unwrap()
         .library("lib");
     library.verify().unwrap();
@@ -6401,7 +6461,7 @@ fn fragmaps_follow_the_synchronization_and_the_footprint() {
     // description is refused before the verifier would reject the fragmaps.
     descriptions[1].params[1].footprint = 1;
     descriptions[1].params[1].by_value = true;
-    let error = TileLibrary::from_descriptions(&descriptions).unwrap_err();
+    let error = TileLibrary::from_descriptions(&descriptions, false).unwrap_err();
     assert!(
         error.contains("`x` (footprint 4) and `factor` (footprint 1) differ"),
         "{error}"
@@ -6418,14 +6478,14 @@ fn a_bf16_scalar_passed_by_value_adds_the_frontend_abi_entry() {
     for param in &mut relu.params {
         param.elem = TileElem::BF16;
     }
-    let (_, implementation) = describe_export(relu).unwrap();
+    let (_, implementation) = oxide_tilebc::describe::export(relu).unwrap();
     assert_eq!(
         implementation.frontend_abi,
         vec![("bf16".to_string(), "i16".to_string())]
     );
     // No `sync` means no clause at all, not an explicit `synchronization<none>`.
     assert_eq!(implementation.synchronization, None);
-    let library = TileLibrary::from_descriptions(&descriptions[..1])
+    let library = TileLibrary::from_descriptions(&descriptions[..1], false)
         .unwrap()
         .library("lib");
     library.verify().unwrap();
@@ -6439,7 +6499,7 @@ fn a_bf16_scalar_passed_by_value_adds_the_frontend_abi_entry() {
     // A bf16 behind a pointer travels as a pointer and needs no entry.
     let scale = &mut descriptions[1];
     scale.params[0].elem = TileElem::BF16;
-    let (_, implementation) = describe_export(scale).unwrap();
+    let (_, implementation) = oxide_tilebc::describe::export(scale).unwrap();
     assert!(implementation.frontend_abi.is_empty());
 
     // Unsigned Rust integers are the signless Tile IR integers.
@@ -6447,7 +6507,7 @@ fn a_bf16_scalar_passed_by_value_adds_the_frontend_abi_entry() {
     for param in &mut warp_sum.params {
         param.elem = TileElem::U32;
     }
-    let (func, implementation) = describe_export(warp_sum).unwrap();
+    let (func, implementation) = oxide_tilebc::describe::export(warp_sum).unwrap();
     assert_eq!(func.args[0].ty.element, oxide_tilebc::ScalarType::I32);
     assert_eq!(
         implementation.args[1].fragment.element,
@@ -6732,13 +6792,22 @@ fn tilelib_paths_and_the_tileiras_invocation_follow_the_crate_stem() {
     assert_eq!(
         create_tile_lib_command(Path::new("/opt/cuda/bin/tileiras"), &custom),
         [
-            "/opt/cuda/bin/tileiras",
-            "--preview-create-tile-lib",
-            "--preview-interface=/tmp/cargo-oxide-tilelib/my_lib.iface.tilebc",
-            "--preview-implementation=/tmp/cargo-oxide-tilelib/my_lib.impl.tilebc",
-            "--preview-implementation=/tmp/cargo-oxide-tilelib/my_lib.ltoir",
-            "-o",
-            "out/lib.tilelib",
+            "/opt/cuda/bin/tileiras".to_string(),
+            "--preview-create-tile-lib".to_string(),
+            format!(
+                "--preview-interface={}",
+                dir.join("my_lib.iface.tilebc").display()
+            ),
+            format!(
+                "--preview-implementation={}",
+                dir.join("my_lib.impl.tilebc").display()
+            ),
+            format!(
+                "--preview-implementation={}",
+                dir.join("my_lib.ltoir").display()
+            ),
+            "-o".to_string(),
+            "out/lib.tilelib".to_string(),
         ]
     );
     // tileiras resolves like every other toolkit tool.
@@ -6928,4 +6997,705 @@ fn test_host_linker_reads_project_config_env_and_returns_err() {
     });
     let err = host_linker_rustflags(&ctx).unwrap_err();
     assert!(err.contains("unsupported CUDA_OXIDE_LINKER value"), "{err}");
+}
+
+// =============================================================================
+// cargo oxide tilelib --provider
+// =============================================================================
+
+#[test]
+fn a_static_library_leaves_parametric_exports_out_and_says_so() {
+    let mut descriptions = tilelib_relu_descriptions();
+    descriptions[0].shape = None;
+    let library = TileLibrary::from_descriptions(&descriptions, false).unwrap();
+    assert_eq!(library.funcs.len(), 2);
+    assert_eq!(library.skipped, vec!["relu".to_string()]);
+    // The provider form ships every export, the parametric one as such.
+    let library = TileLibrary::from_descriptions(&descriptions, true).unwrap();
+    assert_eq!(library.funcs.len(), 3);
+    assert!(library.skipped.is_empty());
+    let text = library.library("lib").interface_text();
+    assert!(text.contains("@relu<[N: index]>"), "{text}");
+    assert!(
+        text.contains("@scale_in_place(%x: !cuda_tile.tile<128xf32>"),
+        "{text}"
+    );
+    // Nothing left for a static library is an error that names the way out.
+    for description in &mut descriptions {
+        description.shape = None;
+    }
+    let error = TileLibrary::from_descriptions(&descriptions, false).unwrap_err();
+    assert!(error.contains("--provider"), "{error}");
+}
+
+#[test]
+fn the_generated_provider_crate_names_everything_it_needs() {
+    let manifest = provider_manifest("tilelib_relu", Path::new("/ws/crates/oxide-tile-provider"));
+    for needle in [
+        "name = \"tilelib_relu-provider\"",
+        "name = \"tilelib_relu_provider\"",
+        "crate-type = [\"cdylib\"]",
+        "oxide-tile-provider = { path = \"/ws/crates/oxide-tile-provider\" }",
+        "[workspace]",
+    ] {
+        assert!(manifest.contains(needle), "{needle}\n{manifest}");
+    }
+    let source = provider_lib_source(
+        "tilelib_relu",
+        oxide_tilebc::BytecodeVersion::new(13, 6),
+        true,
+    );
+    for needle in [
+        "oxide_tile_provider::define_provider! {",
+        "name: \"tilelib_relu\",",
+        "descriptions: include_str!(\"../tilelib_relu.tileexports.json\"),",
+        "bytecode_version: (13, 6),",
+        "nvvm_ir: include_str!(\"../tilelib_relu.ll\"),",
+        "fma_contraction: true,",
+    ] {
+        assert!(source.contains(needle), "{needle}\n{source}");
+    }
+    assert_eq!(provider_lib_name("my-lib"), "my_lib_provider");
+    let paths = TileLibraryPaths::new(Path::new("/crate"), "my-lib", None);
+    assert_eq!(
+        provider_tile_lib_command(
+            Path::new("/opt/cuda/bin/tileiras"),
+            &paths,
+            Path::new("/crate/target/oxide-provider/my_lib/target/release/libmy_lib_provider.so"),
+        ),
+        vec![
+            "/opt/cuda/bin/tileiras".to_string(),
+            "--preview-create-tile-lib".to_string(),
+            format!(
+                "--preview-interface={}",
+                Path::new("/crate").join("my_lib.iface.tilebc").display()
+            ),
+            "--preview-implementation=/crate/target/oxide-provider/my_lib/target/release/libmy_lib_provider.so"
+                .to_string(),
+            "-o".to_string(),
+            Path::new("/crate")
+                .join("my_lib.tilelib")
+                .display()
+                .to_string(),
+        ]
+    );
+}
+
+// =============================================================================
+// Per-target extra-rustflags (`[target.<triple>]` tables)
+// =============================================================================
+
+/// A config with the flat list plus one table per workstation triple, the
+/// shape issue #1481 describes.
+fn per_target_config() -> OxideConfig {
+    OxideConfig {
+        extra_rustflags: strings(&["--cfg", "my_device_cfg"]),
+        target_rustflags: BTreeMap::from([
+            (
+                "x86_64-unknown-linux-gnu".to_string(),
+                strings(&["-C", "target-cpu=znver3"]),
+            ),
+            (
+                "aarch64-unknown-linux-gnu".to_string(),
+                strings(&["-C", "target-cpu=native"]),
+            ),
+        ]),
+        ..OxideConfig::default()
+    }
+}
+
+/// An inherited environment holding only `vars`, so no test depends on what
+/// the shell that runs the suite exports.
+fn inherited_env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+    let vars: BTreeMap<String, String> = vars
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    move |key| vars.get(key).map(std::ffi::OsString::from)
+}
+
+/// A host probe that must not run: the triple is known without it.
+fn no_probe(probe: Command) -> Result<String, String> {
+    panic!("unexpected host probe: {probe:?}")
+}
+
+/// A `cargo` command with `args`, standing in for the command a cargo-oxide
+/// subcommand is about to run.
+fn cargo_command(args: &[&str]) -> Command {
+    let mut cmd = Command::new("cargo");
+    cmd.args(args);
+    cmd
+}
+
+#[test]
+fn per_target_extra_rustflags_reach_only_their_triple() {
+    let config = per_target_config();
+    let aarch64 = select_extra_rustflags(
+        &config,
+        &cargo_command(&["build", "--target", "aarch64-unknown-linux-gnu"]),
+        inherited_env(&[]),
+        no_probe,
+    )
+    .unwrap();
+    assert_eq!(
+        aarch64,
+        ["--cfg", "my_device_cfg", "-C", "target-cpu=native"]
+    );
+    let x86 = select_extra_rustflags(
+        &config,
+        &cargo_command(&["build", "--target=x86_64-unknown-linux-gnu"]),
+        inherited_env(&[]),
+        no_probe,
+    )
+    .unwrap();
+    assert_eq!(x86, ["--cfg", "my_device_cfg", "-C", "target-cpu=znver3"]);
+}
+
+#[test]
+fn per_target_extra_rustflags_unlisted_triple_gets_the_flat_list() {
+    let flags = select_extra_rustflags(
+        &per_target_config(),
+        &cargo_command(&["build", "--target", "x86_64-pc-windows-msvc"]),
+        inherited_env(&[]),
+        no_probe,
+    )
+    .unwrap();
+    assert_eq!(flags, ["--cfg", "my_device_cfg"]);
+}
+
+#[test]
+fn flat_extra_rustflags_still_reach_every_triple_without_a_probe() {
+    let config = OxideConfig {
+        extra_rustflags: strings(&["--cfg", "my_device_cfg"]),
+        ..OxideConfig::default()
+    };
+    // No tables: the old behavior, whatever the target, and no `rustc -vV`.
+    for args in [
+        &["build"][..],
+        &["build", "--target", "aarch64-unknown-linux-gnu"],
+        &["build", "--target", "a", "--target", "b"],
+    ] {
+        let flags = select_extra_rustflags(
+            &config,
+            &cargo_command(args),
+            inherited_env(&[("CARGO_BUILD_TARGET", "host-tuple")]),
+            no_probe,
+        )
+        .unwrap();
+        assert_eq!(flags, ["--cfg", "my_device_cfg"], "{args:?}");
+    }
+}
+
+#[test]
+fn per_target_extra_rustflags_follow_the_flat_list() {
+    // Appended, not replacing: rustc keeps the last of repeated `-C` options,
+    // so a table's `target-cpu` beats a top-level one.
+    let config = OxideConfig {
+        extra_rustflags: strings(&["-C", "target-cpu=x86-64-v3", "--cfg", "shared"]),
+        target_rustflags: BTreeMap::from([(
+            "x86_64-unknown-linux-gnu".to_string(),
+            strings(&["-C", "target-cpu=znver3"]),
+        )]),
+        ..OxideConfig::default()
+    };
+    let flags = select_extra_rustflags(
+        &config,
+        &cargo_command(&["build", "--target", "x86_64-unknown-linux-gnu"]),
+        inherited_env(&[]),
+        no_probe,
+    )
+    .unwrap();
+    assert_eq!(
+        flags,
+        [
+            "-C",
+            "target-cpu=x86-64-v3",
+            "--cfg",
+            "shared",
+            "-C",
+            "target-cpu=znver3"
+        ]
+    );
+}
+
+#[test]
+fn build_triple_prefers_target_arg_over_cargo_build_target() {
+    let mut cmd = cargo_command(&["build", "--target", "aarch64-unknown-linux-gnu"]);
+    cmd.env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu");
+    let inherited = inherited_env(&[("CARGO_BUILD_TARGET", "riscv64gc-unknown-linux-gnu")]);
+    assert_eq!(
+        resolve_build_triple(&cmd, &inherited, no_probe).unwrap(),
+        "aarch64-unknown-linux-gnu"
+    );
+}
+
+#[test]
+fn build_triple_ignores_target_dir_and_arguments_after_double_dash() {
+    let cmd = cargo_command(&[
+        "test",
+        "--target-dir",
+        "target/x",
+        "--target-dir=target/y",
+        "--",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+    ]);
+    let inherited = inherited_env(&[("CARGO_BUILD_TARGET", "aarch64-unknown-linux-gnu")]);
+    assert_eq!(
+        resolve_build_triple(&cmd, &inherited, no_probe).unwrap(),
+        "aarch64-unknown-linux-gnu"
+    );
+}
+
+#[test]
+fn build_triple_reads_the_commands_cargo_build_target_before_the_inherited_one() {
+    let mut cmd = cargo_command(&["build"]);
+    cmd.env("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu");
+    let inherited = inherited_env(&[("CARGO_BUILD_TARGET", "aarch64-unknown-linux-gnu")]);
+    assert_eq!(
+        resolve_build_triple(&cmd, &inherited, no_probe).unwrap(),
+        "x86_64-unknown-linux-gnu"
+    );
+
+    let cmd = cargo_command(&["build"]);
+    assert_eq!(
+        resolve_build_triple(&cmd, &inherited, no_probe).unwrap(),
+        "aarch64-unknown-linux-gnu"
+    );
+}
+
+#[test]
+fn build_triple_falls_back_to_the_host_probe() {
+    let mut cmd = cargo_command(&["build"]);
+    cmd.current_dir("/tmp/project")
+        .env("RUSTUP_TOOLCHAIN", "1.99.1")
+        .env_remove("CARGO_BUILD_TARGET");
+    // The command removes CARGO_BUILD_TARGET, so the inherited value is unseen.
+    let inherited = inherited_env(&[("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")]);
+    let mut probes = Vec::new();
+    let triple = resolve_build_triple(&cmd, &inherited, |probe| {
+        probes.push(probe);
+        Ok("aarch64-unknown-linux-gnu".to_string())
+    })
+    .unwrap();
+    assert_eq!(triple, "aarch64-unknown-linux-gnu");
+    let [probe] = probes.as_slice() else {
+        panic!("expected one probe, got {}", probes.len());
+    };
+    assert_eq!(probe.get_program(), OsStr::new("rustc"));
+    assert_eq!(command_args(probe), ["-vV"]);
+    assert_eq!(probe.get_current_dir(), Some(Path::new("/tmp/project")));
+    assert_eq!(
+        command_env(probe, "RUSTUP_TOOLCHAIN").as_deref(),
+        Some("1.99.1")
+    );
+    assert!(
+        probe
+            .get_envs()
+            .any(|(key, value)| key == OsStr::new("CARGO_BUILD_TARGET") && value.is_none())
+    );
+}
+
+#[test]
+fn host_probe_runs_the_compiler_cargo_would_run() {
+    type Vars = &'static [(&'static str, &'static str)];
+    let cases: [(Vars, Vars, &str); 5] = [
+        (&[], &[], "rustc"),
+        (
+            &[],
+            &[("CARGO_BUILD_RUSTC", "/opt/build-rustc")],
+            "/opt/build-rustc",
+        ),
+        (
+            &[],
+            &[
+                ("RUSTC", "/opt/rustc"),
+                ("CARGO_BUILD_RUSTC", "/opt/build-rustc"),
+            ],
+            "/opt/rustc",
+        ),
+        (
+            &[("RUSTC", "/cmd/rustc")],
+            &[("RUSTC", "/opt/rustc")],
+            "/cmd/rustc",
+        ),
+        // An empty RUSTC counts as unset.
+        (
+            &[("RUSTC", "")],
+            &[("CARGO_BUILD_RUSTC", "/opt/build-rustc")],
+            "/opt/build-rustc",
+        ),
+    ];
+    for (command_vars, inherited_vars, expected) in cases {
+        let mut cmd = cargo_command(&["build"]);
+        for (key, value) in command_vars {
+            cmd.env(key, value);
+        }
+        let probe = host_probe_command(&cmd, &inherited_env(inherited_vars));
+        assert_eq!(
+            probe.get_program(),
+            OsStr::new(expected),
+            "{command_vars:?} {inherited_vars:?}"
+        );
+    }
+}
+
+#[test]
+fn host_tuple_names_the_probed_host_and_probes_once() {
+    let cmd = cargo_command(&[
+        "build",
+        "--target",
+        "host-tuple",
+        "--target=x86_64-unknown-linux-gnu",
+        "--target",
+        "host-tuple",
+    ]);
+    let mut probes = 0;
+    let triple = resolve_build_triple(&cmd, &inherited_env(&[]), |_| {
+        probes += 1;
+        Ok("x86_64-unknown-linux-gnu".to_string())
+    })
+    .unwrap();
+    assert_eq!(triple, "x86_64-unknown-linux-gnu");
+    assert_eq!(probes, 1);
+
+    // The same spelling in CARGO_BUILD_TARGET.
+    let flags = select_extra_rustflags(
+        &per_target_config(),
+        &cargo_command(&["build"]),
+        inherited_env(&[("CARGO_BUILD_TARGET", "host-tuple")]),
+        |_| Ok("aarch64-unknown-linux-gnu".to_string()),
+    )
+    .unwrap();
+    assert_eq!(flags, ["--cfg", "my_device_cfg", "-C", "target-cpu=native"]);
+}
+
+#[test]
+fn build_triple_of_a_target_spec_file_is_its_file_stem() {
+    let cmd = cargo_command(&["build", "--target", "specs/my-gpu-host.json"]);
+    assert_eq!(
+        resolve_build_triple(&cmd, &inherited_env(&[]), no_probe).unwrap(),
+        "my-gpu-host"
+    );
+}
+
+#[test]
+fn per_target_extra_rustflags_refuse_two_targets_in_one_command() {
+    let error = select_extra_rustflags(
+        &per_target_config(),
+        &cargo_command(&[
+            "build",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--target",
+            "aarch64-unknown-linux-gnu",
+        ]),
+        inherited_env(&[]),
+        no_probe,
+    )
+    .unwrap_err();
+    assert!(error.contains("more than one target"), "{error}");
+    assert!(error.contains("`x86_64-unknown-linux-gnu`"), "{error}");
+    assert!(error.contains("`aarch64-unknown-linux-gnu`"), "{error}");
+}
+
+#[test]
+fn per_target_extra_rustflags_need_a_known_triple() {
+    let error = select_extra_rustflags(
+        &per_target_config(),
+        &cargo_command(&["build"]),
+        inherited_env(&[]),
+        |_| Err("could not run `rustc -vV`: not found".to_string()),
+    )
+    .unwrap_err();
+    assert!(error.contains("`[target.<triple>]`"), "{error}");
+    assert!(error.contains("could not run `rustc -vV`"), "{error}");
+    assert!(error.contains("--target <triple>"), "{error}");
+
+    let error = select_extra_rustflags(
+        &per_target_config(),
+        &cargo_command(&["build", "--target", "host-tuple"]),
+        inherited_env(&[]),
+        |_| Err("`rustc -vV` printed no `host:` line".to_string()),
+    )
+    .unwrap_err();
+    assert!(error.contains("printed no `host:` line"), "{error}");
+}
+
+#[test]
+fn rustc_host_line_is_read_from_verbose_version_output() {
+    let output = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\n\
+                  commit-hash: 58cf8f9c3\nhost: aarch64-unknown-linux-gnu\n\
+                  release: 1.99.1\nLLVM version: 21.1.0\n";
+    assert_eq!(
+        parse_rustc_host(output).as_deref(),
+        Some("aarch64-unknown-linux-gnu")
+    );
+    assert_eq!(
+        parse_rustc_host("host: x86_64-pc-windows-msvc\r\n").as_deref(),
+        Some("x86_64-pc-windows-msvc")
+    );
+    assert_eq!(parse_rustc_host("rustc 1.99.1\nhost:\n"), None);
+    assert_eq!(parse_rustc_host(""), None);
+}
+
+#[test]
+fn project_config_parser_loads_target_tables() {
+    let root = unique_temp_dir("cargo_oxide_config_target_tables");
+    let cargo_dir = root.join(".cargo");
+    fs::create_dir_all(&cargo_dir).unwrap();
+    fs::write(
+        cargo_dir.join("cuda-oxide.toml"),
+        r#"
+extra-rustflags = ["--cfg", "my_device_cfg"]
+
+[target.x86_64-unknown-linux-gnu]
+extra-rustflags = ["-C", "target-cpu=znver3"]
+
+[target.aarch64-unknown-linux-gnu]
+extra-rustflags = ["-C", "target-cpu=native"]
+
+[target.thumbv7em-none-eabihf]
+"#,
+    )
+    .unwrap();
+
+    let config = load_oxide_config(&root);
+    let expected = per_target_config();
+    assert_eq!(config.extra_rustflags, expected.extra_rustflags);
+    let mut expected_targets = expected.target_rustflags;
+    expected_targets.insert("thumbv7em-none-eabihf".to_string(), Vec::new());
+    assert_eq!(config.target_rustflags, expected_targets);
+
+    let check = check_oxide_config(&root);
+    assert!(!check.failed, "{:?}", check.details);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn project_config_target_table_errors_are_named() {
+    let config_path = Path::new("/project/.cargo/cuda-oxide.toml");
+    let value: toml::Value = toml::from_str(
+        r#"
+[target]
+riscv64gc-unknown-linux-gnu = ["-C", "target-cpu=native"]
+
+[target.'cfg(unix)']
+extra-rustflags = ["-C", "target-cpu=native"]
+
+[target.host-tuple]
+extra-rustflags = []
+
+[target."x86_64 linux"]
+extra-rustflags = []
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=znver3"]
+linker = "clang"
+
+[target.aarch64-unknown-linux-gnu]
+extra-rustflags = "-C target-cpu=native"
+"#,
+    )
+    .unwrap();
+    let errors = parse_config_targets(&value["target"], config_path).unwrap_err();
+    let expected = [
+        "`[target.'cfg(unix)']`: `cfg(...)` keys are not supported",
+        "`[target.host-tuple]`: `host-tuple` is not a triple",
+        "`[target.'x86_64 linux']`: `x86_64 linux` is not a target triple",
+        "`[target.x86_64-unknown-linux-gnu]` field `rustflags` is not supported; \
+         only `extra-rustflags` is; did you mean `extra-rustflags`?",
+        "`[target.x86_64-unknown-linux-gnu]` field `linker` is not supported",
+        "field `target.aarch64-unknown-linux-gnu.extra-rustflags` must be an array of strings",
+        "`[target.riscv64gc-unknown-linux-gnu]` must be a table",
+    ];
+    for needle in expected {
+        assert!(
+            errors.iter().any(|error| error.contains(needle)),
+            "missing {needle:?} in {errors:#?}"
+        );
+    }
+    assert_eq!(errors.len(), expected.len(), "{errors:#?}");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains(&config_path.display().to_string())),
+        "{errors:#?}"
+    );
+
+    let not_a_table = toml::Value::String("x86_64-unknown-linux-gnu".to_string());
+    let errors = parse_config_targets(&not_a_table, config_path).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].contains("field `target` must be a table"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn doctor_reports_malformed_target_tables() {
+    let root = unique_temp_dir("cargo_oxide_doctor_target_tables");
+    let cargo_dir = root.join(".cargo");
+    fs::create_dir_all(&cargo_dir).unwrap();
+    fs::write(
+        cargo_dir.join("cuda-oxide.toml"),
+        r#"
+[target.'cfg(target_arch = "x86_64")']
+extra-rustflags = ["-C", "target-cpu=znver3"]
+"#,
+    )
+    .unwrap();
+
+    let check = check_oxide_config(&root);
+    assert!(check.failed);
+    assert!(
+        check.details.iter().any(|line| line.starts_with('✗')
+            && line.contains("`cfg(...)` keys are not supported")),
+        "{:?}",
+        check.details
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn passthrough_command_appends_the_target_table_after_the_flat_list() {
+    let ctx = test_context(per_target_config());
+    let opts = CargoPassthroughOptions {
+        verbose: false,
+        emit_nvvm_ir: false,
+        arch: Some("sm_90"),
+        features: None,
+        cargo_target_dir: None,
+        device_codegen_crate: None,
+        device_cfgs: &[],
+        no_fmad: false,
+        unchecked_indexing: false,
+        materialize_cubin: false,
+        device_debug: DeviceDebug::Off,
+        debug_assertions: false,
+    };
+    let cargo_args = strings(&["--target", "aarch64-unknown-linux-gnu", "-p", "gpu-app"]);
+    let cmd =
+        passthrough_command_for_test(&ctx, CargoPassthroughSubcommand::Build, &opts, &cargo_args)
+            .unwrap();
+    let encoded = command_env(&cmd, "CARGO_ENCODED_RUSTFLAGS").unwrap();
+    let flags = decoded_rustflags(&encoded);
+    let position = |pair: [&str; 2]| {
+        flags
+            .windows(2)
+            .position(|window| window == pair)
+            .unwrap_or_else(|| panic!("{pair:?} missing from {flags:?}"))
+    };
+    let flat = position(["--cfg", "my_device_cfg"]);
+    let table = position(["-C", "target-cpu=native"]);
+    let backend = flags
+        .iter()
+        .position(|flag| flag.starts_with("-Zcodegen-backend="))
+        .unwrap();
+    assert!(flat < table && table < backend, "{flags:?}");
+    assert!(!flags.contains(&"target-cpu=znver3"), "{flags:?}");
+}
+
+/// The real probe against a fake compiler: its `host:` line is read, and a
+/// compiler that fails is a named error rather than a guessed triple.
+#[cfg(unix)]
+#[test]
+fn host_probe_reads_a_fake_compilers_host_line() {
+    let root = unique_temp_dir("cargo_oxide_host_probe");
+    fs::create_dir_all(&root).unwrap();
+    let working = root.join("rustc-ok");
+    write_tool(
+        &working,
+        "#!/bin/sh\n[ \"$1\" = -vV ] || exit 2\nprintf 'rustc 1.99.1\\nhost: aarch64-unknown-linux-gnu\\n'\n",
+    );
+    let failing = root.join("rustc-fail");
+    write_tool(&failing, "#!/bin/sh\nexit 3\n");
+
+    let mut cmd = cargo_command(&["build"]);
+    cmd.env("RUSTC", &working).env_remove("CARGO_BUILD_TARGET");
+    let flags = configured_rustflags_for_command(&per_target_config(), &cmd).unwrap();
+    assert_eq!(flags, ["--cfg", "my_device_cfg", "-C", "target-cpu=native"]);
+
+    let mut cmd = cargo_command(&["build"]);
+    cmd.env("RUSTC", &failing).env_remove("CARGO_BUILD_TARGET");
+    let error = configured_rustflags_for_command(&per_target_config(), &cmd).unwrap_err();
+    assert!(error.contains("-vV` failed"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_prebuilds_lean_proof_library_when_lake_is_available_and_warns_on_failure() {
+    use crate::backend;
+    let root = unique_temp_dir("cargo_oxide_lean_prebuild");
+    let codegen_crate = root.join("crates/rustc-codegen-cuda");
+    let lean_dir = root.join("oxide-proofs-preview");
+    let bin_dir = root.join("bin");
+    let elan_home = root.join("elan");
+    fs::create_dir_all(&codegen_crate).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(elan_home.join("bin")).unwrap();
+
+    // Without `oxide-proofs-preview/lakefile.toml`, prebuild skips cleanly.
+    assert_eq!(
+        backend::lean_package_dir_for_codegen_crate(&codegen_crate),
+        None
+    );
+
+    fs::create_dir_all(&lean_dir).unwrap();
+    fs::write(lean_dir.join("lakefile.toml"), "name = \"CudaOxide\"\n").unwrap();
+    assert_eq!(
+        backend::lean_package_dir_for_codegen_crate(&codegen_crate).as_deref(),
+        Some(lean_dir.as_path())
+    );
+
+    // Without `lake`, prebuild skips cleanly rather than failing non-verify setups.
+    assert_eq!(
+        backend::find_lake_executable_with_env(Some(bin_dir.as_os_str()), None, None),
+        None
+    );
+    assert_eq!(
+        backend::prebuild_lean_proofs_with_lake(&codegen_crate, None),
+        backend::LeanPrebuildOutcome::Skipped
+    );
+
+    // `ELAN_HOME/bin/lake` fallback resolves when `PATH` has no `lake`.
+    let elan_lake = elan_home.join("bin/lake");
+    write_tool(
+        &elan_lake,
+        "#!/bin/sh\n[ \"$1\" = build ] || exit 2\nprintf ok > built.marker\n",
+    );
+    assert_eq!(
+        backend::find_lake_executable_with_env(
+            Some(bin_dir.as_os_str()),
+            Some(elan_home.as_os_str()),
+            None,
+        )
+        .as_deref(),
+        Some(elan_lake.as_path())
+    );
+    assert_eq!(
+        backend::prebuild_lean_proofs_with_lake(&codegen_crate, Some(&elan_lake)),
+        backend::LeanPrebuildOutcome::Built(lean_dir.clone())
+    );
+    assert!(lean_dir.join("built.marker").is_file());
+
+    // A failing `lake build` reports `Failed` (non-fatal warning during setup/update).
+    let failing_lake = bin_dir.join("lake");
+    write_tool(
+        &failing_lake,
+        "#!/bin/sh\necho 'toolchain download failed' >&2\nexit 1\n",
+    );
+    match backend::prebuild_lean_proofs_with_lake(&codegen_crate, Some(&failing_lake)) {
+        backend::LeanPrebuildOutcome::Failed {
+            lean_dir: reported,
+            reason,
+        } => {
+            assert_eq!(reported, lean_dir);
+            assert!(reason.contains("toolchain download failed"), "{reason}");
+        }
+        other => panic!("expected Failed outcome, got {other:?}"),
+    }
+
+    fs::remove_dir_all(root).unwrap();
 }

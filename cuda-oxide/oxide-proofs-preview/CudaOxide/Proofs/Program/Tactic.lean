@@ -39,7 +39,7 @@ elab "mir_def_sym_table " f:ident : command => do
     let ns ← getCurrNamespace                             -- Read current namespace (`CudaOxide.Generated`)
     let fExpr ← Term.elabTerm (← `($f:ident)) (some (mkConst ``MirFunc)) -- Resolve `mirFunc` identifier to an `Expr`
     let fVal ← unsafe evalExpr MirFunc (mkConst ``MirFunc) fExpr -- Evaluate `mirFunc` into a native compiled value
-    let tblVal := inferSymTable fVal                      -- Run `inferSymTable` once in compiled native code
+    let tblVal := stabilizeSymTable fVal (inferSymTable fVal) -- Infer + stabilize `symTable` in compiled native code
     let invTy := mkConst ``SymBlockInv
     let mut invConsts : Array Expr := #[]
     for h : i in [0 : tblVal.length] do                   -- Emit one small `symInv_i` constant per basic block

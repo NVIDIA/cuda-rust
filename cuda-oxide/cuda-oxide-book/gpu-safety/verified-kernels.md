@@ -117,11 +117,13 @@ cuda-oxide translates the kernel instruction by instruction before loop unrollin
 
 ### Trusted Computing Base
 
-Lean 4 checks every proof from scratch and rejects anything that leaves a gap or adds custom assumptions. Everything outside that proof check is part of the **Trusted Computing Base (TCB)**:
-- **MIR import and SSA promotion**: Lowering Rust into compiler IR and turning stack variables into SSA registers (`--device-debug` skips SSA promotion and is rejected on `#[verify]` modules; pass `--lineinfo` for source-line info instead).
-- **The Lean transcriber**: Copying basic blocks and control-flow ops into Lean 4, and stopping immediately if it sees an unsupported instruction or attribute.
-- **Downstream lowering**: Deleting proven bounds checks, unrolling loops, and generating LLVM IR and PTX after verification passes.
-- **Host launch checks and CUDA runtime**: Checking block sizes and buffer lengths on the CPU before launching the kernel.
+Lean 4 checks every proof from scratch and rejects anything that leaves a gap or adds custom assumptions. Keep two boundaries in mind when reading a verification result:
+- **Safety scope (not functional math)**: `#[verify(...)]` proves memory bounds, thread/shared race freedom, barrier convergence, and async hardware lifecycles (`mbarrier`, TMA, `tcgen05` / `TMEM`) so proven bounds checks can be erased safely. It does **not** prove functional correctness of floating-point values, numerical rounding, or tail-loop math formulas.
+- **Trusted Computing Base (TCB)**:
+  - **MIR import and SSA promotion**: `rustc`, `mir-importer`, and `mem2reg` lowering Rust into compiler IR and promoting stack variables to SSA registers (`--device-debug` skips SSA promotion and is rejected on `#[verify]` modules; pass `--lineinfo` for source-line info instead).
+  - **The Lean transcriber and kernel**: `lean-exporter` copying `PostMem2Reg` basic blocks 1-to-1 into Lean 4 (failing closed on unsupported ops) and the Lean 4 proof kernel checking the generated theorems.
+  - **Downstream lowering (`Emitted PTX`)**: Deleting proven bounds checks, unrolling loops, and lowering through `mir-lower`, LLVM / `libNVVM`, and `ptxas` after verification passes.
+  - **Host launch checks and CUDA driver**: Checking block sizes and `requires` buffer lengths on the CPU before launching the kernel on the GPU.
 
 ---
 

@@ -482,11 +482,87 @@ fn validate_4096_walsh(
     println!(
         "PASSED: Lean-verified gemm_sol_clc_multicast_4_stage_pipeline_large 8192x4096x64 (all 33,554,432 BF16 elements exact!)"
     );
+
+    // Validate wave-tail height fallback when `tiles_m < num_convert` (`2048^2 x 64` and `12288^2 x 64`).
+    for (m_edge, n_edge, use_large_edge) in [(2048usize, 2048usize, false), (12288, 12288, true)] {
+        let ha: Vec<u16> = (0..m_edge)
+            .flat_map(|i| (0..K_LARGE).map(move |kk| f16::from_f32(fp6(r6(i), kk)).to_bits()))
+            .collect();
+        let hb: Vec<u16> = (0..n_edge)
+            .flat_map(|j| (0..K_LARGE).map(move |kk| f16::from_f32(fp6(c6(j), kk)).to_bits()))
+            .collect();
+        let da = DeviceBuffer::from_host(stream, &ha)?;
+        let db = DeviceBuffer::from_host(stream, &hb)?;
+        let at = encode_tma_2d_f16_swizzled(&da, K_LARGE as u64, m_edge as u64, 64, 128)?;
+        let bt = encode_tma_2d_f16_swizzled(&db, K_LARGE as u64, n_edge as u64, 64, 128)?;
+        let dout = DeviceBuffer::from_host(stream, &vec![u32::MAX; m_edge * n_edge / 2])?;
+        let tm = (m_edge / 256) as u32;
+        let tn = (n_edge / 128) as u32;
+        let tot = (tm * (tn / 2)).div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
+        let cfg_edge = LaunchConfig1D::new(tot * 2, 192, 0);
+        if use_large_edge {
+            let ct = encode_tma_2d_bf16_out(&dout, n_edge as u64, m_edge as u64, 16, 16)?;
+            let prep_e = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline_large(cfg_edge)?;
+            unsafe {
+                module.gemm_sol_clc_multicast_4_stage_pipeline_large(
+                    stream,
+                    &prep_e,
+                    at,
+                    bt,
+                    ct,
+                    n_edge as u32,
+                    K_LARGE as u32,
+                    tm,
+                    tn,
+                )?;
+            }
+        } else {
+            let bt_tail = encode_tma_2d_f16_swizzled(&db, K_LARGE as u64, n_edge as u64, 64, 96)?;
+            let ct = encode_tma_2d_bf16_out(&dout, n_edge as u64, m_edge as u64, 64, 32)?;
+            let prep_e = module.prepare_gemm_sol_clc_multicast_4_stage_pipeline(cfg_edge)?;
+            unsafe {
+                module.gemm_sol_clc_multicast_4_stage_pipeline(
+                    stream,
+                    &prep_e,
+                    at,
+                    bt,
+                    bt_tail,
+                    ct,
+                    n_edge as u32,
+                    K_LARGE as u32,
+                    tm,
+                    tn,
+                )?;
+            }
+        }
+        stream.synchronize()?;
+        let got_edge = dout.to_host_vec(stream)?;
+        for row in 0..m_edge {
+            for col in 0..n_edge {
+                let word = got_edge[(row * n_edge + col) / 2];
+                let got = if col % 2 == 0 {
+                    (word & 0xFFFF) as u16
+                } else {
+                    (word >> 16) as u16
+                };
+                if got != exp_lg[(r6(row) ^ c6(col)) as usize] {
+                    return Err(
+                        format!("{m_edge}x{n_edge}x{K_LARGE} mismatch at C[{row},{col}]").into(),
+                    );
+                }
+            }
+        }
+        println!(
+            "PASSED: Lean-verified {m_edge}x{n_edge}x{K_LARGE} wave-tail height fallback (all {} BF16 elements exact!)",
+            m_edge * n_edge
+        );
+    }
     Ok(())
 }
 
-/// Validate `gemm_sol_clc_multicast_4_stage_pipeline` bit-for-bit on `4096 x 4096 x k` for short
-/// `K` multiples of `64` (`K = 64, 128, 192, 256, 512`) using 6-bit orthogonal Walsh codes.
+/// Validate `gemm_sol_clc_multicast_4_stage_pipeline` and `gemm_sol_short_k_m128n256` bit-for-bit on
+/// `4096 x 4096 x k` (`K = 64, 128, 192, 256, 512`) using 8-bit (`256`-period) codes so adjacent `128`-row
+/// persistent tiles never share identical values, plus `2048^2 x 64` and `12288^2 x 64` wave-tail shapes.
 fn validate_4096_short_k_walsh(
     stream: &CudaStream,
     module: &kernels::LoadedModule,
@@ -495,24 +571,25 @@ fn validate_4096_short_k_walsh(
     const M: usize = 4096;
     assert!(
         k >= 64 && k.is_multiple_of(64),
-        "6-bit Walsh validator requires K >= 64 and divisible by 64"
+        "short-K validator requires K >= 64 and divisible by 64"
     );
-    let k_code = |kk: usize| -> u32 { ((kk as u32).wrapping_mul(37).wrapping_add(11)) & 0x3F };
-    let r_code = |r: usize| -> u32 { ((r as u32).wrapping_mul(29).wrapping_add(19)) & 0x3F };
-    let c_code = |c: usize| -> u32 { ((c as u32).wrapping_mul(43).wrapping_add(53)) & 0x3F };
-    let fp =
-        |pos: u32, kk: usize| -> f32 { (7 - 2 * (pos ^ k_code(kk)).count_ones() as i32) as f32 };
+    let k_code = |kk: usize| -> u32 { ((kk as u32).wrapping_mul(251).wrapping_add(17)) & 0xFF };
+    let r_code = |r: usize| -> u32 { ((r as u32).wrapping_mul(197).wrapping_add(101)) & 0xFF };
+    let c_code = |c: usize| -> u32 { ((c as u32).wrapping_mul(109).wrapping_add(213)) & 0xFF };
+    let fp_i64 = |pos: u32, kk: usize| -> i64 { 9 - 2 * (pos ^ k_code(kk)).count_ones() as i64 };
 
     let host_a: Vec<u16> = (0..M)
-        .flat_map(|i| (0..k).map(move |kk| f16::from_f32(fp(r_code(i), kk)).to_bits()))
+        .flat_map(|i| (0..k).map(move |kk| f16::from_f32(fp_i64(r_code(i), kk) as f32).to_bits()))
         .collect();
     let host_b: Vec<u16> = (0..M)
-        .flat_map(|j| (0..k).map(move |kk| f16::from_f32(fp(c_code(j), kk)).to_bits()))
+        .flat_map(|j| (0..k).map(move |kk| f16::from_f32(fp_i64(c_code(j), kk) as f32).to_bits()))
         .collect();
-    let expected_by_xor: Vec<u16> = (0..64)
-        .map(|d| {
-            let score = 7 - 2 * (d as u32).count_ones() as i64;
-            bf16::from_f32((k as i64 * score) as f32).to_bits()
+    let expected_pair: Vec<u16> = (0..256u32)
+        .flat_map(|rc| {
+            (0..256u32).map(move |cc| {
+                let dot: i64 = (0..k).map(|kk| fp_i64(rc, kk) * fp_i64(cc, kk)).sum();
+                bf16::from_f32(dot as f32).to_bits()
+            })
         })
         .collect();
 
@@ -558,7 +635,7 @@ fn validate_4096_short_k_walsh(
             } else {
                 (word >> 16) as u16
             };
-            let exp_bits = expected_by_xor[(r_code(row) ^ c_code(col)) as usize];
+            let exp_bits = expected_pair[(r_code(row) as usize) * 256 + (c_code(col) as usize)];
             if got_bits != exp_bits {
                 return Err(format!(
                     "short_k_m128n256 mismatch at C[{row},{col}] (K={k}): got {} vs expected {}",
@@ -598,7 +675,7 @@ fn validate_4096_short_k_walsh(
             } else {
                 (word >> 16) as u16
             };
-            let exp_bits = expected_by_xor[(r_code(row) ^ c_code(col)) as usize];
+            let exp_bits = expected_pair[(r_code(row) as usize) * 256 + (c_code(col) as usize)];
             if got_bits != exp_bits {
                 return Err(format!(
                     "mismatch at C[{row},{col}] (K={k}): got {} vs expected {}",

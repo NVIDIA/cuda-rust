@@ -535,7 +535,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
             listSubsumes_set hspS s hsp, hpt⟩,
             listSubsumes_set (sub := fun x y => !x || y) rfl s hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
             listSubsumes_set hs2gpS s hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
-  | cpAsyncCommitGroup | cpAsyncWaitGroup _ =>            -- Case 2h: `cp.async` group commit/wait markers
+  | cpAsyncCommitGroup | cpAsyncWaitGroup _ | s2gFlipStage _ | s2gResetStage _ | s2gExitParity _ _ => -- Case 2h: markers
       dsimp only [stepOp] at hstep ⊢
       injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
   | proxyFenceAsyncShared =>                              -- Case 3: `fence_proxy_async_shared_cta()` flushes generic writes to `.clean`

@@ -346,12 +346,21 @@ mod kernels {
                 let num_waves = (wide_total + (B200_CLUSTER_PAIRS - 1)) / B200_CLUSTER_PAIRS;
                 let work_total = num_waves * B200_CLUSTER_PAIRS;
                 let num_convert = work_total - wide_total;
-                let full_tiles = wide_total - 3 * num_convert;
-                let head_cols = if tiles_m == 16 {
-                    wide_tiles_n - 9
+                let tail_cols: u32 = if tiles_m == 16 { 9 } else { 3 };
+                let max_convert: u32 = if tiles_m == 16 { 48 } else { tiles_m };
+                let can_convert =
+                    num_convert > 0 && wide_tiles_n >= tail_cols && num_convert <= max_convert;
+                let head_cols = if can_convert {
+                    wide_tiles_n - tail_cols
                 } else {
-                    wide_tiles_n - 3
+                    wide_tiles_n
                 };
+                let full_tiles = if can_convert {
+                    wide_total - 3 * num_convert
+                } else {
+                    wide_total
+                };
+                let total_work = if can_convert { work_total } else { wide_total };
                 let head_tiles = tiles_m * head_cols;
                 let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
@@ -360,7 +369,7 @@ mod kernels {
 
                 loop {
                     let clc_parity = clc_iter & 1;
-                    if raw_tile_idx < work_total {
+                    if raw_tile_idx < total_work {
                         let (tile_m, col_bf16_base, tile_kind) = if raw_tile_idx < head_tiles {
                             let group_tiles = swizzle_g * tiles_m;
                             let group = raw_tile_idx / group_tiles;
@@ -712,6 +721,11 @@ mod kernels {
                             );
                             cp_async_bulk_commit_group();
                         }
+                    } else {
+                        if lane_id == 0 {
+                            cp_async_bulk_wait_group_read(0);
+                        }
+                        warp::sync_mask(u32::MAX);
                     }
                     chunk += 1;
                 }
@@ -887,8 +901,12 @@ mod kernels {
                 let num_waves = (wide_total + (B200_CLUSTER_PAIRS - 1)) / B200_CLUSTER_PAIRS;
                 let work_total = num_waves * B200_CLUSTER_PAIRS;
                 let num_convert = work_total - wide_total;
-                let full_tiles = wide_total - 7 * num_convert;
-                let head_cols = wide_tiles_n - 7;
+                let can_convert = num_convert > 0 && wide_tiles_n >= 7 && num_convert <= tiles_m;
+                let (head_cols, full_tiles, total_work) = if can_convert {
+                    (wide_tiles_n - 7, wide_total - 7 * num_convert, work_total)
+                } else {
+                    (wide_tiles_n, wide_total, wide_total)
+                };
                 let head_tiles = tiles_m * head_cols;
                 let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
@@ -897,7 +915,7 @@ mod kernels {
 
                 loop {
                     let clc_parity = clc_iter & 1;
-                    if raw_tile_idx < work_total {
+                    if raw_tile_idx < total_work {
                         let (tile_m, col_bf16_base, tile_kind) = if raw_tile_idx < head_tiles {
                             let group_tiles = swizzle_g * tiles_m;
                             let group = raw_tile_idx / group_tiles;
@@ -1394,7 +1412,8 @@ mod kernels {
         let num_waves = (wide_total + (B200_SMS - 1)) / B200_SMS;
         let work_total = num_waves * B200_SMS;
         let num_convert = work_total - wide_total;
-        let use_tail_n192 = num_convert > 0 && wide_tiles_n >= 9;
+        let use_tail_n192 =
+            num_convert > 0 && wide_tiles_n >= 9 && num_convert <= tiles_m128 * 3;
         let (head_cols, full_tiles, total_work) = if use_tail_n192 {
             (wide_tiles_n - 9, wide_total - 3 * num_convert, work_total)
         } else {
@@ -1703,6 +1722,11 @@ mod kernels {
                             );
                             cp_async_bulk_commit_group();
                         }
+                    } else {
+                        if lane_id == 0 {
+                            cp_async_bulk_wait_group_read(0);
+                        }
+                        warp::sync_mask(u32::MAX);
                     }
                     chunk += 1;
                 }

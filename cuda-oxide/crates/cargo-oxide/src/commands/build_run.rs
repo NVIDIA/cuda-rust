@@ -122,7 +122,7 @@ pub fn codegen_run(
     println!("  (a custom --profile takes the pins as --config profile.<name>.<key>=<value>)");
     println!();
 
-    touch_main_rs(&example_dir);
+    touch_project_sources(ctx, &example_dir);
 
     let mut cmd = Command::new("cargo");
     cmd.args(["run", "--release"]).current_dir(&example_dir);
@@ -267,7 +267,7 @@ pub fn codegen_sanitize(
     println!("Compute Sanitizer tool: {tool}");
     println!();
 
-    touch_main_rs(&example_dir);
+    touch_project_sources(ctx, &example_dir);
     let binary = codegen_build_host_binary(
         ctx,
         example,
@@ -388,7 +388,7 @@ pub fn codegen_build(
     println!("=========================================");
     println!();
 
-    touch_main_rs(&example_dir);
+    touch_project_sources(ctx, &example_dir);
 
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release"]).current_dir(&example_dir);

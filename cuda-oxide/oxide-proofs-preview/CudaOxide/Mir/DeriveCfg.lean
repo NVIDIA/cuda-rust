@@ -145,17 +145,18 @@ def evalRhsRange (cdx : Nat) (lkC : Nat → Option Nat) (lkR : Nat → Option (N
           | _, _ => none
       | _ => none
 
-/-- Compute the maximum number of CTAs in `0 .. cdx - 1` targeting the same peer rank under `rOpt`. -/
+/-- Compute the proven maximum number of CTAs in `0 .. cdx - 1` uniformly targeting the same
+    peer rank under `rOpt` (`1` whenever `rOpt` is unmodeled, thread-dependent, or out of bounds). -/
 def maxPeerFanIn (cdx : Nat) (rOpt : Option IdxExpr) : Nat :=
   if cdx ≤ 1 then 1
   else
     match rOpt with
-    | none => cdx
+    | none => 1
     | some e =>
-        if !e.isClusterOnly then cdx
+        if !e.isClusterOnly then 1
         else
           let targets := (List.range cdx).map fun cr => e.eval 0 0 0 cr
-          if targets.any (· ≥ cdx) then cdx
+          if targets.any (· ≥ cdx) then 1
           else
             (List.range cdx).foldl (fun mx r => max mx (targets.filter (· == r)).length) 1
 
@@ -886,12 +887,213 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
                     else
                       (.unknown, .unknown)
         { ops := ops, condVarOpt := cvOpt, succs := [(c0, tBlk), (c1, fBlk)] }
+  -- Detect 0-seeded 2-stage `S2G` alternating rings (`stage ∈ {0, 1}` scaled by `size / 2`):
+  let (twoStageSids, blocksWithFlips) : List Nat × List CfgBlock :=
+    let s2gSids := rawBlocks.foldl (fun acc blk =>
+      blk.ops.foldl (fun a op =>
+        match op with
+        | .tmaCopyS2G s => insertSortedNat s a
+        | _ => a) acc) []
+    if s2gSids.isEmpty then ([], rawBlocks)
+    else
+      let gPO := gFinal.1
+      let locPOMap := finalPerBlk.zipIdx.foldl (fun acc (((lPO, _, _, _, _, _, _, _), _), b) =>
+        acc.insert b lPO) Assoc16.empty
+      let lkPOB := fun b v => (assocLookup v ((locPOMap.lookup b).getD [])).orElse fun _ => gPO.lookup v
+      let blkConstAt (b : Nat) (v : Nat) : Option Nat :=
+        let localOpt := (f.blockAt b).stmts.foldl (fun cur st =>
+          match st with
+          | .assign dst (.constInt _ c) => if dst == v then some c else cur
+          | .assign dst _ => if dst == v then none else cur
+          | _ => cur) none
+        localOpt.orElse fun _ => gConstMap.lookup v
+      let seedHdrArgs : List (Nat × Nat) := f.blocks.zipIdx.flatMap fun (blk, hdr) =>
+        if !blk.isLoopHeader then []
+        else
+          blk.args.filterMap fun fa =>
+            let fwd := allEdges.filter fun e => e.1 == hdr && e.2.2.1 == fa.varId && e.2.2.2.1 < hdr
+            if !fwd.isEmpty && fwd.all (fun e => blkConstAt e.2.2.2.1 e.2.2.2.2.2 == some 0) then
+              some (hdr, fa.varId)
+            else none
+      let checkRingForSid (sid : Nat) : Option (List Nat × List Nat × List (Nat × Nat)) :=
+        let cap := (f.sharedDecls.getD sid { size := 0 }).size
+        if cap == 0 || cap % 2 != 0 then none
+        else
+          let half := cap / 2
+          let checkScaledUses (grp : List Nat) : Bool :=
+            let rec growScaled (fuel : Nat) (sc ptrs : List Nat) : List Nat × List Nat :=
+              match fuel with
+              | 0 => (sc, ptrs)
+              | fuel' + 1 =>
+                  let (sc1, pt1) := f.blocks.zipIdx.foldl (fun (sa, pa) (blk, b) =>
+                    blk.stmts.foldl (fun (s2, p2) st =>
+                      match st with
+                      | .assign dst (.binOp .mul _ l r) =>
+                          if (l ∈ grp && blkConstAt b r == some half) || (r ∈ grp && blkConstAt b l == some half) then
+                            (insertSortedNat dst s2, p2)
+                          else (s2, p2)
+                      | .assign dst (.copy s) | .assign dst (.intCast _ s) =>
+                          let s3 := if s ∈ s2 then insertSortedNat dst s2 else s2
+                          let p3 := if s ∈ p2 then insertSortedNat dst p2 else p2
+                          (s3, p3)
+                      | .assign dst (.binOp .add _ l r) =>
+                          if (l ∈ s2 && !(r ∈ grp) && !(r ∈ s2)) || (r ∈ s2 && !(l ∈ grp) && !(l ∈ s2)) then
+                            (insertSortedNat dst s2, p2)
+                          else (s2, p2)
+                      | .assign dst (.ptrOffset base off) =>
+                          if lkPOB b base == some (.shared sid) && off ∈ s2 then
+                            (s2, insertSortedNat dst p2)
+                          else if base ∈ p2 && !(off ∈ grp) && !(off ∈ s2) then
+                            (s2, insertSortedNat dst p2)
+                          else (s2, p2)
+                      | _ => (s2, p2)) (sa, pa)) (sc, ptrs)
+                  let sc2 := allEdges.foldl (fun sa e =>
+                    if e.2.2.2.2.2 ∈ sa && (allEdges.filter (·.2.2.1 == e.2.2.1)).all (·.2.2.2.2.2 ∈ sa) then
+                      insertSortedNat e.2.2.1 sa
+                    else sa) sc1
+                  if sc2 == sc && pt1 == ptrs then (sc2, pt1) else growScaled fuel' sc2 pt1
+            let (_, validPtrs) := growScaled 6 [] []
+            f.blocks.zipIdx.all fun (blk, b) =>
+              blk.stmts.all fun
+                | .tmaCopyS2G p => lkPOB b p != some (.shared sid) || p ∈ validPtrs
+                | .store p _ false => lkPOB b p != some (.shared sid) || p ∈ validPtrs
+                | _ => true
+          -- Pattern A: 0-seeded persistent binary toggle (`stage = 0..1`)
+          let toggleOpt : Option (List Nat × List Nat × List (Nat × Nat)) :=
+            seedHdrArgs.findSome? fun (seedHdr, seedVar) =>
+              let rec growGrp (fuel : Nat) (grp flipBlks wrapJoins : List Nat) : List Nat × List Nat × List Nat :=
+                match fuel with
+                | 0 => (grp, flipBlks, wrapJoins)
+                | fuel' + 1 =>
+                    let (grp1, flips1, wraps1) := f.blocks.zipIdx.foldl (fun (gAcc, fAcc, wAcc) (blk, b) =>
+                      let (gB, fB, incPairs) := blk.stmts.foldl (fun (ga, fa, incs) st =>
+                        match st with
+                        | .assign dst (.copy s) | .assign dst (.intCast _ s) =>
+                            if s ∈ ga then (insertSortedNat dst ga, fa, incs) else (ga, fa, incs)
+                        | .assign dst (.binOp .bitXor _ l r) =>
+                            if (l ∈ ga && blkConstAt b r == some 1) || (r ∈ ga && blkConstAt b l == some 1) then
+                              (insertSortedNat dst ga, insertSortedNat b fa, incs)
+                            else (ga, fa, incs)
+                        | .assign dst (.binOp .add _ l r) =>
+                            if (l ∈ ga && blkConstAt b r == some 1) || (r ∈ ga && blkConstAt b l == some 1) then
+                              (ga, fa, (dst, b) :: incs)
+                            else (ga, fa, incs)
+                        | .assign dst (.binOp .bitAnd _ l r) =>
+                            let isInc := incs.any fun (iv, _) =>
+                              (l == iv && blkConstAt b r == some 1) || (r == iv && blkConstAt b l == some 1)
+                            let isId := (l ∈ ga && blkConstAt b r == some 1) || (r ∈ ga && blkConstAt b l == some 1)
+                            if isInc then (insertSortedNat dst ga, insertSortedNat b fa, incs)
+                            else if isId then (insertSortedNat dst ga, fa, incs)
+                            else (ga, fa, incs)
+                        | .assign dst (.binOp .rem _ l r) =>
+                            let isInc := incs.any fun (iv, _) => l == iv && blkConstAt b r == some 2
+                            if isInc then (insertSortedNat dst ga, insertSortedNat b fa, incs) else (ga, fa, incs)
+                        | _ => (ga, fa, incs)) (gAcc, fAcc, [])
+                      match blk.term with
+                      | .condBr cv tBlk [] fBlk [] =>
+                          let isEq2 := blk.stmts.any fun
+                            | .assign d (.cmpOp .eq l r) =>
+                                d == cv && (incPairs.any (fun (iv, _) =>
+                                  (l == iv && blkConstAt b r == some 2) || (r == iv && blkConstAt b l == some 2)))
+                            | _ => false
+                          if !isEq2 then (gB, fB, wAcc)
+                          else
+                            match (f.blockAt tBlk).term, (f.blockAt fBlk).term with
+                            | .goto j1 [zVar], .goto j2 [incVar] =>
+                                if j1 == j2 && blkConstAt tBlk zVar == some 0 && incPairs.any (·.1 == incVar) then
+                                  match (f.blockAt j1).args with
+                                  | [jFa] =>
+                                      (insertSortedNat jFa.varId gB, insertSortedNat j1 fB, insertSortedNat j1 wAcc)
+                                  | _ => (gB, fB, wAcc)
+                                else (gB, fB, wAcc)
+                            | _, _ => (gB, fB, wAcc)
+                      | _ => (gB, fB, wAcc)) (grp, flipBlks, wrapJoins)
+                    let grp2 := allEdges.foldl (fun ga e =>
+                      if e.2.2.2.2.2 ∈ ga then insertSortedNat e.2.2.1 ga else ga) grp1
+                    if grp2 == grp && flips1 == flipBlks then (grp2, flips1, wraps1)
+                    else growGrp fuel' grp2 flips1 wraps1
+              let (grp, flipBlks, wrapJoins) := growGrp 8 [seedVar] [] []
+              if flipBlks.isEmpty then none
+              else
+                let closedOk := allEdges.all fun e =>
+                  let (dstBlk, _, argVar, srcBlk, _, valVar) := e
+                  if !(argVar ∈ grp) || dstBlk ∈ wrapJoins then true
+                  else if dstBlk == seedHdr && srcBlk < seedHdr then blkConstAt srcBlk valVar == some 0
+                  else valVar ∈ grp
+                if closedOk && checkScaledUses grp then some ([], flipBlks, []) else none
+          -- Pattern B: bounded `+1` loop counter `chunk = 0 .. N` (`0 < N <= 65536`) indexed via `(chunk % 2)` / `(chunk & 1)`:
+          toggleOpt.orElse fun _ =>
+            seedHdrArgs.findSome? fun (seedHdr, seedVar) =>
+              let fwdEdges := allEdges.filter fun e => e.1 == seedHdr && e.2.2.1 == seedVar && e.2.2.2.1 < seedHdr
+              let backEdges := allEdges.filter fun e => e.1 == seedHdr && e.2.2.1 == seedVar && e.2.2.2.1 ≥ seedHdr
+              if fwdEdges.isEmpty || backEdges.isEmpty then none
+              else
+                let resetBlks := fwdEdges.map (·.2.2.2.1)
+                let hdrBlk := f.blockAt seedHdr
+                let boundExitOpt : Option (Nat × Nat) := match hdrBlk.term with
+                  | .condBr cv tBlk _ fBlk _ =>
+                      let ltOpt := hdrBlk.stmts.findSome? fun
+                        | .assign lv (.cmpOp .lt l r) =>
+                            if l == seedVar then
+                              match blkConstAt seedHdr r with
+                              | some bnd => if 0 < bnd && bnd ≤ 65536 then some (lv, bnd) else none
+                              | none => none
+                            else none
+                        | _ => none
+                      match ltOpt with
+                      | none => none
+                      | some (ltVar, bnd) =>
+                          let isNeg := hdrBlk.stmts.any fun
+                            | .assign nv (.notBool s) => nv == cv && s == ltVar
+                            | _ => false
+                          if cv == ltVar then some (fBlk, bnd % 2)
+                          else if isNeg then some (tBlk, bnd % 2)
+                          else none
+                  | _ => none
+                let backStep1 := backEdges.all fun e =>
+                  let sb := e.2.2.2.1
+                  let valV := e.2.2.2.2.2
+                  (f.blockAt sb).stmts.any fun
+                    | .assign d (.binOp .add _ l r) =>
+                        d == valV && ((l == seedVar && blkConstAt sb r == some 1) || (r == seedVar && blkConstAt sb l == some 1))
+                    | _ => false
+                match boundExitOpt with
+                | none => none
+                | some exitPair =>
+                    if !backStep1 then none
+                    else
+                      let flipBlks := backEdges.map (·.2.2.2.1)
+                      let remVars : List Nat := f.blocks.zipIdx.foldl (fun acc (blk, b) =>
+                        blk.stmts.foldl (fun a st =>
+                          match st with
+                          | .assign dst (.binOp .rem _ l r) =>
+                              if l == seedVar && blkConstAt b r == some 2 then insertSortedNat dst a else a
+                          | .assign dst (.binOp .bitAnd _ l r) =>
+                              if (l == seedVar && blkConstAt b r == some 1) || (r == seedVar && blkConstAt b l == some 1) then
+                                insertSortedNat dst a
+                              else a
+                          | .assign dst (.copy s) | .assign dst (.intCast _ s) =>
+                              if s ∈ a then insertSortedNat dst a else a
+                          | _ => a) acc) []
+                      if !remVars.isEmpty && checkScaledUses remVars then some (resetBlks, flipBlks, [exitPair]) else none
+      s2gSids.foldl (fun (sidsAcc, blksAcc) sid =>
+        match checkRingForSid sid with
+        | none => (sidsAcc, blksAcc)
+        | some (resets, flips, exits) =>
+            let blks' := blksAcc.zipIdx.map fun (cb, idx) =>
+              let extraE := (exits.filter (·.1 == idx)).map (fun (_, par) => .s2gExitParity sid par)
+              let extraR := if idx ∈ resets then [.s2gResetStage sid] else []
+              let extraF := if idx ∈ flips then [.s2gFlipStage sid] else []
+              if extraE.isEmpty && extraR.isEmpty && extraF.isEmpty then cb
+              else { cb with ops := extraE ++ cb.ops ++ extraR ++ extraF }
+            (insertSortedNat sid sidsAcc, blks')) ([], rawBlocks)
   compactControlFlowCfg
     { blockDimX := f.blockDimX
     , blockDimY := f.blockDimY
     , clusterDimX := f.clusterDimX
     , numShared := f.sharedDecls.length
     , numBarriers := f.numBarriers
-    , blocks := rawBlocks }
+    , s2gTwoStageShared := twoStageSids
+    , blocks := blocksWithFlips }
 
 end CudaOxide.Mir.ControlFlow

@@ -501,7 +501,7 @@ def stepOp (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr) (inCycle
             sharedProxy := st.sharedProxy.set s merged
             sharedClusterSynced := st.sharedClusterSynced.set s false
             s2gProxy := st.s2gProxy.set s s2gMerged }
-  | .cpAsyncCommitGroup | .cpAsyncWaitGroup _ =>
+  | .cpAsyncCommitGroup | .cpAsyncWaitGroup _ | .s2gFlipStage _ | .s2gResetStage _ | .s2gExitParity _ _ =>
       some st
   | .proxyFenceAsyncShared =>
       let warpConv := blkGuard.isWarpConvergent cfg.blockDimX cfg.blockDimY
@@ -1485,6 +1485,127 @@ def validCpAsyncGroups (cfg : ControlFlowCfg) : Bool :=
           else prop fuel res.2
     prop (2 * cfg.blocks.length + 2) initMap
 
+/-- Simulate TMA `S2G` FIFO commit/wait groups along the issuing leader thread's CFG paths,
+    rejecting any overwrite of an in-flight `(sharedId, stage)` slot (`wait_group_read(N)` retires
+    only groups older than the `N` newest committed groups, followed by thread/warp sync). -/
+def validTmaS2GGroups (cfg : ControlFlowCfg) : Bool :=
+  let s2gBlks := (List.range cfg.blocks.length).filter fun b =>
+    (cfg.blockAt b).ops.any fun | .tmaCopyS2G _ => true | _ => false
+  if s2gBlks.isEmpty then true
+  else
+    let s2gSids := cfg.blocks.foldl (fun acc blk =>
+      blk.ops.foldl (fun a op =>
+        match op with
+        | .tmaCopyS2G s => insertSortedNat s a
+        | _ => a) acc) []
+    let twoStage := cfg.s2gTwoStageShared
+    let initSlots : List (Nat × Nat) := twoStage.map (·, 0)
+    let getSlot (slots : List (Nat × Nat)) (sid : Nat) : Nat :=
+      match slots.find? (fun p => p.1 == sid) with
+      | some (_, bit) => bit
+      | none => 0
+    let flipSlot (slots : List (Nat × Nat)) (sid : Nat) : List (Nat × Nat) :=
+      slots.map fun (s, bit) => if s == sid then (s, 1 - bit) else (s, bit)
+    let resetSlot (slots : List (Nat × Nat)) (sid : Nat) : List (Nat × Nat) :=
+      slots.map fun (s, bit) => if s == sid then (s, 0) else (s, bit)
+    -- `stepOps` returns `none` on an S2G hazard, `some none` when pruned by an infeasible counted-loop
+    -- exit parity (`s2gExitParity`), and `some (some q')` on a valid reachable transition.
+    let stepOps (st : List (Nat × Nat) × List Nat × List (List Nat) × List Nat) (ops : List CfgOp) :
+        Option (Option (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) :=
+      ops.foldl (fun acc op =>
+        match acc with
+        | none => none
+        | some none => some none
+        | some (some (slots, uncomm, grps, waited)) =>
+            match op with
+            | .s2gFlipStage s =>
+                some (some (flipSlot slots s, uncomm, grps, waited))
+            | .s2gResetStage s =>
+                some (some (resetSlot slots s, uncomm, grps, waited))
+            | .s2gExitParity s par =>
+                if getSlot slots s == par then some (some (slots, uncomm, grps, waited))
+                else some none
+            | .tmaCopyS2G s =>
+                let k := s * 2 + getSlot slots s
+                some (some (slots, insertSortedNat k uncomm, grps, waited))
+            | .tmaBulkCommitGroup =>
+                some (some (slots, [], (uncomm :: grps).take 8, waited))
+            | .tmaBulkWaitGroupRead maxPending =>
+                let popped := (grps.drop maxPending).foldl (fun w g => unionSortedNat g w) waited
+                some (some (slots, uncomm, grps.take maxPending, popped))
+            | .syncThreads | .syncWarp true | .clusterSync | .clusterWait true | .namedBarrier _ _ _ =>
+                some (some (slots, uncomm, grps, []))
+            | .sharedWrite s | .cpAsyncIssue s | .tmaCopyG2S s _ _ _ =>
+                if !(s ∈ s2gSids) then
+                  some (some (slots, uncomm, grps, waited))
+                else
+                  let k := s * 2 + getSlot slots s
+                  if k ∈ uncomm || grps.any (k ∈ ·) || k ∈ waited then none
+                  else some (some (slots, uncomm, grps, waited))
+            | _ => some (some (slots, uncomm, grps, waited))) (some (some st))
+    let joinPay (a b : List Nat × List (List Nat) × List Nat) : List Nat × List (List Nat) × List Nat :=
+      let u := unionSortedNat a.1 b.1
+      let mx := max a.2.1.length b.2.1.length
+      let g := (List.range mx).map fun i => unionSortedNat (a.2.1.getD i []) (b.2.1.getD i [])
+      let w := unionSortedNat a.2.2 b.2.2
+      (u, g, w)
+    let rec mergePhaseList (q : List (Nat × Nat) × List Nat × List (List Nat) × List Nat) :
+        List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat) →
+        List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)
+      | [] => [q]
+      | cur :: rest =>
+          if cur.1 == q.1 then
+            let jp := joinPay cur.2 q.2
+            (cur.1, jp.1, jp.2.1, jp.2.2) :: rest
+          else
+            cur :: mergePhaseList q rest
+    let candTxs :=
+      ((List.range ((cfg.blockDimX + 31) / 32)).map (· * 32)) ++
+      (List.range (min 32 cfg.blockDimX))
+    let leaders : List Nat := s2gBlks.foldl (fun acc sb =>
+      let g := activeGuardAt cfg sb
+      let tx := (candTxs.find? fun t => g.evalBool t 0 0 0 != some false).getD 0
+      insertSortedNat tx acc) []
+    leaders.all fun tx0 =>
+      let initMap : List (List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) :=
+        match cfg.blocks.length with
+        | 0 => []
+        | n + 1 => [(initSlots, [], [], [])] :: List.replicate n []
+      let rec prop : Nat →
+          List (List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) → Bool
+        | 0, m =>
+            (List.range cfg.blocks.length).all fun b =>
+              (m.getD b []).all fun q => (stepOps q (cfg.blockAt b).ops).isSome
+        | fuel + 1, m =>
+            let res := (List.range cfg.blocks.length).foldl (fun (ok, curM) b =>
+              if !ok then (false, curM)
+              else
+                let qs := curM.getD b []
+                qs.foldl (fun (ok2, m2) q =>
+                  if !ok2 then (false, m2)
+                  else
+                    match stepOps q (cfg.blockAt b).ops with
+                    | none => (false, m2)
+                    | some none => (true, m2)
+                    | some (some outQ) =>
+                        if (cfg.blockAt b).isReturn && (!outQ.2.1.isEmpty || outQ.2.2.1.any (!·.isEmpty)) then
+                          (false, m2)
+                        else
+                          let nextM := ((cfg.blockAt b).succs).foldl (fun m3 (cond, dst) =>
+                            if dst ≥ cfg.blocks.length then m3
+                            else
+                              let takeEdge := match cond with
+                                | .mbarSpin _ => false
+                                | .coord g => g.evalBool tx0 0 0 0 != some false
+                                | _ => true
+                              if !takeEdge then m3
+                              else m3.set dst (mergePhaseList outQ (m3.getD dst []))) m2
+                          (true, nextM)) (true, curM)) (true, m)
+            if !res.1 then false
+            else if res.2 == m then true
+            else prop fuel res.2
+      prop (3 * cfg.blocks.length + 4) initMap
+
 /-- Check that every named CTA barrier ID `id` used in `cfg` has participating warps summing to `threadCount`. -/
 def validNamedBarriers (cfg : ControlFlowCfg) : Bool :=
   let usedIds := (List.range 16).filter fun id =>
@@ -1597,7 +1718,7 @@ def validMbarArrivalCounts (cfg : ControlFlowCfg) : Bool :=
                 prodWaits.any fun pw =>
                   ((ctaCfg.blockAt pw).succs.map Prod.snd).any fun nxt =>
                     nxt != pw && canReachAvoiding ctaCfg nxt pw (syncs ++ sigBlks)
-  clusterFanInOk && ctaCountOk && dupWaitKeyOk && singleSlotLoopOk && validCpAsyncGroups cfg && validNamedBarriers cfg
+  clusterFanInOk && ctaCountOk && dupWaitKeyOk && singleSlotLoopOk && validCpAsyncGroups cfg && validTmaS2GGroups cfg && validNamedBarriers cfg
 
 /-- Basic blocks executing 2-CTA `tcgen05_alloc_cg2` (`isCg2 = true`) without a preceding
     same-block `clusterSync` (requiring `cluster_sync()` on all paths from kernel entry `0`). -/

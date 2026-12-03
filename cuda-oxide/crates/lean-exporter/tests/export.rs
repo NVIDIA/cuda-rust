@@ -4486,6 +4486,20 @@ builtin.module @tma_s2g_stage {
         lean_exporter::runner::check_generated_lean(&pdl_missing_wait_lean, &lean_dir).expect_err(
             "PDL kernel issuing TMA S2G or trigger_dependents without grid_dependency_wait must fail in Lean 4",
         );
+
+        // Negative 5: overwriting `SMEM_EPI` after `wait_group_read(1)` (with zero newer committed
+        // groups) before draining to `0` at return must fail in Lean 4 (the short-K Tray 0 race!).
+        let premature_overwrite = valid_s2g_mir.replace(
+            "        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;\n        mir.goto () [^after_s2g] []: <() -> ()>\n\n      ^after_s2g():\n        mir.return () [] []: <() -> ()>",
+            "        c1_u32 = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;\n        nvvm.cp_async_bulk_wait_group_read (c1_u32) [] []: <(builtin.integer ui32) -> ()>;\n        mir.goto () [^reuse_epi] []: <() -> ()>\n\n      ^reuse_epi():\n        nvvm.bar_warp_sync (full_mask) [] []: <(builtin.integer ui32) -> ()>;\n        mir.store (wptr, tid) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui32) -> ()>;\n        nvvm.fence_proxy_async_shared_cta () [] []: <() -> ()>;\n        nvvm.bar_warp_sync (full_mask) [] []: <(builtin.integer ui32) -> ()>;\n        mir.cond_br (is_lane0) [^drain_s2g, ^after_s2g] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>\n\n      ^drain_s2g():\n        nvvm.cp_async_bulk_wait_group_read (c0_u32) [] []: <(builtin.integer ui32) -> ()>;\n        mir.goto () [^after_s2g] []: <() -> ()>\n\n      ^after_s2g():\n        mir.return () [] []: <() -> ()>",
+        );
+        let premature_overwrite_lean =
+            export_named_source(&premature_overwrite, "tma_s2g_epilogue_k")
+                .expect("exports premature wait_group_read(1) overwrite");
+        lean_exporter::runner::check_generated_lean(&premature_overwrite_lean, &lean_dir)
+            .expect_err(
+                "overwriting SMEM_EPI after wait_group_read(1) with 0 newer groups must fail in Lean 4",
+            );
     }
 }
 
@@ -4580,4 +4594,90 @@ fn lean_derives_all_four_cfg_tags_from_mir_func_without_exporter_hints() {
     lean_exporter::runner::check_generated_lean(&lane_div_lean, &lean_dir).expect_err(
         "Lean 4 must reject warp-restricted tcgen05_ld inside sub-warp `tid < 16` branch",
     );
+}
+
+#[test]
+fn verifier_ux_surfaces_plain_english_hints_and_handles_loop_carried_copies() {
+    // 1. Unmodeled helper call explains removing `#[device]` to allow `#[inline(always)]`.
+    let helper_mir = VECADD_FIXTURE.replacen(
+        "_RINvNtNtCs11cuda_device6thread10___internal8index_1d",
+        "user_crate::my_device_helper",
+        1,
+    );
+    let err = export_named_source(&helper_mir, "vecadd")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("remove `#[device]`") && err.contains("#[inline(always)]"),
+        "expected #[device] helper hint, got: {err}"
+    );
+
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    // 2. Rejected Lean proof includes plain-English `verifier diagnostic summary` + `hint:`.
+    let oob_mir = r#"
+builtin.module @oob_ux {
+  ^entry():
+    mir.func @k_oob: builtin.function <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <64: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_shared: builtin.string "0"]
+    {
+      ^entry(_p: mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, _len: builtin.integer ui64):
+        tid = nvvm.read_ptx_sreg_tid_x () [] []: <() -> (builtin.integer ui32)>;
+        tid64 = mir.cast (tid) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        s_raw = mir.shared_alloc () [] [elem_type: builtin.type builtin.integer ui32, size: builtin.integer <32: i64>, alloc_key: builtin.string "S", source_name: builtin.string "k_oob::S"]: <() -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        p = mir.ptr_offset (s_raw, tid64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        mir.store (p, tid) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui32) -> ()>;
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let oob_lean = export_named_source(oob_mir, "k_oob").unwrap();
+    let lean_err = lean_exporter::runner::check_generated_lean(&oob_lean, &lean_dir)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        lean_err.contains("verifier diagnostic summary:")
+            && lean_err.contains("`no_oob_idx` failed on a `SharedArray`"),
+        "expected plain-English SharedArray OOB summary, got: {lean_err}"
+    );
+
+    // 3. Loop carrying a multi-step unknown-tainted copy + dead conditional pointer proves cleanly!
+    let loop_copy_mir = r#"
+builtin.module @loop_copy_ux {
+  ^entry():
+    mir.func @k_loop_copy: builtin.function <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_shared: builtin.string "0", verify_no_data_race: builtin.string "0", verify_uniform_barriers: builtin.string "true"]
+    {
+      ^entry(_p: mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>, _len: builtin.integer ui64):
+        tid = nvvm.read_ptx_sreg_tid_x () [] []: <() -> (builtin.integer ui32)>;
+        tid64 = mir.cast (tid) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+        c0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;
+        c1 = mir.constant () [] [value: builtin.integer <1: ui32>]: <() -> (builtin.integer ui32)>;
+        c4 = mir.constant () [] [value: builtin.integer <4: ui32>]: <() -> (builtin.integer ui32)>;
+        s_raw = mir.shared_alloc () [] [elem_type: builtin.type builtin.integer ui32, size: builtin.integer <32: i64>, alloc_key: builtin.string "S", source_name: builtin.string "k_loop_copy::S"]: <() -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        mir.goto (c0, c0, c0, c0) [^hdr] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> ()>
+
+      ^hdr(step: builtin.integer ui32, prev1: builtin.integer ui32, prev2: builtin.integer ui32, prev3: builtin.integer ui32):
+        cond = mir.lt (step, c4) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;
+        mir.cond_br (cond) [^body, ^exit] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^body():
+        slot = mir.ptr_offset (s_raw, tid64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>)>;
+        mir.store (slot, prev3) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui32) -> ()>;
+        nvvm.barrier0 () [] []: <() -> ()>;
+        loaded = mir.load (slot) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:3, kind:Erased>) -> (builtin.integer ui32)>;
+        nvvm.barrier0 () [] []: <() -> ()>;
+        next_step = mir.add (step, c1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        mir.goto (next_step, loaded, prev1, prev2) [^hdr] []: <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> ()>
+
+      ^exit():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let loop_copy_lean = export_named_source(loop_copy_mir, "k_loop_copy").unwrap();
+    lean_exporter::runner::check_generated_lean(&loop_copy_lean, &lean_dir)
+        .expect("3-step loop-carried unknown chain (prev3 <- prev2 <- prev1 <- loaded) must stabilize and prove cleanly");
 }

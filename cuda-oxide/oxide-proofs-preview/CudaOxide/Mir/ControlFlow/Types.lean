@@ -393,6 +393,12 @@ inductive CfgOp where
   | tmaBulkCommitGroup
   /-- `cp_async_bulk_wait_group_read(maxPending)` / `cp_async_bulk_wait_group(maxPending)`. -/
   | tmaBulkWaitGroupRead (maxPending : Nat)
+  /-- Advance 2-stage `S2G` shared-memory ring parity (`0 <-> 1`) for `sharedId`. -/
+  | s2gFlipStage (sharedId : Nat)
+  /-- Reset 2-stage `S2G` shared-memory ring parity to `0` (`chunk = 0` loop entry) for `sharedId`. -/
+  | s2gResetStage (sharedId : Nat)
+  /-- Counted-loop exit parity invariant (`chunk == N` implies `chunk % 2 == exitParity`) for `sharedId`. -/
+  | s2gExitParity (sharedId exitParity : Nat)
   /-- Asynchronous Blackwell CLC `clc_try_cancel*` writing `sharedId` on `barId` (`isMulticast` = `.multicast::cluster::all`). -/
   | clcTryCancel (sharedId barId : Nat) (isMulticast : Bool := false)
   /-- Warp-collective `tcgen05_alloc(&TMEM_ADDR[0], cols)` (`isCg2` = 2-CTA mode). -/
@@ -453,6 +459,8 @@ structure ControlFlowCfg where
   numShared : Nat
   /-- Number of static `Barrier` (`mbarrier`) allocations in the kernel. -/
   numBarriers : Nat
+  /-- `SharedArray` IDs partitioned into 2 alternating `S2G` ring stages (`0` and `size / 2`). -/
+  s2gTwoStageShared : List Nat := []
   /-- Basic blocks indexed `0 .. blocks.length - 1` (`0` is the entry block). -/
   blocks : List CfgBlock
   deriving Repr, BEq, DecidableEq, Lean.ToExpr

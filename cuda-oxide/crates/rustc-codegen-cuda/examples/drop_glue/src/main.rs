@@ -69,6 +69,31 @@ impl Drop for RecursiveDrop {
     }
 }
 
+/// Zero-sized unit type whose non-returning destructor forces drop glue to
+/// remain live without allocating a stack slot (#1755).
+struct ZstLoopingDrop;
+
+impl Drop for ZstLoopingDrop {
+    /// Non-returning body so the drop-elision proof cannot erase the drop call.
+    #[allow(clippy::empty_loop)]
+    fn drop(&mut self) {
+        loop {}
+    }
+}
+
+/// Over-aligned (`64`-byte) zero-sized unit type verifying that the synthesized
+/// dangling drop address honors the type's ABI alignment rather than `1`.
+#[repr(align(64))]
+struct AlignedZstLoopingDrop;
+
+impl Drop for AlignedZstLoopingDrop {
+    /// Non-returning body keeping the `64`-byte-aligned ZST drop glue live.
+    #[allow(clippy::empty_loop)]
+    fn drop(&mut self) {
+        loop {}
+    }
+}
+
 // Precision control for the proof. An effect-free destructor whose two
 // branches join back together returns on every path, so the proof must keep
 // accepting it and lower the drop to a plain branch. The callees have visible
@@ -147,6 +172,49 @@ mod kernels {
 
             // Semantically unreachable.
             slot.write(0x4444_4444);
+        }
+    }
+
+    /// Compile-only regression: a zero-sized value with retained drop glue
+    /// must compile, pass a dangling aligned address to its glue, and use no
+    /// stack storage.
+    #[kernel]
+    pub fn zst_drop_probe(mut out: DisjointSlice<u32>) {
+        if thread::index_1d().get() != 0 {
+            return;
+        }
+
+        unsafe {
+            let slot = out.as_mut_ptr();
+            slot.write(0x1212_1212);
+
+            {
+                let _guard = ZstLoopingDrop;
+            }
+
+            // Semantically unreachable.
+            slot.write(0x1313_1313);
+        }
+    }
+
+    /// Compile-only regression: as `zst_drop_probe`, with an over-aligned
+    /// zero-sized type whose dangling address must be its 64-byte alignment.
+    #[kernel]
+    pub fn aligned_zst_drop_probe(mut out: DisjointSlice<u32>) {
+        if thread::index_1d().get() != 0 {
+            return;
+        }
+
+        unsafe {
+            let slot = out.as_mut_ptr();
+            slot.write(0x1414_1414);
+
+            {
+                let _guard = AlignedZstLoopingDrop;
+            }
+
+            // Semantically unreachable.
+            slot.write(0x1515_1515);
         }
     }
 

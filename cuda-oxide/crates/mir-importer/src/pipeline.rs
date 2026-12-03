@@ -197,6 +197,8 @@ pub struct PipelineConfig {
     /// The export observes the prepared semantic module before the selected
     /// backend continuation; failures are compilation errors.
     pub mlir_output: Option<std::path::PathBuf>,
+    /// Optional explicit MLIR consumer profile (`CUDA_OXIDE_MLIR_PROFILE`) used when exporting MLIR.
+    pub mlir_profile: Option<String>,
     /// Device artifact backend. The ordinary backend remains the default.
     pub device_backend: DeviceBackend,
     /// Print progress messages to stdout.
@@ -274,6 +276,7 @@ impl Default for PipelineConfig {
             output_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: true,
             show_mir_dialect: false,
@@ -312,11 +315,45 @@ pub struct DebugGlobalVariableIdentity {
 /// domain tag so neither form can alias a compiler-made promoted key, then used
 /// only as a join key within one compilation; source-facing debug names and
 /// namespaces are carried separately.
+///
+/// A user-named symbol (`#[no_mangle]`, `#[export_name = "..."]`) gets the
+/// export domain ([`dialect_mir::ops::encode_exported_rust_static_global_key`]),
+/// so lowering emits an ordinary device global under that name for host
+/// lookup instead of a generated `__device_global_*` one.
 pub fn device_static_global_key(static_def: &rustc_public::mir::mono::StaticDef) -> String {
     let symbol = rustc_public::mir::mono::Instance::from(*static_def)
         .mangled_name()
         .to_string();
-    dialect_mir::ops::encode_rust_static_global_key(&symbol)
+    if static_has_user_symbol(static_def) {
+        dialect_mir::ops::encode_exported_rust_static_global_key(&symbol)
+    } else {
+        dialect_mir::ops::encode_rust_static_global_key(&symbol)
+    }
+}
+
+/// Whether the user fixed the static's linkage name with `#[no_mangle]` or
+/// `#[export_name = "..."]`, read from rustc's resolved codegen attributes
+/// (the same facts rustc's own symbol naming uses).
+fn static_has_user_symbol(static_def: &rustc_public::mir::mono::StaticDef) -> bool {
+    use rustc_public::CrateDef as _;
+    rustc_middle::ty::tls::with(|tcx| {
+        let def_id = rustc_public::rustc_internal::internal(tcx, static_def.def_id());
+        let attrs = tcx.codegen_fn_attrs(def_id);
+        attrs
+            .flags
+            .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NO_MANGLE)
+            || attrs.symbol_name.is_some()
+    })
+}
+
+/// The type of a device static with every constant in it evaluated.
+///
+/// `StaticDef::ty()` is the declared type as written: `[u32; N]` keeps `N` an
+/// unevaluated constant, which no array-length reader can use. The static's
+/// mono instance type is normalized in a fully monomorphic environment (what
+/// rustc's own codegen uses for a static), so `N` becomes its value.
+pub fn device_static_ty(static_def: &rustc_public::mir::mono::StaticDef) -> Ty {
+    rustc_public::mir::mono::Instance::from(*static_def).ty()
 }
 
 /// Combine rustc-owned identity with a stable-MIR semantic type.
@@ -530,6 +567,7 @@ pub fn run_pipeline(
     );
 
     prepare_output_dir(&config.output_dir)?;
+    let _output_lock = lock_pipeline_output(&config.output_dir, &config.output_name)?;
 
     let mut ctx = Context::new();
 
@@ -661,7 +699,8 @@ pub fn run_pipeline(
             dump_llvm: config.show_llvm_dialect,
             sink: Some(stderr_pipeline_trace),
         },
-    );
+    )
+    .with_mlir_profile(config.mlir_profile.as_deref());
     let generated = compile_translated_module(&mut ctx, module_op_ptr, &request)?;
 
     match generated.artifact_kind {
@@ -746,6 +785,144 @@ fn prepare_output_dir(output_dir: &Path) -> Result<(), PipelineError> {
             e
         ))
     })
+}
+
+/// Active holder record for a single canonical pipeline lock file.
+struct HeldPipelineLock {
+    /// Thread currently holding the lock within this process.
+    owner: std::thread::ThreadId,
+    /// Re-entrant nesting depth for `owner`.
+    depth: usize,
+    /// Open lock file carrying the OS advisory exclusive lock.
+    file: std::fs::File,
+}
+
+/// Per-path synchronization state coordinating threads inside one process.
+struct PipelineLockState {
+    /// Current in-process holder and OS file lock, if held.
+    held: std::sync::Mutex<Option<HeldPipelineLock>>,
+    /// Wakes threads waiting for the in-process holder to release `held`.
+    available: std::sync::Condvar,
+}
+
+/// Process-wide table mapping canonical lock-file paths to [`PipelineLockState`].
+static PIPELINE_OUTPUT_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, std::sync::Arc<PipelineLockState>>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Re-entrant per-thread and exclusive cross-thread/cross-process lock guarding
+/// `<output_dir>/<output_name>.*` pipeline artifacts.
+///
+/// Cargo invokes multiple `rustc` processes in parallel for the same crate name
+/// (for example `--lib` and `--test` during `cargo oxide test`), and both
+/// processes emit and read `<output_dir>/<output_name>.ll` / `.ptx`. Holding
+/// this guard across `run_pipeline` and subsequent artifact readback prevents
+/// one invocation from deleting or overwriting artifacts while another is
+/// linking or reading them.
+pub struct PipelineOutputLock {
+    /// Shared per-path lock state released when the outermost guard drops.
+    state: std::sync::Arc<PipelineLockState>,
+}
+
+impl Drop for PipelineOutputLock {
+    fn drop(&mut self) {
+        let mut held = self
+            .state
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = held.as_mut()
+            && active.depth > 1
+        {
+            active.depth -= 1;
+            return;
+        }
+        if let Some(active) = held.take() {
+            if let Err(error) = active.file.unlock() {
+                eprintln!("[mir-importer] warning: failed to unlock pipeline lock file: {error}");
+            }
+            drop(active);
+        }
+        self.state.available.notify_all();
+    }
+}
+
+/// Acquires an exclusive cross-process and cross-thread lock for
+/// `<output_dir>/<output_name>`, allowing re-entrant acquisition on the same
+/// thread.
+pub fn lock_pipeline_output(
+    output_dir: &Path,
+    output_name: &str,
+) -> Result<PipelineOutputLock, PipelineError> {
+    prepare_output_dir(output_dir)?;
+    let canonical_dir = std::fs::canonicalize(output_dir).map_err(|error| {
+        PipelineError::Export(format!(
+            "failed to resolve output directory {}: {error}",
+            output_dir.display()
+        ))
+    })?;
+    let lock_path = canonical_dir.join(format!(".{output_name}.oxide-pipeline.lock"));
+
+    let state = {
+        let mut map = PIPELINE_OUTPUT_LOCKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::sync::Arc::clone(map.entry(lock_path.clone()).or_insert_with(|| {
+            std::sync::Arc::new(PipelineLockState {
+                held: std::sync::Mutex::new(None),
+                available: std::sync::Condvar::new(),
+            })
+        }))
+    };
+
+    let current_thread = std::thread::current().id();
+    let mut held = state
+        .held
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if let Some(active) = held.as_mut() {
+            if active.owner == current_thread {
+                active.depth += 1;
+                return Ok(PipelineOutputLock {
+                    state: std::sync::Arc::clone(&state),
+                });
+            }
+            held = state
+                .available
+                .wait(held)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| {
+                PipelineError::Export(format!(
+                    "failed to open pipeline lock file {}: {error}",
+                    lock_path.display()
+                ))
+            })?;
+        file.lock().map_err(|error| {
+            PipelineError::Export(format!(
+                "failed to acquire pipeline lock {}: {error}",
+                lock_path.display()
+            ))
+        })?;
+        *held = Some(HeldPipelineLock {
+            owner: current_thread,
+            depth: 1,
+            file,
+        });
+        drop(held);
+        return Ok(PipelineOutputLock { state });
+    }
 }
 
 /// Records the resolved NVVM target alongside the emitted `.ll`.
@@ -1399,6 +1576,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: root.clone(),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,
@@ -1455,6 +1633,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: output_dir.clone(),
             output_name: "empty".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,
@@ -1549,6 +1728,7 @@ fn adversarial_export_name() -> u64 {
             output_dir: root.clone(),
             output_name: "extern_only".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: DeviceBackend::Native,
             verbose: false,
             show_mir_dialect: false,
@@ -1617,5 +1797,237 @@ fn adversarial_export_name() -> u64 {
             backend_options_for(&config).target_arch_source,
             "CUDA_OXIDE_TARGET"
         );
+    }
+    /// A user-named static (`#[no_mangle]`, `#[export_name]`) gets the export
+    /// key domain with its exact symbol, a mangled one does not; and a static
+    /// whose array length is a named constant translates with the evaluated
+    /// length instead of being refused.
+    #[test]
+    fn device_statics_keep_user_symbols_and_evaluate_named_array_lengths() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cuda_oxide_static_names_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let fixture = root.join("static_names.rs");
+        fs::write(
+            &fixture,
+            r#"
+#![allow(dead_code, static_mut_refs)]
+const N: usize = 8;
+static NAMED_LEN: [u32; N] = [0; N];
+static NESTED_LEN: [[u16; N / 2]; 3] = [[0; N / 2]; 3];
+#[unsafe(no_mangle)]
+static mut NO_MANGLE: [u32; 4] = [0; 4];
+#[unsafe(export_name = "explicit_name")]
+static EXPORTED: u32 = 1;
+static PLAIN: u32 = 2;
+"#,
+        )
+        .unwrap();
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let sysroot_output = std::process::Command::new(rustc)
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("query rustc sysroot");
+        assert!(sysroot_output.status.success(), "rustc --print sysroot");
+        let sysroot = String::from_utf8(sysroot_output.stdout)
+            .expect("sysroot path is UTF-8")
+            .trim()
+            .to_string();
+        let args = vec![
+            "rustc".to_string(),
+            "--edition=2024".to_string(),
+            "--crate-type=rlib".to_string(),
+            "--crate-name=static_names".to_string(),
+            "--emit=metadata".to_string(),
+            format!("--out-dir={}", root.display()),
+            format!("--sysroot={sysroot}"),
+            fixture.display().to_string(),
+        ];
+
+        // (leaf name, exported symbol, every array length outermost first)
+        let statics = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                rustc_public::run!(&args, || {
+                    use rustc_public::CrateDef as _;
+                    let mut ctx = pliron::context::Context::new();
+                    dialect_mir::register(&mut ctx);
+                    let results = rustc_public::local_crate()
+                        .statics()
+                        .into_iter()
+                        .map(|static_def| {
+                            let key = device_static_global_key(&static_def);
+                            let exported =
+                                dialect_mir::ops::exported_rust_static_symbol_from_global_key(&key)
+                                    .map(str::to_owned);
+                            let mut ty = crate::translator::types::translate_type(
+                                &mut ctx,
+                                &device_static_ty(&static_def),
+                            )
+                            .expect("every fixture static type translates");
+                            let mut lengths = Vec::new();
+                            loop {
+                                let next = ty
+                                    .deref(&ctx)
+                                    .downcast_ref::<dialect_mir::types::MirArrayType>()
+                                    .map(|array| (array.size(), array.element_type()));
+                                let Some((length, element)) = next else { break };
+                                lengths.push(length);
+                                ty = element;
+                            }
+                            let name = static_def.name();
+                            let leaf = name.rsplit("::").next().unwrap().to_string();
+                            (leaf, exported, lengths)
+                        })
+                        .collect::<Vec<_>>();
+                    std::ops::ControlFlow::<(), _>::Continue(results)
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("in-process fixture compilation succeeds");
+        fs::remove_dir_all(&root).ok();
+
+        let get = |leaf: &str| {
+            statics
+                .iter()
+                .find(|(name, _, _)| name == leaf)
+                .map(|(_, exported, lengths)| (exported.as_deref(), lengths.as_slice()))
+                .unwrap_or_else(|| panic!("fixture static `{leaf}` was not found"))
+        };
+        assert_eq!(get("NAMED_LEN"), (None, &[8][..]));
+        assert_eq!(get("NESTED_LEN"), (None, &[3, 4][..]));
+        assert_eq!(get("NO_MANGLE"), (Some("NO_MANGLE"), &[4][..]));
+        assert_eq!(get("EXPORTED"), (Some("explicit_name"), &[][..]));
+        assert_eq!(get("PLAIN"), (None, &[][..]));
+    }
+
+    #[test]
+    fn lock_pipeline_output_is_reentrant_and_serializes_threads() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cuda_oxide_pipeline_lock_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+
+        let outer = lock_pipeline_output(&root, "shared_crate").expect("outer lock");
+        let inner = lock_pipeline_output(&root, "shared_crate").expect("re-entrant inner lock");
+        drop(inner);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let active_holders = Arc::new(AtomicUsize::new(1));
+        let max_concurrent = Arc::new(AtomicUsize::new(1));
+
+        let root_for_worker = root.clone();
+        let barrier_for_worker = Arc::clone(&barrier);
+        let active_for_worker = Arc::clone(&active_holders);
+        let max_for_worker = Arc::clone(&max_concurrent);
+
+        let worker = std::thread::spawn(move || {
+            barrier_for_worker.wait();
+            let _guard = lock_pipeline_output(&root_for_worker, "shared_crate")
+                .expect("worker lock acquisition");
+            let current = active_for_worker.fetch_add(1, Ordering::SeqCst) + 1;
+            max_for_worker.fetch_max(current, Ordering::SeqCst);
+            let _nested = lock_pipeline_output(&root_for_worker, "shared_crate")
+                .expect("worker nested lock acquisition");
+            active_for_worker.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        barrier.wait();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(
+            active_holders.fetch_sub(1, Ordering::SeqCst),
+            1,
+            "worker must wait while main thread holds outer lock"
+        );
+        drop(outer);
+
+        worker.join().expect("worker thread panicked");
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "lock must serialize concurrent threads on the same output artifact"
+        );
+
+        fs::remove_dir_all(&root).expect("clean up temp output dir");
+    }
+
+    #[test]
+    fn lock_pipeline_output_serializes_child_process() {
+        const CHILD_DIR_ENV: &str = "CUDA_OXIDE_LOCK_TEST_CHILD_DIR";
+
+        if let Ok(dir) = std::env::var(CHILD_DIR_ENV) {
+            let root = std::path::PathBuf::from(dir);
+            fs::write(root.join("child_waiting"), b"1").expect("mark child waiting");
+            let _guard =
+                lock_pipeline_output(&root, "shared_crate").expect("child lock acquisition");
+            assert!(
+                root.join("parent_released").exists(),
+                "child acquired OS file lock before parent released it"
+            );
+            fs::write(root.join("child_acquired"), b"1").expect("mark child acquired");
+            return;
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cuda_oxide_pipeline_proc_lock_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+
+        let guard = lock_pipeline_output(&root, "shared_crate").expect("parent lock");
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg("pipeline::tests::lock_pipeline_output_serializes_child_process")
+            .arg("--nocapture")
+            .env(CHILD_DIR_ENV, &root)
+            .spawn()
+            .expect("spawn child lock process");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !root.join("child_waiting").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for child process to start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !root.join("child_acquired").exists(),
+            "child must block on OS file lock while parent holds guard"
+        );
+
+        fs::write(root.join("parent_released"), b"1").expect("mark parent releasing");
+        drop(guard);
+
+        let status = child.wait().expect("wait for child lock process");
+        assert!(status.success(), "child process failed: {status}");
+        assert!(root.join("child_acquired").exists());
+
+        fs::remove_dir_all(&root).expect("clean up temp output dir");
     }
 }

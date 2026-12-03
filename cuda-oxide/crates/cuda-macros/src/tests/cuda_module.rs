@@ -518,6 +518,52 @@ fn cooperative_launch_with_arguments_is_rejected() {
 }
 
 #[test]
+fn programmatic_dependent_launch_routes_plain_and_cluster_kernels() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch]
+            pub fn pdl_plain(mut out: DisjointSlice<u32>) {}
+
+            #[kernel]
+            #[cluster_launch(2, 1, 1)]
+            #[programmatic_dependent_launch]
+            pub fn pdl_cluster(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let expanded = expand_cuda_module(module)
+        .expect("expansion succeeded")
+        .to_string();
+    assert!(
+        expanded.contains("launch_kernel_pdl"),
+        "expected launch_kernel_pdl for plain #[programmatic_dependent_launch] kernel:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION")
+            && expanded.contains("CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION"),
+        "expected combined cluster + PDL attributes on cuLaunchKernelEx:\n{expanded}"
+    );
+}
+
+#[test]
+fn programmatic_dependent_launch_with_arguments_is_rejected() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[programmatic_dependent_launch(1)]
+            pub fn pdl_bad(mut out: DisjointSlice<u32>) {}
+        }
+    };
+    let error = expand_cuda_module(module).expect_err("expected expansion to fail");
+    assert!(
+        error
+            .to_string()
+            .contains("programmatic_dependent_launch takes no arguments"),
+        "unexpected error message: {error}"
+    );
+}
+
+#[test]
 fn nested_inline_module_kernels_generate_namespace_local_launchers() {
     let module: ItemMod = parse_quote! {
         mod kernels {
@@ -871,6 +917,40 @@ fn requires_relations_generate_overflow_safe_checks_in_checked_launchers_only() 
     );
 }
 
+#[test]
+fn writes_all_elems_generates_host_grid_coverage_check_in_checked_launchers() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 1, block = (256, 1, 1))]
+            #[verify(no_oob_idx(c), disjoint_writes(c), writes_all_elems(c))]
+            pub fn fill_all(mut c: DisjointSlice<f32>) {}
+        }
+    };
+    let expanded = expand_to_compact_string(module);
+    assert!(
+        expanded.contains("\"c.len()<=grid.x*block.x(writes_all_elems)\""),
+        "expected writes_all_elems grid coverage check in host launcher: {expanded}"
+    );
+    assert!(expanded.contains("saturating_mul"), "{expanded}");
+
+    let dom2_invalid: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 2, block = (16, 16, 1))]
+            #[verify(no_oob_idx(c), disjoint_writes(c), writes_all_elems(c))]
+            pub fn bad_dom2(c: &mut [f32]) {}
+        }
+    };
+    let err = expand_cuda_module(dom2_invalid)
+        .expect_err("writes_all_elems on domain = 2 must fail closed");
+    assert!(
+        err.to_string()
+            .contains("requires `#[launch_contract(domain = 1"),
+        "unexpected error: {err}"
+    );
+}
+
 #[cfg(feature = "async")]
 #[test]
 fn requires_relations_wrap_async_launchers_in_result() {
@@ -1178,6 +1258,51 @@ fn contracted_mut_slice_is_rejected_in_favor_of_disjoint_slice() {
 }
 
 #[test]
+fn contracted_mut_slice_requires_both_no_oob_idx_and_disjoint_writes_in_verify() {
+    let missing_disjoint: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 1, block = (64, 1, 1))]
+            #[verify(no_oob_idx(out))]
+            pub fn missing_dw(out: &mut [u32]) {}
+        }
+    };
+    let err1 = expand_cuda_module(missing_disjoint)
+        .expect_err("mutable slice without disjoint_writes must fail closed");
+    assert!(
+        err1.to_string()
+            .contains("requires both `no_oob_idx(out)` and `disjoint_writes(out)`")
+    );
+
+    let missing_oob: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 1, block = (64, 1, 1))]
+            #[verify(disjoint_writes(out))]
+            pub fn missing_bounds(out: &mut [u32]) {}
+        }
+    };
+    let err2 = expand_cuda_module(missing_oob)
+        .expect_err("mutable slice without no_oob_idx must fail closed");
+    assert!(
+        err2.to_string()
+            .contains("requires both `no_oob_idx(out)` and `disjoint_writes(out)`")
+    );
+
+    let valid_mut_slice: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            #[launch_contract(domain = 1, block = (64, 1, 1), requires = (a.len() >= out.len()))]
+            #[verify(no_oob_idx(a, out), disjoint_writes(out), writes_all_elems(out))]
+            pub fn verified_mut(a: &[f32], out: &mut [f32]) {}
+        }
+    };
+    let expanded = expand_to_compact_string(valid_mut_slice);
+    assert!(expanded.contains("fnprepare_verified_mut("));
+    assert!(expanded.contains("pubfnverified_mut("));
+}
+
+#[test]
 fn disjoint_slice_packet_shape_is_bound_to_the_resolved_type() {
     // The spelling `Rt` hides a runtime row width, so the macro selects
     // the two-word host ABI. The generated launch methods must carry the
@@ -1354,7 +1479,7 @@ fn uncontracted_async_launch_methods_are_always_unsafe() {
 }
 
 #[test]
-fn cuda_module_host_methods_keep_policy_expression_bounds() {
+fn cuda_module_host_methods_keep_declared_bounds() {
     let module: ItemMod = parse_quote! {
         mod kernels {
             #[kernel]
@@ -1368,14 +1493,16 @@ fn cuda_module_host_methods_keep_policy_expression_bounds() {
     };
     let expanded = expand_to_compact_string(module);
 
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
-    assert!(expanded.contains("[();(P::MIN_BLOCKS)asusize]:"));
-    assert!(expanded.contains("[();(P::UNROLL)asusize]:"));
+    // Host methods keep only the kernel's declared bounds, whatever policy
+    // expressions its launch bounds and unroll factors use.
+    assert!(!expanded.contains("(P::MAX_THREADS)asusize"));
+    assert!(!expanded.contains("(P::MIN_BLOCKS)asusize"));
+    assert!(!expanded.contains("(P::UNROLL)asusize"));
     assert!(expanded.contains("pubfnconfigured<P:Policy>"));
 }
 
 #[test]
-fn nested_cuda_module_host_methods_keep_policy_expression_bounds() {
+fn nested_cuda_module_host_methods_keep_declared_bounds() {
     let module: ItemMod = parse_quote! {
         mod kernels {
             pub mod stage {
@@ -1395,9 +1522,11 @@ fn nested_cuda_module_host_methods_keep_policy_expression_bounds() {
 
     assert!(expanded.contains("pubmodstage"));
     assert!(expanded.contains("from_parent(parent:&super::LoadedModule"));
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
-    assert!(expanded.contains("[();(P::MIN_BLOCKS)asusize]:"));
-    assert!(expanded.contains("[();(P::UNROLL)asusize]:"));
+    // Host methods keep only the kernel's declared bounds, whatever policy
+    // expressions its launch bounds and unroll factors use.
+    assert!(!expanded.contains("(P::MAX_THREADS)asusize"));
+    assert!(!expanded.contains("(P::MIN_BLOCKS)asusize"));
+    assert!(!expanded.contains("(P::UNROLL)asusize"));
     assert!(expanded.contains("pubfnconfigured<P:Policy>"));
 }
 
@@ -1422,7 +1551,10 @@ fn launch_contract_carries_deferred_launch_bounds_into_host_spec() {
         "{expanded}"
     );
     assert!(expanded.contains("BlockRequirement::MaxThreads(__cuda_oxide_max_threads)"));
-    assert!(expanded.contains("[();(P::MAX_THREADS)asusize]:"));
+    assert!(
+        !expanded.contains("(P::MAX_THREADS)asusize"),
+        "the host contract keeps only the kernel's declared bounds: {expanded}"
+    );
 }
 
 #[test]
@@ -1491,5 +1623,63 @@ fn non_generic_kernel_lookups_never_consult_the_divergence_diagnosis() {
     assert!(
         !expanded.contains("diagnose_generic_kernel_load_error"),
         "non-generic lookups must keep the ordinary error path: {expanded}"
+    );
+}
+
+#[test]
+fn an_explicit_constant_export_name_survives_the_module_rewrite() {
+    // OptiX looks its launch parameters up by name (`pipelineLaunchParamsVariableName`), so a
+    // user-chosen symbol must reach the PTX unchanged; unnamed constants keep the unique symbol.
+    let expanded = expand_to_compact_string(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "params",)]
+            static PARAMS: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[constant]
+            static OTHER: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    });
+    assert!(
+        expanded.contains(r#"#[constant(export_name="params")]"#),
+        "{expanded}"
+    );
+    assert!(expanded.contains(r#"get_global("params")"#), "{expanded}");
+    assert!(
+        !expanded.contains("_PARAMS\""),
+        "the generated symbol must not replace the explicit one"
+    );
+    assert!(
+        expanded.contains("_OTHER\""),
+        "unnamed constants keep their generated symbol"
+    );
+
+    let empty = expand_cuda_module(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "")]
+            static BAD: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(empty.contains("non-empty PTX identifier"), "{empty}");
+
+    let duplicate = expand_cuda_module(parse_quote! {
+        mod kernels {
+            #[constant(export_name = "params")]
+            static A: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[constant(export_name = "params")]
+            static B: ConstantMemory<u32> = ConstantMemory::UNINIT;
+            #[kernel]
+            fn k() {}
+        }
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        duplicate.contains("duplicate #[constant] PTX symbol"),
+        "{duplicate}"
     );
 }

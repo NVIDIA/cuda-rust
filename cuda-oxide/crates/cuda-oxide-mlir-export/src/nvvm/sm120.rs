@@ -45,6 +45,15 @@ pub fn register_nvvm_sm120_pack(
     Ok(())
 }
 
+/// Register diagnostic-only `cuda_device` 2D multicast TMA operations (`nvvm.cp_async_bulk_tensor_g2s_tile_2d_multicast`).
+pub(crate) fn register_diag_sm120_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry
+        .register_operation::<CpAsyncBulkTensorG2sTile2dMulticastOp>(TmaMulticastTranslation)?;
+    Ok(())
+}
+
 /// Reorder reviewed register MMA operands and preserve packed lanes and scale selectors.
 struct MmaTranslation;
 impl OperationTranslation for MmaTranslation {
@@ -368,8 +377,89 @@ impl OperationTranslation for TmaTranslation {
             "operandSegmentSizes".into(),
             MlirAttribute::DenseI32Array(vec![1, 1, 2, 1, 0, 0, 0, 0]),
         );
-        op.properties
-            .insert("useIntrinsic".into(), MlirAttribute::Bool(false));
+        operations.push(op);
+        Ok(operations)
+    }
+}
+
+/// Lower a multicast 2D TMA load (`cp.async.bulk.tensor.2d.shared::cluster.global.tile` with
+/// `.multicast::cluster`): the ordinary load plus its 16-bit CTA mask.
+struct TmaMulticastTranslation;
+impl OperationTranslation for TmaMulticastTranslation {
+    /// Lower 1-CTA multicast 2D TMA loads into `nvvm.cp.async.bulk.tensor.shared.cluster.global` with `cta_mask`.
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        mut input: OperationInput,
+        session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        CpAsyncBulkTensorG2sTile2dMulticastOp::new(source)
+            .verify(ctx)
+            .map_err(|e| e.to_string())?;
+        require_input(&mut input, "v1:i0330", 7, 0)?;
+        if input.operands[..3]
+            .iter()
+            .any(|operand| matches!(operand.ty, MlirType::Integer(_)))
+        {
+            return Err(
+                "TMA requires pointer carriers for destination, barrier, and descriptor".into(),
+            );
+        }
+        if constant_integer(ctx, source, 6)? != 0 {
+            return Err("multicast 2D TMA requires the importer's zero cache hint".into());
+        }
+        for index in [3, 4] {
+            if input.operands[index].ty != MlirType::Integer(32) {
+                return Err("2D TMA coordinates must be i32".into());
+            }
+        }
+        if input.operands[5].ty != MlirType::Integer(16)
+            || input.operands[6].ty != MlirType::Integer(64)
+        {
+            return Err("2D TMA mask/cache carriers must be i16/i64".into());
+        }
+        let mut operations = vec![];
+        // The canonical LLVM g2s intrinsic encodes the destination in p7,
+        // including for a non-multicast copy into the executing CTA's SMEM.
+        let dst = pointer(
+            session,
+            &mut operations,
+            input.operands[0].clone(),
+            7,
+            &input.location,
+        )?;
+        let barrier = pointer(
+            session,
+            &mut operations,
+            input.operands[1].clone(),
+            3,
+            &input.location,
+        )?;
+        let descriptor = pointer(
+            session,
+            &mut operations,
+            input.operands[2].clone(),
+            0,
+            &input.location,
+        )?;
+        let mut op = operation(
+            "nvvm.cp.async.bulk.tensor.shared.cluster.global",
+            vec![
+                dst,
+                descriptor,
+                input.operands[3].clone(),
+                input.operands[4].clone(),
+                barrier,
+                input.operands[5].clone(),
+            ],
+            vec![],
+            &input.location,
+        )?;
+        op.properties.insert(
+            "operandSegmentSizes".into(),
+            MlirAttribute::DenseI32Array(vec![1, 1, 2, 1, 0, 1, 0, 0]),
+        );
         operations.push(op);
         Ok(operations)
     }
@@ -413,7 +503,7 @@ impl OperationTranslation for TmaCtaTranslation {
             session,
             &mut operations,
             input.operands[0].clone(),
-            7,
+            3,
             &input.location,
         )?;
         let barrier = pointer(
@@ -447,7 +537,7 @@ impl OperationTranslation for TmaCtaTranslation {
             MlirAttribute::DenseI32Array(vec![1, 1, 2, 1, 0, 0, 0, 0]),
         );
         op.properties
-            .insert("useIntrinsic".into(), MlirAttribute::Bool(false));
+            .insert("isCTAOnly".into(), MlirAttribute::Bool(true));
         operations.push(op);
         Ok(operations)
     }

@@ -1073,8 +1073,12 @@ pub fn kernel_launcher(
                 self._compile_options = options;
                 self
             }
-            fn tile_library(mut self, library: TileLibrarySpec) -> Self {
-                self._compile_options = std::mem::take(&mut self._compile_options).tile_library(library);
+            fn tile_libraries(mut self, libraries: impl IntoIterator<Item = TileLibrarySpec>) -> Self {
+                self._compile_options = libraries
+                    .into_iter()
+                    .fold(std::mem::take(&mut self._compile_options), |options, library| {
+                        options.tile_library(library)
+                    });
                 self
             }
         }

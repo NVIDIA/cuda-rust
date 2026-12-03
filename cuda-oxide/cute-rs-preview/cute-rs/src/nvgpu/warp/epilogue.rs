@@ -301,7 +301,7 @@ impl Sm120EpilogueWarp128x128 {
     ///
     /// This is a building block of [`store_tile`](Self::store_tile) and is
     /// only lowered as part of it: the compiler rejects a direct call.
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn store_atom<const M_BAND: usize, const N_SLOT: usize>(&self, acc: FragmentC) {
         const {
             assert!(M_BAND < 2);

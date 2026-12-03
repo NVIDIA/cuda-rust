@@ -330,7 +330,7 @@ impl<SharedLayout> Mxf4TiledMma<SharedLayout> {
     /// [`Mxf4AccumulatorTile2x8::gemm`](crate::Mxf4AccumulatorTile2x8::gemm)
     /// and is only lowered as part of it: the compiler rejects a direct call.
     #[must_use]
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn gemm(
         &self,
         a: FragmentA,

@@ -1107,15 +1107,23 @@ impl CudaCodegenBackend {
         let work_dir = output_dir
             .join(".oxide-artifacts")
             .join(format!("rdc-link-{}", sanitize_path_component(&crate_name)));
-        let Some(blob) = rdc_link::link_device_image(compiled_modules, crate_info, &work_dir)?
+        // The code that runs, as a readable file next to `<crate>.ptx`.
+        let linked_ptx = output_dir.join(format!("{crate_name}.linked.ptx"));
+        let Some(blob) =
+            rdc_link::link_device_image(compiled_modules, crate_info, &work_dir, &linked_ptx)?
         else {
             return Ok(None);
         };
         if self.config.verbose {
             eprintln!(
-                "[rustc_codegen_cuda] RDC device link: {} byte image bundle, work files in {}",
+                "[rustc_codegen_cuda] RDC device link: {} byte image bundle, work files in {}{}",
                 blob.len(),
-                work_dir.display()
+                work_dir.display(),
+                if linked_ptx.exists() {
+                    format!(", linked PTX in {}", linked_ptx.display())
+                } else {
+                    String::new()
+                }
             );
         }
         // The anchor only has to be unique in the image; nothing refers to

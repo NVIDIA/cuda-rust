@@ -437,7 +437,8 @@ part of the device compile time, and each function goes through them once.
 `<crate>.ptx` and `<crate>.ll` next to the project hold one crate's own
 code. A call to a `#[device]` function of another crate shows there as
 `.extern .func`, also when the program inlines it. The code that runs is the
-linked image: `.oxide-artifacts/rdc-link-<crate>/linked.ptx`.
+linked image. The final link writes it next to the other outputs as
+`<crate>.linked.ptx` (`<crate>` is the crate of the binary).
 ```
 
 Whole-program mode stays in use for `--materialize-cubin`, `emit-ltoir`,

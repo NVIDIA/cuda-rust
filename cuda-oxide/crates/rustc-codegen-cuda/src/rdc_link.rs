@@ -314,17 +314,25 @@ fn modules_call_each_other(modules: &[&str]) -> bool {
 /// `Ok(None)` when no link is needed: fewer than two crates have device
 /// code, or no crate calls a device function of another crate. `work_dir`
 /// receives the intermediate files of the LLVM link.
+///
+/// `linked_ptx` is where the PTX of the LLVM link is also written as a
+/// readable file: a crate's own `<crate>.ptx` has open calls, and this file
+/// is the code that runs. The file is removed when this link makes no PTX,
+/// so that an old one does not stay behind.
 pub(crate) fn link_device_image(
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
     work_dir: &Path,
+    linked_ptx: &Path,
 ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
     let modules = collect_ir_modules(compiled_modules, crate_info);
     let texts: Vec<&str> = modules.iter().map(|module| module.ir.as_str()).collect();
     if !modules_call_each_other(&texts) {
+        let _ = std::fs::remove_file(linked_ptx);
         return link_nvvm_image(compiled_modules, crate_info);
     }
     let ptx = link_device_ir(&modules, work_dir)?;
+    let _ = std::fs::write(linked_ptx, &ptx);
 
     let kernels: BTreeSet<&str> = modules
         .iter()
@@ -436,7 +444,11 @@ fn link_nvvm_image(
         .collect();
     let expected: Vec<&str> = kernels.iter().copied().collect();
 
+    // With `CUDA_OXIDE_VERBOSE`, say where the time of this link goes.
+    let verbose = std::env::var_os("CUDA_OXIDE_VERBOSE").is_some();
+    let start = std::time::Instant::now();
     let finalizer = Finalizer::discover()?;
+    let discovered = start.elapsed();
     let mut modules = Vec::new();
     for (bundle, ir) in &sources {
         let ltoir =
@@ -449,7 +461,16 @@ fn link_nvvm_image(
         .iter()
         .map(|(name, ltoir)| NamedInput::new(name, ltoir))
         .collect();
+    let compiled = start.elapsed();
     let cubin = finalizer.link_ltoir(&inputs, &options, FinalizerOutput::Cubin, &expected)?;
+    if verbose {
+        eprintln!(
+            "[rustc_codegen_cuda] RDC LTOIR link: find tools {:.2}s, NVVM IR to LTOIR {:.2}s, nvJitLink {:.2}s",
+            discovered.as_secs_f64(),
+            (compiled - discovered).as_secs_f64(),
+            (start.elapsed() - compiled).as_secs_f64()
+        );
+    }
 
     let mut spec = ArtifactBundleSpec::new(
         reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE,

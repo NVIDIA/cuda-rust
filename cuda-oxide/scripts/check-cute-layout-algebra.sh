@@ -201,7 +201,7 @@ rust_idiom_allowlist = {
     "concat", "convert_tile", "bitcast_tile", "from_storage", "storage",
     "layout", "from_slice", "from_slice_as", "from_mut_slice",
     "from_disjoint_slice", "from_disjoint_slice_as", "from_raw_parts",
-    "from_shared_bytes", "store_at", "write_at", "update_at", "at_unchecked",
+    "from_shared_bytes", "store_at", "write_at", "write_disjoint", "write_disjoint_tile", "update_at", "at_unchecked",
     "get_unchecked", "ptr_at_unchecked", "ptr_at_2d_unchecked",
     "offset_unchecked", "subview", "subview_unchecked", "reborrow",
     "load_unchecked", "load_strided_unchecked", "load_f32x4",

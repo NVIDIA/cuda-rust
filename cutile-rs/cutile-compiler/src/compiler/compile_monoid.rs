@@ -21,6 +21,23 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{parse_quote, Expr, Token};
 
+/// How a certified inline combine lowers.
+enum InlineLowering {
+    /// A single combine region: seed with `identity` and run the original
+    /// closure (arithmetic, lattice, and element-expressible conjugates such as
+    /// harmonic).
+    Direct { identity: Expr },
+    /// Transport of structure: pre-map `pre` over the whole tile, reduce/scan the
+    /// element-level base monoid seeded by `base_identity`, then post-map `post`
+    /// over the result. Used when `pre`/`post` are tile ops with no element-level
+    /// form (log-sum-exp).
+    Conjugate {
+        pre: &'static str,
+        post: &'static str,
+        base_identity: Expr,
+    },
+}
+
 impl<'m> CUDATileFunctionCompiler<'m> {
     /// Recognize `t.reduce_axis::<DIM>(op)` where `op` is a bare combine closure
     /// or a named monoid, and lower it through the closure-reduce path: it is
@@ -62,43 +79,97 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
         // A bare closure is certified (reduce needs a commutative monoid); a
         // named monoid is vouched through its trait impls.
-        let (identity, combine): (Expr, Expr) = match &method_call.args[0] {
+        let receiver = &method_call.receiver;
+        match &method_call.args[0] {
             Expr::Closure(_) => {
                 let combine = method_call.args[0].clone();
-                let identity = self.certify_inline_monoid(
+                match self.certify_inline_monoid(
                     module,
                     block_id,
-                    &method_call.receiver,
+                    receiver,
                     &combine,
                     generic_vars,
                     ctx,
                     true,
-                )?;
-                (identity, combine)
+                )? {
+                    InlineLowering::Direct { identity } => self.lower_reduce_direct(
+                        module,
+                        block_id,
+                        receiver,
+                        &dim_arg,
+                        &identity,
+                        &combine,
+                        generic_vars,
+                        ctx,
+                        return_type,
+                    ),
+                    InlineLowering::Conjugate {
+                        pre,
+                        post,
+                        base_identity,
+                    } => self.lower_reduce_conjugate(
+                        module,
+                        block_id,
+                        receiver,
+                        &dim_arg,
+                        pre,
+                        post,
+                        &base_identity,
+                        generic_vars,
+                        ctx,
+                        return_type,
+                    ),
+                }
             }
             Expr::Path(op_path) => {
-                match self.named_monoid_operands(
+                let Some((identity, combine)) = self.named_monoid_operands(
                     module,
                     block_id,
-                    &method_call.receiver,
+                    receiver,
                     op_path,
                     generic_vars,
                     ctx,
                     "reduce",
-                )? {
-                    Some(operands) => operands,
-                    None => return Ok(None),
-                }
+                )?
+                else {
+                    return Ok(None);
+                };
+                self.lower_reduce_direct(
+                    module,
+                    block_id,
+                    receiver,
+                    &dim_arg,
+                    &identity,
+                    &combine,
+                    generic_vars,
+                    ctx,
+                    return_type,
+                )
             }
-            _ => return Ok(None),
-        };
-        // Synthesize `reduce_dim(operand, DIM, identity, combine)` and reuse the
-        // proven closure-reduce lowering.
+            _ => Ok(None),
+        }
+    }
+
+    /// Lower a direct reduce: `reduce_dim(receiver, dim, identity, combine)`,
+    /// which `compile_reduce_op` turns into a single combine region.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_reduce_direct(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        receiver: &Expr,
+        dim: &Expr,
+        identity: &Expr,
+        combine: &Expr,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+        return_type: Option<TileRustType>,
+    ) -> Result<Option<TileRustValue>, JITError> {
         let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
-        args.push((*method_call.receiver).clone());
-        args.push(dim_arg);
-        args.push(identity);
-        args.push(combine);
+        args.push(receiver.clone());
+        args.push(dim.clone());
+        args.push(identity.clone());
+        args.push(combine.clone());
         let synthesized = syn::ExprCall {
             attrs: Vec::new(),
             func: Box::new(parse_quote!(reduce_dim)),
@@ -113,6 +184,64 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             ctx,
             return_type,
         )
+    }
+
+    /// Lower a conjugated reduce by transport of structure:
+    /// `post(reduce_dim(pre(receiver), dim, base_identity, |a, b| a + b))`. The
+    /// `pre`/`post` tile maps and the base `+` reuse the existing tile-op and
+    /// reduce lowering, so no element-level transcendental is needed.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_reduce_conjugate(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        receiver: &Expr,
+        dim: &Expr,
+        pre: &str,
+        post: &str,
+        base_identity: &Expr,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+        return_type: Option<TileRustType>,
+    ) -> Result<Option<TileRustValue>, JITError> {
+        // Pre-map `pre` over the tile, then reduce the base monoid over the
+        // bound result. Binding the pre-mapped tile (rather than nesting
+        // `pre(t)` inside `reduce_dim`) gives the base reduce a plain operand and
+        // lets the pre-map carry the type hint the tile op needs.
+        const PRE_VAR: &str = "__cutile_conjugate_premapped";
+        let Some(premapped) =
+            self.compile_tile_map(module, block_id, pre, receiver, generic_vars, ctx)?
+        else {
+            return Ok(None);
+        };
+        let previous = ctx.vars.insert(PRE_VAR.to_string(), premapped);
+
+        let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
+        args.push(syn::parse_str(PRE_VAR).expect("pre-map variable should parse"));
+        args.push(dim.clone());
+        args.push(base_identity.clone());
+        args.push(Self::base_add_closure());
+        let inner = syn::ExprCall {
+            attrs: Vec::new(),
+            func: Box::new(parse_quote!(reduce_dim)),
+            paren_token: syn::token::Paren::default(),
+            args,
+        };
+        let reduced =
+            self.compile_reduce_op(module, block_id, &inner, generic_vars, ctx, return_type);
+        match previous {
+            Some(value) => {
+                ctx.vars.insert(PRE_VAR.to_string(), value);
+            }
+            None => {
+                ctx.vars.remove(PRE_VAR);
+            }
+        }
+
+        let Some(reduced) = reduced? else {
+            return Ok(None);
+        };
+        self.post_map(module, block_id, post, reduced, generic_vars, ctx)
     }
 
     /// Recognize `t.scan_axis::<DIM>(op, dir)` and lower it through the scan
@@ -153,43 +282,97 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let dir_arg = method_call.args[1].clone();
         // A bare closure is certified (scan preserves order, so associativity
         // suffices); a named monoid is vouched through its trait impls.
-        let (identity, combine): (Expr, Expr) = match &method_call.args[0] {
+        let receiver = &method_call.receiver;
+        match &method_call.args[0] {
             Expr::Closure(_) => {
                 let combine = method_call.args[0].clone();
-                let identity = self.certify_inline_monoid(
+                match self.certify_inline_monoid(
                     module,
                     block_id,
-                    &method_call.receiver,
+                    receiver,
                     &combine,
                     generic_vars,
                     ctx,
                     false,
-                )?;
-                (identity, combine)
+                )? {
+                    InlineLowering::Direct { identity } => self.lower_scan_direct(
+                        module,
+                        block_id,
+                        receiver,
+                        &dim_arg,
+                        &dir_arg,
+                        &identity,
+                        &combine,
+                        generic_vars,
+                        ctx,
+                    ),
+                    InlineLowering::Conjugate {
+                        pre,
+                        post,
+                        base_identity,
+                    } => self.lower_scan_conjugate(
+                        module,
+                        block_id,
+                        receiver,
+                        &dim_arg,
+                        &dir_arg,
+                        pre,
+                        post,
+                        &base_identity,
+                        generic_vars,
+                        ctx,
+                    ),
+                }
             }
             Expr::Path(op_path) => {
-                match self.named_monoid_operands(
+                let Some((identity, combine)) = self.named_monoid_operands(
                     module,
                     block_id,
-                    &method_call.receiver,
+                    receiver,
                     op_path,
                     generic_vars,
                     ctx,
                     "scan",
-                )? {
-                    Some(operands) => operands,
-                    None => return Ok(None),
-                }
+                )?
+                else {
+                    return Ok(None);
+                };
+                self.lower_scan_direct(
+                    module,
+                    block_id,
+                    receiver,
+                    &dim_arg,
+                    &dir_arg,
+                    &identity,
+                    &combine,
+                    generic_vars,
+                    ctx,
+                )
             }
-            _ => return Ok(None),
-        };
-        // Synthesize `scan(operand, DIM, dir, identity, combine)`.
+            _ => Ok(None),
+        }
+    }
+
+    /// Lower a direct scan: `scan(receiver, dim, dir, identity, combine)`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_scan_direct(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        receiver: &Expr,
+        dim: &Expr,
+        dir: &Expr,
+        identity: &Expr,
+        combine: &Expr,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+    ) -> Result<Option<TileRustValue>, JITError> {
         let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
-        args.push((*method_call.receiver).clone());
-        args.push(dim_arg);
-        args.push(dir_arg);
-        args.push(identity);
-        args.push(combine);
+        args.push(receiver.clone());
+        args.push(dim.clone());
+        args.push(dir.clone());
+        args.push(identity.clone());
+        args.push(combine.clone());
         let synthesized = syn::ExprCall {
             attrs: Vec::new(),
             func: Box::new(parse_quote!(scan)),
@@ -199,10 +382,135 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         self.compile_scan_op(module, block_id, &synthesized, generic_vars, ctx)
     }
 
-    /// Certify a bare combine closure and solve its identity. Returns the
-    /// identity expression to seed the reduce/scan op. `require_commutative` is
-    /// set for `reduce_axis` (an unordered tree reduction); `scan_axis` leaves it
-    /// unset (order-preserving).
+    /// Lower a conjugated scan by transport of structure (a φ-conjugated scan
+    /// telescopes just as the reduce does):
+    /// `post(scan(pre(receiver), dim, dir, base_identity, |a, b| a + b))`.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_scan_conjugate(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        receiver: &Expr,
+        dim: &Expr,
+        dir: &Expr,
+        pre: &str,
+        post: &str,
+        base_identity: &Expr,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+    ) -> Result<Option<TileRustValue>, JITError> {
+        const PRE_VAR: &str = "__cutile_conjugate_premapped";
+        let Some(premapped) =
+            self.compile_tile_map(module, block_id, pre, receiver, generic_vars, ctx)?
+        else {
+            return Ok(None);
+        };
+        let previous = ctx.vars.insert(PRE_VAR.to_string(), premapped);
+
+        let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
+        args.push(syn::parse_str(PRE_VAR).expect("pre-map variable should parse"));
+        args.push(dim.clone());
+        args.push(dir.clone());
+        args.push(base_identity.clone());
+        args.push(Self::base_add_closure());
+        let inner = syn::ExprCall {
+            attrs: Vec::new(),
+            func: Box::new(parse_quote!(scan)),
+            paren_token: syn::token::Paren::default(),
+            args,
+        };
+        let scanned = self.compile_scan_op(module, block_id, &inner, generic_vars, ctx);
+        match previous {
+            Some(value) => {
+                ctx.vars.insert(PRE_VAR.to_string(), value);
+            }
+            None => {
+                ctx.vars.remove(PRE_VAR);
+            }
+        }
+
+        let Some(scanned) = scanned? else {
+            return Ok(None);
+        };
+        self.post_map(module, block_id, post, scanned, generic_vars, ctx)
+    }
+
+    /// Compile a tile-level map `op(operand)` (`exp`/`log`). The op's return type
+    /// equals the operand tile's type, which the op's return-type inference needs
+    /// since there is no surrounding type annotation to read it from.
+    fn compile_tile_map(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        op: &str,
+        operand: &Expr,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+    ) -> Result<Option<TileRustValue>, JITError> {
+        let Some(operand_value) =
+            self.compile_expression(module, block_id, operand, generic_vars, ctx, None)?
+        else {
+            return Ok(None);
+        };
+        let ty = operand_value.ty.clone();
+        let call = Self::map_call(op, operand);
+        self.compile_expression(module, block_id, &call, generic_vars, ctx, Some(ty))
+    }
+
+    /// Apply a tile-level post-map `post(reduced)` by binding the reduced result
+    /// to a synthetic variable and compiling the call. The map preserves the
+    /// tile's type, so the reduced value's own type is the return-type hint.
+    /// Restores the variable table afterwards so the synthetic name never escapes.
+    fn post_map(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        post: &str,
+        reduced: TileRustValue,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+    ) -> Result<Option<TileRustValue>, JITError> {
+        const TMP: &str = "__cutile_conjugate_reduced";
+        let ty = reduced.ty.clone();
+        let previous = ctx.vars.insert(TMP.to_string(), reduced);
+        let post_expr: Expr =
+            syn::parse_str(&format!("{post}({TMP})")).expect("post-map expression should parse");
+        let result =
+            self.compile_expression(module, block_id, &post_expr, generic_vars, ctx, Some(ty));
+        match previous {
+            Some(value) => {
+                ctx.vars.insert(TMP.to_string(), value);
+            }
+            None => {
+                ctx.vars.remove(TMP);
+            }
+        }
+        result
+    }
+
+    /// Build the call `func_name(arg)` for a tile-level map (`exp`/`log`).
+    fn map_call(func_name: &str, arg: &Expr) -> Expr {
+        let func: Expr = syn::parse_str(func_name).expect("map function name should parse");
+        let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
+        args.push(arg.clone());
+        Expr::Call(syn::ExprCall {
+            attrs: Vec::new(),
+            func: Box::new(func),
+            paren_token: syn::token::Paren::default(),
+            args,
+        })
+    }
+
+    /// The base combine `|a, b| a + b` for an additive conjugation.
+    fn base_add_closure() -> Expr {
+        syn::parse_str("|a, b| a + b").expect("base combine should parse")
+    }
+
+    /// Certify a bare combine closure and return how it lowers: a `Direct`
+    /// single-region reduce/scan with a solved identity, or a `Conjugate`
+    /// three-stage composition for transport-of-structure monoids.
+    /// `require_commutative` is set for `reduce_axis` (an unordered tree
+    /// reduction); `scan_axis` leaves it unset (order-preserving).
     fn certify_inline_monoid(
         &self,
         module: &mut Module,
@@ -212,7 +520,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         generic_vars: &GenericVars,
         ctx: &mut CompilerContext,
         require_commutative: bool,
-    ) -> Result<Expr, JITError> {
+    ) -> Result<InlineLowering, JITError> {
         // Element type from the receiver tile.
         let recv = self
             .compile_expression(module, block_id, receiver, generic_vars, ctx, None)?
@@ -252,8 +560,17 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             )
         })?;
         use super::monoid_certify::Classification;
-        let identity = match super::monoid_certify::classify(&sym, kind) {
-            Classification::CommutativeMonoid { identity } => identity,
+        Ok(match super::monoid_certify::classify(&sym, kind) {
+            Classification::CommutativeMonoid { identity } => InlineLowering::Direct {
+                identity: Self::identity_expr(identity),
+            },
+            // A conjugation is commutative (its base is `+`), so it is admitted for
+            // both reduce and scan, and lowers through the three-stage path.
+            Classification::ConjugateMonoid { conjugation, .. } => InlineLowering::Conjugate {
+                pre: Self::conj_map_name(conjugation.pre),
+                post: Self::conj_map_name(conjugation.post),
+                base_identity: Self::identity_expr(conjugation.base_identity),
+            },
             // A plain monoid is fine for an order-preserving scan, but not for an
             // unordered tree reduction.
             Classification::Monoid { identity } => {
@@ -264,7 +581,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                          (use `scan_axis` for an order-preserving scan)",
                     ));
                 }
-                identity
+                InlineLowering::Direct {
+                    identity: Self::identity_expr(identity),
+                }
             }
             Classification::Semigroup => {
                 return Err(self.jit_error(
@@ -287,8 +606,16 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                      type instead",
                 ));
             }
-        };
-        Ok(Self::identity_expr(identity))
+        })
+    }
+
+    /// The tile-level function name for a conjugation map.
+    fn conj_map_name(map: super::monoid_certify::ConjMap) -> &'static str {
+        use super::monoid_certify::ConjMap;
+        match map {
+            ConjMap::Exp => "exp",
+            ConjMap::Log => "log",
+        }
     }
 
     /// Vouch a named monoid operand (`Sum`, `Max`, ...) by synthesizing its

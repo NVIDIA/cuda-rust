@@ -99,8 +99,22 @@ mod reduce_axis_module {
         let r = t.reduce_axis::<0>(|a, b| a + b);
         out.store(r);
     }
+
+    // Log-sum-exp: a transport-of-structure commutative monoid (identity -inf).
+    // exp/log have no element-level form, so instead of a combine region this
+    // lowers as the three-stage composition `log(reduce(exp(t), +))`.
+    #[cutile::entry()]
+    fn row_logsumexp(input: &mut Tensor<f32, { [4, 8] }>, out: &mut Tensor<f32, { [4] }>) {
+        let t: Tile<f32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
+        // `exp`/`ln` are inherent `f32` methods, so the operands need an explicit
+        // type (the blanket `Fn` impl leaves it ambiguous for method resolution).
+        let r = t.reduce_axis::<1>(|a: f32, b: f32| (a.exp() + b.exp()).ln());
+        out.store(r);
+    }
 }
-use reduce_axis_module::{__module_ast_self, row_max, row_prefix_prod, row_prefix_sum, row_sum};
+use reduce_axis_module::{
+    __module_ast_self, row_logsumexp, row_max, row_prefix_prod, row_prefix_sum, row_sum,
+};
 
 fn scan_ir(entry: &str) -> Result<String, String> {
     common::compile_to_ir(
@@ -200,6 +214,32 @@ fn reduce_axis_harmonic_conjugate_lowers() {
 }
 
 #[test]
+fn reduce_axis_logsumexp_lowers_as_three_stages() {
+    common::with_test_stack(|| {
+        // log-sum-exp lowers by transport of structure: a tile-level `exp`
+        // pre-map, a base `+` reduce seeded at 0, and a tile-level `log`
+        // post-map. The combine region therefore holds `addf`, not exp/log.
+        let text = try_ir("row_logsumexp").expect("log-sum-exp is a conjugate monoid");
+        println!("{text}");
+        assert!(text.contains("exp"), "pre-map exp over the tile: {text}");
+        assert!(text.contains("log"), "post-map log over the result: {text}");
+        assert!(text.contains("dim=1"), "reduce along dim 1: {text}");
+        assert!(
+            text.contains("addf"),
+            "base combine is +, not exp/log: {text}"
+        );
+        assert!(
+            text.contains("identities=[0]"),
+            "base identity is 0 (overall identity -inf): {text}"
+        );
+        assert!(
+            text.contains("-> tile<4xf32>"),
+            "reduced rank-1 result: {text}"
+        );
+    });
+}
+
+#[test]
 fn reduce_axis_solves_fractional_identity() {
     common::with_test_stack(|| {
         // `2*a*b` over f32 is a commutative monoid with identity 1/2; the
@@ -286,6 +326,33 @@ fn reduce_axis_monoid_executes() {
             .expect("launch");
         let got: Vec<f32> = result.unpartition().to_host_vec().sync().expect("host");
         assert_eq!(got, vec![28.0, 108.0, 188.0, 268.0]);
+    });
+}
+
+#[test]
+#[ignore = "GPU: run via Modal"]
+fn reduce_axis_logsumexp_executes() {
+    common::with_test_stack(|| {
+        // Small values so exp stays well-conditioned: col c -> c * 0.25.
+        let host: Vec<f32> = (0..4)
+            .flat_map(|_r| (0..8).map(move |c| c as f32 * 0.25))
+            .collect();
+        let input = api::copy_host_vec_to_device(&Arc::new(host))
+            .sync()
+            .expect("in")
+            .reshape(&[4, 8])
+            .expect("reshape");
+        let out = api::zeros::<f32>(&[4]).sync().expect("out");
+        let (_, result) = row_logsumexp(input.partition([4, 8]), out.partition([4]))
+            .grid((1, 1, 1))
+            .sync()
+            .expect("launch");
+        let got: Vec<f32> = result.unpartition().to_host_vec().sync().expect("host");
+        // Every row is identical: log(sum_c exp(c * 0.25)).
+        let want = (0..8).map(|c| (c as f32 * 0.25).exp()).sum::<f32>().ln();
+        for g in got {
+            assert!((g - want).abs() < 1e-4, "logsumexp {g} vs {want}");
+        }
     });
 }
 

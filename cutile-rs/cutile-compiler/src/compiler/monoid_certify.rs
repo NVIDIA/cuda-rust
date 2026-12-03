@@ -99,6 +99,16 @@ pub enum IdentityValue {
 pub enum Classification {
     /// Proven associative and commutative, with this in-type identity.
     CommutativeMonoid { identity: IdentityValue },
+    /// Proven a commutative monoid by transport of structure: the combine has the
+    /// form `post(pre(a) + pre(b))` for a tile-level bijection `pre` whose inverse
+    /// is `post`. It lowers as a three-stage composition (pre-map the tile, reduce
+    /// the base monoid, post-map the result) rather than a single combine region,
+    /// since `pre`/`post` are tile ops with no element-level form. `identity` is
+    /// the overall monoid identity `post(base_identity)`.
+    ConjugateMonoid {
+        identity: IdentityValue,
+        conjugation: Conjugation,
+    },
     /// Proven associative, with this in-type identity, but not commutative.
     Monoid { identity: IdentityValue },
     /// Proven associative, but with no in-type identity (a semigroup).
@@ -107,6 +117,34 @@ pub enum Classification {
     NotAssociative,
     /// Outside the fragment this module decides — neither proven nor disproven.
     Unknown,
+}
+
+/// A transport-of-structure decomposition of a conjugated monoid
+/// `post(pre(a) ⊕ pre(b))`: the tile-level maps `pre`/`post` and the
+/// element-level base monoid `⊕` that the reduction runs in its region.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Conjugation {
+    /// `pre` (φ), mapped over the whole tile before the reduction.
+    pub pre: ConjMap,
+    /// `post` (φ⁻¹), mapped over the reduced result.
+    pub post: ConjMap,
+    /// The base monoid combined element-wise in the reduction region.
+    pub base: ConjBase,
+    /// The base monoid's identity, seeding the reduction.
+    pub base_identity: IdentityValue,
+}
+
+/// A tile-level element-wise map usable as a conjugation `pre`/`post`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConjMap {
+    Exp,
+    Log,
+}
+
+/// The base monoid combined under a conjugation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConjBase {
+    Add,
 }
 
 // ---------------------------------------------------------------------------
@@ -561,9 +599,22 @@ fn classify_conjugation(f: &Sym, elem: ElemKind) -> Option<Classification> {
                 _ => None,
             };
             if wraps_ab(x, y, is_exp) {
-                return Some(commutative_with(
-                    is_float(elem).then_some(IdentityValue::NegInf),
-                ));
+                // Lowered as `log(reduce(exp(t), +))`: exp/log are tile ops with
+                // no element-level form, so the combine region runs only the base
+                // `+`. The overall identity is `log(0) = -inf`.
+                return Some(if is_float(elem) {
+                    Classification::ConjugateMonoid {
+                        identity: IdentityValue::NegInf,
+                        conjugation: Conjugation {
+                            pre: ConjMap::Exp,
+                            post: ConjMap::Log,
+                            base: ConjBase::Add,
+                            base_identity: IdentityValue::Zero,
+                        },
+                    }
+                } else {
+                    Classification::Semigroup
+                });
             }
         }
     }
@@ -871,10 +922,28 @@ mod tests {
     }
 
     #[test]
-    fn log_sum_exp_is_commutative_monoid() {
+    fn log_sum_exp_is_conjugate_monoid() {
         assert_eq!(
             classify(&expr_logsumexp(), ElemKind::F32),
-            comm_monoid(IdentityValue::NegInf)
+            Classification::ConjugateMonoid {
+                identity: IdentityValue::NegInf,
+                conjugation: Conjugation {
+                    pre: ConjMap::Exp,
+                    post: ConjMap::Log,
+                    base: ConjBase::Add,
+                    base_identity: IdentityValue::Zero,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn log_sum_exp_has_no_identity_over_integers() {
+        // exp/log are not meaningful over integers, so there is no in-type
+        // identity: a semigroup, not a certified monoid.
+        assert_eq!(
+            classify(&expr_logsumexp(), ElemKind::I32),
+            Classification::Semigroup
         );
     }
 
@@ -941,6 +1010,7 @@ mod tests {
             let proved = matches!(
                 classify(&f, ElemKind::I8),
                 Classification::CommutativeMonoid { .. }
+                    | Classification::ConjugateMonoid { .. }
                     | Classification::Monoid { .. }
                     | Classification::Semigroup
             );

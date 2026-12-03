@@ -10,7 +10,7 @@ use crate::common::{attr_path_ends_with, internal_ident};
 use crate::cuda_module::model::{
     CudaModuleKernel, CudaModuleParam, CudaModuleParamMarshal, ScalarIntClass,
 };
-use crate::launch_attrs::{ClusterArgs, ConstU32Expr, LaunchBoundsArgs};
+use crate::launch_attrs::{ClusterArgs, ConstU32Expr, LaunchBoundsArgs, single_launch_bounds_attr};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
@@ -286,6 +286,23 @@ pub(super) fn cuda_module_cooperative(attrs: &[syn::Attribute]) -> syn::Result<b
                 return Err(syn::Error::new_spanned(
                     attr,
                     "cooperative_launch takes no arguments: use a bare #[cooperative_launch]",
+                ));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn cuda_module_programmatic_dependent_launch(
+    attrs: &[syn::Attribute],
+) -> syn::Result<bool> {
+    for attr in attrs {
+        if attr_path_ends_with(attr, "programmatic_dependent_launch") {
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
                 ));
             }
             return Ok(true);
@@ -826,25 +843,20 @@ fn requires_operand_tokens(
     }
 }
 
+/// Parsed `#[launch_bounds]` maximum thread limit retained for generating a
+/// `#[cuda_module]` host launch contract.
 #[derive(Clone)]
 struct ContractLaunchBounds {
+    /// Maximum threads per block expression copied into the host contract.
     max_threads: ConstU32Expr,
 }
 
+/// Parse the single `#[launch_bounds]` attribute on a `#[cuda_module]` kernel,
+/// rejecting duplicate `launch_bounds` attributes.
 fn cuda_module_launch_bounds(
     attrs: &[syn::Attribute],
 ) -> syn::Result<Option<ContractLaunchBounds>> {
-    let matching: Vec<_> = attrs
-        .iter()
-        .filter(|attr| attr_path_ends_with(attr, "launch_bounds"))
-        .collect();
-    if matching.len() > 1 {
-        return Err(syn::Error::new_spanned(
-            matching[1],
-            "a kernel may have only one launch_bounds attribute",
-        ));
-    }
-    let Some(attr) = matching.first() else {
+    let Some(attr) = single_launch_bounds_attr(attrs)? else {
         return Ok(None);
     };
     let args = attr.parse_args::<LaunchBoundsArgs>()?;

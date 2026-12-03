@@ -24,6 +24,7 @@ use cuda_core::{CudaContext, CudaStream, DeviceBuffer, IntoResult, LaunchConfig}
 use cuda_device::barrier::{
     Barrier, fence_proxy_async_shared_cta, mbarrier_arrive, mbarrier_arrive_cluster,
     mbarrier_arrive_expect_tx, mbarrier_init, mbarrier_try_wait_parity,
+    mbarrier_try_wait_parity_cluster,
 };
 use cuda_device::clc::{
     clc_query_get_first_ctaid_x, clc_query_is_canceled, clc_try_cancel_multicast,
@@ -33,12 +34,18 @@ use cuda_device::convert::{bf16_to_f32, cvt_bf16x2_f32};
 use cuda_device::shared::{SharedArray, cvta_generic_to_shared_offset};
 use cuda_device::tcgen05::{
     Tcgen05AccumulatorType, Tcgen05ElementType, Tcgen05InstructionDescriptor, Tcgen05MmaShape,
-    tcgen05_alloc_cg2, tcgen05_commit_multicast_cg2, tcgen05_dealloc_cg2,
-    tcgen05_ld_16x256b_x8_pure, tcgen05_load_wait, tcgen05_mma_f16_cg2,
+    tcgen05_alloc, tcgen05_alloc_cg2, tcgen05_commit_multicast_cg2, tcgen05_commit_shared_cluster,
+    tcgen05_dealloc, tcgen05_dealloc_cg2, tcgen05_fence_after_thread_sync,
+    tcgen05_fence_before_thread_sync, tcgen05_ld_16x256b_x8_pure, tcgen05_ld_32x32b_x64_raw,
+    tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2, tcgen05_relinquish_alloc_permit,
     tcgen05_relinquish_alloc_permit_cg2,
 };
-use cuda_device::tma::{TmaDescriptor, cp_async_bulk_tensor_2d_g2s_multicast_cg2};
-use cuda_device::{DisjointSlice, cluster_launch, kernel, thread, warp};
+use cuda_device::tma::{
+    TmaDescriptor, cp_async_bulk_commit_group, cp_async_bulk_tensor_2d_g2s_cta,
+    cp_async_bulk_tensor_2d_g2s_multicast_cg2, cp_async_bulk_tensor_2d_s2g,
+    cp_async_bulk_wait_group_read,
+};
+use cuda_device::{cluster_launch, kernel, programmatic_dependent_launch, thread, warp};
 use cuda_host::{
     KernelFamily, KernelFamilyBuildError, KernelFamilyId, KernelProblem, KernelSelector,
     KernelVariant, NoKernelSelectionCache, SelectedVariant, SelectionMode, cuda_module,
@@ -58,14 +65,22 @@ mod cublas_baseline {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    /// Cached per-shape (`M -> TFLOPS`) measurements parsed from `bench/cublaslt_bench`.
-    /// Populated at most once per process via [`warmup`] or [`reference_tflops`].
-    static BASELINE: OnceLock<Option<HashMap<usize, f64>>> = OnceLock::new();
+    /// Per-shape `(M, N, K) -> TFLOPS` map parsed from `bench/cublaslt_bench` stdout.
+    /// Stores live tuned `cuBLASLt` FP16 throughput baselines on the host GPU.
+    type CublasReferenceMap = HashMap<(usize, usize, usize), f64>;
 
-    /// Return the live `cuBLASLt` FP16 TFLOPS for an `M × M × M` GEMM on the host GPU,
+    /// Cached per-shape (`(M, N, K) -> TFLOPS`) measurements parsed from `bench/cublaslt_bench`.
+    /// Populated at most once per process via [`warmup`] or [`reference_tflops`].
+    static BASELINE: OnceLock<Option<CublasReferenceMap>> = OnceLock::new();
+
+    /// Return the live `cuBLASLt` FP16->BF16 TFLOPS for an `M x N x K` GEMM on the host GPU,
     /// or `None` if `bench/cublaslt_bench` was skipped or has not been built.
-    pub fn reference_tflops(m: usize) -> Option<f64> {
-        BASELINE.get_or_init(load).as_ref()?.get(&m).copied()
+    pub fn reference_tflops(m: usize, n: usize, k: usize) -> Option<f64> {
+        BASELINE
+            .get_or_init(load)
+            .as_ref()?
+            .get(&(m, n, k))
+            .copied()
     }
 
     /// Pre-warm the `cuBLASLt` reference before the timed Rust benchmark loop starts
@@ -84,7 +99,7 @@ mod cublas_baseline {
 
     /// Execute `bench/cublaslt_bench` with matching warmup/iteration/repeat overrides
     /// and parse its `--- FP16 ---` throughput rows.
-    fn load() -> Option<HashMap<usize, f64>> {
+    fn load() -> Option<CublasReferenceMap> {
         if std::env::var("GEMM_CUBLAS_SKIP").as_deref() == Ok("1") {
             return None;
         }
@@ -134,11 +149,12 @@ mod cublas_baseline {
             eprintln!("⚠️  Could not parse FP16 rows from cublaslt_bench output:\n{stdout}");
             None
         } else {
-            let mut sizes: Vec<(usize, f64)> = map.iter().map(|(m, t)| (*m, *t)).collect();
-            sizes.sort_by_key(|(m, _)| *m);
+            let mut sizes: Vec<((usize, usize, usize), f64)> =
+                map.iter().map(|(k, t)| (*k, *t)).collect();
+            sizes.sort_by_key(|(dims, _)| *dims);
             let pretty = sizes
                 .iter()
-                .map(|(m, t)| format!("{m}={t:.1}"))
+                .map(|((m, n, k), t)| format!("{m}x{n}x{k}={t:.1}"))
                 .collect::<Vec<_>>()
                 .join(", ");
             eprintln!("✓ live cuBLASLt FP16 reference (TFLOPS): {pretty}");
@@ -146,9 +162,9 @@ mod cublas_baseline {
         }
     }
 
-    /// Extract `(M, TFLOPS)` pairs from the `--- FP16 ---` section of `cublaslt_bench` stdout.
+    /// Extract `((M, N, K), TFLOPS)` pairs from the `--- FP16 ---` section of `cublaslt_bench` stdout.
     /// Ignores lines outside the `--- FP16 ---` block.
-    fn parse_fp16_reference(s: &str) -> HashMap<usize, f64> {
+    fn parse_fp16_reference(s: &str) -> CublasReferenceMap {
         let mut map = HashMap::new();
         let mut in_fp16 = false;
         for line in s.lines() {
@@ -166,24 +182,26 @@ mod cublas_baseline {
             }
             let toks: Vec<&str> = l.split_whitespace().collect();
             let size = toks.get(3).copied().unwrap_or("");
-            let m: Option<usize> = size.split('x').next().and_then(|s| s.trim().parse().ok());
-            let tf: Option<f64> = toks.iter().rev().nth(1).and_then(|s| s.parse().ok());
-            if let (Some(m), Some(tf)) = (m, tf) {
-                map.insert(m, tf);
+            let mut dims = size.split('x').filter_map(|p| p.trim().parse().ok());
+            let tf: Option<f64> = toks.iter().rev().nth(1).and_then(|p| p.parse().ok());
+            if let (Some(m), Some(n), Some(k), Some(tf)) =
+                (dims.next(), dims.next(), dims.next(), tf)
+            {
+                map.insert((m, n, k), tf);
             }
         }
         map
     }
 }
 
-/// Print the `"vs cuBLAS"` comparison line for size `m` using the live `cuBLASLt`
+/// Print the `"vs cuBLAS"` comparison line for shape `(m, n, k)` using the live `cuBLASLt`
 /// baseline if `bench/cublaslt_bench` is present.
-fn print_cublas_comparison(tflops: f64, m: usize) {
-    match cublas_baseline::reference_tflops(m) {
+fn print_cublas_comparison(tflops: f64, m: usize, n: usize, k: usize) {
+    match cublas_baseline::reference_tflops(m, n, k) {
         Some(sol) => {
             let pct = (tflops / sol) * 100.0;
             println!(
-                "  vs cuBLAS:   {pct:.2}% of live cublasLt tuned FP16 reference ({sol:.0} TFLOPS)"
+                "  vs cuBLAS:   {pct:.2}% of live cublasLt tuned FP16 reference ({sol:.1} TFLOPS)"
             );
         }
         None => {
@@ -192,11 +210,15 @@ fn print_cublas_comparison(tflops: f64, m: usize) {
     }
 }
 
-/// Print a compact summary of the measured fixed-size `4096³`, `8192³`, and `16384³` results.
-fn print_benchmark_summary(measurements: &[(usize, f64)]) {
+/// Print a compact summary of the measured fixed-size `(M, N, K)` results.
+fn print_benchmark_summary(measurements: &[(usize, usize, usize, f64)]) {
     println!("── Individual fixed-size results ────────────────────");
-    for (m, tflops) in measurements {
-        println!("  {m}³: {tflops:.3} TFLOPS");
+    for (m, n, k, tflops) in measurements {
+        if m == n && n == k {
+            println!("  {m}³: {tflops:.3} TFLOPS");
+        } else {
+            println!("  {m}x{n}x{k}: {tflops:.3} TFLOPS");
+        }
     }
     println!("─────────────────────────────────────────────────────");
 }
@@ -283,9 +305,10 @@ type GemmKernelLauncher = unsafe fn(
     &kernels::LoadedModule,
     &CudaStream,
     LaunchConfig,
-    *const TmaDescriptor,
-    *const TmaDescriptor,
-    &mut DeviceBuffer<u32>,
+    TmaDescriptor,
+    TmaDescriptor,
+    TmaDescriptor,
+    TmaDescriptor,
     i32,
     i32,
     u32,
@@ -295,9 +318,11 @@ type GemmKernelLauncher = unsafe fn(
 /// Stable identifier for each compiled variant in the `gemm_sol_final/output_tile@1` family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GemmVariantId {
-    /// `256 × 256` macro tile per 2-CTA cluster, selected for `4096³` and `8192³`.
+    /// Persistent 1-CTA `128 × 256` macro tile (`1`-call `B` TMA `[64, 256]`/`[64, 192]`), selected for `K <= 512`.
+    M128xN256,
+    /// Persistent `256 × 256` macro tile per 2-CTA cluster (`CLC`), selected for `4096³`.
     M256xN256,
-    /// `512 × 256` macro tile per 2-CTA cluster, selected for `16384³` (`tiles_m >= 64`).
+    /// Persistent 7-stage `224 KiB` 2-CTA cluster pipeline, selected for `8192³` and `16384³` (`tiles_m >= 32`).
     M512xN256,
 }
 
@@ -306,31 +331,48 @@ enum GemmVariantId {
 struct GemmVariantMetadata {
     /// PTX entry symbol name in the compiled device module.
     kernel_name: &'static str,
-    /// Human-readable macro-tile label (`"M256xN256"` or `"M512xN256"`).
+    /// Human-readable macro-tile label.
     output_tile: &'static str,
     /// Required `M` divisibility and minimum `M` dimension for this variant.
     m_tile: usize,
     /// Required `N` divisibility and minimum `N` dimension for this variant.
     n_tile: usize,
-    /// Required `K` divisibility and minimum `K` dimension (`256` = 4 outer K-iterations of 64).
+    /// Required `K` divisibility and minimum `K` dimension (`64` = 1 outer K-iteration of 64).
     k_tile_multiple: usize,
+    /// Maximum `K` for which the automatic selector prefers this variant (`usize::MAX` otherwise).
+    preferred_up_to_k: usize,
+    /// Maximum `tiles_m = M / 256` for which the automatic selector prefers this variant.
+    preferred_up_to_tiles_m: usize,
     /// Minimum `tiles_m = M / 256` at which the automatic selector prefers this variant.
     preferred_from_tiles_m: usize,
 }
 
-/// Two-variant `KernelFamily` table for `gemm_sol_final/output_tile@1`.
-type GemmKernelFamily = KernelFamily<GemmVariantId, GemmKernelLauncher, GemmVariantMetadata, 2>;
+/// Three-variant `KernelFamily` table for `gemm_sol_final/output_tile@1`.
+type GemmKernelFamily = KernelFamily<GemmVariantId, GemmKernelLauncher, GemmVariantMetadata, 3>;
 
 /// Single entry in [`GemmKernelFamily`] pairing a [`GemmVariantId`], launcher, and [`GemmVariantMetadata`].
 type GemmVariant = KernelVariant<GemmVariantId, GemmKernelLauncher, GemmVariantMetadata>;
 
-/// Construct the two-entry `gemm_sol_final/output_tile@1` kernel family.
-/// Registers `M256xN256` (`preferred_from_tiles_m = 0`) and `M512xN256` (`preferred_from_tiles_m = 64`).
+/// Construct the three-entry `gemm_sol_final/output_tile@1` kernel family.
 fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
     KernelFamily::try_new(
         "gemm_sol_final/output_tile",
         1,
         [
+            KernelVariant::new(
+                GemmVariantId::M128xN256,
+                kernels::LoadedModule::gemm_sol_short_k_m128n256 as GemmKernelLauncher,
+                GemmVariantMetadata {
+                    kernel_name: "gemm_sol_short_k_m128n256",
+                    output_tile: "M128xN256",
+                    m_tile: 256,
+                    n_tile: 256,
+                    k_tile_multiple: 64,
+                    preferred_up_to_k: 512,
+                    preferred_up_to_tiles_m: usize::MAX,
+                    preferred_from_tiles_m: 0,
+                },
+            ),
             KernelVariant::new(
                 GemmVariantId::M256xN256,
                 kernels::LoadedModule::gemm_sol_clc_multicast_4_stage_pipeline
@@ -340,7 +382,9 @@ fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
                     output_tile: "M256xN256",
                     m_tile: 256,
                     n_tile: 256,
-                    k_tile_multiple: 256,
+                    k_tile_multiple: 64,
+                    preferred_up_to_k: usize::MAX,
+                    preferred_up_to_tiles_m: usize::MAX,
                     preferred_from_tiles_m: 0,
                 },
             ),
@@ -353,8 +397,10 @@ fn gemm_kernel_family() -> Result<GemmKernelFamily, KernelFamilyBuildError> {
                     output_tile: "M512xN256",
                     m_tile: 512,
                     n_tile: 256,
-                    k_tile_multiple: 256,
-                    preferred_from_tiles_m: 64,
+                    k_tile_multiple: 64,
+                    preferred_up_to_k: usize::MAX,
+                    preferred_up_to_tiles_m: usize::MAX,
+                    preferred_from_tiles_m: 32,
                 },
             ),
         ],
@@ -504,21 +550,32 @@ impl KernelSelector<GemmProblem, GemmVariant, GemmVariantId> for GemmSelector {
         let preferred = eligible
             .iter()
             .copied()
-            .filter(|variant| variant.metadata().preferred_from_tiles_m <= problem.tiles_m)
-            .max_by_key(|variant| variant.metadata().preferred_from_tiles_m)
+            .filter(|variant| {
+                problem.k <= variant.metadata().preferred_up_to_k
+                    && problem.tiles_m <= variant.metadata().preferred_up_to_tiles_m
+                    && variant.metadata().preferred_from_tiles_m <= problem.tiles_m
+            })
+            .min_by_key(|variant| {
+                (
+                    variant.metadata().preferred_up_to_k,
+                    variant.metadata().preferred_up_to_tiles_m,
+                    usize::MAX - variant.metadata().preferred_from_tiles_m,
+                )
+            })
             .unwrap_or(eligible[0]);
         Ok(*preferred.id())
     }
 }
 
-/// Parse a `GEMM_SOL_VARIANT` string (`"auto"`, `"m256xn256"`, or `"m512xn256"`) into a [`SelectionMode`].
+/// Parse a `GEMM_SOL_VARIANT` string into a [`SelectionMode`].
 fn gemm_selection_mode(value: Option<&str>) -> Result<SelectionMode<GemmVariantId>, String> {
     match value.unwrap_or("auto") {
         "auto" => Ok(SelectionMode::Auto),
+        "m128xn256" => Ok(SelectionMode::Force(GemmVariantId::M128xN256)),
         "m256xn256" => Ok(SelectionMode::Force(GemmVariantId::M256xN256)),
         "m512xn256" => Ok(SelectionMode::Force(GemmVariantId::M512xN256)),
         other => Err(format!(
-            "invalid GEMM_SOL_VARIANT={other:?}; expected auto, m256xn256, or m512xn256"
+            "invalid GEMM_SOL_VARIANT={other:?}; expected auto, m128xn256, m256xn256, or m512xn256"
         )),
     }
 }
@@ -594,7 +651,8 @@ fn verify_tcgen05_ptx_contract(ptx: &str) -> Result<(), String> {
     const TARGETS: [&str; 8] = [
         "sm_100a", "sm_101a", "sm_103a", "sm_110a", "sm_100f", "sm_101f", "sm_103f", "sm_110f",
     ];
-    const ENTRIES: [&str; 2] = [
+    const ENTRIES: [&str; 3] = [
+        "gemm_sol_short_k_m128n256",
         "gemm_sol_clc_multicast_4_stage_pipeline",
         "gemm_sol_clc_multicast_4_stage_pipeline_large",
     ];
@@ -660,6 +718,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if matches!(mode, RunMode::Validate | RunMode::Both) {
         println!("── Full-output correctness tests ────────────────────\n");
+        for short_k in [64, 128, 192, 256, 512] {
+            run_short_k_correctness_test(
+                &stream,
+                &module,
+                kernels::LoadedModule::gemm_sol_short_k_m128n256,
+                "gemm_sol_short_k_m128n256",
+                "M128xN256",
+                4096,
+                4096,
+                short_k,
+                256,
+                B200_CLUSTER_PAIRS,
+            )?;
+            run_short_k_correctness_test(
+                &stream,
+                &module,
+                kernels::LoadedModule::gemm_sol_clc_multicast_4_stage_pipeline,
+                "gemm_sol_clc_multicast_4_stage_pipeline",
+                "M256xN256",
+                4096,
+                4096,
+                short_k,
+                128,
+                0,
+            )?;
+        }
         run_correctness_test_clc_multicast_4_stage_pipeline(
             &stream,
             &module,
@@ -686,6 +770,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cublas_baseline::warmup();
         println!("\n── Benchmarks ───────────────────────────────────────\n");
         let sizes = [
+            (4096, 4096, 64),
+            (4096, 4096, 128),
+            (4096, 4096, 192),
             (4096, 4096, 4096),
             (8192, 8192, 8192),
             (16384, 16384, 16384),
@@ -701,7 +788,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 n,
                 k,
             )?;
-            measurements.push((m, tflops));
+            measurements.push((m, n, k, tflops));
         }
         print_benchmark_summary(&measurements);
     }
@@ -818,17 +905,16 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     let dev_a = DeviceBuffer::from_host(stream, &host_a)?;
     let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
 
+    let is_large = kernel_name.ends_with("_large");
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
     let b_tma = encode_tma_2d_f16_swizzled(
         &dev_b,
         k as u64,
         n as u64,
         64,
-        if m == 4096 { 32 } else { 128 },
+        if is_large { 32 } else { 128 },
     )?;
-
-    let dev_a_tma = DeviceBuffer::from_host(stream, &a_tma.opaque)?;
-    let dev_b_tma = DeviceBuffer::from_host(stream, &b_tma.opaque)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, 96)?;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
@@ -842,37 +928,28 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     };
 
     println!(
-        "Grid: {} CTAs (1D, CLC-managed), cluster: 2x1x1 (cg2), block: 192 threads (6 warps)",
-        total_tiles * 2
+        "Grid: {} CTAs (1D, CLC-managed), cluster: 2x1x1 (cg2), block: {} threads",
+        total_tiles * 2,
+        cfg.block_dim.0
     );
     let swizzle_g = if tiles_m <= 16 { 2 } else { 8 };
     println!("Host work IDs: {total_tiles} ({tiles_m}x{tiles_n}), logical L2 band G={swizzle_g}");
     println!("K-loop: {} outer iters (BK=64, 4 MMAs each)", k / 64);
 
     let output_u32_count = m * n / 2;
-    let mut dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let (c_box_n, c_box_m) = if is_large { (16, 16) } else { (64, 32) };
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, c_box_n, c_box_m)?;
 
-    let a_tma_ptr = dev_a_tma.cu_deviceptr() as *const TmaDescriptor;
-    let b_tma_ptr = dev_b_tma.cu_deviceptr() as *const TmaDescriptor;
     let n_arg = n as i32;
     let k_arg = k as i32;
 
     println!("\nLaunching {kernel_name} (cg2)...");
 
-    // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` live in device memory on `stream`
-    // and match the `m × n × k` dimensions validated above.
+    // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` reference live device buffers matching `m x n x k`.
     unsafe {
         launch_kernel(
-            module,
-            stream,
-            cfg,
-            a_tma_ptr,
-            b_tma_ptr,
-            &mut dev_output,
-            n_arg,
-            k_arg,
-            tiles_m,
-            tiles_n,
+            module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m, tiles_n,
         )
     }?;
 
@@ -940,6 +1017,110 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     Ok(())
 }
 
+/// Validate `launch_kernel` at `4096 x 4096 x k` for short `K` multiples of `64`
+/// (`K = 64, 128, 192, 256, 512`) using 6-bit orthogonal Walsh codes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validation runner takes the stream, module, launcher, labels, and M/N/K dimensions"
+)]
+fn run_short_k_correctness_test(
+    stream: &CudaStream,
+    module: &kernels::LoadedModule,
+    launch_kernel: GemmKernelLauncher,
+    kernel_name: &str,
+    output_tile: &str,
+    m: usize,
+    n: usize,
+    k: usize,
+    b_box_mn: u32,
+    fixed_clusters: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert!(
+        m == 4096 && n == 4096 && k >= 64 && k.is_multiple_of(64),
+        "6-bit short-K Walsh validator expects 4096x4096xk with k >= 64 and k % 64 == 0"
+    );
+    let k_code = |kk: usize| -> u32 { ((kk as u32).wrapping_mul(37).wrapping_add(11)) & 0x3F };
+    let r_code = |r: usize| -> u32 { ((r as u32).wrapping_mul(29).wrapping_add(19)) & 0x3F };
+    let c_code = |c: usize| -> u32 { ((c as u32).wrapping_mul(43).wrapping_add(53)) & 0x3F };
+    let fp =
+        |pos: u32, kk: usize| -> f32 { (7 - 2 * (pos ^ k_code(kk)).count_ones() as i32) as f32 };
+
+    let host_a: Vec<u16> = (0..m)
+        .flat_map(|i| (0..k).map(move |kk| f16::from_f32(fp(r_code(i), kk)).to_bits()))
+        .collect();
+    let host_b: Vec<u16> = (0..n)
+        .flat_map(|j| (0..k).map(move |kk| f16::from_f32(fp(c_code(j), kk)).to_bits()))
+        .collect();
+    let expected_by_xor: Vec<u16> = (0..64)
+        .map(|d| {
+            let score = 7 - 2 * (d as u32).count_ones() as i64;
+            bf16::from_f32((k as i64 * score) as f32).to_bits()
+        })
+        .collect();
+
+    let dev_a = DeviceBuffer::from_host(stream, &host_a)?;
+    let dev_b = DeviceBuffer::from_host(stream, &host_b)?;
+    let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box_mn)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(
+        &dev_b,
+        k as u64,
+        n as u64,
+        64,
+        if b_box_mn == 256 { 192 } else { 96 },
+    )?;
+
+    let tiles_m = (m / 256) as u32;
+    let tiles_n = (n / 128) as u32;
+    let total_tiles = if fixed_clusters > 0 {
+        fixed_clusters
+    } else {
+        let wide_total = tiles_m * (tiles_n / 2);
+        wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS
+    };
+    let cfg = LaunchConfig {
+        grid_dim: (total_tiles * 2, 1, 1),
+        block_dim: (192, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, m * n / 2)?;
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?;
+
+    // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match `m x n x k` on `stream`.
+    unsafe {
+        launch_kernel(
+            module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n as i32, k as i32, tiles_m,
+            tiles_n,
+        )
+    }?;
+    stream.synchronize()?;
+
+    let host_output = dev_output.to_host_vec(stream)?;
+    for row in 0..m {
+        for col in 0..n {
+            let packed = host_output[row * (n / 2) + col / 2];
+            let got_bits = if col.is_multiple_of(2) {
+                packed as u16
+            } else {
+                (packed >> 16) as u16
+            };
+            let exp_bits = expected_by_xor[(r_code(row) ^ c_code(col)) as usize];
+            if got_bits != exp_bits {
+                return Err(format!(
+                    "short-K mismatch ({output_tile}, K={k}) at C[{row},{col}]: got {} vs expected {}",
+                    bf16_to_f32(got_bits),
+                    bf16_to_f32(exp_bits)
+                )
+                .into());
+            }
+        }
+    }
+    println!(
+        "PASSED: {kernel_name} ({output_tile}) {m}x{n}x{k} (all 16,777,216 BF16 elements exact!)"
+    );
+    Ok(())
+}
+
 /// Benchmark the selected `KernelFamily` entry at `m × n × k` using `2,000` warmup launches
 /// followed by the median of `5 × 301` CUDA-event timed batches.
 fn run_benchmark_clc_multicast_4_stage_pipeline(
@@ -968,26 +1149,33 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     let dev_a = DeviceBuffer::<u16>::zeroed(stream, m * k)?;
     let dev_b = DeviceBuffer::<u16>::zeroed(stream, n * k)?;
 
+    let selected_id = *selected.variant().id();
+    let b_box = if selected_id == GemmVariantId::M128xN256 {
+        256
+    } else {
+        128
+    };
+    let b_tail_box = if selected_id == GemmVariantId::M128xN256 {
+        192
+    } else {
+        96
+    };
     let a_tma = encode_tma_2d_f16_swizzled(&dev_a, k as u64, m as u64, 64, 128)?;
-    let b_tma = encode_tma_2d_f16_swizzled(
-        &dev_b,
-        k as u64,
-        n as u64,
-        64,
-        if m == 4096 { 32 } else { 128 },
-    )?;
+    let b_tma = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_box)?;
+    let b_tma_tail = encode_tma_2d_f16_swizzled(&dev_b, k as u64, n as u64, 64, b_tail_box)?;
 
-    let dev_a_tma = DeviceBuffer::from_host(stream, &a_tma.opaque)?;
-    let dev_b_tma = DeviceBuffer::from_host(stream, &b_tma.opaque)?;
-    let a_tma_ptr = dev_a_tma.cu_deviceptr() as *const TmaDescriptor;
-    let b_tma_ptr = dev_b_tma.cu_deviceptr() as *const TmaDescriptor;
     let n_arg = n as i32;
     let k_arg = k as i32;
 
     let tiles_m = (m / 256) as u32;
     let tiles_n = (n / 128) as u32;
-    let wide_total = tiles_m * (tiles_n / 2);
-    let total_tiles = wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS;
+    let total_tiles = match selected_id {
+        GemmVariantId::M128xN256 => B200_CLUSTER_PAIRS,
+        GemmVariantId::M256xN256 | GemmVariantId::M512xN256 => {
+            let wide_total = tiles_m * (tiles_n / 2);
+            wide_total.div_ceil(B200_CLUSTER_PAIRS) * B200_CLUSTER_PAIRS
+        }
+    };
 
     let cfg = LaunchConfig {
         grid_dim: (total_tiles * 2, 1, 1),
@@ -996,21 +1184,21 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     };
 
     let output_u32_count = m * n / 2;
-    let mut dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let dev_output = DeviceBuffer::<u32>::zeroed(stream, output_u32_count)?;
+    let c_tma = match selected_id {
+        GemmVariantId::M128xN256 | GemmVariantId::M256xN256 => {
+            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?
+        }
+        GemmVariantId::M512xN256 => {
+            encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 16, 16)?
+        }
+    };
 
     for _ in 0..warmup {
-        // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` are valid device allocations on `stream`.
+        // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` are valid device allocations on `stream`.
         unsafe {
             launch_kernel(
-                module,
-                stream,
-                cfg,
-                a_tma_ptr,
-                b_tma_ptr,
-                &mut dev_output,
-                n_arg,
-                k_arg,
-                tiles_m,
+                module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
                 tiles_n,
             )
         }?;
@@ -1022,18 +1210,10 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
         let start_event =
             stream.record_event(Some(cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         for _ in 0..iters {
-            // SAFETY: `a_tma_ptr`, `b_tma_ptr`, and `dev_output` remain valid across the timed loop.
+            // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` remain valid across the timed loop.
             unsafe {
                 launch_kernel(
-                    module,
-                    stream,
-                    cfg,
-                    a_tma_ptr,
-                    b_tma_ptr,
-                    &mut dev_output,
-                    n_arg,
-                    k_arg,
-                    tiles_m,
+                    module, stream, cfg, a_tma, b_tma, b_tma_tail, c_tma, n_arg, k_arg, tiles_m,
                     tiles_n,
                 )
             }?;
@@ -1068,9 +1248,9 @@ fn run_benchmark_clc_multicast_4_stage_pipeline(
     println!("  FLOPS/kern:  {flops:.3e}");
     println!("  Throughput:  {tflops:.3} TFLOPS");
     println!(
-        "RESULT {{\"implementation\":\"cuda-oxide\",\"n\":{m},\"warmup\":{warmup},\"iters\":{iters},\"repeats\":{repeats},\"samples_us\":{samples_us:?},\"median_us\":{avg_us:.9},\"tflops\":{tflops:.9},\"variant\":\"{output_tile}\",\"input\":\"fp16\",\"output\":\"bf16\",\"compute\":\"fp32\"}}"
+        "RESULT {{\"implementation\":\"cuda-oxide\",\"m\":{m},\"n\":{n},\"k\":{k},\"warmup\":{warmup},\"iters\":{iters},\"repeats\":{repeats},\"samples_us\":{samples_us:?},\"median_us\":{avg_us:.9},\"tflops\":{tflops:.9},\"variant\":\"{output_tile}\",\"input\":\"fp16\",\"output\":\"bf16\",\"compute\":\"fp32\"}}"
     );
-    print_cublas_comparison(tflops, m);
+    print_cublas_comparison(tflops, m, n, k);
     println!("═══════════════════════════════════════════════════════\n");
 
     Ok(tflops)
@@ -1093,7 +1273,7 @@ fn verify_ptx_only() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Encode a 2D `SWIZZLE_128B` + `L2_128B` `CUtensorMap` descriptor for an `f16` (`u16`) device buffer
+/// Encode a 2D `SWIZZLE_128B` + `L2_128B` `TmaDescriptor` for an `f16` (`u16`) device buffer
 /// of shape `[global_height, global_width]` with tile box `[box_mn, box_k]`.
 fn encode_tma_2d_f16_swizzled(
     buf: &DeviceBuffer<u16>,
@@ -1101,7 +1281,7 @@ fn encode_tma_2d_f16_swizzled(
     global_height: u64,
     box_k: u32,
     box_mn: u32,
-) -> Result<cuda_core::sys::CUtensorMap, Box<dyn std::error::Error>> {
+) -> Result<TmaDescriptor, Box<dyn std::error::Error>> {
     use cuda_core::sys::{
         CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_FLOAT16,
         CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
@@ -1134,7 +1314,58 @@ fn encode_tma_2d_f16_swizzled(
             CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
         )
         .result()?;
-        Ok(tensor_map.assume_init())
+        Ok(tensor_map.as_ptr().cast::<TmaDescriptor>().read())
+    }
+}
+
+/// Encode a 2D `BFLOAT16` output `TmaDescriptor` (`SWIZZLE_128B`, `SWIZZLE_64B`, or `SWIZZLE_NONE`) for `C` (`[m, n]`).
+/// Used by epilogue warps via `cp_async_bulk_tensor_2d_s2g`.
+fn encode_tma_2d_bf16_out(
+    buf: &DeviceBuffer<u32>,
+    global_width: u64,
+    global_height: u64,
+    box_n: u32,
+    box_m: u32,
+) -> Result<TmaDescriptor, Box<dyn std::error::Error>> {
+    use cuda_core::sys::{
+        CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+        CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+        CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_64B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE, cuTensorMapEncodeTiled,
+    };
+
+    let mut tensor_map = MaybeUninit::<cuda_core::sys::CUtensorMap>::uninit();
+    let global_dim: [u64; 2] = [global_width, global_height];
+    let global_strides: [u64; 1] = [global_width * 2];
+    let box_dim: [u32; 2] = [box_n, box_m];
+    let element_strides: [u32; 2] = [1, 1];
+    let swizzle = match box_n {
+        64 => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_128B,
+        32 => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_64B,
+        _ => CUtensorMapSwizzle_enum_CU_TENSOR_MAP_SWIZZLE_NONE,
+    };
+
+    // SAFETY: `buf.cu_deviceptr()` holds `global_width * global_height` packed `bf16` elements (`u32` pairs).
+    unsafe {
+        cuTensorMapEncodeTiled(
+            tensor_map.as_mut_ptr(),
+            CUtensorMapDataType_enum_CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
+            2,
+            buf.cu_deviceptr() as *mut std::ffi::c_void,
+            global_dim.as_ptr(),
+            global_strides.as_ptr(),
+            box_dim.as_ptr(),
+            element_strides.as_ptr(),
+            CUtensorMapInterleave_enum_CU_TENSOR_MAP_INTERLEAVE_NONE,
+            swizzle,
+            CUtensorMapL2promotion_enum_CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+            CUtensorMapFloatOOBfill_enum_CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE,
+        )
+        .result()?;
+        Ok(tensor_map.as_ptr().cast::<TmaDescriptor>().read())
     }
 }
 
@@ -1164,20 +1395,30 @@ mod kernel_family_tests {
     }
 
     #[test]
-    fn ptx_only_pass_requires_target_and_both_kernel_entries() {
+    fn ptx_only_pass_requires_target_and_all_kernel_entries() {
         let target = ".target sm_100a";
+        let short = ".visible .entry gemm_sol_short_k_m128n256(";
         let small = ".visible .entry gemm_sol_clc_multicast_4_stage_pipeline(";
         let large = ".visible .entry gemm_sol_clc_multicast_4_stage_pipeline_large(";
 
-        assert!(verify_tcgen05_ptx_contract(&format!("{target}\n{small}\n{large}")).is_ok());
-        assert!(verify_tcgen05_ptx_contract(&format!("{target}, debug\n{small}\n{large}")).is_ok());
-        assert!(verify_tcgen05_ptx_contract("").is_err());
-        assert!(verify_tcgen05_ptx_contract(&format!("{target}\n{small}")).is_err());
         assert!(
-            verify_tcgen05_ptx_contract(&format!(".target sm_120a\n{small}\n{large}")).is_err()
+            verify_tcgen05_ptx_contract(&format!("{target}\n{short}\n{small}\n{large}")).is_ok()
         );
         assert!(
-            verify_tcgen05_ptx_contract(&format!("// {target}\n// {small}\n// {large}")).is_err()
+            verify_tcgen05_ptx_contract(&format!("{target}, debug\n{short}\n{small}\n{large}"))
+                .is_ok()
+        );
+        assert!(verify_tcgen05_ptx_contract("").is_err());
+        assert!(verify_tcgen05_ptx_contract(&format!("{target}\n{small}\n{large}")).is_err());
+        assert!(
+            verify_tcgen05_ptx_contract(&format!(".target sm_120a\n{short}\n{small}\n{large}"))
+                .is_err()
+        );
+        assert!(
+            verify_tcgen05_ptx_contract(&format!(
+                "// {target}\n// {short}\n// {small}\n// {large}"
+            ))
+            .is_err()
         );
     }
 
@@ -1191,7 +1432,7 @@ mod kernel_family_tests {
         );
         assert_eq!(
             selected_id(&family, 8192, SelectionMode::Auto),
-            (GemmVariantId::M256xN256, SelectionSource::Selector)
+            (GemmVariantId::M512xN256, SelectionSource::Selector)
         );
         assert_eq!(
             selected_id(&family, 16384, SelectionMode::Auto),
@@ -1242,12 +1483,23 @@ mod kernel_family_tests {
     }
 
     #[test]
-    fn family_rejects_shapes_outside_both_kernel_contracts() {
+    fn family_accepts_short_k_multiples_of_64_and_rejects_unaligned_k() {
         let family = gemm_kernel_family().unwrap();
+        for short_k in [64, 128, 192, 256, 512] {
+            let problem = GemmProblem::new(4096, 4096, short_k);
+            let selected = select_gemm_variant(&family, &problem, SelectionMode::Auto).unwrap();
+            assert_eq!(*selected.variant().id(), GemmVariantId::M128xN256);
+        }
+        let problem_large_k = GemmProblem::new(4096, 4096, 4224);
+        let selected_large_k =
+            select_gemm_variant(&family, &problem_large_k, SelectionMode::Auto).unwrap();
+        assert_eq!(*selected_large_k.variant().id(), GemmVariantId::M256xN256);
         for problem in [
             GemmProblem::new(0, 0, 0),
-            GemmProblem::new(4096, 4224, 4096),
-            GemmProblem::new(4096, 4096, 4224),
+            GemmProblem::new(4096, 4160, 4096),
+            GemmProblem::new(4096, 4096, 32),
+            GemmProblem::new(4096, 4096, 96),
+            GemmProblem::new(4096, 4096, 4128),
         ] {
             let error = select_gemm_variant(&family, &problem, SelectionMode::Auto).unwrap_err();
             assert!(matches!(

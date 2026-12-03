@@ -31,6 +31,7 @@ pub(super) fn scaffold_rust_toolchain() -> &'static str {
 const SCAFFOLD_GITIGNORE_EXTRA: &[&str] = &[
     "/target/",
     "**/*.bc", // bitcode leftovers not in the clean suffix list
+    "**/.*.oxide-pipeline.lock",
     ".DS_Store",
 ];
 
@@ -47,7 +48,7 @@ pub(super) fn scaffold_gitignore() -> String {
             lines.push(pattern);
         }
     }
-    // Stable order for readable diffs: keep the three fixed entries first,
+    // Stable order for readable diffs: keep the fixed entries first,
     // then sort generated patterns.
     let (fixed, rest) = lines.split_at(SCAFFOLD_GITIGNORE_EXTRA.len());
     let mut rest = rest.to_vec();

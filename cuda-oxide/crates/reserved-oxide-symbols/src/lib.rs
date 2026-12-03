@@ -83,13 +83,15 @@ pub const NO_SHORT_PTR_ENV: &str = "CUDA_OXIDE_NO_SHORT_PTR";
 pub const DEVICE_CODEGEN_CRATE_ENV: &str = "CUDA_OXIDE_DEVICE_CODEGEN_CRATE";
 
 /// `CUDA_OXIDE_RDC=0` turns RDC mode off. In RDC mode (the default on Linux
-/// hosts with PTX output) each crate emits its own device code once, and the
-/// final host link joins the LLVM IR of all crates. With `0`, each crate
-/// compiles all device code it reaches (whole-program mode).
+/// hosts) each crate emits its own device code once, and the final host
+/// link joins the crates: their LLVM IR for PTX output, their LTOIR for
+/// NVVM IR output. With `0`, each crate compiles all device code it reaches
+/// (whole-program mode).
 pub const RDC_ENV: &str = "CUDA_OXIDE_RDC";
 
 /// Name of the artifact bundle that holds the device image of a whole
-/// program (RDC mode): one PTX module with the kernels of every crate. The
+/// program (RDC mode): one PTX module or one cubin with the kernels of
+/// every crate. The
 /// final host link writes it, and the host library loads it in place of a
 /// crate's own bundle.
 pub const RDC_LINKED_IMAGE_BUNDLE: &str = "cuda_oxide_rdc_linked_image_246e25db";

@@ -916,6 +916,7 @@ fn main() {
                     commands::DeviceDebug::from_flags(lineinfo, device_debug),
                     debug_assertions,
                     materialize_cubin,
+                    commands::DeviceCodeMode::Selected,
                 );
             } else {
                 if example.is_some() {

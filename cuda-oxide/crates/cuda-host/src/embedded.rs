@@ -120,14 +120,20 @@ const RDC_LINKED_IMAGE_BUNDLE: &str = "cuda_oxide_rdc_linked_image_246e25db";
 ///                                         ┘      ▲ loaded for "kernels"
 /// ```
 ///
-/// The image is used when `bundle` is PTX and the image has every kernel
-/// entry of `bundle`. In every other case `bundle` itself is loaded, as in
-/// whole-program mode.
+/// The image is PTX for a PTX build and a cubin for an NVVM IR build (the
+/// build linked the crates' LTOIR with nvJitLink). It is used when `bundle`
+/// is PTX or NVVM IR and the image has every kernel entry of `bundle`. In
+/// every other case `bundle` itself is loaded, as in whole-program mode.
+///
+/// A cubin image runs only on the GPU architecture that the build
+/// targeted; the driver refuses it on another one.
 fn bundle_to_load<'a>(
     bundle: &'a OwnedArtifactBundle,
     all: &'a [OwnedArtifactBundle],
 ) -> &'a OwnedArtifactBundle {
-    if bundle.payload(ArtifactPayloadKind::Ptx).is_none() {
+    if bundle.payload(ArtifactPayloadKind::Ptx).is_none()
+        && bundle.payload(ArtifactPayloadKind::NvvmIr).is_none()
+    {
         return bundle;
     }
     all.iter()

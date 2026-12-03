@@ -122,7 +122,7 @@ pub fn codegen_run(
     println!("  (a custom --profile takes the pins as --config profile.<name>.<key>=<value>)");
     println!();
 
-    touch_project_sources(ctx, &example_dir);
+    touch_project_sources(ctx, &example_dir, DeviceCodeMode::Selected);
 
     let mut cmd = Command::new("cargo");
     cmd.args(["run", "--release"]).current_dir(&example_dir);
@@ -267,7 +267,7 @@ pub fn codegen_sanitize(
     println!("Compute Sanitizer tool: {tool}");
     println!();
 
-    touch_project_sources(ctx, &example_dir);
+    touch_project_sources(ctx, &example_dir, DeviceCodeMode::Selected);
     let binary = codegen_build_host_binary(
         ctx,
         example,
@@ -346,6 +346,7 @@ pub fn codegen_build(
     device_debug: DeviceDebug,
     debug_assertions: bool,
     materialize_cubin: bool,
+    device_code: DeviceCodeMode,
 ) {
     let target_arch = configured_arch(ctx, arch);
     let materialization = prepare_materialization(ctx, materialize_cubin, arch, emit_nvvm_ir);
@@ -388,7 +389,7 @@ pub fn codegen_build(
     println!("=========================================");
     println!();
 
-    touch_project_sources(ctx, &example_dir);
+    touch_project_sources(ctx, &example_dir, device_code);
 
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release"]).current_dir(&example_dir);
@@ -405,7 +406,7 @@ pub fn codegen_build(
         unchecked_indexing,
         device_debug,
     );
-    let fingerprint = standard_codegen_fingerprint(
+    let fingerprint = standard_codegen_fingerprint_with_env(
         ctx,
         verbose,
         no_fmad,
@@ -415,6 +416,7 @@ pub fn codegen_build(
         target_arch,
         None,
         &materialization,
+        &device_code.inherited_env(),
     );
     apply_codegen_configuration_or_exit(
         &mut cmd,
@@ -424,6 +426,7 @@ pub fn codegen_build(
         &fingerprint,
     );
     apply_output_mode(&mut cmd, emit_nvvm_ir, target_arch, &materialization);
+    device_code.apply(&mut cmd);
 
     println!("Building {}...", example);
     println!();
@@ -501,6 +504,7 @@ pub fn codegen_inspect_ptx(
         device_debug,
         false,
         false,
+        DeviceCodeMode::Selected,
     );
 
     for path in ptx_artifact_paths(&example_dir, example) {

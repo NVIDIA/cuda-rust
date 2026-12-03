@@ -384,11 +384,11 @@ reads the stable MIR for each instance, translates it into pliron's MIR
 dialect, and runs the full lowering pipeline through to PTX. That process is
 covered in [The MIR Importer](mir-importer.md).
 
-### RDC Mode: Device Functions Compiled Once (Prototype)
+### RDC Mode: Device Functions Compiled Once
 
 In RDC mode each crate emits device code for its own `#[device]` functions
 and kernels once, and the final host link joins the crates. It is the default
-for PTX output on Linux hosts. `CUDA_OXIDE_RDC=0` selects whole-program mode
+on Linux hosts, for PTX output and for NVVM IR output. `CUDA_OXIDE_RDC=0` selects whole-program mode
 instead, where every crate compiles all device code it reaches again, as
 described above.
 
@@ -423,15 +423,15 @@ How the crates meet:
   embeds the PTX as one more bundle, the device image of the program. `opt`
   sees the whole program there, so it inlines across crates. A failure of
   this link stops the build.
-- **Module load.** `cuda-host` loads the image in place of a crate's own PTX
+- **NVVM IR output.** With `--emit-nvvm-ir` the same link uses NVIDIA's
+  tools: each crate's NVVM IR becomes LTOIR (libNVVM), and nvJitLink links
+  the LTOIR modules with `-lto`, which inlines across them. The image is a
+  cubin for the build's target.
+- **Module load.** `cuda-host` loads the image in place of a crate's own
   bundle when the image has that bundle's kernels.
 
 The stages before LLVM (MIR import, transforms, lowering) are the expensive
 part of the device compile time, and each function goes through them once.
-On an H100, a generated program with 1000 library `#[device]` functions and
-100 kernels built in 33 s against 50 s in whole-program mode, and the
-`hashmap_v3` example with its helpers moved to a library crate ran at the
-same speed in both modes.
 
 ```{note}
 `<crate>.ptx` and `<crate>.ll` next to the project hold one crate's own
@@ -440,8 +440,8 @@ code. A call to a `#[device]` function of another crate shows there as
 linked image: `.oxide-artifacts/rdc-link-<crate>/linked.ptx`.
 ```
 
-Whole-program mode stays in use for NVVM IR output, `--materialize-cubin`,
-interop device crates, the CUTLASS backend and non-Linux hosts.
+Whole-program mode stays in use for `--materialize-cubin`, `emit-ltoir`,
+`tilelib`, interop device crates, the CUTLASS backend and non-Linux hosts.
 
 ---
 

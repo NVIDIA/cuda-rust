@@ -449,14 +449,14 @@ impl CudaCodegenConfig {
     }
 
     /// True if a build with this configuration for `host_target` uses RDC
-    /// mode. RDC mode needs the LLVM IR of each crate, so it applies only to
-    /// PTX output of the native backend, on a host for which the IR
-    /// container object can be written. Every other build keeps
-    /// whole-program mode: NVVM IR output, the CUTLASS backend, other hosts.
+    /// mode. RDC mode needs the IR of each crate at the final host link: the
+    /// LLVM IR of a PTX build, or the NVVM IR of a libNVVM build. So it
+    /// applies to the native backend, on a host for which the IR container
+    /// object can be written. The CUTLASS backend and other hosts keep
+    /// whole-program mode.
     fn rdc_for(&self, host_target: &str) -> bool {
         self.rdc
             && rdc_link::host_is_supported(host_target)
-            && std::env::var_os("CUDA_OXIDE_EMIT_NVVM_IR").is_none()
             && matches!(self.device_backend, Ok(mir_importer::DeviceBackend::Native))
     }
 

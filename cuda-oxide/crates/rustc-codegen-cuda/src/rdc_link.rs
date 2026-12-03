@@ -26,21 +26,39 @@
 //! lowering) are the expensive ones, and each function goes through them
 //! once. The host library loads the image in place of a crate's own bundle.
 //!
+//! With NVVM IR output (the libNVVM backend) the same link runs one level
+//! down, with NVIDIA's own tools. Each crate's bundle holds its NVVM IR, and
+//! the final host link compiles each one to LTOIR and links them with
+//! nvJitLink, which inlines across the modules:
+//!
+//! ```text
+//! crate A: A.ll (NVVM IR) ─► libNVVM ─► A.ltoir ─┐
+//!                                                ├─► nvJitLink -lto ─► one cubin
+//! crate B: B.ll (NVVM IR) ─► libNVVM ─► B.ltoir ─┘
+//! ```
+//!
 //! No link runs when no crate calls a device function of another crate:
 //! each crate's own bundle is then complete, as in whole-program mode.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cuda_artifact_finalizer::{
+    CudaArch, DebugPolicy, FinalizationOptions, Finalizer, FinalizerOutput, NamedInput,
+};
 use oxide_artifacts::{
-    ArtifactBundleSpec, ArtifactEntryKind, ArtifactEntrySpec, ArtifactPayloadKind,
-    ArtifactPayloadSpec,
+    ArtifactBundleSpec, ArtifactDebugPolicy, ArtifactEntryKind, ArtifactEntrySpec,
+    ArtifactPayloadKind, ArtifactPayloadSpec, OwnedArtifactBundle,
 };
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 
 /// Name prefix of the compiled modules that hold this crate's own artifact
 /// objects. `join_codegen` gives each one this prefix and an index.
 pub(crate) const ARTIFACT_MODULE_PREFIX: &str = "oxide_artifact_embed_";
+
+/// Kind of the objects that embed a crate's device artifact (`.oxart`), as
+/// `write_artifact_object` gets it. The file name has the kind between dots.
+const ARTIFACT_OBJECT_KIND: &str = "embed";
 
 /// Kind of the objects that carry an IR container, as passed to
 /// `write_artifact_object`. The file name has the kind between dots.
@@ -284,13 +302,18 @@ fn modules_call_each_other(modules: &[&str]) -> bool {
     })
 }
 
-/// Link the device code of every crate of the final image to one PTX
-/// module and return it as the blob of the bundle
+/// Link the device code of every crate of the final image to one device
+/// image and return it as the blob of the bundle
 /// `reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE`.
+///
+/// ```text
+/// crates with IR containers (PTX output)   -> LLVM link, PTX image
+/// crates with NVVM IR bundles              -> LTOIR link, cubin image
+/// ```
 ///
 /// `Ok(None)` when no link is needed: fewer than two crates have device
 /// code, or no crate calls a device function of another crate. `work_dir`
-/// receives the intermediate files of the link.
+/// receives the intermediate files of the LLVM link.
 pub(crate) fn link_device_image(
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
@@ -299,7 +322,7 @@ pub(crate) fn link_device_image(
     let modules = collect_ir_modules(compiled_modules, crate_info);
     let texts: Vec<&str> = modules.iter().map(|module| module.ir.as_str()).collect();
     if !modules_call_each_other(&texts) {
-        return Ok(None);
+        return link_nvvm_image(compiled_modules, crate_info);
     }
     let ptx = link_device_ir(&modules, work_dir)?;
 
@@ -317,6 +340,128 @@ pub(crate) fn link_device_image(
         &ptx,
     ));
     for kernel in kernels {
+        spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+    }
+    Ok(Some(oxide_artifacts::build_artifact_blob(&spec)?))
+}
+
+/// Read the artifact bundles of the final image: this crate's own artifact
+/// objects first, then those in the rlib of each crate it links, in rustc's
+/// order. A file or archive member that cannot be read, or that holds no
+/// `.oxart` section, contributes nothing.
+fn collect_bundles(
+    compiled_modules: &CompiledModules,
+    crate_info: &CrateInfo,
+) -> Vec<OwnedArtifactBundle> {
+    let bundles_of = |bytes: &[u8]| {
+        oxide_artifacts::read_artifact_bundles_from_object_bytes(bytes).unwrap_or_default()
+    };
+    let marker = format!(".{ARTIFACT_OBJECT_KIND}.");
+    let mut bundles = Vec::new();
+    for module in &compiled_modules.modules {
+        if module.name.starts_with(ARTIFACT_MODULE_PREFIX)
+            && let Some(path) = module.object.as_deref()
+            && path.to_string_lossy().contains(&marker)
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            bundles.extend(bundles_of(&bytes));
+        }
+    }
+    for cnum in &crate_info.used_crates {
+        if let Some(rlib) = crate_info
+            .used_crate_source
+            .get(cnum)
+            .and_then(|source| source.rlib.as_deref())
+        {
+            for bytes in members_of_rlib(rlib, ARTIFACT_OBJECT_KIND) {
+                bundles.extend(bundles_of(&bytes));
+            }
+        }
+    }
+    bundles
+}
+
+/// The NVVM IR text of `bundle`, without trailing NUL bytes; `None` when
+/// the bundle has no NVVM IR payload.
+fn nvvm_ir_of(bundle: &OwnedArtifactBundle) -> Option<&str> {
+    let bytes = bundle.payload(ArtifactPayloadKind::NvvmIr)?;
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|text| text.trim_end_matches('\0'))
+}
+
+/// The LTOIR form of the device link, for crates built with NVVM IR output.
+///
+/// Compiles the NVVM IR of each crate's bundle to LTOIR with libNVVM and
+/// links the results with nvJitLink (`-lto`) to one cubin for the bundles'
+/// target. nvJitLink inlines across the modules, as `opt` does in the LLVM
+/// form. Returns the image bundle blob, or `Ok(None)` when no NVVM IR
+/// bundle declares a function that another one defines.
+///
+/// All bundles must have one target and one set of compile options; a
+/// mixed set is an error.
+fn link_nvvm_image(
+    compiled_modules: &CompiledModules,
+    crate_info: &CrateInfo,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let bundles = collect_bundles(compiled_modules, crate_info);
+    let sources: Vec<(&OwnedArtifactBundle, &str)> = bundles
+        .iter()
+        .filter_map(|bundle| nvvm_ir_of(bundle).map(|ir| (bundle, ir)))
+        .collect();
+    let texts: Vec<&str> = sources.iter().map(|(_, ir)| *ir).collect();
+    if !modules_call_each_other(&texts) {
+        return Ok(None);
+    }
+    let first = sources[0].0;
+    if sources.iter().any(|(bundle, _)| {
+        bundle.target != first.target || bundle.compile_options != first.compile_options
+    }) {
+        return Err("the crates were compiled with different device settings".into());
+    }
+    let arch: CudaArch = first.target.parse()?;
+    let debug = match first.compile_options.debug_policy() {
+        ArtifactDebugPolicy::None => DebugPolicy::None,
+        ArtifactDebugPolicy::LineTables => DebugPolicy::LineTables,
+        ArtifactDebugPolicy::Full => DebugPolicy::Full,
+    };
+    let options = FinalizationOptions::new(arch)
+        .with_fma_contraction(first.compile_options.fma_contraction_enabled())
+        .with_debug_policy(debug);
+    let kernels: BTreeSet<&str> = sources
+        .iter()
+        .flat_map(|(bundle, _)| &bundle.entries)
+        .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
+        .map(|entry| entry.symbol.as_str())
+        .collect();
+    let expected: Vec<&str> = kernels.iter().copied().collect();
+
+    let finalizer = Finalizer::discover()?;
+    let mut modules = Vec::new();
+    for (bundle, ir) in &sources {
+        let ltoir =
+            finalizer
+                .compiler()
+                .compile_nvvm_ir_to_ltoir(&bundle.name, ir.as_bytes(), &options)?;
+        modules.push((format!("{}.ltoir", bundle.name), ltoir));
+    }
+    let inputs: Vec<NamedInput<'_>> = modules
+        .iter()
+        .map(|(name, ltoir)| NamedInput::new(name, ltoir))
+        .collect();
+    let cubin = finalizer.link_ltoir(&inputs, &options, FinalizerOutput::Cubin, &expected)?;
+
+    let mut spec = ArtifactBundleSpec::new(
+        reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE,
+        &first.target,
+    )
+    .with_compile_options(first.compile_options)
+    .with_payload(ArtifactPayloadSpec::new(
+        ArtifactPayloadKind::Cubin,
+        "rdc-linked-image",
+        &cubin,
+    ));
+    for kernel in expected {
         spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
     }
     Ok(Some(oxide_artifacts::build_artifact_blob(&spec)?))

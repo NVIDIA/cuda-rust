@@ -46,8 +46,12 @@ pub(super) fn touch_main_rs(example_dir: &Path) {
 /// would redo exactly the work that RDC saves. Cargo still rebuilds the
 /// library when its sources or the device settings change: the CUDA macros
 /// record the settings fingerprint as an input of each crate with device code.
-pub(super) fn touch_project_sources(ctx: &Context, example_dir: &Path) {
-    if rdc_mode_selected(ctx) {
+pub(super) fn touch_project_sources(
+    ctx: &Context,
+    example_dir: &Path,
+    device_code: DeviceCodeMode,
+) {
+    if device_code == DeviceCodeMode::Selected && rdc_mode_selected(ctx) {
         for rel in ["src/main.rs", "src/lib.rs"] {
             touch_source_file(&example_dir.join(rel));
         }

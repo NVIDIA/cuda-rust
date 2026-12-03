@@ -902,6 +902,7 @@ fn reject_shared_pointer_memory_transmute(
     )
 }
 
+/// Return the bit width of a lowered LLVM scalar, pointer, or sized aggregate type.
 fn scalar_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Option<u32> {
     let ty_ref = ty.deref(ctx);
     if let Some(integer) = ty_ref.downcast_ref::<IntegerType>() {
@@ -987,6 +988,7 @@ fn emit_int_to_ptr(
     }
 }
 
+/// Insert a 64-bit signless LLVM integer constant `n` at the current rewriter cursor.
 fn const_i64(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
@@ -1156,6 +1158,7 @@ fn convert_float_to_float(
     }
 }
 
+/// Return the IEEE bit width of a lowered floating-point type, or error if non-float.
 fn float_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Result<usize> {
     let ty_ref = ty.deref(ctx);
     let Some(float_ty) = type_cast::<dyn FloatTypeInterface>(&*ty_ref) else {

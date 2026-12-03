@@ -154,8 +154,10 @@ pub struct BackendOptions {
     /// `StableCrateId` hash; `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
     /// RDC mode: the final host link joins the LLVM IR of all crates. The
-    /// PTX path then writes a link recipe next to its output; see
-    /// `ptx::write_link_recipe`. False is whole-program mode.
+    /// PTX path then writes a link recipe next to its output (see
+    /// `ptx::write_link_recipe`), and a Rust `static` gets one name and one
+    /// storage for the whole program (see
+    /// `mir_lower::LoweringOptions::link_statics`). False is whole-program mode.
     pub rdc: bool,
 }
 

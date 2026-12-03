@@ -306,9 +306,16 @@ impl<'a> ModuleExportState<'a> {
             } else {
                 ""
             };
+            // A weak definition: several modules define the same variable and
+            // the link keeps one (RDC mode, a Rust `static` that code of
+            // more than one crate uses).
+            let linkage_keyword = match global.get_attr_llvm_global_linkage(self.ctx).as_deref() {
+                Some(LinkageAttr::WeakODRLinkage) => "weak_odr ",
+                _ => "",
+            };
             write!(
                 output,
-                "@{name} = addrspace({address_space}) {externally_initialized}{storage_keyword} "
+                "@{name} = {linkage_keyword}addrspace({address_space}) {externally_initialized}{storage_keyword} "
             )
             .unwrap();
             self.export_type(ty, output)?;

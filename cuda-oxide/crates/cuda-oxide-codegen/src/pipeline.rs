@@ -543,6 +543,9 @@ pub fn compile_translated_module(
         !backend.no_fma,
         backend_selection.intrinsic_backend,
         backend.module_disambiguator,
+        // RDC mode: code of several crates can run in one kernel, so a
+        // static must be one variable for all of them.
+        backend.rdc,
     )?);
 
     let lowered_module_uses_libdevice = module_uses_libdevice(ctx, module);

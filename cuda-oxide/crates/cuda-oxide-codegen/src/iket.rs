@@ -1058,6 +1058,7 @@ mod tests {
             true,
             mir_lower::IntrinsicBackend::LlvmNvptx,
             None,
+            false,
         )
         .unwrap();
         assert!(!has_iket_operations(&ctx, module));

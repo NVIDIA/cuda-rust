@@ -557,7 +557,7 @@ fn link_opt_args(modules: &[IrModule]) -> Vec<String> {
 ///
 /// ```text
 /// llvm-link m0.ll m1.ll ..  ->  linked.ll
-/// opt <recipe args> -internalize-public-api-list=<all public> linked.ll -> linked.opt.ll
+/// opt <recipe args> -internalize-public-api-list=<kernels, variables> linked.ll -> linked.opt.ll
 /// llc <recipe args> linked.opt.ll -> linked.ptx
 /// ```
 ///
@@ -608,10 +608,29 @@ fn link_device_ir(
 
     let llc_input = match first.opt.as_deref() {
         Some(opt) if !first.opt_args.is_empty() => {
-            let public: BTreeSet<&str> = modules
+            let mut public: BTreeSet<&str> = modules
                 .iter()
                 .flat_map(|module| module.public.iter().map(String::as_str))
                 .collect();
+            // The image is the whole program: nothing outside it calls a
+            // `#[device]` function that a crate exported for the other
+            // crates. Make those functions private again, so that `opt`
+            // removes each one whose calls are all inlined. Kernels and
+            // exported variables (the host looks them up by name) stay.
+            let text = std::fs::read_to_string(&linked)?;
+            let kernels: BTreeSet<&str> = modules
+                .iter()
+                .flat_map(|module| module.kernels.iter().map(String::as_str))
+                .collect();
+            let private_again: BTreeSet<&str> = text
+                .lines()
+                .filter_map(|line| ir_function_name(line, "define "))
+                .filter(|name| public.contains(name) && !kernels.contains(name))
+                .collect();
+            if let Some(trimmed) = without_used_entries(&text, &private_again) {
+                std::fs::write(&linked, trimmed)?;
+                public.retain(|name| !private_again.contains(name));
+            }
             let public: Vec<&str> = public.into_iter().collect();
             let optimized = work_dir.join("linked.opt.ll");
             run(
@@ -652,6 +671,47 @@ fn link_device_ir(
     Ok(ptx.into_bytes())
 }
 
+/// LLVM IR text `ir` with the functions in `drop` removed from the
+/// `@llvm.used` list, so that `opt` can delete them when nothing calls them.
+///
+/// ```text
+/// @llvm.used = appending global [3 x ptr] [ptr @kernel, ptr @helper, ptr @table], section "llvm.metadata"
+///   drop = {helper}  ->
+/// @llvm.used = appending global [2 x ptr] [ptr @kernel, ptr @table], section "llvm.metadata"
+/// ```
+///
+/// The whole line goes away when no entry is left. `ir` comes back
+/// unchanged when it has no such list. `None` when the list does not have
+/// the form above; the caller then keeps every function public.
+fn without_used_entries(ir: &str, drop: &BTreeSet<&str>) -> Option<String> {
+    const HEAD: &str = "@llvm.used = appending global [";
+    let Some(start) = ir.lines().position(|line| line.starts_with(HEAD)) else {
+        return Some(ir.to_string());
+    };
+    let line = ir.lines().nth(start)?;
+    let (_, rest) = line[HEAD.len()..].split_once(" x ptr] [")?;
+    let (entries, tail) = rest.split_once(']')?;
+    let mut kept = Vec::new();
+    for entry in entries.split(", ") {
+        let name = entry.strip_prefix("ptr @")?;
+        if !drop.contains(name.trim_matches('"')) {
+            kept.push(entry);
+        }
+    }
+    let replacement = (!kept.is_empty())
+        .then(|| format!("{HEAD}{} x ptr] [{}]{tail}", kept.len(), kept.join(", ")));
+    let mut out = String::with_capacity(ir.len());
+    for (index, line) in ir.lines().enumerate() {
+        match (index == start, &replacement) {
+            (true, Some(replacement)) => out.push_str(replacement),
+            (true, None) => continue,
+            (false, _) => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Some(out)
+}
+
 /// Directory for the linked-image object and the link's work files: next
 /// to the crate's other device outputs when `CUDA_OXIDE_PTX_DIR` names one,
 /// otherwise the working directory, as for the artifact objects.
@@ -680,6 +740,37 @@ mod tests {
         assert!(!modules_call_each_other(&[app]));
         assert!(!modules_call_each_other(&[app, other]));
         assert!(!modules_call_each_other(&[lib, other]));
+    }
+
+    /// Functions that the final image makes private leave `@llvm.used`;
+    /// other entries and other lines stay as they are.
+    #[test]
+    fn dropped_functions_leave_the_used_list() {
+        let ir = "target triple = \"nvptx64-nvidia-cuda\"\n\
+                  @llvm.used = appending global [3 x ptr] [ptr @kernel, ptr @helper, ptr @table], section \"llvm.metadata\"\n\
+                  define void @kernel() {\n";
+        let drop = BTreeSet::from(["helper"]);
+        assert_eq!(
+            without_used_entries(ir, &drop).unwrap(),
+            "target triple = \"nvptx64-nvidia-cuda\"\n\
+             @llvm.used = appending global [2 x ptr] [ptr @kernel, ptr @table], section \"llvm.metadata\"\n\
+             define void @kernel() {\n"
+        );
+        // Every entry dropped: no list is left.
+        let all = BTreeSet::from(["helper", "kernel", "table"]);
+        assert_eq!(
+            without_used_entries(ir, &all).unwrap(),
+            "target triple = \"nvptx64-nvidia-cuda\"\ndefine void @kernel() {\n"
+        );
+        // No list: nothing to do. An unknown form: no answer.
+        assert_eq!(
+            without_used_entries("define void @f() {\n", &drop).unwrap(),
+            "define void @f() {\n"
+        );
+        assert_eq!(
+            without_used_entries("@llvm.used = appending global [1 x i8*] [i8* @f]\n", &drop),
+            None
+        );
     }
 
     /// An IR container survives the trip through its object file: the

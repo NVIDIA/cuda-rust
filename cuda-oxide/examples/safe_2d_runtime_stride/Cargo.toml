@@ -1,5 +1,5 @@
 [package]
-name = "safe_vecadd"
+name = "safe_2d_runtime_stride"
 version = "0.1.0"
 edition = "2024"
 authors = ["Nihal Pasham <nihalp@nvidia.com>"]

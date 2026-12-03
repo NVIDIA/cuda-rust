@@ -302,6 +302,89 @@ theorem mul_le_comm_left {a₁ b₁ a₂ b₂ : Nat} (ha : a₁ = b₂) (hb : b�
   rw [Nat.mul_comm a₂ a₁]                                 -- Commute `a₂ * a₁` into `a₁ * a₂`
   exact Nat.mul_le_mul_left a₁ hb                         -- Apply monotone left multiplication
 
+/-- Product bound when both factors grow in opposite order. -/
+theorem mul_le_cross_of_le {a b c d : Nat} (ha : a ≤ d) (hb : b ≤ c) :
+    a * b ≤ c * d := by
+  calc
+    a * b ≤ d * c := Nat.mul_le_mul ha hb
+    _ = c * d := Nat.mul_comm d c
+
+/-- Integer product bound when both factors grow in opposite order. -/
+theorem int_mul_le_cross_of_le {a b c d : Int} (ha : a ≤ d) (hb : b ≤ c)
+    (hb0 : 0 ≤ b) (hd0 : 0 ≤ d) : a * b ≤ c * d := by
+  calc
+    a * b ≤ d * c := Int.mul_le_mul ha hb hb0 hd0
+    _ = c * d := Int.mul_comm d c
+
+/-- Bound a product when the right factor is at most twice its counterpart. -/
+theorem nat_mul_le_double_cross {a b c d : Nat} (ha : a ≤ d) (hb : b ≤ 2 * c) :
+    a * b ≤ 2 * (c * d) := by
+  calc
+    a * b ≤ d * (2 * c) := Nat.mul_le_mul ha hb
+    _ = 2 * (c * d) := by
+      calc
+        d * (2 * c) = (d * 2) * c := by rw [← Nat.mul_assoc]
+        _ = (2 * d) * c := by rw [Nat.mul_comm d 2]
+        _ = 2 * (d * c) := by rw [Nat.mul_assoc]
+        _ = 2 * (c * d) := by rw [Nat.mul_comm d c]
+
+/-- Integer counterpart of `nat_mul_le_double_cross`. -/
+theorem int_mul_le_double_cross {a b c d : Int} (ha : a ≤ d) (hb : b ≤ 2 * c)
+    (hb0 : 0 ≤ b) (hd0 : 0 ≤ d) : a * b ≤ 2 * (c * d) := by
+  calc
+    a * b ≤ d * (2 * c) := Int.mul_le_mul ha hb hb0 hd0
+    _ = 2 * (c * d) := by
+      calc
+        d * (2 * c) = (d * 2) * c := by rw [← Int.mul_assoc]
+        _ = (2 * d) * c := by rw [Int.mul_comm d 2]
+        _ = 2 * (d * c) := by rw [Int.mul_assoc]
+        _ = 2 * (c * d) := by rw [Int.mul_comm d c]
+
+/-- Strictly bounded row factors leave room for the second half of a 2D index. -/
+theorem int_mul_le_double_cross_gap {a b c d : Int} (ha : a < d) (hb : b ≤ 2 * c)
+    (ha0 : 0 ≤ a) (hb0 : 0 ≤ b) (hd0 : 0 ≤ d) :
+    a * b + 2 * c ≤ 2 * (c * d) := by
+  have hstep : a ≤ d - 1 := by omega
+  have hprod : a * b ≤ (d - 1) * (2 * c) :=
+    Int.mul_le_mul hstep hb hb0 (by omega)
+  have hfactor : (d - 1) * (2 * c) = 2 * ((d - 1) * c) := by
+    calc
+      (d - 1) * (2 * c) = ((d - 1) * 2) * c := by rw [← Int.mul_assoc]
+      _ = (2 * (d - 1)) * c := by rw [Int.mul_comm (d - 1) 2]
+      _ = 2 * ((d - 1) * c) := by rw [Int.mul_assoc]
+  have hdEq : d - 1 + 1 = d := by omega
+  calc
+    a * b + 2 * c ≤ (d - 1) * (2 * c) + 2 * c :=
+      Int.add_le_add_right hprod (2 * c)
+    _ = 2 * ((d - 1) * c) + 2 * c := by rw [hfactor]
+    _ = 2 * ((d - 1) * c + c) := by rw [← Int.mul_add]
+    _ = 2 * ((d - 1 + 1) * c) := by
+      congr 1
+      rw [Int.add_mul]
+      simp
+    _ = 2 * (c * d) := by rw [hdEq, Int.mul_comm d c]
+
+/-- Natural-number counterpart of `int_mul_le_double_cross_gap`. -/
+theorem nat_mul_le_double_cross_gap {a b c d : Nat} (ha : a < d) (hb : b ≤ 2 * c) :
+    a * b + 2 * c ≤ 2 * (c * d) := by
+  have hstep : a ≤ d - 1 := by omega
+  have hprod : a * b ≤ (d - 1) * (2 * c) := Nat.mul_le_mul hstep hb
+  have hfactor : (d - 1) * (2 * c) = 2 * ((d - 1) * c) := by
+    calc
+      (d - 1) * (2 * c) = ((d - 1) * 2) * c := by rw [← Nat.mul_assoc]
+      _ = (2 * (d - 1)) * c := by rw [Nat.mul_comm (d - 1) 2]
+      _ = 2 * ((d - 1) * c) := by rw [Nat.mul_assoc]
+  have hdEq : d - 1 + 1 = d := by omega
+  calc
+    a * b + 2 * c ≤ (d - 1) * (2 * c) + 2 * c := Nat.add_le_add_right hprod _
+    _ = 2 * ((d - 1) * c) + 2 * c := by rw [hfactor]
+    _ = 2 * ((d - 1) * c + c) := by rw [← Nat.mul_add]
+    _ = 2 * ((d - 1 + 1) * c) := by
+      congr 1
+      rw [Nat.add_mul]
+      simp
+    _ = 2 * (c * d) := by rw [hdEq, Nat.mul_comm d c]
+
 /-- Direct product congruence across `% 2^64` casts (`a₁ = a₂`, `b₁ = b₂` -> `a₁ * b₁ = a₂ * b₂`). -/
 theorem mul_eq_of_eq {a₁ b₁ a₂ b₂ : Nat} (ha : a₁ = a₂) (hb : b₁ = b₂) :
     a₁ * b₁ = a₂ * b₂ := by
@@ -315,17 +398,73 @@ theorem mul_eq_of_comm_eq {a₁ b₁ a₂ b₂ : Nat} (ha : a₁ = b₂) (hb : b
 /-- One row's exclusive end is at or before the next row's start. -/
 theorem mul_row_gap_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
     r₁ * width + width ≤ r₂ * width := by
-  have hstep : r₁ + 1 ≤ r₂ := by omega                          -- Strict `<` on `Nat` implies `r₁ + 1 ≤ r₂`
-  have hmul := Nat.mul_le_mul_right width hstep                  -- Multiply both sides by non-negative `width`
-  have hrow : (r₁ + 1) * width = r₁ * width + width := by       -- Expand `(r₁ + 1) * width` for linear arithmetic
+  have hstep : r₁ + 1 ≤ r₂ := by omega
+  have hmul := Nat.mul_le_mul_right width hstep
+  have hrow : (r₁ + 1) * width = r₁ * width + width := by
     rw [Nat.add_mul, Nat.one_mul]
-  omega                                                          -- Close `r₁ * width + width ≤ r₂ * width`
+  omega
+
+/-- Integer counterpart of `mul_row_gap_of_lt` for nonnegative strides. -/
+theorem int_mul_row_gap_of_lt {r₁ r₂ width : Int} (h : r₁ < r₂) (hw : 0 ≤ width) :
+    r₁ * width + width ≤ r₂ * width := by
+  have hstep : r₁ + 1 ≤ r₂ := by omega
+  have hmul := Int.mul_le_mul_of_nonneg_right hstep hw
+  rw [Int.add_mul, Int.one_mul] at hmul
+  exact hmul
+
+/-- Same-factor bridge for strict row gaps when products have distinct stride expressions. -/
+theorem int_mul_gap_right_of_eq {r₁ r₂ w₁ w₂ : Int} (hw : w₁ = w₂) (h : r₁ < r₂)
+    (hw0 : 0 ≤ w₁) : r₁ * w₁ + w₁ ≤ r₂ * w₂ := by
+  subst hw
+  exact int_mul_row_gap_of_lt h hw0
 
 /-- Commuted form of `mul_row_gap_of_lt`. -/
 theorem mul_row_gap_comm_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
     width * r₁ + width ≤ width * r₂ := by
   simpa only [Nat.mul_comm width r₁, Nat.mul_comm width r₂] using
     (mul_row_gap_of_lt h : r₁ * width + width ≤ r₂ * width)
+
+/-- Checkerboard index bound with a step bounded by twice the row extent. -/
+theorem checkerboard_index_step_lt_int {x row dx dy len step : Int}
+    (hx : x < dy) (hrow : row < dx) (hprod : dx * dy ≤ len)
+    (hstep : step ≤ 2 * dx) (hx0 : 0 ≤ x) (hrow0 : 0 ≤ row)
+    (hdx0 : 0 ≤ dx) (hdy0 : 0 ≤ dy) (hstep0 : 0 ≤ step)
+    (hlen : len ≤ 9223372036854775807) :
+    x * step < 18446744073709551616 ∧ x * step / 2 + row / 2 < len := by
+  have hdx : 0 < dx := by omega
+  have hdy : 0 < dy := by omega
+  have hprodX : x * step ≤ (dy - 1) * (2 * dx) :=
+    Int.mul_le_mul (by omega) hstep hstep0 (by omega)
+  have hrow' : row ≤ dx - 1 := by omega
+  have hbase : (dy - 1) * dx = dx * dy - dx := by
+    calc
+      (dy - 1) * dx = dx * (dy - 1) := by rw [Int.mul_comm]
+      _ = dx * dy - dx := by rw [Int.mul_sub]; simp
+  have hfactor : (dy - 1) * (2 * dx) = 2 * ((dy - 1) * dx) := by
+    calc
+      (dy - 1) * (2 * dx) = ((dy - 1) * 2) * dx := by rw [← Int.mul_assoc]
+      _ = (2 * (dy - 1)) * dx := by rw [Int.mul_comm (dy - 1) 2]
+      _ = 2 * ((dy - 1) * dx) := by rw [Int.mul_assoc]
+  have hlarge : (dy - 1) * (2 * dx) + (dx - 1) + 2 ≤ 2 * (dx * dy) := by
+    calc
+      _ = 2 * ((dy - 1) * dx) + (dx - 1) + 2 := by rw [hfactor]
+      _ = 2 * (dx * dy - dx) + (dx - 1) + 2 := by rw [hbase]
+      _ = 2 * (dx * dy) - dx + 1 := by rw [Int.mul_sub]; omega
+      _ ≤ 2 * (dx * dy) := by omega
+  have hupper : x * step + row ≤ (dy - 1) * (2 * dx) + (dx - 1) :=
+    Int.add_le_add hprodX hrow'
+  have hnum : x * step + row + 2 ≤ 2 * (dx * dy) := by omega
+  have hdiv : 2 * (x * step / 2 + row / 2) ≤ x * step + row := by omega
+  have hstepProd0 : 0 ≤ x * step := Int.mul_nonneg hx0 hstep0
+  have hwrapped : x * step < 18446744073709551616 := by omega
+  have hidx : x * step / 2 + row / 2 < len := by omega
+  exact ⟨hwrapped, hidx⟩
+
+open Lean Elab Tactic Meta in
+/-- Keep speculative tactic searches from consuming the full VC heartbeat budget. -/
+private def runSpeculativeTactic (tac : TSyntax `tactic) : TacticM Unit := do
+  withOptions (fun opts => opts.set `maxHeartbeats 1000) do
+    evalTactic tac
 
 open Lean Elab Tactic Meta in
 /-- Injects `Nat.mul_le_mul_right` / `Nat.mul_le_mul_left` monotonicity facts, 32x32->64
@@ -393,7 +532,7 @@ elab "mir_mul_mono" : tactic => withMainContext do
             dropIds := dropIds.push decl.fvarId
       mvid ← mvid.tryClearMany dropIds
       setGoals [mvid]
-      evalTactic (← `(tactic| omega))
+      runSpeculativeTactic (← `(tactic| omega))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
@@ -408,7 +547,7 @@ elab "mir_mul_mono" : tactic => withMainContext do
         try
           let sg ← mkFreshExprMVar prop
           setGoals [sg.mvarId!]
-          evalTactic (← `(tactic| omega))
+          runSpeculativeTactic (← `(tactic| omega))
           let solved := (← getGoals).isEmpty
           setGoals saved
           if solved then pure (some (← instantiateMVars sg)) else pure none
@@ -432,7 +571,7 @@ elab "mir_mul_mono" : tactic => withMainContext do
     try
       let sg ← mkFreshExprMVar pr
       setGoals [sg.mvarId!]
-      evalTactic (← `(tactic| (simp only [Nat.reducePow]; omega)))
+      runSpeculativeTactic (← `(tactic| (simp only [Nat.reducePow]; omega)))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
@@ -502,6 +641,10 @@ elab "mir_mul_mono" : tactic => withMainContext do
         let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmul64_{k}") pfTy pf
         let (_, g'') ← g'.intro1P
         replaceMainGoal [g'']
+    let target ← instantiateMVars (← getMainTarget)
+    if !(target.isAppOfArity ``LE.le 4 || target.isAppOfArity ``LT.lt 4
+        || target.isAppOfArity ``Eq 3) then
+      continue
     for j in [:mulTerms.size] do
       if i != j then
         let (a2, b2) := mulTerms[j]!
@@ -515,9 +658,25 @@ elab "mir_mul_mono" : tactic => withMainContext do
               k := k + 1; assertFact "hmulEq" k (← mkAppM ``mul_eq_of_eq #[eqA, eqB])
           else if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[a1, a2]) then
             k := k + 1
-            assertFact "hmulLt" k (← mkAppM ``mul_lt_right_of_eq #[eqB, plt])
-            assertFact "hmulGap" k
-              (← mkAppOptM ``mul_row_gap_of_lt #[some a1, some a2, some b1, some plt])
+            if (← inferType a1).isConstOf ``Int then
+              if let some hb0 ← proveByOmega (← mkAppM ``LE.le #[toExpr (0 : Int), b1]) then
+                let gapPf ← mkAppM ``int_mul_gap_right_of_eq #[eqB, plt, hb0]
+                assertFact "hmulGap" k gapPf
+            else
+              assertFact "hmulLt" k (← mkAppM ``mul_lt_right_of_eq #[eqB, plt])
+              assertFact "hmulGap" k
+                (← mkAppOptM ``mul_row_gap_of_lt #[some a1, some a2, some b1, some plt])
+          else if let some plt ← proveByOmegaCmp (← mkAppM ``LT.lt #[a2, a1]) then
+            k := k + 1
+            let eqBRev ← mkAppM ``Eq.symm #[eqB]
+            if (← inferType a2).isConstOf ``Int then
+              if let some hb0 ← proveByOmega (← mkAppM ``LE.le #[toExpr (0 : Int), b2]) then
+                assertFact "hmulGap" k
+                  (← mkAppM ``int_mul_gap_right_of_eq #[eqBRev, plt, hb0])
+            else
+              assertFact "hmulLt" k (← mkAppM ``mul_lt_right_of_eq #[eqBRev, plt])
+              assertFact "hmulGap" k
+                (← mkAppOptM ``mul_row_gap_of_lt #[some a2, some a1, some b2, some plt])
           else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[a1, a2]) then
             k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_right_of_eq #[eqB, ple])
         if let some eqA ← proveByOmega (← mkAppM ``Eq #[a1, a2]) then
@@ -543,6 +702,106 @@ elab "mir_mul_mono" : tactic => withMainContext do
               k := k + 1; assertFact "hmulLt" k (← mkAppM ``mul_lt_comm_left #[eqAB, plt])
             else if let some ple ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, a2]) then
               k := k + 1; assertFact "hmul" k (← mkAppM ``mul_le_comm_left #[eqAB, ple])
+  let target ← instantiateMVars (← getMainTarget)
+  if !(target.isAppOfArity ``LE.le 4 || target.isAppOfArity ``LT.lt 4
+      || target.isAppOfArity ``Eq 3) then
+    return
+  let containsExpr (root needle : Expr) : MetaM Bool := do
+    if !needle.isApp || needle.nat?.isSome then
+      return false
+    let found ← IO.mkRef false
+    root.forEach fun sub => do
+      if sub == needle then found.set true
+    found.get
+  for i in [:mulTerms.size] do
+    let (a1, b1) := mulTerms[i]!
+    for j in [i + 1:mulTerms.size] do
+      let (a2, b2) := mulTerms[j]!
+      let related ← do
+        let c1 ← containsExpr a1 a2
+        let c2 ← containsExpr a2 a1
+        let c3 ← containsExpr a1 b2
+        let c4 ← containsExpr b2 a1
+        let c5 ← containsExpr b1 a2
+        let c6 ← containsExpr a2 b1
+        let c7 ← containsExpr b1 b2
+        let c8 ← containsExpr b2 b1
+        pure (c1 || c2 || c3 || c4 || c5 || c6 || c7 || c8)
+      if related then
+        let assertProductBound (ha hb : Expr) (crossed : Bool) : TacticM Unit := do
+          let ty ← inferType a1
+          let pfOpt ← if ty.isConstOf ``Int then do
+            let zero := toExpr (0 : Int)
+            let second := if crossed then b2 else a2
+            match ← proveByOmega (← mkAppM ``LE.le #[zero, b1]),
+                ← proveByOmega (← mkAppM ``LE.le #[zero, second]) with
+            | some hb0, some hs0 =>
+              if crossed then
+                pure (some (← mkAppM ``int_mul_le_cross_of_le #[ha, hb, hb0, hs0]))
+              else
+                pure (some (← mkAppM ``Int.mul_le_mul #[ha, hb, hb0, hs0]))
+            | _, _ => pure none
+          else if crossed then
+            pure (some (← mkAppM ``mul_le_cross_of_le #[ha, hb]))
+          else
+            pure (some (← mkAppM ``Nat.mul_le_mul #[ha, hb]))
+          if let some pf := pfOpt then
+            let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulBoth_{k}") (← inferType pf) pf
+            let (_, g'') ← g'.intro1P
+            replaceMainGoal [g'']
+        let sameA ← proveByOmegaCmp (← mkAppM ``LE.le #[a1, a2])
+        let sameB ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, b2])
+        if let some ha := sameA then
+          if let some hb := sameB then
+            k := k + 1
+            assertProductBound ha hb false
+        let crossA ← proveByOmegaCmp (← mkAppM ``LE.le #[a1, b2])
+        let crossB ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, a2])
+        if let some ha := crossA then
+          if let some hb := crossB then
+            k := k + 1
+            assertProductBound ha hb true
+        let ty ← inferType a2
+        let two := if ty.isConstOf ``Int then toExpr (2 : Int) else toExpr (2 : Nat)
+        let twiceA2 ← mkAppM ``HMul.hMul #[two, a2]
+        let scaledB ← proveByOmegaCmp (← mkAppM ``LE.le #[b1, twiceA2])
+        if let some ha := crossA then
+          if let some hb := scaledB then
+            let bound ← if ty.isConstOf ``Int then do
+              match ← proveByOmega (← mkAppM ``LE.le #[toExpr (0 : Int), b1]),
+                  ← proveByOmega (← mkAppM ``LE.le #[toExpr (0 : Int), b2]) with
+              | some hb0, some hd0 =>
+                  pure (some (← mkAppM ``int_mul_le_double_cross #[ha, hb, hb0, hd0]))
+              | _, _ => pure none
+            else
+              pure (some (← mkAppM ``nat_mul_le_double_cross #[ha, hb]))
+            if let some pf := bound then
+              k := k + 1
+              let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulDouble_{k}") (← inferType pf) pf
+              let (_, g'') ← g'.intro1P
+              replaceMainGoal [g'']
+            let strictA ← proveByOmegaCmp (← mkAppM ``LT.lt #[a1, b2])
+            if let some haStrict := strictA then
+              if ty.isConstOf ``Int then
+                let zero := toExpr (0 : Int)
+                let nonnegA ← proveByOmega (← mkAppM ``LE.le #[zero, a1])
+                let nonnegB ← proveByOmega (← mkAppM ``LE.le #[zero, b1])
+                let nonnegD ← proveByOmega (← mkAppM ``LE.le #[zero, b2])
+                match nonnegA, nonnegB, nonnegD with
+                | some ha0, some hb0, some hd0 =>
+                    let pf ← mkAppM ``int_mul_le_double_cross_gap
+                      #[haStrict, hb, ha0, hb0, hd0]
+                    k := k + 1
+                    let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulGap_{k}") (← inferType pf) pf
+                    let (_, g'') ← g'.intro1P
+                    replaceMainGoal [g'']
+                | _, _, _ => pure ()
+              else
+                let pf ← mkAppM ``nat_mul_le_double_cross_gap #[haStrict, hb]
+                k := k + 1
+                let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulGap_{k}") (← inferType pf) pf
+                let (_, g'') ← g'.intro1P
+                replaceMainGoal [g'']
 
 /-- Unpack `(row * 65536 + col) / 65536 = row + col / 65536` for 32-bit packed `TMEM` `(lane << 16) + col` addresses. -/
 theorem tmem_pack_div (a b : Nat) : (a * 65536 + b) / 65536 = a + b / 65536 := by
@@ -598,7 +857,7 @@ elab "mir_word_mod" : tactic => withMainContext do
             dropIds := dropIds.push decl.fvarId
       mvid ← mvid.tryClearMany dropIds
       setGoals [mvid]
-      evalTactic (← `(tactic| omega))
+      runSpeculativeTactic (← `(tactic| omega))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
@@ -695,7 +954,7 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
   let runToCompletion (tac : TSyntax `tactic) : TacticM Bool := do
     let saved ← saveState
     try
-      evalTactic tac
+      runSpeculativeTactic tac
       if (← getGoals).isEmpty then
         pure true
       else
@@ -939,7 +1198,7 @@ partial def solveVcGoals (fuel iteFuel : Nat) : TacticM Unit := do
           let saved := (← getGoals)
           setGoals [sg.mvarId!]
           let solved ← try
-            evalTactic (← `(tactic| omega))
+            runSpeculativeTactic (← `(tactic| omega))
             pure (← getGoals).isEmpty
           catch _ =>
             pure false

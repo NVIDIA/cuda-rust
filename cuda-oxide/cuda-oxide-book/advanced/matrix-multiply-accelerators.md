@@ -43,28 +43,39 @@ generation-specific APIs rather than a one-size-fits-all abstraction.
 
 ---
 
-## Warp-level MMA — including SM 12x
+## Warp-level MMA (SM 75+, including SM 12x)
 
-The `cuda_device::wmma` module exposes `mma.sync` operations with
-register-distributed operand and accumulator fragments. All 32 lanes of a
-warp execute the same instruction; each lane supplies its own fragment.
-Unlike tcgen05, this path does not require Tensor Memory (TMEM).
+The `cuda_device::wmma` module exposes warp-synchronous `mma.sync`
+instructions alongside `ldmatrix` and `movmatrix`. All 32 lanes of a warp
+execute the same instruction with register-distributed operand and
+accumulator fragments, requiring neither warpgroup descriptors nor Tensor
+Memory (TMEM).
 
-For example, `wmma::mma_m16n8k16_f32_f16` takes four packed `u32`
-registers for A, two for B, and four `f32` accumulator registers per lane.
-The corresponding signed INT8 operation, `wmma::mma_m16n8k16_s32_s8`,
-takes two packed `u32` registers for A, one for B, and four `i32`
-accumulators per lane. Both forms require SM 80 or newer, including SM 120.
+Consumer and workstation Blackwell GPUs (`sm_120a` and GB10 `sm_121a`) use
+this warp-level path rather than `tcgen05`, including both Ampere-era
+shapes (`mma_m16n8k16_f32_f16`, `mma_m16n8k16_f32_bf16`,
+`mma_m16n8k16_s32_s8` on SM 80+) and SM 12x block-scaled FP8/FP6/FP4
+shapes (`mma_m16n8k64_mxf8f6f4_f32_*`, `mma_m16n8k64_mxf4_f32`). Higher-level
+tiled SM 12x kernels can also be written with [`cute-rs`](../cute/overview.md).
 
-For shared-memory operand tiles, the module also supplies `ldmatrix`
-loads, such as `ldmatrix_x1`, `ldmatrix_x2`, and `ldmatrix_x4`. Choose the
-load and register layout for the specific MMA shape and element type.
-`ldmatrix` is not a memory fence: use an appropriate barrier or fence to
-order shared-memory accesses, and keep all lanes participating in the MMA.
+### cuda-oxide API sketch
 
-See the [PTX MMA fragment layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
-and the [`wmma` module source](https://github.com/NVIDIA/cuda-rust/blob/main/cuda-oxide/crates/cuda-device/src/wmma.rs)
-for the register order, target requirements, and safety contracts.
+```rust
+use cuda_device::wmma::{ldmatrix_x2_trans, ldmatrix_x4, mma_m16n8k16_f32_f16};
+
+// Load a 16x16 FP16 A tile (4 u32 regs/lane) and 16x8 FP16 B tile (2 u32 regs/lane)
+let a_frag: [u32; 4] = unsafe { ldmatrix_x4(smem_a_row_ptr) };
+let b_frag: [u32; 2] = unsafe { ldmatrix_x2_trans(smem_b_col_ptr) };
+
+// Accumulate a 16x8x16 tile across all 32 lanes (4 f32 accumulators/lane)
+let acc: [f32; 4] = unsafe { mma_m16n8k16_f32_f16([0.0; 4], a_frag, b_frag) };
+```
+
+`ldmatrix` converges the warp but is not a memory fence: synchronize shared
+memory writes before loading, and keep all 32 lanes participating in both
+`ldmatrix` and `mma_*`. See the [PTX MMA fragment layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-mma)
+and `crates/cuda-device/src/wmma.rs` for lane-to-element mappings and safety
+contracts.
 
 ---
 

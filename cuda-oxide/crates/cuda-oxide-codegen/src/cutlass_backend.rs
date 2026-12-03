@@ -1260,9 +1260,8 @@ mod tests {
         bytes
     }
 
-    fn host_object(image: &[u8]) -> Vec<u8> {
-        let mut object =
-            WriteObject::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+    fn host_object_for_arch(image: &[u8], arch: Architecture) -> Vec<u8> {
+        let mut object = WriteObject::new(BinaryFormat::Elf, arch, Endianness::Little);
         let section =
             object.add_section(Vec::new(), b".lrodata".to_vec(), SectionKind::ReadOnlyData);
         object.section_mut(section).set_data(image.to_vec(), 8);
@@ -1279,6 +1278,10 @@ mod tests {
         object.write().unwrap()
     }
 
+    fn host_object(image: &[u8]) -> Vec<u8> {
+        host_object_for_arch(image, expected_host_elf_architecture())
+    }
+
     #[test]
     fn object_symbol_and_fatbinary_are_validated_end_to_end() {
         let cubin = minimal_cubin("add_f32", 120);
@@ -1291,6 +1294,24 @@ mod tests {
                 .unwrap();
         assert_eq!(normalized, cubin);
         assert_eq!(source_kind, "a CUDA fatbinary");
+    }
+
+    #[test]
+    fn extract_kernels_binary_rejects_mismatched_host_architecture() {
+        let cubin = minimal_cubin("add_f32", 120);
+        let image = fatbin(&cubin, 120);
+        let expected_arch = expected_host_elf_architecture();
+        let wrong_arch = if expected_arch == Architecture::Aarch64 {
+            Architecture::X86_64
+        } else {
+            Architecture::Aarch64
+        };
+        let object = host_object_for_arch(&image, wrong_arch);
+        let error = extract_kernels_binary(&object).unwrap_err();
+        let expected = format!("expected a {expected_arch:?} ELF relocatable");
+        let actual = format!("got Elf/Relocatable/{wrong_arch:?}");
+        assert!(error.contains(&expected), "{error}");
+        assert!(error.contains(&actual), "{error}");
     }
 
     #[test]

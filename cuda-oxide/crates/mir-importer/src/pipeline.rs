@@ -102,6 +102,12 @@ pub struct CollectedFunction {
     /// helper boundaries, `#[inline(never)]` ones included, from depending
     /// entirely on optimizer heuristics.
     pub inline: Option<dialect_mir::attributes::InlineIntentAttr>,
+    /// RDC mode: linkage other than the one ordinary definition. Set for a
+    /// function that another crate owns (only the signature is translated,
+    /// the module declares it) and for an instance of a generic `#[device]`
+    /// function that several crates emit (weak). `None` means this crate
+    /// owns the one definition.
+    pub linkage: Option<dialect_mir::ops::MirFuncLinkage>,
 }
 
 /// Per-function statement debug records aligned with the stable MIR body.
@@ -268,6 +274,10 @@ pub struct PipelineConfig {
     /// when `load_all_ptx_bundles_merged` concatenates their PTX (#1277).
     /// `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
+    /// RDC mode: each crate emits its own device code once, and the final
+    /// host link joins the LLVM IR of all crates. The PTX path then writes a
+    /// link recipe next to its output. False is whole-program mode.
+    pub rdc: bool,
 }
 
 impl Default for PipelineConfig {
@@ -289,6 +299,7 @@ impl Default for PipelineConfig {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
         }
     }
 }
@@ -510,6 +521,7 @@ fn backend_options_for(config: &PipelineConfig) -> BackendOptions {
     backend_options.verbose = backend_options.verbose || config.verbose;
     backend_options.no_fma = !config.allow_fma_contraction;
     backend_options.module_disambiguator = config.module_disambiguator;
+    backend_options.rdc = config.rdc;
     backend_options
 }
 
@@ -628,6 +640,7 @@ pub fn run_pipeline(
             config.debug_kind,
             func.debug_source_scopes.as_ref(),
             func.statement_debug_info.as_ref(),
+            func.linkage == Some(dialect_mir::ops::MirFuncLinkage::Declaration),
         )
         .map_err(|e| {
             // Use .disp(&ctx) for rich error formatting with location and backtrace
@@ -636,6 +649,13 @@ pub fn run_pipeline(
 
         if config.debug_kind.variables_enabled() {
             attach_debug_global_variables(&mut ctx, func_op_ptr, &config.debug_global_variables);
+        }
+
+        // RDC mode: this crate is not the one owner of the definition.
+        if let Some(linkage) = func.linkage
+            && let Some(mir_func) = dialect_mir::ops::MirFuncOp::wrap(&ctx, func_op_ptr)
+        {
+            mir_func.set_linkage(&mut ctx, linkage);
         }
 
         // Dump the per-function IR BEFORE verification so users can see
@@ -1589,6 +1609,7 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
         };
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
 
@@ -1646,6 +1667,7 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
         };
 
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
@@ -1741,6 +1763,7 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
         };
         let externs = [DeviceExternDecl {
             export_name: "consume_float".to_string(),

@@ -65,13 +65,14 @@ pub fn load_embedded_module(
     ctx: &Arc<CudaContext>,
     name: &str,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
-    let bundle = artifact_bundles_from_current_exe()?
-        .into_iter()
+    let bundles = artifact_bundles_from_current_exe()?;
+    let bundle = bundles
+        .iter()
         .find(|bundle| bundle.name == name)
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, &bundle)
+    load_bundle(ctx, bundle_to_load(bundle, &bundles))
 }
 
 /// Load a named artifact bundle from the binary containing `anchor`.
@@ -91,13 +92,60 @@ pub fn load_embedded_module_from_anchor(
     name: &str,
     anchor: &u8,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
-    let bundle = artifact_bundles_containing(anchor)?
-        .into_iter()
+    let bundles = artifact_bundles_containing(anchor)?;
+    let bundle = bundles
+        .iter()
         .find(|bundle| bundle.name == name)
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, &bundle)
+    load_bundle(ctx, bundle_to_load(bundle, &bundles))
+}
+
+/// Name of the bundle that holds the device image of a whole program (RDC
+/// mode). The codegen backend writes it at the final host link. Must be the
+/// same text as `reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE`.
+const RDC_LINKED_IMAGE_BUNDLE: &str = "cuda_oxide_rdc_linked_image_246e25db";
+
+/// The bundle to load when a module asks for `bundle`.
+///
+/// In RDC mode a crate's own PTX can call `#[device]` functions that the
+/// PTX of another crate defines, so it cannot load alone. The final host
+/// link then joins the device code of all crates and embeds the result as
+/// one more bundle, [`RDC_LINKED_IMAGE_BUNDLE`]:
+///
+/// ```text
+/// bundle "kernels"  (PTX, calls helper)  ─┐
+/// bundle "helpers"  (PTX, defines helper) ├─► image bundle (PTX, complete)
+///                                         ┘      ▲ loaded for "kernels"
+/// ```
+///
+/// The image is used when `bundle` is PTX and the image has every kernel
+/// entry of `bundle`. In every other case `bundle` itself is loaded, as in
+/// whole-program mode.
+fn bundle_to_load<'a>(
+    bundle: &'a OwnedArtifactBundle,
+    all: &'a [OwnedArtifactBundle],
+) -> &'a OwnedArtifactBundle {
+    if bundle.payload(ArtifactPayloadKind::Ptx).is_none() {
+        return bundle;
+    }
+    all.iter()
+        .find(|image| {
+            image.name == RDC_LINKED_IMAGE_BUNDLE
+                && kernel_symbols(bundle)
+                    .all(|wanted| kernel_symbols(image).any(|symbol| symbol == wanted))
+        })
+        .unwrap_or(bundle)
+}
+
+/// The kernel entry names that `bundle` records.
+fn kernel_symbols(bundle: &OwnedArtifactBundle) -> impl Iterator<Item = &str> {
+    bundle
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
+        .map(|entry| entry.symbol.as_str())
 }
 
 fn artifact_bundles_containing(

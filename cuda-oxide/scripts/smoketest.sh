@@ -561,8 +561,16 @@ ptxas_verify() {
     case "${OSTYPE:-}" in
         msys*|cygwin*|win32*) ptxas_null="NUL" ;;
     esac
-    if stderr_out="$("${PTXAS_BIN}" -arch="${arch}" "${ptx}" -o "${ptxas_null}" 2>&1)"; then
-        PTXAS_NOTE="ptxas ${arch} ok"
+    # RDC mode: a crate's PTX can declare device functions that the PTX of
+    # another crate defines (`.extern .func`). It is then one module of the
+    # program, not a whole program, so assemble it as a relocatable object
+    # (`-c`). ptxas refuses an unresolved function without that flag.
+    local relocatable=""
+    if grep -qE '^\.extern \.func' "${ptx}"; then
+        relocatable="-c"
+    fi
+    if stderr_out="$("${PTXAS_BIN}" -arch="${arch}" ${relocatable} "${ptx}" -o "${ptxas_null}" 2>&1)"; then
+        PTXAS_NOTE="ptxas ${arch} ok${relocatable:+ (relocatable)}"
         return 0
     fi
     # An arch this ptxas predates (or a PTX ISA newer than it parses) is a

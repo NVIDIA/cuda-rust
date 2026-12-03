@@ -307,6 +307,33 @@ pub fn convert_func(
 
     lower_inline_intent_attr(ctx, &mir_func, &llvm_func);
 
+    // RDC mode: this module is not the one owner of the definition.
+    match mir_func.linkage(ctx) {
+        // Another crate emits the definition. An `llvm.func` without a
+        // region is a declaration. The signature above went through the
+        // same conversion as a definition, so it matches the one in the
+        // owning crate.
+        Some(dialect_mir::ops::MirFuncLinkage::Declaration) => {
+            // Detach every operand in the body first. The rewriter can then
+            // erase the operations in any order.
+            for region in op.deref(ctx).regions().collect::<Vec<_>>() {
+                pliron::region::Region::drop_all_uses(region, ctx);
+            }
+            rewriter.insert_operation(ctx, llvm_func.get_operation());
+            rewriter.replace_operation(ctx, op, llvm_func.get_operation());
+            return Ok(());
+        }
+        // Each crate that uses this function emits the same definition (a
+        // private copy). `weak_odr` lets the link keep one of them.
+        Some(dialect_mir::ops::MirFuncLinkage::Weak) => {
+            llvm_func.set_attr_llvm_function_linkage(
+                ctx,
+                llvm_export::attributes::LinkageAttr::WeakODRLinkage,
+            );
+        }
+        None => {}
+    }
+
     let llvm_entry = llvm_func.get_or_create_entry_block(ctx);
 
     let mir_region = op.deref(ctx).get_region(0);

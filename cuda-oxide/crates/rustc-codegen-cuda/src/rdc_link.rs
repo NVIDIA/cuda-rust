@@ -1,0 +1,619 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+//! The device link of RDC mode: one LLVM link at the final host link.
+//!
+//! In RDC mode a crate compiles its own kernels and `#[device]` functions
+//! once. A `#[device]` function of another crate is only declared, so the
+//! crate's PTX is not complete alone. Each crate therefore also stores its
+//! optimized LLVM IR (an "IR container", see [`ir_container_object`]) in its
+//! rlib. The final host link is the one place that knows every crate of the
+//! program, so it joins them there:
+//!
+//! ```text
+//! crate A: A.opt.ll ─┐
+//!                    ├─► llvm-link ─► opt ─► llc ─► one PTX module
+//! crate B: B.opt.ll ─┘                                   │
+//!                                                        ▼
+//!                      extra `.oxart` object with the bundle
+//!                      `RDC_LINKED_IMAGE_BUNDLE` (PTX payload)
+//! ```
+//!
+//! `opt` sees the whole program there, so it inlines across crates as in
+//! whole-program mode. The stages before LLVM (MIR import, transforms,
+//! lowering) are the expensive ones, and each function goes through them
+//! once. The host library loads the image in place of a crate's own bundle.
+//!
+//! No link runs when no crate calls a device function of another crate:
+//! each crate's own bundle is then complete, as in whole-program mode.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use oxide_artifacts::{
+    ArtifactBundleSpec, ArtifactEntryKind, ArtifactEntrySpec, ArtifactPayloadKind,
+    ArtifactPayloadSpec,
+};
+use rustc_codegen_ssa::{CompiledModules, CrateInfo};
+
+/// Name prefix of the compiled modules that hold this crate's own artifact
+/// objects. `join_codegen` gives each one this prefix and an index.
+pub(crate) const ARTIFACT_MODULE_PREFIX: &str = "oxide_artifact_embed_";
+
+/// Kind of the objects that carry an IR container, as passed to
+/// `write_artifact_object`. The file name has the kind between dots.
+pub(crate) const IR_OBJECT_KIND: &str = "rdc-ir";
+
+/// ELF section that holds an IR container.
+const IR_SECTION: &str = ".oxir";
+
+/// Line that separates the recipe from the LLVM IR in an IR container.
+const IR_SEPARATOR: &str = "---llvm-ir---\n";
+
+/// ELF section flag `SHF_EXCLUDE`: the linker leaves the section out of an
+/// executable or shared library. The IR is build-time data only.
+const SHF_EXCLUDE: u64 = 0x8000_0000;
+
+/// True if RDC mode is supported for programs of `host_target`: an ELF
+/// Linux host, for which [`ir_container_object`] can write its object.
+/// Every other host stays in whole-program mode.
+pub(crate) fn host_is_supported(host_target: &str) -> bool {
+    host_target.contains("linux")
+        && (host_target.starts_with("x86_64") || host_target.starts_with("aarch64"))
+}
+
+/// One crate's device code as optimized LLVM IR, with the recipe that turns
+/// it into PTX. Read back from an IR container.
+pub(crate) struct IrModule {
+    /// Crate name, for file names and messages.
+    crate_name: String,
+    /// Path of `llvm-link`; `None` if the crate's build found none.
+    llvm_link: Option<String>,
+    /// Path of `opt`; `None` if the crate was built without `opt`.
+    opt: Option<String>,
+    /// Path of `llc`.
+    llc: String,
+    /// `opt` arguments, without the list of external symbols.
+    opt_args: Vec<String>,
+    /// `llc` arguments, without input and output.
+    llc_args: Vec<String>,
+    /// Symbols of this module that must stay external after `opt`.
+    public: Vec<String>,
+    /// Kernel entry names of this module.
+    kernels: Vec<String>,
+    /// Device target of the module, for example `sm_90a`.
+    target: String,
+    /// The LLVM IR text.
+    ir: String,
+}
+
+/// Build the object that carries one crate's IR container.
+///
+/// `recipe` is the link recipe that the PTX path wrote (it names the LLVM
+/// IR file), `target` the crate's device target and `kernels` its kernel
+/// entry names. `None` when the recipe names no readable IR file.
+///
+/// ```text
+/// section .oxir (SHF_EXCLUDE):
+///   crate<TAB>name
+///   target<TAB>sm_90a
+///   kernel<TAB>name                (one line for each kernel)
+///   recipe lines (tools, opt-arg, llc-arg, public), without the `ir` line
+///   ---llvm-ir---
+///   LLVM IR text
+/// ```
+///
+/// The object goes into the crate's rlib like the artifact object. No
+/// symbol names it, so the host linker never extracts it, and the section
+/// is excluded from a final image that links it directly.
+pub(crate) fn ir_container_object(
+    host_target: &str,
+    crate_name: &str,
+    target: &str,
+    kernels: &[&str],
+    recipe: &str,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    use object::write::Object;
+    use object::{SectionFlags, SectionKind};
+
+    let architecture = if host_target.starts_with("aarch64") {
+        object::Architecture::Aarch64
+    } else {
+        object::Architecture::X86_64
+    };
+    let Some(ir_path) = recipe.lines().find_map(|line| line.strip_prefix("ir\t")) else {
+        return Ok(None);
+    };
+    let Ok(ir) = std::fs::read_to_string(ir_path) else {
+        return Ok(None);
+    };
+    let mut container = format!("crate\t{crate_name}\ntarget\t{target}\n");
+    for kernel in kernels {
+        container.push_str(&format!("kernel\t{kernel}\n"));
+    }
+    for line in recipe.lines().filter(|line| !line.starts_with("ir\t")) {
+        container.push_str(line);
+        container.push('\n');
+    }
+    container.push_str(IR_SEPARATOR);
+    container.push_str(&ir);
+
+    let mut object = Object::new(
+        object::BinaryFormat::Elf,
+        architecture,
+        object::Endianness::Little,
+    );
+    let section = object.add_section(
+        Vec::new(),
+        IR_SECTION.as_bytes().to_vec(),
+        SectionKind::Other,
+    );
+    let section = object.section_mut(section);
+    section.set_data(container.into_bytes(), 1);
+    section.flags = SectionFlags::Elf {
+        sh_flags: SHF_EXCLUDE,
+    };
+    Ok(Some(object.write()?))
+}
+
+/// Parse the text of an IR container; see [`ir_container_object`]. `None`
+/// if the text has no separator or names no `llc`.
+fn parse_ir_container(text: &str) -> Option<IrModule> {
+    let (recipe, ir) = text.split_once(IR_SEPARATOR)?;
+    let values = |key: &str| -> Vec<String> {
+        recipe
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value.to_string())
+            .collect()
+    };
+    let one = |key: &str| values(key).into_iter().next();
+    Some(IrModule {
+        crate_name: one("crate")?,
+        llvm_link: one("llvm-link"),
+        opt: one("opt"),
+        llc: one("llc")?,
+        opt_args: values("opt-arg"),
+        llc_args: values("llc-arg"),
+        public: values("public"),
+        kernels: values("kernel"),
+        target: one("target")?,
+        ir: ir.to_string(),
+    })
+}
+
+/// The IR container in one object file, if it has one.
+fn ir_module_of_object(bytes: &[u8]) -> Option<IrModule> {
+    use object::{Object, ObjectSection};
+
+    let file = object::File::parse(bytes).ok()?;
+    let data = file.section_by_name(IR_SECTION)?.data().ok()?;
+    parse_ir_container(std::str::from_utf8(data).ok()?)
+}
+
+/// The data of each member of the rlib archive at `path` whose file name
+/// has `.<kind>.` in it. The archive is read through a cache, so the large
+/// host objects of a dependency stay on disk. Empty when the file is not a
+/// readable archive.
+fn members_of_rlib(path: &Path, kind: &str) -> Vec<Vec<u8>> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let cache = object::ReadCache::new(file);
+    let Ok(archive) = object::read::archive::ArchiveFile::parse(&cache) else {
+        return Vec::new();
+    };
+    let marker = format!(".{kind}.");
+    let mut members = Vec::new();
+    for member in archive.members().flatten() {
+        let selected = member
+            .name()
+            .windows(marker.len())
+            .any(|window| window == marker.as_bytes());
+        if selected && let Ok(bytes) = member.data(&cache) {
+            members.push(bytes.to_vec());
+        }
+    }
+    members
+}
+
+/// Read the IR containers of the final image: this crate's own, then the
+/// one in the rlib of each crate it links, in rustc's order.
+fn collect_ir_modules(compiled_modules: &CompiledModules, crate_info: &CrateInfo) -> Vec<IrModule> {
+    let marker = format!(".{IR_OBJECT_KIND}.");
+    let mut modules = Vec::new();
+    for module in &compiled_modules.modules {
+        if module.name.starts_with(ARTIFACT_MODULE_PREFIX)
+            && let Some(path) = module.object.as_deref()
+            && path.to_string_lossy().contains(&marker)
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            modules.extend(ir_module_of_object(&bytes));
+        }
+    }
+    for cnum in &crate_info.used_crates {
+        if let Some(rlib) = crate_info
+            .used_crate_source
+            .get(cnum)
+            .and_then(|source| source.rlib.as_deref())
+        {
+            for bytes in members_of_rlib(rlib, IR_OBJECT_KIND) {
+                modules.extend(ir_module_of_object(&bytes));
+            }
+        }
+    }
+    modules
+}
+
+/// The name of the function that an LLVM IR line defines or declares: the
+/// text between the first `@` and the next `(`. `None` for a line that does
+/// not start with `keyword` (`"define "` or `"declare "`) and for an LLVM
+/// intrinsic, which is not a link symbol.
+fn ir_function_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    let (_, after_at) = rest.split_once('@')?;
+    let (name, _) = after_at.split_once('(')?;
+    let name = name.trim_matches('"');
+    (!name.starts_with("llvm.")).then_some(name)
+}
+
+/// True if one of the LLVM IR texts in `modules` declares a function that
+/// another one of them defines. Only then does a link of all modules
+/// resolve more than each module can alone.
+fn modules_call_each_other(modules: &[&str]) -> bool {
+    let definitions: Vec<BTreeSet<&str>> = modules
+        .iter()
+        .map(|ir| {
+            ir.lines()
+                .filter_map(|line| ir_function_name(line, "define "))
+                .collect()
+        })
+        .collect();
+    modules.iter().enumerate().any(|(index, ir)| {
+        ir.lines()
+            .filter_map(|line| ir_function_name(line, "declare "))
+            .any(|name| {
+                definitions
+                    .iter()
+                    .enumerate()
+                    .any(|(other, defined)| other != index && defined.contains(name))
+            })
+    })
+}
+
+/// Link the device code of every crate of the final image to one PTX
+/// module and return it as the blob of the bundle
+/// `reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE`.
+///
+/// `Ok(None)` when no link is needed: fewer than two crates have device
+/// code, or no crate calls a device function of another crate. `work_dir`
+/// receives the intermediate files of the link.
+pub(crate) fn link_device_image(
+    compiled_modules: &CompiledModules,
+    crate_info: &CrateInfo,
+    work_dir: &Path,
+) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+    let modules = collect_ir_modules(compiled_modules, crate_info);
+    let texts: Vec<&str> = modules.iter().map(|module| module.ir.as_str()).collect();
+    if !modules_call_each_other(&texts) {
+        return Ok(None);
+    }
+    let ptx = link_device_ir(&modules, work_dir)?;
+
+    let kernels: BTreeSet<&str> = modules
+        .iter()
+        .flat_map(|module| module.kernels.iter().map(String::as_str))
+        .collect();
+    let mut spec = ArtifactBundleSpec::new(
+        reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE,
+        &modules[0].target,
+    )
+    .with_payload(ArtifactPayloadSpec::new(
+        ArtifactPayloadKind::Ptx,
+        "rdc-linked-image",
+        &ptx,
+    ));
+    for kernel in kernels {
+        spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+    }
+    Ok(Some(oxide_artifacts::build_artifact_blob(&spec)?))
+}
+
+/// The first difference between the device settings of `modules`, as an
+/// error message that names the two crates and the setting; `None` if
+/// all modules agree.
+///
+/// The link compiles the joined module with the first module's recipe, so
+/// every other module must have the same target, the same `llc` and `llc`
+/// arguments (pointer model, floating-point policy), and the same choice
+/// for or against `opt`. Without this check, a crate built with other
+/// settings, for example another `--arch`, would get the first crate's
+/// settings silently. The `opt` arguments themselves may differ between
+/// crates of one build; see [`link_opt_args`].
+fn settings_mismatch(modules: &[IrModule]) -> Option<String> {
+    let first = modules.first()?;
+    modules.iter().find_map(|module| {
+        let setting = if module.target != first.target {
+            format!("target ({} and {})", first.target, module.target)
+        } else if module.llc != first.llc {
+            format!("llc ({} and {})", first.llc, module.llc)
+        } else if module.llc_args != first.llc_args {
+            "llc arguments".to_string()
+        } else if module.opt_args.is_empty() != first.opt_args.is_empty() {
+            "optimization on and off".to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "crates `{}` and `{}` were compiled with different device settings: {setting}; \
+             build them with the same options",
+            first.crate_name, module.crate_name
+        ))
+    })
+}
+
+/// The `opt` arguments for the joined module, without the list of
+/// external symbols.
+///
+/// The crates of one build do not all have the same arguments: a crate
+/// without kernels has no internalize pass, and only a crate that uses
+/// libdevice has the libdevice arguments. The joined module needs both,
+/// so this takes the arguments of the first module that has the
+/// internalize pass (else of the first module) and adds each argument
+/// that only another module has. A second pipeline argument (`-O2` or
+/// `-passes=`) is not added.
+fn link_opt_args(modules: &[IrModule]) -> Vec<String> {
+    let is_pipeline = |arg: &String| arg == "-O2" || arg.starts_with("-passes=");
+    let base = modules
+        .iter()
+        .find(|module| {
+            module
+                .opt_args
+                .iter()
+                .any(|arg| arg.contains("internalize"))
+        })
+        .or(modules.first());
+    let mut args = base
+        .map(|module| module.opt_args.clone())
+        .unwrap_or_default();
+    for arg in modules.iter().flat_map(|module| &module.opt_args) {
+        if !is_pipeline(arg) && !args.contains(arg) {
+            args.push(arg.clone());
+        }
+    }
+    args
+}
+
+/// Join the LLVM IR of `modules` and compile the result to one PTX module.
+///
+/// ```text
+/// llvm-link m0.ll m1.ll ..  ->  linked.ll
+/// opt <recipe args> -internalize-public-api-list=<all public> linked.ll -> linked.opt.ll
+/// llc <recipe args> linked.opt.ll -> linked.ptx
+/// ```
+///
+/// The tools and arguments are those of the first module's recipe. Every
+/// module must agree with it (see [`settings_mismatch`]); a mixed set is
+/// an error. The result must define every kernel of every module.
+fn link_device_ir(
+    modules: &[IrModule],
+    work_dir: &Path,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let first = modules.first().ok_or("no LLVM IR to link")?;
+    if let Some(mismatch) = settings_mismatch(modules) {
+        return Err(mismatch.into());
+    }
+    let llvm_link = first
+        .llvm_link
+        .as_deref()
+        .ok_or("no llvm-link next to the selected llc")?;
+    std::fs::create_dir_all(work_dir)?;
+
+    let run = |tool: &str, command: &mut std::process::Command| -> Result<(), String> {
+        let output = command
+            .output()
+            .map_err(|error| format!("failed to run {tool}: {error}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines: Vec<&str> = stderr.lines().take(6).collect();
+        Err(format!("{tool} failed: {}", lines.join(" | ")))
+    };
+
+    let mut inputs = Vec::new();
+    for (index, module) in modules.iter().enumerate() {
+        let path = work_dir.join(format!("{index}-{}.ll", module.crate_name));
+        std::fs::write(&path, &module.ir)?;
+        inputs.push(path);
+    }
+    let linked = work_dir.join("linked.ll");
+    run(
+        "llvm-link",
+        std::process::Command::new(llvm_link)
+            .arg("-S")
+            .arg("-o")
+            .arg(&linked)
+            .args(&inputs),
+    )?;
+
+    let llc_input = match first.opt.as_deref() {
+        Some(opt) if !first.opt_args.is_empty() => {
+            let public: BTreeSet<&str> = modules
+                .iter()
+                .flat_map(|module| module.public.iter().map(String::as_str))
+                .collect();
+            let public: Vec<&str> = public.into_iter().collect();
+            let optimized = work_dir.join("linked.opt.ll");
+            run(
+                "opt",
+                std::process::Command::new(opt)
+                    .args(link_opt_args(modules))
+                    .arg(format!(
+                        "{}{}",
+                        mir_importer::INTERNALIZE_LIST_ARG,
+                        public.join(",")
+                    ))
+                    .arg(&linked)
+                    .arg("-S")
+                    .arg("-o")
+                    .arg(&optimized),
+            )?;
+            optimized
+        }
+        _ => linked,
+    };
+
+    let ptx_path = work_dir.join("linked.ptx");
+    run(
+        "llc",
+        std::process::Command::new(&first.llc)
+            .args(&first.llc_args)
+            .arg(&llc_input)
+            .arg("-o")
+            .arg(&ptx_path),
+    )?;
+    let ptx = std::fs::read_to_string(&ptx_path)?;
+    for kernel in modules.iter().flat_map(|module| &module.kernels) {
+        let header = format!(".entry {kernel}(");
+        if !ptx.lines().any(|line| line.ends_with(&header)) {
+            return Err(format!("the linked PTX has no entry `{kernel}`").into());
+        }
+    }
+    Ok(ptx.into_bytes())
+}
+
+/// Directory for the linked-image object and the link's work files: next
+/// to the crate's other device outputs when `CUDA_OXIDE_PTX_DIR` names one,
+/// otherwise the working directory, as for the artifact objects.
+pub(crate) fn output_dir(ptx_output_dir: Option<&Path>) -> PathBuf {
+    ptx_output_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link is needed only when one module declares a function that
+    /// another module defines. LLVM intrinsics and functions that no module
+    /// defines do not count.
+    #[test]
+    fn modules_need_the_link_only_for_functions_another_module_defines() {
+        let app = "declare i32 @helper(i32)\n\
+                   declare float @llvm.fabs.f32(float)\n\
+                   define ptx_kernel void @kernel(ptr %out) {\n";
+        let lib = "define i32 @helper(i32 %x) {\n";
+        let other = "declare i32 @missing(i32)\ndefine void @local() {\n";
+        assert!(modules_call_each_other(&[app, lib]));
+        assert!(modules_call_each_other(&[lib, app]));
+        assert!(!modules_call_each_other(&[app]));
+        assert!(!modules_call_each_other(&[app, other]));
+        assert!(!modules_call_each_other(&[lib, other]));
+    }
+
+    /// An IR container survives the trip through its object file: the
+    /// recipe fields, the target, the kernels and the IR text come back,
+    /// and the `ir` path line of the recipe is not stored.
+    #[test]
+    fn ir_container_round_trips_through_its_object() {
+        let dir = std::env::temp_dir().join(format!("oxide-ir-container-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ir_path = dir.join("lib.opt.ll");
+        let ir = "define void @kernel() {\n  ret void\n}\n";
+        std::fs::write(&ir_path, ir).unwrap();
+        let recipe = format!(
+            "ir\t{}\nllvm-link\t/tools/llvm-link\nopt\t/tools/opt\nllc\t/tools/llc\n\
+             opt-arg\t-passes=internalize,default<O2>\nllc-arg\t-mcpu=sm_90a\n\
+             public\tkernel\npublic\thelper\n",
+            ir_path.display()
+        );
+        let object = ir_container_object(
+            "x86_64-unknown-linux-gnu",
+            "lib",
+            "sm_90a",
+            &["kernel"],
+            &recipe,
+        )
+        .unwrap()
+        .expect("the recipe names a readable IR file");
+        let module = ir_module_of_object(&object).expect("the object holds a container");
+        assert_eq!(module.crate_name, "lib");
+        assert_eq!(module.target, "sm_90a");
+        assert_eq!(module.kernels, ["kernel"]);
+        assert_eq!(module.llvm_link.as_deref(), Some("/tools/llvm-link"));
+        assert_eq!(module.opt.as_deref(), Some("/tools/opt"));
+        assert_eq!(module.llc, "/tools/llc");
+        assert_eq!(module.opt_args, ["-passes=internalize,default<O2>"]);
+        assert_eq!(module.llc_args, ["-mcpu=sm_90a"]);
+        assert_eq!(module.public, ["kernel", "helper"]);
+        assert_eq!(module.ir, ir);
+        std::fs::remove_file(&ir_path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// A module built for another target, or without `opt` when the others
+    /// have it, stops the link with a message that names both crates and
+    /// the setting; equal modules pass.
+    #[test]
+    fn mixed_device_settings_are_reported() {
+        let module = |crate_name: &str, target: &str, opt_args: &[&str]| IrModule {
+            crate_name: crate_name.to_string(),
+            llvm_link: None,
+            opt: Some("opt".to_string()),
+            llc: "llc".to_string(),
+            opt_args: opt_args.iter().map(|arg| arg.to_string()).collect(),
+            llc_args: vec!["-mcpu=sm_89".to_string()],
+            public: Vec::new(),
+            kernels: Vec::new(),
+            target: target.to_string(),
+            ir: String::new(),
+        };
+        let app = module("app", "sm_89", &["-O2"]);
+        assert_eq!(
+            settings_mismatch(&[app, module("lib", "sm_89", &["-O2"])]),
+            None
+        );
+
+        let app = module("app", "sm_89", &["-O2"]);
+        let message = settings_mismatch(&[app, module("lib", "sm_90", &["-O2"])]).unwrap();
+        assert!(message.contains("`app` and `lib`"), "{message}");
+        assert!(message.contains("target (sm_89 and sm_90)"), "{message}");
+
+        let app = module("app", "sm_89", &["-O2"]);
+        let message = settings_mismatch(&[app, module("lib", "sm_89", &[])]).unwrap();
+        assert!(message.contains("optimization on and off"), "{message}");
+
+        // Different `opt` arguments are no mismatch. The link takes the
+        // internalize pipeline and each argument that one module has.
+        let lib = module("lib", "sm_89", &["-O2", "-mcpu=sm_89", "-libdevice"]);
+        let app = module(
+            "app",
+            "sm_89",
+            &["-passes=internalize,default<O2>", "-mcpu=sm_89"],
+        );
+        let modules = [lib, app];
+        assert_eq!(settings_mismatch(&modules), None);
+        assert_eq!(
+            link_opt_args(&modules),
+            [
+                "-passes=internalize,default<O2>",
+                "-mcpu=sm_89",
+                "-libdevice"
+            ]
+        );
+    }
+
+    /// RDC mode needs an ELF Linux host; other hosts keep whole-program mode.
+    #[test]
+    fn rdc_needs_an_elf_linux_host() {
+        assert!(host_is_supported("x86_64-unknown-linux-gnu"));
+        assert!(host_is_supported("aarch64-unknown-linux-gnu"));
+        assert!(!host_is_supported("x86_64-pc-windows-msvc"));
+        assert!(!host_is_supported("aarch64-apple-darwin"));
+    }
+}

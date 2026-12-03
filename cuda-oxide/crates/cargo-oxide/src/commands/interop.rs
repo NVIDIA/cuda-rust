@@ -636,6 +636,9 @@ fn build_interop_device_crate(
     // This is an internal artifact contract, so it must override a project
     // `[env]` default for the same variable.
     cmd.env("CUDA_OXIDE_PTX_DIR", &artifact_dir);
+    // The foreign host loads this crate's artifact alone, so it must hold
+    // all code of its kernels: whole-program mode, not RDC.
+    cmd.env(reserved_oxide_symbols::RDC_ENV, "0");
     apply_output_mode(
         &mut cmd,
         device_crate.artifact_kind.emits_nvvm_ir(),

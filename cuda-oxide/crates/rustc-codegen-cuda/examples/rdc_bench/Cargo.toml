@@ -1,0 +1,17 @@
+[package]
+name = "rdc_bench"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Standalone workspace, so that the nested bench-lib crate is a member.
+[workspace]
+members = ["bench-lib"]
+
+[dependencies]
+# Library crate with `#[device]` functions that this crate calls.
+bench-lib = { path = "bench-lib" }
+
+cuda-device = { path = "../../../cuda-device" }
+cuda-host = { path = "../../../cuda-host" }
+cuda-core = { path = "../../../../../cuda-core" }

@@ -1146,6 +1146,14 @@ impl<'a> ModuleExportState<'a> {
             }
 
             write!(output, "define ").unwrap();
+            // RDC mode: several modules emit this definition (a private
+            // copy of a function); the link keeps one.
+            if func
+                .get_attr_llvm_function_linkage(self.ctx)
+                .is_some_and(|linkage| *linkage == crate::attributes::LinkageAttr::WeakODRLinkage)
+            {
+                write!(output, "weak_odr ").unwrap();
+            }
             if is_kernel && self.emit_ptx_kernel_keyword {
                 write!(output, "ptx_kernel ").unwrap();
             }

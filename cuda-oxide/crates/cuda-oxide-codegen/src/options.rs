@@ -153,6 +153,10 @@ pub struct BackendOptions {
     /// the duplicate definition (#1277). The rustc pipeline passes the crate's
     /// `StableCrateId` hash; `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
+    /// RDC mode: the final host link joins the LLVM IR of all crates. The
+    /// PTX path then writes a link recipe next to its output; see
+    /// `ptx::write_link_recipe`. False is whole-program mode.
+    pub rdc: bool,
 }
 
 impl Default for BackendOptions {
@@ -171,6 +175,7 @@ impl Default for BackendOptions {
             opt_override: None,
             mir_pass_pipeline: None,
             module_disambiguator: None,
+            rdc: false,
         }
     }
 }
@@ -220,6 +225,7 @@ impl BackendOptions {
             // Compilation identity, not an environment compatibility knob:
             // the pipeline host sets it from its own crate identity.
             module_disambiguator: None,
+            rdc: false,
         }
     }
 }

@@ -384,6 +384,65 @@ reads the stable MIR for each instance, translates it into pliron's MIR
 dialect, and runs the full lowering pipeline through to PTX. That process is
 covered in [The MIR Importer](mir-importer.md).
 
+### RDC Mode: Device Functions Compiled Once (Prototype)
+
+In RDC mode each crate emits device code for its own `#[device]` functions
+and kernels once, and the final host link joins the crates. It is the default
+for PTX output on Linux hosts. `CUDA_OXIDE_RDC=0` selects whole-program mode
+instead, where every crate compiles all device code it reaches again, as
+described above.
+
+```text
+ crate A (library)                 crate B (kernels)               final host link
+ ─────────────────                 ─────────────────               ───────────────
+ #[device] fn f  ──► A.ptx         #[kernel] k calls f ──► B.ptx   llvm-link A.ll B.ll
+                 ──► A.ll (IR)        (f is a declaration)         opt  (inlines f into k)
+                                                       ──► B.ll    llc  ──► one PTX image
+```
+
+Who emits the definition of a device function:
+
+| Function                                          | Whole-program mode   | RDC mode                                      |
+| :------------------------------------------------ | :------------------- | :-------------------------------------------- |
+| Kernel or `#[device]` function of this crate      | this crate           | this crate, also when no local kernel uses it |
+| Non-generic `#[device]` function of another crate | a copy in this crate | the other crate only; this crate declares it  |
+| Generic instance, closure, plain function         | a private copy       | a private copy                                |
+
+The rule reads only the item's attribute and generics, never another crate's
+body. So every crate gives the same answer, and a crate can emit its
+`#[device]` functions without knowing its callers.
+
+How the crates meet:
+
+- **IR container.** Each crate stores its optimized LLVM IR and the `opt`
+  and `llc` arguments it used in one more rlib member (section `.oxir`,
+  which the host linker leaves out of the program).
+- **Link at the final host link.** `link()` knows every crate of the
+  program. When a crate calls a device function of another crate, it joins
+  the IR of all crates with `llvm-link`, runs `opt` and `llc` once more, and
+  embeds the PTX as one more bundle, the device image of the program. `opt`
+  sees the whole program there, so it inlines across crates. A failure of
+  this link stops the build.
+- **Module load.** `cuda-host` loads the image in place of a crate's own PTX
+  bundle when the image has that bundle's kernels.
+
+The stages before LLVM (MIR import, transforms, lowering) are the expensive
+part of the device compile time, and each function goes through them once.
+On an H100, a generated program with 1000 library `#[device]` functions and
+100 kernels built in 33 s against 50 s in whole-program mode, and the
+`hashmap_v3` example with its helpers moved to a library crate ran at the
+same speed in both modes.
+
+```{note}
+`<crate>.ptx` and `<crate>.ll` next to the project hold one crate's own
+code. A call to a `#[device]` function of another crate shows there as
+`.extern .func`, also when the program inlines it. The code that runs is the
+linked image: `.oxide-artifacts/rdc-link-<crate>/linked.ptx`.
+```
+
+Whole-program mode stays in use for NVVM IR output, `--materialize-cubin`,
+interop device crates, the CUTLASS backend and non-Linux hosts.
+
 ---
 
 (rustc-codegen-environment-variables)=
@@ -402,6 +461,7 @@ quiet, production-oriented build.
 | `CUDA_OXIDE_PTX_DIR`        | Override the output directory for `.ptx` files (default: next to the host binary)      |
 | `CUDA_OXIDE_TARGET`         | Override the GPU target architecture (e.g., `sm_90a` for Hopper)                       |
 | `CUDA_OXIDE_SHOW_RUSTC_MIR` | Dump the raw rustc MIR before translation to pliron (useful for debugging import bugs) |
+| `CUDA_OXIDE_RDC`            | `0` turns RDC mode off (whole-program mode); see "RDC Mode"                             |
 
 These are intentionally environment variables rather than command-line flags.
 The codegen backend receives very limited information from rustc's argument

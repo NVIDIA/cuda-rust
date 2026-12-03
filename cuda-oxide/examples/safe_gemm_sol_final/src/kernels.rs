@@ -148,9 +148,13 @@ const EPI_ROW_PKTS: usize = 8;
 /// Each warp stages one `[64, 32]` `bf16` tile (`4,096` bytes, `128`-byte aligned).
 const EPI_WARP_PKTS: usize = 32 * EPI_ROW_PKTS;
 
-/// Per-stage `SMEM_EPI0` / `SMEM_EPI1` capacity across all `4` epilogue warps (`4 x 256 = 1,024` packets = `16 KiB`).
-/// Two independent `16 KiB` shared statics (`32 KiB` total) overlap TMA `S2G` with `tcgen05.ld`.
+/// Per-stage `SMEM_EPI` capacity across all `4` epilogue warps (`4 x 256 = 1,024` packets = `16 KiB`).
+/// Double-buffered (`2 x 16 KiB = 32 KiB`) to overlap TMA `S2G` with the next `64`-column `tcgen05.ld`.
 const EPI_STAGE_PKTS: usize = 4 * EPI_WARP_PKTS;
+
+/// Total double-buffered `u128` capacity (`2 x 1,024 = 2,048` packets = `32,768` bytes = `32 KiB`) of `SMEM_EPI`.
+/// Combined with `192 KiB` `SMEM_BUF` (`224 KiB` total), fits cleanly inside `228 KiB` per B200 SM.
+const EPI_TOTAL_PKTS: usize = 2 * EPI_STAGE_PKTS;
 
 /// Compile-time `tcgen05` instruction descriptor for 1-CTA `M128 x N256` FP16 -> FP32 MMA.
 const SHORT_IDESC_256: u32 = Tcgen05InstructionDescriptor::builder()
@@ -211,8 +215,7 @@ mod kernels {
     #[verify(
         no_oob_idx(
             SMEM_BUF,
-            SMEM_EPI0,
-            SMEM_EPI1,
+            SMEM_EPI,
             TMEM_ADDR,
             TILE_INFO,
             CLC_RESPONSE,
@@ -220,7 +223,7 @@ mod kernels {
             MMA_BAR,
             TILE_READY
         ),
-        no_data_race(SMEM_BUF, SMEM_EPI0, SMEM_EPI1, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
+        no_data_race(SMEM_BUF, SMEM_EPI, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
         uniform_barriers,
         tmem_lifecycle
     )]
@@ -238,13 +241,9 @@ mod kernels {
         /// Written by `TMA_WARP` via 2D TMA multicast and consumed by `MMA_WARP` via `tcgen05.mma`.
         static mut SMEM_BUF: SharedArray<u8, MED_SMEM_TOTAL_BYTES, 128> = SharedArray::UNINIT;
 
-        /// Even-chunk `16 KiB` (`4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging tray 0.
-        /// Stages `[64, 32]` `bf16` tiles for chunks `0` and `2` while `SMEM_EPI1` drains in flight.
-        static mut SMEM_EPI0: SharedArray<u128, EPI_STAGE_PKTS, 128> = SharedArray::UNINIT;
-
-        /// Odd-chunk `16 KiB` (`4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging tray 1.
-        /// Stages `[64, 32]` `bf16` tiles for chunks `1` and `3` while `SMEM_EPI0` drains in flight.
-        static mut SMEM_EPI1: SharedArray<u128, EPI_STAGE_PKTS, 128> = SharedArray::UNINIT;
+        /// Double-buffered `32 KiB` (`2 x 4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging ring.
+        /// Stages `[64, 32]` `bf16` tiles from `Warps 0..3` with zero `unsafe` blocks in kernel source.
+        static mut SMEM_EPI: SharedArray<u128, EPI_TOTAL_PKTS, 128> = SharedArray::UNINIT;
 
         /// Single 32-bit shared-memory slot holding the base `TMEM` column address allocated by `Warp 0`.
         /// Broadcast to all warps after the initial `cluster_sync()`.
@@ -348,19 +347,20 @@ mod kernels {
                 let work_total = num_waves * B200_CLUSTER_PAIRS;
                 let num_convert = work_total - wide_total;
                 let tail_cols: u32 = if tiles_m == 16 { 9 } else { 3 };
-                let tail_strips: u32 = if tiles_m == 16 { 3 } else { 1 };
-                let can_convert = num_convert > 0
-                    && wide_tiles_n >= tail_cols
-                    && num_convert <= tiles_m * tail_strips;
-                let (head_cols, full_tiles, total_work) = if can_convert {
-                    (
-                        wide_tiles_n - tail_cols,
-                        wide_total - 3 * num_convert,
-                        work_total,
-                    )
+                let max_convert: u32 = if tiles_m == 16 { 48 } else { tiles_m };
+                let can_convert =
+                    num_convert > 0 && wide_tiles_n >= tail_cols && num_convert <= max_convert;
+                let head_cols = if can_convert {
+                    wide_tiles_n - tail_cols
                 } else {
-                    (wide_tiles_n, wide_total, wide_total)
+                    wide_tiles_n
                 };
+                let full_tiles = if can_convert {
+                    wide_total - 3 * num_convert
+                } else {
+                    wide_total
+                };
+                let total_work = if can_convert { work_total } else { wide_total };
                 let head_tiles = tiles_m * head_cols;
                 let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
@@ -655,14 +655,13 @@ mod kernels {
                 let tmem_base = tmem_addr + tmem_stage_offset + (t_row << 16);
                 let chunks: u32 = if tile_kind == TILE_KIND_N192 { 3 } else { 4 };
 
-                let mut pair = 0u32;
+                let mut chunk = 0u32;
                 #[unroll]
-                while pair < 2 {
-                    let c0 = pair * 2;
-                    {
-                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + c0 * 64);
+                while chunk < 4 {
+                    if chunk < chunks {
+                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + chunk * 64);
                         tcgen05_load_wait();
-                        if c0 + 1 == chunks {
+                        if chunk + 1 == chunks {
                             tcgen05_fence_before_thread_sync();
                             if lane_id == 0 {
                                 if elect_one_cta {
@@ -679,6 +678,7 @@ mod kernels {
                             }
                         }
 
+                        let stage_off = ((chunk % 2) as usize) * EPI_STAGE_PKTS;
                         if lane_id == 0 {
                             cp_async_bulk_wait_group_read(1);
                         }
@@ -688,8 +688,11 @@ mod kernels {
                         #[unroll]
                         while p < 8 {
                             let b = p * 8;
-                            SMEM_EPI0[l_base + (p ^ swz_mask)] = pack_u128(
-                                cvt_bf16x2_f32(f32::from_bits(raw[b]), f32::from_bits(raw[b + 1])),
+                            SMEM_EPI[stage_off + l_base + (p ^ swz_mask)] = pack_u128(
+                                cvt_bf16x2_f32(
+                                    f32::from_bits(raw[b]),
+                                    f32::from_bits(raw[b + 1]),
+                                ),
                                 cvt_bf16x2_f32(
                                     f32::from_bits(raw[b + 2]),
                                     f32::from_bits(raw[b + 3]),
@@ -711,80 +714,20 @@ mod kernels {
 
                         if lane_id == 0 {
                             cp_async_bulk_tensor_2d_s2g(
-                                (&raw const SMEM_EPI0[w_base]).cast::<u8>(),
+                                (&raw const SMEM_EPI[stage_off + w_base]).cast::<u8>(),
                                 c_tma,
-                                (col_bf16_start + c0 * 64) as i32,
+                                (col_bf16_start + chunk * 64) as i32,
                                 box_row,
                             );
                             cp_async_bulk_commit_group();
                         }
-                    }
-
-                    let c1 = pair * 2 + 1;
-                    if c1 < chunks {
-                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + c1 * 64);
-                        tcgen05_load_wait();
-                        if c1 + 1 == chunks {
-                            tcgen05_fence_before_thread_sync();
-                            if lane_id == 0 {
-                                if elect_one_cta {
-                                    if accum_stage == 0 {
-                                        let _ = mbarrier_arrive(&raw const ACCUM_EMPTY0);
-                                    } else {
-                                        let _ = mbarrier_arrive(&raw const ACCUM_EMPTY1);
-                                    }
-                                } else if accum_stage == 0 {
-                                    mbarrier_arrive_cluster(leader_accum_empty0_addr);
-                                } else {
-                                    mbarrier_arrive_cluster(leader_accum_empty1_addr);
-                                }
-                            }
-                        }
-
+                    } else {
                         if lane_id == 0 {
-                            cp_async_bulk_wait_group_read(1);
+                            cp_async_bulk_wait_group_read(0);
                         }
                         warp::sync_mask(u32::MAX);
-
-                        let mut p = 0usize;
-                        #[unroll]
-                        while p < 8 {
-                            let b = p * 8;
-                            SMEM_EPI1[l_base + (p ^ swz_mask)] = pack_u128(
-                                cvt_bf16x2_f32(f32::from_bits(raw[b]), f32::from_bits(raw[b + 1])),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 2]),
-                                    f32::from_bits(raw[b + 3]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 4]),
-                                    f32::from_bits(raw[b + 5]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 6]),
-                                    f32::from_bits(raw[b + 7]),
-                                ),
-                            );
-                            p += 1;
-                        }
-
-                        fence_proxy_async_shared_cta();
-                        warp::sync_mask(u32::MAX);
-
-                        if lane_id == 0 {
-                            cp_async_bulk_tensor_2d_s2g(
-                                (&raw const SMEM_EPI1[w_base]).cast::<u8>(),
-                                c_tma,
-                                (col_bf16_start + c1 * 64) as i32,
-                                box_row,
-                            );
-                            cp_async_bulk_commit_group();
-                        }
-                    } else if lane_id == 0 {
-                        cp_async_bulk_wait_group_read(0);
                     }
-
-                    pair += 1;
+                    chunk += 1;
                 }
 
                 epi_tile_iter += 1;
@@ -1371,8 +1314,7 @@ mod kernels {
         no_oob_idx(
             SMEM_A,
             SMEM_B,
-            SMEM_EPI0,
-            SMEM_EPI1,
+            SMEM_EPI,
             TMEM_ADDR,
             TMA_BAR_A,
             TMA_BAR_B,
@@ -1380,7 +1322,7 @@ mod kernels {
             ACCUM_FULL,
             ACCUM_EMPTY
         ),
-        no_data_race(SMEM_A, SMEM_B, SMEM_EPI0, SMEM_EPI1, TMEM_ADDR),
+        no_data_race(SMEM_A, SMEM_B, SMEM_EPI, TMEM_ADDR),
         uniform_barriers,
         tmem_lifecycle
     )]
@@ -1402,13 +1344,9 @@ mod kernels {
         /// Written by `TMA_WARP` via 1-call 2D TMA and consumed by `MMA_WARP` via `tcgen05.mma`.
         static mut SMEM_B: SharedArray<u8, SHORT_B_SMEM_BYTES, 128> = SharedArray::UNINIT;
 
-        /// Even-chunk `16 KiB` (`4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging tray 0.
-        /// Stages `[64, 32]` `bf16` tiles for chunks `0` and `2` while `SMEM_EPI1` drains in flight.
-        static mut SMEM_EPI0: SharedArray<u128, EPI_STAGE_PKTS, 128> = SharedArray::UNINIT;
-
-        /// Odd-chunk `16 KiB` (`4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging tray 1.
-        /// Stages `[64, 32]` `bf16` tiles for chunks `1` and `3` while `SMEM_EPI0` drains in flight.
-        static mut SMEM_EPI1: SharedArray<u128, EPI_STAGE_PKTS, 128> = SharedArray::UNINIT;
+        /// Double-buffered `32 KiB` (`2 x 4 x 256` `u128` packets) `SWIZZLE_128B` TMA `S2G` staging ring.
+        /// Overlaps hardware `cp_async_bulk_tensor_2d_s2g` with `tcgen05.ld` with zero `unsafe` blocks.
+        static mut SMEM_EPI: SharedArray<u128, EPI_TOTAL_PKTS, 128> = SharedArray::UNINIT;
 
         /// Single 32-bit shared-memory slot holding the base `TMEM` column address allocated by `Warp 0`.
         /// Broadcast to all warps after the initial `sync_threads()`.
@@ -1728,20 +1666,20 @@ mod kernels {
                 let box_row = (tm * 128 + t_row) as i32;
                 let tmem_base = tmem_addr + tmem_stage_offset + (t_row << 16);
 
-                let mut pair = 0u32;
+                let mut chunk = 0u32;
                 #[unroll]
-                while pair < 2 {
-                    let c0 = pair * 2;
-                    {
-                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + c0 * 64);
+                while chunk < 4 {
+                    if chunk < chunks {
+                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + chunk * 64);
                         tcgen05_load_wait();
-                        if c0 + 1 == chunks {
+                        if chunk + 1 == chunks {
                             tcgen05_fence_before_thread_sync();
                             if lane_id == 0 {
                                 let _ = mbarrier_arrive(&raw const ACCUM_EMPTY[accum_stage]);
                             }
                         }
 
+                        let stage_off = ((chunk % 2) as usize) * EPI_STAGE_PKTS;
                         if lane_id == 0 {
                             cp_async_bulk_wait_group_read(1);
                         }
@@ -1751,8 +1689,11 @@ mod kernels {
                         #[unroll]
                         while p < 8 {
                             let b = p * 8;
-                            SMEM_EPI0[l_base + (p ^ swz_mask)] = pack_u128(
-                                cvt_bf16x2_f32(f32::from_bits(raw[b]), f32::from_bits(raw[b + 1])),
+                            SMEM_EPI[stage_off + l_base + (p ^ swz_mask)] = pack_u128(
+                                cvt_bf16x2_f32(
+                                    f32::from_bits(raw[b]),
+                                    f32::from_bits(raw[b + 1]),
+                                ),
                                 cvt_bf16x2_f32(
                                     f32::from_bits(raw[b + 2]),
                                     f32::from_bits(raw[b + 3]),
@@ -1774,70 +1715,20 @@ mod kernels {
 
                         if lane_id == 0 {
                             cp_async_bulk_tensor_2d_s2g(
-                                (&raw const SMEM_EPI0[w_base]).cast::<u8>(),
+                                (&raw const SMEM_EPI[stage_off + w_base]).cast::<u8>(),
                                 c_tma,
-                                (col_bf16_base + c0 * 64) as i32,
+                                (col_bf16_base + chunk * 64) as i32,
                                 box_row,
                             );
                             cp_async_bulk_commit_group();
                         }
-                    }
-
-                    let c1 = pair * 2 + 1;
-                    if c1 < chunks {
-                        let raw = tcgen05_ld_32x32b_x64_raw(tmem_base + c1 * 64);
-                        tcgen05_load_wait();
-                        if c1 + 1 == chunks {
-                            tcgen05_fence_before_thread_sync();
-                            if lane_id == 0 {
-                                let _ = mbarrier_arrive(&raw const ACCUM_EMPTY[accum_stage]);
-                            }
-                        }
-
+                    } else {
                         if lane_id == 0 {
-                            cp_async_bulk_wait_group_read(1);
+                            cp_async_bulk_wait_group_read(0);
                         }
                         warp::sync_mask(u32::MAX);
-
-                        let mut p = 0usize;
-                        #[unroll]
-                        while p < 8 {
-                            let b = p * 8;
-                            SMEM_EPI1[l_base + (p ^ swz_mask)] = pack_u128(
-                                cvt_bf16x2_f32(f32::from_bits(raw[b]), f32::from_bits(raw[b + 1])),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 2]),
-                                    f32::from_bits(raw[b + 3]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 4]),
-                                    f32::from_bits(raw[b + 5]),
-                                ),
-                                cvt_bf16x2_f32(
-                                    f32::from_bits(raw[b + 6]),
-                                    f32::from_bits(raw[b + 7]),
-                                ),
-                            );
-                            p += 1;
-                        }
-
-                        fence_proxy_async_shared_cta();
-                        warp::sync_mask(u32::MAX);
-
-                        if lane_id == 0 {
-                            cp_async_bulk_tensor_2d_s2g(
-                                (&raw const SMEM_EPI1[w_base]).cast::<u8>(),
-                                c_tma,
-                                (col_bf16_base + c1 * 64) as i32,
-                                box_row,
-                            );
-                            cp_async_bulk_commit_group();
-                        }
-                    } else if lane_id == 0 {
-                        cp_async_bulk_wait_group_read(0);
                     }
-
-                    pair += 1;
+                    chunk += 1;
                 }
 
                 epi_tile_iter += 1;

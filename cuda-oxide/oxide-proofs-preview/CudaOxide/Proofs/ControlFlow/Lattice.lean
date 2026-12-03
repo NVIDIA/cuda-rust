@@ -174,16 +174,9 @@ theorem s2gWaitSub_trans : ∀ a b c : S2GWaitState,
 theorem s2gWaitStepSync_mono : ∀ a c : S2GWaitState,
     S2GWaitState.subsumes a c = true → S2GWaitState.subsumes a.stepSync c.stepSync = true := by
   intro a c; cases a <;> cases c <;> decide
-theorem s2gWaitStepCommit_mono : ∀ a c : S2GWaitState,
-    S2GWaitState.subsumes a c = true → S2GWaitState.subsumes a.stepCommit c.stepCommit = true := by
+theorem s2gWaitStepWait_mono : ∀ a c : S2GWaitState,
+    S2GWaitState.subsumes a c = true → S2GWaitState.subsumes a.stepWait c.stepWait = true := by
   intro a c; cases a <;> cases c <;> decide
-theorem s2gWaitStepWait_mono (maxPending : Nat) : ∀ a c : S2GWaitState,
-    S2GWaitState.subsumes a c = true →
-      S2GWaitState.subsumes (a.stepWait maxPending) (c.stepWait maxPending) = true := by
-  intro a c                                                   -- Unpack abstract `a` and concrete `c` wait states
-  match maxPending with                                       -- Split FIFO group threshold into `0`, `1`, and `2+`
-  | 0 | 1 => cases a <;> cases c <;> decide                   -- `0` and `1` reduce to finite 5x5 closed checks
-  | _ + 2 => dsimp [S2GWaitState.stepWait]; cases a <;> cases c <;> decide -- `2+` eliminates `n` then decides 5x5
 theorem s2gWaitSub_idle_eq : ∀ c : S2GWaitState, S2GWaitState.subsumes .idle c = true → c = .idle := by
   intro c; cases c <;> decide
 
@@ -522,14 +515,14 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
       by_cases hpre : (decide (s ≥ abs.sharedProxy.length) || decide (s ≥ abs.sharedPendingTma.length) || decide (s ≥ abs.s2gWait.length)) = true
       · rw [if_pos hpre] at hstep; contradiction
       · rw [if_neg hpre] at hstep ⊢
-        by_cases hpend : (!(abs.sharedPendingTma.getD s []).isEmpty || abs.s2gWait.getD s .uncommitted != .idle) = true
+        by_cases hpend : (!(abs.sharedPendingTma.getD s []).isEmpty || abs.s2gWait.getD s .inFlight != .idle) = true
         · rw [if_pos hpend] at hstep; contradiction
         · rw [if_neg hpend] at hstep
           have hpf := Bool.eq_false_iff.mpr hpend
           simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq] at hpf
           have hptS := listSubsumes_getD (sub := fun a c => natSubset c a) (d := []) (natSubset_refl []) s hpt
           have hcEmp : (conc.sharedPendingTma.getD s []).isEmpty = true := natSubset_isEmpty hptS hpf.1
-          have hwSub := listSubsumes_getD (d := S2GWaitState.uncommitted) rfl s hs2gw
+          have hwSub := listSubsumes_getD (d := S2GWaitState.inFlight) rfl s hs2gw
           rw [hpf.2] at hwSub
           have hcWait := s2gWaitSub_idle_eq _ hwSub
           injection hstep with hstep; subst hstep
@@ -542,7 +535,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
             listSubsumes_set hspS s hsp, hpt⟩,
             listSubsumes_set (sub := fun x y => !x || y) rfl s hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
             listSubsumes_set hs2gpS s hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
-  | cpAsyncCommitGroup | cpAsyncWaitGroup _ =>            -- Case 2h: `cp.async` group commit/wait markers
+  | cpAsyncCommitGroup | cpAsyncWaitGroup _ | s2gFlipStage _ | s2gResetStage _ | s2gExitParity _ _ => -- Case 2h: markers
       dsimp only [stepOp] at hstep ⊢
       injection hstep with hstep; subst hstep; exact ⟨conc, rfl, hsub⟩
   | proxyFenceAsyncShared =>                              -- Case 3: `fence_proxy_async_shared_cta()` flushes generic writes to `.clean`
@@ -588,14 +581,14 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
       by_cases hpre : (decide (s ≥ abs.sharedProxy.length) || decide (s ≥ abs.sharedPendingTma.length) || decide (s ≥ abs.s2gWait.length)) = true
       · rw [if_pos hpre] at hstep; contradiction
       · rw [if_neg hpre] at hstep ⊢
-        by_cases hpend : (!(abs.sharedPendingTma.getD s []).isEmpty || abs.s2gWait.getD s .uncommitted != .idle) = true
+        by_cases hpend : (!(abs.sharedPendingTma.getD s []).isEmpty || abs.s2gWait.getD s .inFlight != .idle) = true
         · rw [if_pos hpend] at hstep; contradiction
         · rw [if_neg hpend] at hstep
           have hpf := Bool.eq_false_iff.mpr hpend
           simp only [Bool.or_eq_false_iff, Bool.not_eq_false', bne_eq_false_iff_eq] at hpf
           have hptS := listSubsumes_getD (sub := fun a c => natSubset c a) (d := []) (natSubset_refl []) s hpt
           have hcEmp : (conc.sharedPendingTma.getD s []).isEmpty = true := natSubset_isEmpty hptS hpf.1
-          have hwSub := listSubsumes_getD (d := S2GWaitState.uncommitted) rfl s hs2gw
+          have hwSub := listSubsumes_getD (d := S2GWaitState.inFlight) rfl s hs2gw
           rw [hpf.2] at hwSub
           have hcWait := s2gWaitSub_idle_eq _ hwSub
           injection hstep with hstep; subst hstep
@@ -700,7 +693,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
       by_cases hp1 : ((isCg2 && cfg.clusterDimX != 2) || (isMc && decide (cfg.clusterDimX ≤ 1)) || !(blkGuard.isSingleLeader cfg.blockDimX cfg.blockDimY) || decide (sharedId ≥ abs.sharedProxy.length) || decide (sharedId ≥ abs.sharedPendingTma.length) || decide (sharedId ≥ abs.s2gWait.length) || decide (barId ≥ abs.barState.length)) = true
       · rw [if_pos hp1] at hstep; contradiction
       · rw [if_neg hp1] at hstep ⊢
-        by_cases hp2 : (abs.sharedProxy.getD sharedId .needsFence != .clean || abs.s2gWait.getD sharedId .uncommitted != .idle || abs.barProxy.getD barId .needsFence != .clean) = true
+        by_cases hp2 : (abs.sharedProxy.getD sharedId .needsFence != .clean || abs.s2gWait.getD sharedId .inFlight != .idle || abs.barProxy.getD barId .needsFence != .clean) = true
         · rw [if_pos hp2] at hstep; contradiction
         · rw [if_neg hp2] at hstep
           have hp2f := Bool.eq_false_iff.mpr hp2
@@ -708,7 +701,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           have hspSub := listSubsumes_getD (d := ProxyState.needsFence) rfl sharedId hsp
           rw [hp2f.1.1] at hspSub
           have hspC := proxySub_clean_eq _ hspSub
-          have hwSub := listSubsumes_getD (d := S2GWaitState.uncommitted) rfl sharedId hs2gw
+          have hwSub := listSubsumes_getD (d := S2GWaitState.inFlight) rfl sharedId hs2gw
           rw [hp2f.1.2] at hwSub
           have hwC := s2gWaitSub_idle_eq _ hwSub
           have hbpSub := listSubsumes_getD (d := ProxyState.needsFence) rfl barId hbp
@@ -725,7 +718,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
             hsp, listSubsumes_set (sub := fun a c => natSubset c a) hptUpd sharedId hpt⟩,
             listSubsumes_set (sub := fun a c => !a || c) rfl sharedId hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩, hs2gp⟩, hs2gw⟩, hs2gc⟩, hs2gd⟩
-  | tmaCopyS2G sharedId =>                                -- Case 10b: Async TMA `s2g` checks warp leader + `.clean` `s2gProxy` & sets `uncommitted`
+  | tmaCopyS2G sharedId =>                                -- Case 10b: Async TMA `s2g` checks warp leader + `.clean` `s2gProxy` & sets `inFlight`
       dsimp only [stepOp] at hstep ⊢
       rw [← hlenPT, ← hlenS2GP, ← hlenS2GW]
       by_cases hp1 : (!(blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY) || decide (sharedId ≥ abs.sharedPendingTma.length) || decide (sharedId ≥ abs.s2gProxy.length) || decide (sharedId ≥ abs.s2gWait.length)) = true
@@ -747,8 +740,8 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
           unfold CtaState.subsumes; simp only [Bool.and_eq_true]
           exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
             hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
-            hs2gp⟩, listSubsumes_set (a := .uncommitted) (c := .uncommitted) rfl sharedId hs2gw⟩, by simp⟩, by simp⟩
-  | tmaBulkCommitGroup =>                                 -- Case 10c: `cp_async_bulk_commit_group` advances `s2gWait` age & clears `s2gNeedsCommit`
+            hs2gp⟩, listSubsumes_set (a := .inFlight) (c := .inFlight) rfl sharedId hs2gw⟩, by simp⟩, by simp⟩
+  | tmaBulkCommitGroup =>                                 -- Case 10c: `cp_async_bulk_commit_group` clears `s2gNeedsCommit`
       dsimp only [stepOp] at hstep ⊢
       by_cases hp1 : (!(blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY)) = true
       · rw [if_pos hp1] at hstep; contradiction
@@ -757,9 +750,8 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
         refine ⟨_, rfl, ?_⟩
         unfold CtaState.subsumes; simp only [Bool.and_eq_true]
         exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
-          hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
-          hs2gp⟩, listSubsumes_map s2gWaitStepCommit_mono hs2gw⟩, rfl⟩, hs2gd⟩
-  | tmaBulkWaitGroupRead maxPending =>                    -- Case 10d: `cp_async_bulk_wait_group_read` retires FIFO groups older than `maxPending`
+          hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩, hs2gp⟩, hs2gw⟩, rfl⟩, hs2gd⟩
+  | tmaBulkWaitGroupRead maxPending =>                    -- Case 10d: `cp_async_bulk_wait_group_read` steps `.inFlight -> .waitedNeedSync`
       dsimp only [stepOp] at hstep ⊢
       by_cases hp1 : (!(blkGuard.isWarpLeader cfg.blockDimX cfg.blockDimY) || abs.s2gNeedsCommit) = true
       · rw [if_pos hp1] at hstep; contradiction
@@ -778,7 +770,7 @@ theorem stepOp_mono (cfg : ControlFlowCfg) (curBlk : Nat) (blkGuard : GuardExpr)
         unfold CtaState.subsumes; simp only [Bool.and_eq_true]
         exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨
           hsp, hpt⟩, hsc⟩, hbp⟩, hbs⟩, htp⟩, hcl⟩, hac⟩, hmh⟩, hmi⟩, hcb⟩, htcr⟩, htr⟩, hufw⟩, hufl⟩, hpl⟩, hss⟩, hcs⟩, hrp⟩, hvp⟩,
-          hs2gp⟩, listSubsumes_map (s2gWaitStepWait_mono maxPending) hs2gw⟩, hs2gc⟩, by simpa only [Bool.and_eq_true] using hdUpd⟩
+          hs2gp⟩, listSubsumes_map s2gWaitStepWait_mono hs2gw⟩, hs2gc⟩, by simpa only [Bool.and_eq_true] using hdUpd⟩
   | clcTryCancel sharedId barId isMc =>                   -- Case 11: Blackwell `clc_try_cancel` checks `.armedTx` & records pending hazard
       dsimp only [stepOp] at hstep ⊢
       rw [← hlenSP, ← hlenPT, ← hlenBS]

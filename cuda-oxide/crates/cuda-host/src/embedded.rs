@@ -238,6 +238,7 @@ pub fn merge_ptx_bundles<'a>(
     // labels, and coalesced DWARF `.section` blocks distinct in the merged module.
     let mut file_index_offset = 0;
     let mut seen_functions = std::collections::HashSet::new();
+    let mut seen_weak_variables = std::collections::HashSet::new();
     let mut section_order: Vec<String> = Vec::new();
     let mut section_bodies: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -266,6 +267,7 @@ pub fn merge_ptx_bundles<'a>(
                 reason,
             })?;
             file_index_offset = file_index_offset.max(max_file_index);
+            let body = without_repeated_weak_variables(&body, &mut seen_weak_variables);
             merged.push_str(&body);
             if !body.ends_with('\n') {
                 merged.push('\n');
@@ -323,6 +325,55 @@ pub fn merge_ptx_bundles<'a>(
     }
 
     Ok(merged)
+}
+
+/// PTX text `body` without the weak variable definitions whose name is
+/// already in `seen`; the names that `body` defines are added to `seen`.
+///
+/// In RDC mode a Rust `static` is a weak definition with one name in every
+/// crate that uses it (`.weak .global`, `.weak .shared`). A link keeps one
+/// of them. A merge of PTX text must do the same, because the assembler
+/// refuses the second definition of a variable in one module:
+///
+/// ```text
+/// bundle A: .weak .shared .align 4 .b8 __shared_mem_1f[16];   kept
+/// bundle B: .weak .shared .align 4 .b8 __shared_mem_1f[16];   dropped
+/// ```
+fn without_repeated_weak_variables(
+    body: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        if let Some(name) = weak_variable_name(line)
+            && !seen.insert(name.to_string())
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The name of the variable that a PTX line defines as weak, or `None` for
+/// every other line.
+///
+/// ```text
+/// .weak .global .align 4 .b8 NAME[4] = {1, 0, 0, 0};
+/// .weak .shared .align 16 .b8 NAME[64];
+/// ```
+///
+/// The name is the first word after the storage class that is not a
+/// directive (`.align`, the type) or the alignment number.
+fn weak_variable_name(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix(".weak .global ")
+        .or_else(|| line.strip_prefix(".weak .shared "))?;
+    let word = rest
+        .split_whitespace()
+        .find(|word| !word.starts_with('.') && !word.starts_with(|c: char| c.is_ascii_digit()))?;
+    let end = word.find(['[', ';', '=']).unwrap_or(word.len());
+    Some(&word[..end])
 }
 
 /// Single-bundle test wrapper around [`prepare_bundle_body_with_functions`]
@@ -773,6 +824,32 @@ mod tests {
             payloads: Vec::new(),
             entries: Vec::new(),
         }
+    }
+
+    /// A weak variable that two bundles define stays once in merged PTX
+    /// text; other lines, and a weak function, are not touched.
+    #[test]
+    fn merged_text_keeps_one_definition_of_a_weak_variable() {
+        let first = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
+                     .weak .global .align 4 .b8 __device_global_2a[4] = {1, 0, 0, 0};\n\
+                     .weak .func helper()\n";
+        let second = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
+                      .weak .global .align 8 .u64 other;\n\
+                      .weak .func helper()\n";
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(without_repeated_weak_variables(first, &mut seen), first);
+        assert_eq!(
+            without_repeated_weak_variables(second, &mut seen),
+            ".weak .global .align 8 .u64 other;\n.weak .func helper()\n"
+        );
+        assert_eq!(
+            weak_variable_name(".weak .global .align 4 .u32 COUNT = 5;"),
+            Some("COUNT")
+        );
+        assert_eq!(
+            weak_variable_name(".visible .global .align 4 .u32 COUNT;"),
+            None
+        );
     }
 
     #[test]

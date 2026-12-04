@@ -2,11 +2,12 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-//! `t.reduce_axis::<DIM>(|a, b| ...)` / `t.scan_axis::<DIM>(|a, b| ..., dir)` — the
-//! axis is bound in the turbofish. A bare combine closure is certified
-//! structurally (reduce needs a commutative monoid, scan any monoid) and its
-//! identity solved; a named `Monoid` (e.g. `Max`) is vouched instead. Reduce
-//! returns `<Self as ReduceAlong<DIM>>::Reduced`; scan is shape-preserving.
+//! `t.reduce_axis::<DIM>(op)` — the axis is bound in the turbofish. A bare combine
+//! closure is certified structurally (reduce needs a commutative monoid) and its
+//! identity solved; a named `Monoid` (e.g. `Max`) is vouched instead. Returns
+//! `<Self as ReduceAlong<DIM>>::Reduced`. Covers the arithmetic, lattice, bitwise,
+//! and transport-of-structure (log-sum-exp, harmonic) monoids. Scan lives in
+//! `scan_axis`.
 use cutile::api;
 use cutile::prelude::*;
 use cutile_compiler::compiler::utils::CompileOptions;
@@ -52,23 +53,6 @@ mod reduce_axis_module {
     fn row_scaled_i32(input: &mut Tensor<i32, { [4, 8] }>, out: &mut Tensor<i32, { [4] }>) {
         let t: Tile<i32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
         let r = t.reduce_axis::<1>(|a, b| 2 * a * b);
-        out.store(r);
-    }
-
-    // Scan arm: inclusive prefix sum along dim 1 (shape-preserving).
-    #[cutile::entry()]
-    fn row_prefix_sum(input: &mut Tensor<f32, { [4, 8] }>, out: &mut Tensor<f32, { [4, 8] }>) {
-        let t: Tile<f32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
-        let r = t.scan_axis::<1>(|a, b| a + b, reverse::Forward);
-        out.store(r);
-    }
-
-    // Product scan: its identity is 1, not 0 — exercises the solved seed (a
-    // fixed-zero seed would zero the whole row).
-    #[cutile::entry()]
-    fn row_prefix_prod(input: &mut Tensor<f32, { [4, 8] }>, out: &mut Tensor<f32, { [4, 8] }>) {
-        let t: Tile<f32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
-        let r = t.scan_axis::<1>(|a, b| a * b, reverse::Forward);
         out.store(r);
     }
 
@@ -129,25 +113,7 @@ mod reduce_axis_module {
         out.store(r);
     }
 }
-use reduce_axis_module::{
-    __module_ast_self, row_and_inline, row_log2sumexp2, row_logsumexp, row_max, row_prefix_prod,
-    row_prefix_sum, row_sum,
-};
-
-fn scan_ir(entry: &str) -> Result<String, String> {
-    common::compile_to_ir(
-        __module_ast_self,
-        "reduce_axis_module",
-        entry,
-        &[],
-        &[("input", &[8, 1]), ("out", &[8, 1])],
-        &[],
-        &[],
-        None,
-        &CompileOptions::default(),
-    )
-    .map_err(|e| format!("{e:?}"))
-}
+use reduce_axis_module::{__module_ast_self, row_log2sumexp2, row_logsumexp, row_max, row_sum};
 
 fn try_ir(entry: &str) -> Result<String, String> {
     common::compile_to_ir(
@@ -426,95 +392,5 @@ fn reduce_axis_log2sumexp2_executes() {
         for g in got {
             assert!((g - want).abs() < 1e-4, "log2sumexp2 {g} vs {want}");
         }
-    });
-}
-
-#[test]
-fn scan_axis_lowers_prefix_sum() {
-    common::with_test_stack(|| {
-        let text = scan_ir("row_prefix_sum").expect("scan should lower");
-        println!("{text}");
-        assert!(text.contains("scan"), "emits a scan op");
-        assert!(text.contains("dim=1"), "scan along dim 1");
-        assert!(
-            text.contains("-> tile<4x8xf32>"),
-            "scan is shape-preserving"
-        );
-        assert!(text.contains("addf"), "the combine (a + b) lowers to addf");
-    });
-}
-
-#[test]
-fn scan_axis_product_seeds_identity_one() {
-    common::with_test_stack(|| {
-        let text = scan_ir("row_prefix_prod").expect("product scan should lower");
-        println!("{text}");
-        assert!(text.contains("mulf"), "the product combine lowers to mulf");
-        assert!(
-            text.contains("identities=[1]"),
-            "product scan seeds identity 1, not a fixed 0: {text}"
-        );
-    });
-}
-
-#[test]
-#[ignore = "GPU: run via Modal"]
-fn scan_axis_prefix_sum_executes() {
-    common::with_test_stack(|| {
-        // row r, col c -> r*10 + c; inclusive prefix sum along columns.
-        let host: Vec<f32> = (0..4)
-            .flat_map(|r| (0..8).map(move |c| (r * 10 + c) as f32))
-            .collect();
-        let input = api::copy_host_vec_to_device(&Arc::new(host))
-            .sync()
-            .expect("in")
-            .reshape(&[4, 8])
-            .expect("reshape");
-        let out = api::zeros::<f32>(&[4, 8]).sync().expect("out");
-        let (_, result) = row_prefix_sum(input.partition([4, 8]), out.partition([4, 8]))
-            .grid((1, 1, 1))
-            .sync()
-            .expect("launch");
-        let got: Vec<f32> = result.unpartition().to_host_vec().sync().expect("host");
-        let mut want = vec![0f32; 32];
-        for r in 0..4 {
-            let mut acc = 0.0;
-            for c in 0..8 {
-                acc += (r * 10 + c) as f32;
-                want[r * 8 + c] = acc;
-            }
-        }
-        assert_eq!(got, want);
-    });
-}
-
-#[test]
-#[ignore = "GPU: run via Modal"]
-fn scan_axis_prefix_prod_executes() {
-    common::with_test_stack(|| {
-        // Small values so the running product stays exact in f32: col c -> c + 1.
-        let host: Vec<f32> = (0..4)
-            .flat_map(|_r| (0..8).map(move |c| (c + 1) as f32))
-            .collect();
-        let input = api::copy_host_vec_to_device(&Arc::new(host))
-            .sync()
-            .expect("in")
-            .reshape(&[4, 8])
-            .expect("reshape");
-        let out = api::zeros::<f32>(&[4, 8]).sync().expect("out");
-        let (_, result) = row_prefix_prod(input.partition([4, 8]), out.partition([4, 8]))
-            .grid((1, 1, 1))
-            .sync()
-            .expect("launch");
-        let got: Vec<f32> = result.unpartition().to_host_vec().sync().expect("host");
-        let mut want = vec![0f32; 32];
-        for r in 0..4 {
-            let mut acc = 1.0;
-            for c in 0..8 {
-                acc *= (c + 1) as f32;
-                want[r * 8 + c] = acc;
-            }
-        }
-        assert_eq!(got, want);
     });
 }

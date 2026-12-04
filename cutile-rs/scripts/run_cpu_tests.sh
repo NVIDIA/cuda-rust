@@ -89,7 +89,7 @@ for test_target in \
     reduce_axis \
     reduce_scan_ops \
     registry_phase_a \
-    scan_lowering \
+    scan_axis \
     span_source_location \
     trait_dispatch_probe \
     tile_ir_capabilities \

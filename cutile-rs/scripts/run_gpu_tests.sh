@@ -216,7 +216,7 @@ for test_target in \
     argmax_pack \
     reduce_axis \
     monoid_catalog \
-    scan_lowering
+    scan_axis
 do
     run_gpu_step \
         "cutile monoid reduce/scan GPU execution ${test_target}" \

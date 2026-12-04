@@ -659,7 +659,7 @@ fn library_links_with_instrumented_and_line_info_builds() -> Result<(), Error> {
     Ok(())
 }
 
-/// The launcher's `tile_libraries` adds libraries to the launch's compile
+/// The launcher's `add_tile_libraries` adds libraries to the launch's compile
 /// options instead of replacing them; `compile_options` replaces them,
 /// libraries included.
 #[test]
@@ -681,25 +681,25 @@ fn launcher_adds_tile_libraries_to_the_compile_options() -> Result<(), Error> {
     };
 
     let (x,) = kernels::add_one_kernel(input()?)
-        .tile_libraries([tilelib()])
+        .add_tile_libraries([tilelib()])
         .sync()?;
     assert_added_one(&run(x)?);
 
     let (x,) = kernels::add_one_kernel(input()?)
         .compile_options(CompileOptions::new().debug_info(DebugInfoLevel::Line))
-        .tile_libraries([tilelib()])
+        .add_tile_libraries([tilelib()])
         .sync()?;
     assert_added_one(&run(x)?);
 
     // A library given twice links once.
     let (x,) = kernels::add_one_kernel(input()?)
-        .tile_libraries([tilelib(), tilelib()])
+        .add_tile_libraries([tilelib(), tilelib()])
         .sync()?;
     assert_added_one(&run(x)?);
 
     // Options set afterwards replace the library.
     let replaced = kernels::add_one_kernel(input()?)
-        .tile_libraries([tilelib()])
+        .add_tile_libraries([tilelib()])
         .compile_options(CompileOptions::new())
         .sync();
     assert!(replaced.is_err(), "the library was replaced");

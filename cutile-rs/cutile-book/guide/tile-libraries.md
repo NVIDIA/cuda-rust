@@ -360,11 +360,11 @@ set_default_tile_libraries([TileLibrarySpec::new("/opt/tilelibs/solver.tilelib")
 
 // A library one launch links in addition to the defaults.
 let (y,) = kernels::fft_kernel(y)
-    .tile_libraries([TileLibrarySpec::new(fft_path)])
+    .add_tile_libraries([TileLibrarySpec::new(fft_path)])
     .sync()?;
 ```
 
-- A launch adds libraries with `.tile_libraries(specs)`, which keeps its
+- A launch adds libraries with `.add_tile_libraries(specs)`, which keeps its
   other compile options, or with `CompileOptions::tile_library` in
   `.compile_options(options)`. Options set with `.compile_options` replace
   the launch's options, libraries included, so set them before adding

@@ -20,8 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Add `TileKernel::tile_libraries`: a launch links tile libraries without
-  rebuilding its `CompileOptions` (`kernel(args).tile_libraries([spec])`).
+- Add `TileKernel::add_tile_libraries`: a launch links tile libraries without
+  rebuilding its `CompileOptions` (`kernel(args).add_tile_libraries([spec])`).
 - Add strided long-prefill attention entries with independent K/V head strides,
   including split-K prefill. Existing contiguous entry signatures are unchanged.
 - Add experimental FP16 GEMM, causal attention and routed MoE variants with

@@ -69,7 +69,7 @@ pub(super) fn classify_smem_mma_method_call(
         .filter(|method| {
             matches!(
                 *method,
-                "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64"
+                "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64" | "gemm"
             )
         })
         .or_else(|| {
@@ -143,6 +143,12 @@ pub(super) fn classify_smem_mma_method_call(
         {
             Some(CuteFn::TiledGemm)
         }
+        "gemm"
+            if args.len() == 6
+                && operand_ty(0).is_some_and(|ty| smem_mma::is_tiled_mma_receiver(&ty)) =>
+        {
+            Some(CuteFn::Mxf4TiledMmaGemmRejected)
+        }
         _ => None,
     }
 }
@@ -186,6 +192,14 @@ pub(super) fn classify_epilogue_method_call(
                 Some(CuteFn::EpilogueSyncReadyForTma)
             }
             "tma_half" if args.len() == 1 && tile_receiver => Some(CuteFn::EpilogueHalf),
+            "store_atom"
+                if args.len() == 2
+                    && operand_ty(0).as_ref().is_some_and(|ty| {
+                        epilogue::is_epilogue_warp_slice_receiver(ty).unwrap_or(false)
+                    }) =>
+            {
+                Some(CuteFn::EpilogueStoreAtomRejected)
+            }
             _ => None,
         };
     }

@@ -191,6 +191,16 @@ pub(crate) fn decode_shared_tensor_receiver(ty: &Ty) -> Result<Option<SharedTens
     behind_one_pointer(ty, decode_shared_tensor)
 }
 
+/// Recognize any `Mxf4TiledMma<SharedLayout>` receiver regardless of `SharedLayout` validity.
+pub(crate) fn is_tiled_mma_receiver(ty: &Ty) -> bool {
+    behind_one_pointer(ty, |inner| {
+        Ok(adt(inner).filter(|(path, _)| path == TILED_MMA).map(|_| ()))
+    })
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 /// Recognize the tiled-MMA definition and decode its shared placement.
 pub(crate) fn decode_tiled_mma(ty: &Ty) -> Result<Option<TiledMmaRust>, String> {
     let Some((path, args)) = adt(ty) else {

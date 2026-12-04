@@ -3798,7 +3798,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                             sig: impl_method.sig.clone(),
                                             block: Box::new(impl_method.block.clone()),
                                         };
-                                        return Ok(self.inline_function_call(
+                                        return self.inline_function_call(
                                             module,
                                             block_id,
                                             &module_name,
@@ -3807,7 +3807,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                             generic_vars,
                                             ctx,
                                             return_type,
-                                        )?);
+                                        );
                                     }
                                 }
                             }

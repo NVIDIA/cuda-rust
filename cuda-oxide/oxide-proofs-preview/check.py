@@ -47,6 +47,10 @@ REJECTED_BARRIERS = (
     ("RejectedRelaxedClusterDsmem.lean", "relaxed cluster barrier arrive before cross-CTA DSMEM access"),
     ("RejectedCpAsyncUndrainedRead.lean", "cp.async shared read while single group remains in flight"),
     ("RejectedTmaS2GUndrainedWrite.lean", "TMA S2G shared overwrite while single group remains in flight under wait_group_read(1)"),
+    ("tests/program/RejectedUniformKeyCollision.lean", "Tier-2 local scratch collision across uniform branch keys"),
+    ("tests/program/RejectedClusterRankTruncFanIn.lean", "u8 truncation of cluster_ctaidX lowering peer fan-in below mbarInit"),
+    ("tests/program/RejectedClusterThreadSplitFanIn.lean", "thread-dependent peer rank routing lowering guaranteed fan-in below mbarInit"),
+    ("tests/program/RejectedMulticastZeroMask.lean", "cluster_ctaidX truncation producing zero multicast CTA mask"),
 )
 
 
@@ -102,6 +106,7 @@ def main():
     require_success("env", "lean", "tests/vecadd/Counterexamples.lean")
     require_success("env", "lean", "tests/program/UnknownGuard.lean")
     require_success("env", "lean", "tests/program/OrSplitAfterIteFuel.lean")
+    require_success("env", "lean", "tests/program/DeriveCfgSoundness.lean")
     print("PASS: scalar semantics, vecadd access model, typed indices, and counterexamples.", flush=True)
     for filename, label in REJECTED:
         rel_path = filename if "/" in filename else f"tests/vecadd/{filename}"
@@ -113,12 +118,14 @@ def main():
             raise RuntimeError(f"Unexpected failure in {filename}:\n{result.stdout}")
         print(f"REJECTED as expected: {label}.", flush=True)
     for filename, label in REJECTED_BARRIERS:
-        result = run_lake("env", "lean", f"tests/vecadd/{filename}")
+        rel_path = filename if "/" in filename else f"tests/vecadd/{filename}"
+        result = run_lake("env", "lean", rel_path)
         if result.returncode == 0:
             raise RuntimeError(f"The false obligation unexpectedly passed: {filename}")
         # Require the barrier check itself to evaluate to `false`, not an import or tool error.
         if ("error: Tactic `decide` proved that the proposition" not in result.stdout
-                or "checkUniformBarriersWith" not in result.stdout):
+                or "checkUniformBarriersWith" not in result.stdout
+                or result.stdout.count(": error:") != 1):
             raise RuntimeError(f"Unexpected failure in {filename}:\n{result.stdout}")
         print(f"REJECTED as expected: {label}.", flush=True)
     print("Model checks passed. Rust/MIR extraction is not implemented by this checker.")

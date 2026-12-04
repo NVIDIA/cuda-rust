@@ -73,6 +73,13 @@ def IdxExpr.hasClusterRank : IdxExpr → Bool
   | .div a _ | .mod a _ => a.hasClusterRank
   | _ => false
 
+/-- True when `e` depends only on constants and `.clusterCtaidX` (independent of `tx`, `ty`, `loopVar`). -/
+def IdxExpr.isClusterOnly : IdxExpr → Bool
+  | .clusterCtaidX | .const _ => true
+  | .add a b | .mul a b | .bitXor a b => a.isClusterOnly && b.isClusterOnly
+  | .div a _ | .mod a _ => a.isClusterOnly
+  | .tx | .ty | .loopVar => false
+
 /-- Compositional thread-coordinate branch predicate over `(tx, ty, i)`. -/
 inductive GuardExpr where
   /-- Unguarded (`True`). -/
@@ -296,6 +303,24 @@ inductive MbarWaitKind where
   | clusterRelaxed
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
+/-- Canonical lossless key for a CTA-uniform comparison branch arm, proving two distinct
+    `.uniform` splits test the exact same immutable scalar predicate without modular hashing. -/
+inductive UniBranchKey where
+  /-- No provably immutable comparison key (local/unstable operand or non-comparison branch). -/
+  | none
+  /-- Exact comparison `(isOrd, lhsIsConst, lhsVal, rhsIsConst, rhsVal, armSense)`:
+      - `isOrd = false`: equality (`armSense = false` means `lhs = rhs`, `true` means `lhs ≠ rhs`),
+        with operands ordered canonically so `a == b` and `b == a` match;
+      - `isOrd = true`: strict order (`armSense = false` means `lhs < rhs`, `true` means `lhs ≥ rhs`,
+        with `a > b` normalized to `b < a` and `a ≤ b` normalized to `b ≥ a`). -/
+  | cmp (isOrd : Bool) (lhsIsConst : Bool) (lhsVal : Nat) (rhsIsConst : Bool) (rhsVal : Nat) (armSense : Bool)
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+/-- Flip the boolean polarity of a `UniBranchKey` (`.none` stays `.none`). -/
+def UniBranchKey.negate : UniBranchKey → UniBranchKey
+  | .none => .none
+  | .cmp isOrd lc lv rc rv sense => .cmp isOrd lc lv rc rv (!sense)
+
 /-- Branch label on an outgoing basic-block terminator edge in `PostMem2Reg` MIR. -/
 inductive BranchCond where
   /-- Unconditional `mir.goto`. -/
@@ -309,8 +334,8 @@ inductive BranchCond where
   | mbarSpin (barId : Nat)
   /-- Exit edge of a positive-trip counted loop (`0 < bound`) whose body starts at `bodyBlk`. -/
   | posLoopExit (bodyBlk : Nat)
-  /-- CTA-uniform loop bound or scalar branch (`uniKey` = canonical comparison key, `0` when unset). -/
-  | uniform (uniKey : Nat := 0)
+  /-- CTA-uniform loop bound or scalar branch (`uniKey` = canonical lossless comparison key, `.none` when unset). -/
+  | uniform (uniKey : UniBranchKey := .none)
   /-- Warp-convergent runtime branch (`!lane_divergent`, all 32 lanes of each warp take same arm). -/
   | warpUniform
   /-- Per-thread data-dependent or unmodeled runtime branch (`data[tid] > 0.0`). -/

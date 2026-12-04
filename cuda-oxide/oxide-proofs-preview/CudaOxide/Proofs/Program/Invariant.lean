@@ -136,10 +136,53 @@ def SymBool.disj (a b : SymBool) : SymBool :=
         else
           SymBool.conj pref (.or remA remB)
 
-/-- Merge two `SymVal` register lists using `iteCond` for 2-branch `.ite`s and `(c1, c2)` for `.condPtr`s. -/
-def mergeSymRegLists (iteCond c1 c2 : SymBool) (r1 r2 : SymRegList) : SymRegList :=
+mutual
+/-- True when `SymInt` contains any loop-carried `.havoc` node. -/
+def SymInt.hasAnyHavoc : SymInt → Bool
+  | .havoc _ _ => true
+  | .intCast _ a => a.hasAnyHavoc
+  | .binOp _ _ a b => a.hasAnyHavoc || b.hasAnyHavoc
+  | .ite c t f => c.hasAnyHavoc || t.hasAnyHavoc || f.hasAnyHavoc
+  | _ => false
+
+/-- True when `SymBool` contains any loop-carried `.havoc` node. -/
+def SymBool.hasAnyHavoc : SymBool → Bool
+  | .mbarReady _ s => s.hasAnyHavoc
+  | .cmp _ a b => a.hasAnyHavoc || b.hasAnyHavoc
+  | .not p => p.hasAnyHavoc
+  | .and p q | .or p q => p.hasAnyHavoc || q.hasAnyHavoc
+  | .ite c t f => c.hasAnyHavoc || t.hasAnyHavoc || f.hasAnyHavoc
+  | _ => false
+
+/-- True when `SymInt` contains a non-constant-arm `.ite` node (`0/1` discriminants and constant toggles excluded). -/
+def SymInt.hasAnyIte : SymInt → Bool
+  | .ite c (.const _) (.const _) => c.hasAnyIte
+  | .ite _ _ _ => true
+  | .intCast _ a => a.hasAnyIte
+  | .binOp _ _ a b => a.hasAnyIte || b.hasAnyIte
+  | _ => false
+
+/-- True when `SymBool` contains a non-constant-arm value `SymInt.ite` node. -/
+def SymBool.hasAnyIte : SymBool → Bool
+  | .ite c t f => c.hasAnyIte || t.hasAnyIte || f.hasAnyIte
+  | .mbarReady _ s => s.hasAnyIte
+  | .cmp _ a b => a.hasAnyIte || b.hasAnyIte
+  | .not p => p.hasAnyIte
+  | .and p q | .or p q => p.hasAnyIte || q.hasAnyIte
+  | _ => false
+end
+
+/-- Merge two `SymVal` register lists with depth-1 `.ite` condition widening (`!cond.hasAnyIte`)
+    and prefix-stripped `(q1, q2)` on havoc-free joins. -/
+def mergeSymRegLists (iteCond q1 q2 c1 c2 : SymBool) (r1 r2 : SymRegList) : SymRegList :=
   let len := max r1.length r2.length
-  let condSmall := iteCond != .lit true && iteCond != .lit false && (symBoolRemNodes 96 iteCond).isSome
+  let condSmallPtr := iteCond != .lit true && iteCond != .lit false && (symBoolRemNodes 96 iteCond).isSome
+  let q1Clean := q1 != .lit true && q1 != .lit false && !(match q1 with | .or _ _ => true | _ => false)
+      && !q1.hasAnyHavoc && !q1.hasAnyIte && (symBoolRemNodes 96 q1).isSome
+      && (q1 == q2.neg || q2 == q1.neg || symImpliesVal q2 q1 false)
+  let q2Clean := q2 != .lit true && q2 != .lit false && !(match q2 with | .or _ _ => true | _ => false)
+      && !q2.hasAnyHavoc && !q2.hasAnyIte && (symBoolRemNodes 96 q2).isSome
+      && symImpliesVal q1 q2 false
   (List.range len).map fun v =>
     let v1 := r1.getVar v
     let v2 := r2.getVar v
@@ -151,33 +194,44 @@ def mergeSymRegLists (iteCond c1 c2 : SymBool) (r1 r2 : SymRegList) : SymRegList
       | .condPtr g sp bid off, .unk => .condPtr (SymBool.conj c1 g) sp bid off
       | .unk, .condPtr g sp bid off => .condPtr (SymBool.conj c2 g) sp bid off
       | _, _ =>
-          if !condSmall then .unk
-          else
-            match v1, v2 with
-            | .int e1, .int e2 =>
-                if (symIntRemNodes 36 e1).isNone || (symIntRemNodes 36 e2).isNone then .unk
-                else if iteCond == c1 && symImpliesVal c1 c2 false
-                    && c2 != .lit true && c2 != .lit false && (symBoolRemNodes 96 c2).isSome
-                    && !(match c2 with | .or _ _ => true | _ => false) then
-                  .int (.ite c2 e2 e1)
-                else
-                  match e2 with
-                  | .havoc _ _ =>
-                      if iteCond == c1 && c2 != .lit true && c2 != .lit false && (symBoolRemNodes 96 c2).isSome then
-                        .int (.ite c2 e2 e1)
-                      else
-                        .int (.ite iteCond e1 e2)
-                  | _ => .int (.ite iteCond e1 e2)
-            | .bool b1, .bool b2 =>
-                if (symBoolRemNodes 28 b1).isNone || (symBoolRemNodes 28 b2).isNone then .unk
-                else .bool (.ite iteCond b1 b2)
-            | .smemOff s1 b1, .smemOff s2 b2 =>
-                if s1 == s2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .smemOff s1 (.ite iteCond b1 b2) else .unk
-            | .smemDesc s1 b1, .smemDesc s2 b2 =>
-                if s1 == s2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .smemDesc s1 (.ite iteCond b1 b2) else .unk
-            | .tmemPtr m1 b1, .tmemPtr m2 b2 =>
-                if m1 == m2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .tmemPtr m1 (.ite iteCond b1 b2) else .unk
-            | _, _ => .unk
+          match v1, v2 with
+          | .int e1, .int e2 =>
+              if (symIntRemNodes 36 e1).isNone || (symIntRemNodes 36 e2).isNone then .unk
+              else if !e1.hasAnyHavoc && !e2.hasAnyHavoc && !e1.hasAnyIte && !e2.hasAnyIte && q1Clean then
+                .int (.ite q1 e1 e2)
+              else if !e1.hasAnyHavoc && !e2.hasAnyHavoc && !e1.hasAnyIte && !e2.hasAnyIte && q2Clean then
+                .int (.ite q2 e2 e1)
+              else if !condSmallPtr then .unk
+              else if iteCond == c1 && symImpliesVal c1 c2 false
+                  && c2 != .lit true && c2 != .lit false && (symBoolRemNodes 96 c2).isSome
+                  && !(match c2 with | .or _ _ => true | _ => false) then
+                .int (.ite c2 e2 e1)
+              else
+                match e2 with
+                | .havoc _ _ =>
+                    if iteCond == c1 && c2 != .lit true && c2 != .lit false && (symBoolRemNodes 96 c2).isSome then
+                      .int (.ite c2 e2 e1)
+                    else
+                      .int (.ite iteCond e1 e2)
+                | _ => .int (.ite iteCond e1 e2)
+          | .bool b1, .bool b2 =>
+              if (symBoolRemNodes 28 b1).isNone || (symBoolRemNodes 28 b2).isNone then .unk
+              else if !b1.hasAnyHavoc && !b2.hasAnyHavoc && q1Clean then
+                .bool (.ite q1 b1 b2)
+              else if !b1.hasAnyHavoc && !b2.hasAnyHavoc && q2Clean then
+                .bool (.ite q2 b2 b1)
+              else if !condSmallPtr then .unk
+              else .bool (.ite iteCond b1 b2)
+          | .smemOff s1 b1, .smemOff s2 b2 =>
+              if !condSmallPtr then .unk
+              else if s1 == s2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .smemOff s1 (.ite iteCond b1 b2) else .unk
+          | .smemDesc s1 b1, .smemDesc s2 b2 =>
+              if !condSmallPtr then .unk
+              else if s1 == s2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .smemDesc s1 (.ite iteCond b1 b2) else .unk
+          | .tmemPtr m1 b1, .tmemPtr m2 b2 =>
+              if !condSmallPtr then .unk
+              else if m1 == m2 && (symIntRemNodes 36 b1).isSome && (symIntRemNodes 36 b2).isSome then .tmemPtr m1 (.ite iteCond b1 b2) else .unk
+          | _, _ => .unk
 
 /-- Merge two `PhaseSpec` values at an acyclic join block. -/
 def mergePhaseSpecs (p1 p2 : PhaseSpec) : PhaseSpec :=
@@ -370,15 +424,15 @@ def inferSymTablePass (f : MirFunc) (hdrBounds : Nat → List (Nat × Nat × Nat
                   phaseSpec := nextPs, warpPhaseSpec := nextWps, loopBounds := lbs }
               else
                 let (_, raRel, rbRel) := stripCommonPrefix curDst.pathCond.toConjList edgeCond.toConjList
+                let q1 := SymBool.ofConjList raRel
+                let q2 := SymBool.ofConjList rbRel
                 let relCond :=
                   if raRel.isEmpty && rbRel.isEmpty then .lit true
                   else
-                    let q1 := SymBool.ofConjList raRel
-                    let q2 := SymBool.ofConjList rbRel
                     if q1 != .lit true && (q1 == q2.neg || q2 == q1.neg) then q1 else curDst.pathCond
                 { reachable := true
                 , pathCond := SymBool.disj curDst.pathCond edgeCond
-                , regs := mergeSymRegLists relCond curDst.pathCond edgeCond curDst.regs nextRegs
+                , regs := mergeSymRegLists relCond q1 q2 curDst.pathCond edgeCond curDst.regs nextRegs
                 , phaseSpec := mergePhaseSpecs curDst.phaseSpec nextPs
                 , warpPhaseSpec := mergePhaseSpecs curDst.warpPhaseSpec nextWps
                 , loopBounds := curDst.loopBounds }
@@ -809,7 +863,7 @@ def stabilizeSymTable (f : MirFunc) (initTbl : List SymBlockInv) : List SymBlock
           -- Also check `b = 0` outgoing edges into `dst > 0`:
           let b0 := f.blockAt 0
           let inv0 := tbl'.getD 0 {}
-          let (out0, pss0, _, _, _) :=
+          let (out0, _pss0, _, _, _) :=
             symExecStmtsWith f sum inv0.effCond inv0.regs (inv0.phaseSpec, inv0.warpPhaseSpec) b0.term b0.stmts
           let relax0 := fun (curAcc : List SymBlockInv) (edgeCond : SymBool) (dst : Nat) (args : List Nat) =>
             if dst == 0 || dst ≥ n then curAcc

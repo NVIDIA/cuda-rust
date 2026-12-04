@@ -14,7 +14,7 @@ namespace OrSplitAfterIteFuelTests
 open CudaOxide.Proofs.Program
 
 open Lean Elab Tactic in
-local elab "mir_solve_vc_ite0" : tactic => solveVcGoals 512 0
+local elab "mir_solve_vc_ite0" : tactic => solveVcGoals 512 0 1
 
 /-- Disjunction hypothesis splitting still fires when `iteFuel = 0` on a nonlinear goal
     that plain `omega` and `mir_mul_mono; omega` without `Or`-splitting cannot solve. -/

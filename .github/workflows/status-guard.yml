@@ -268,6 +268,20 @@ jobs:
       - name: Verify the host crates are path dependencies at tip of tree and the scaffold takes them from git beside cuda-host
         run: bash cuda-oxide/scripts/check-shared-crate-pin.sh
 
+  # The isolated rustc-codegen-cuda crate must resolve the same exact Pliron
+  # releases as the main workspace. A rev or version drift creates duplicate
+  # crate types and breaks cross-crate MIR/MLIR type unification.
+  pliron-lockstep:
+    name: Pliron workspace lockstep
+    runs-on: linux-amd64-cpu4
+    timeout-minutes: 5
+    steps:
+      - name: Clone repository
+        uses: actions/checkout@v4
+
+      - name: Verify exact Pliron pins agree
+        run: bash cuda-oxide/scripts/check-pliron-lockstep.sh
+
   # cuda-oxide/crates/oxide-artifacts is only the publish source now; the
   # backend writes and the shared cuda-core reads through the crates.io
   # release. An in-tree bump that is not published and repointed reaches no

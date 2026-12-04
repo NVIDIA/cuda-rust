@@ -473,8 +473,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         const TMP: &str = "__cutile_conjugate_reduced";
         let ty = reduced.ty.clone();
         let previous = ctx.vars.insert(TMP.to_string(), reduced);
-        let post_expr: Expr =
-            syn::parse_str(&format!("{post}({TMP})")).expect("post-map expression should parse");
+        let tmp_operand: Expr = syn::parse_str(TMP).expect("post-map operand should parse");
+        let post_expr = Self::map_call(post, &tmp_operand);
         let result =
             self.compile_expression(module, block_id, &post_expr, generic_vars, ctx, Some(ty));
         match previous {
@@ -488,11 +488,16 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         result
     }
 
-    /// Build the call `func_name(arg)` for a tile-level map (`exp`/`log`).
+    /// Build the call for a tile-level map on `arg`. Most maps take a single
+    /// operand (`exp(x)`, `log(x)`, `log2(x)`); `exp2` additionally takes an
+    /// `ftz` mode, so it is spelled `exp2(x, ftz::Disabled)` (no flush-to-zero).
     fn map_call(func_name: &str, arg: &Expr) -> Expr {
         let func: Expr = syn::parse_str(func_name).expect("map function name should parse");
         let mut args: Punctuated<Expr, Token![,]> = Punctuated::new();
         args.push(arg.clone());
+        if func_name == "exp2" {
+            args.push(syn::parse_str("ftz::Disabled").expect("ftz mode should parse"));
+        }
         Expr::Call(syn::ExprCall {
             attrs: Vec::new(),
             func: Box::new(func),
@@ -615,6 +620,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         match map {
             ConjMap::Exp => "exp",
             ConjMap::Log => "log",
+            ConjMap::Exp2 => "exp2",
+            ConjMap::Log2 => "log2",
         }
     }
 
@@ -712,6 +719,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         }
                         Some(Sym::Div(l, r))
                     }
+                    syn::BinOp::BitAnd(_) => Some(Sym::BitAnd(l, r)),
+                    syn::BinOp::BitOr(_) => Some(Sym::BitOr(l, r)),
+                    syn::BinOp::BitXor(_) => Some(Sym::BitXor(l, r)),
                     _ => None,
                 }
             }
@@ -726,6 +736,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     ("min", 2) => Some(Sym::Min(Box::new(arg(0)?), Box::new(arg(1)?))),
                     ("exp", 1) => Some(Sym::Exp(Box::new(arg(0)?))),
                     ("log" | "ln", 1) => Some(Sym::Log(Box::new(arg(0)?))),
+                    ("exp2", 1) => Some(Sym::Exp2(Box::new(arg(0)?))),
+                    ("log2", 1) => Some(Sym::Log2(Box::new(arg(0)?))),
                     _ => None,
                 }
             }
@@ -742,6 +754,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     )),
                     ("exp", 0) => Some(Sym::Exp(Box::new(recv?))),
                     ("ln" | "log", 0) => Some(Sym::Log(Box::new(recv?))),
+                    ("exp2", 0) => Some(Sym::Exp2(Box::new(recv?))),
+                    ("log2", 0) => Some(Sym::Log2(Box::new(recv?))),
                     ("recip", 0) => Some(Sym::Recip(Box::new(recv?))),
                     ("powi" | "powf", 1) => Some(Sym::Pow(
                         Box::new(recv?),

@@ -111,9 +111,27 @@ mod reduce_axis_module {
         let r = t.reduce_axis::<1>(|a: f32, b: f32| (a.exp() + b.exp()).ln());
         out.store(r);
     }
+
+    // Log2-sum-exp2: the base-2 conjugate, lowered as `log2(reduce(exp2(t), +))`.
+    #[cutile::entry()]
+    fn row_log2sumexp2(input: &mut Tensor<f32, { [4, 8] }>, out: &mut Tensor<f32, { [4] }>) {
+        let t: Tile<f32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
+        let r = t.reduce_axis::<1>(|a: f32, b: f32| (a.exp2() + b.exp2()).log2());
+        out.store(r);
+    }
+
+    // Inline bitwise AND over u32: a commutative monoid whose identity is the
+    // all-ones value, written as a bare closure rather than the named `BitAnd`.
+    #[cutile::entry()]
+    fn row_and_inline(input: &mut Tensor<u32, { [4, 8] }>, out: &mut Tensor<u32, { [4] }>) {
+        let t: Tile<u32, { [4, 8] }> = input.load_tile(const_shape![4, 8], [0i32, 0i32]);
+        let r = t.reduce_axis::<1>(|a, b| a & b);
+        out.store(r);
+    }
 }
 use reduce_axis_module::{
-    __module_ast_self, row_logsumexp, row_max, row_prefix_prod, row_prefix_sum, row_sum,
+    __module_ast_self, row_and_inline, row_log2sumexp2, row_logsumexp, row_max, row_prefix_prod,
+    row_prefix_sum, row_sum,
 };
 
 fn scan_ir(entry: &str) -> Result<String, String> {
@@ -240,6 +258,35 @@ fn reduce_axis_logsumexp_lowers_as_three_stages() {
 }
 
 #[test]
+fn reduce_axis_log2sumexp2_lowers_as_three_stages() {
+    common::with_test_stack(|| {
+        // Base-2 analogue: `exp2` pre-map, base `+` reduce, `log2` post-map.
+        let text = try_ir("row_log2sumexp2").expect("log2-sum-exp2 is a conjugate monoid");
+        println!("{text}");
+        assert!(text.contains("exp2"), "pre-map exp2: {text}");
+        assert!(text.contains("log2"), "post-map log2: {text}");
+        assert!(text.contains("addf"), "base combine is +: {text}");
+        assert!(text.contains("identities=[0]"), "base identity 0: {text}");
+    });
+}
+
+#[test]
+fn reduce_axis_inline_bitand_lowers() {
+    common::with_test_stack(|| {
+        // A bare `|a, b| a & b` closure certifies as the AND monoid and lowers
+        // like the named `BitAnd`: identity is the all-ones value (u32::MAX).
+        let text = try_ir("row_and_inline").expect("inline AND is a commutative monoid");
+        println!("{text}");
+        assert!(text.contains("andi"), "bitwise AND lowers to andi: {text}");
+        assert!(text.contains("dim=1"), "reduce along dim 1: {text}");
+        assert!(
+            text.contains("identities=[4294967295]"),
+            "AND identity is all-ones (u32::MAX): {text}"
+        );
+    });
+}
+
+#[test]
 fn reduce_axis_solves_fractional_identity() {
     common::with_test_stack(|| {
         // `2*a*b` over f32 is a commutative monoid with identity 1/2; the
@@ -352,6 +399,32 @@ fn reduce_axis_logsumexp_executes() {
         let want = (0..8).map(|c| (c as f32 * 0.25).exp()).sum::<f32>().ln();
         for g in got {
             assert!((g - want).abs() < 1e-4, "logsumexp {g} vs {want}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "GPU: run via Modal"]
+fn reduce_axis_log2sumexp2_executes() {
+    common::with_test_stack(|| {
+        // Exercises the exp2/log2 conjugation (and the exp2 ftz argument).
+        let host: Vec<f32> = (0..4)
+            .flat_map(|_r| (0..8).map(move |c| c as f32 * 0.25))
+            .collect();
+        let input = api::copy_host_vec_to_device(&Arc::new(host))
+            .sync()
+            .expect("in")
+            .reshape(&[4, 8])
+            .expect("reshape");
+        let out = api::zeros::<f32>(&[4]).sync().expect("out");
+        let (_, result) = row_log2sumexp2(input.partition([4, 8]), out.partition([4]))
+            .grid((1, 1, 1))
+            .sync()
+            .expect("launch");
+        let got: Vec<f32> = result.unpartition().to_host_vec().sync().expect("host");
+        let want = (0..8).map(|c| (c as f32 * 0.25).exp2()).sum::<f32>().log2();
+        for g in got {
+            assert!((g - want).abs() < 1e-4, "log2sumexp2 {g} vs {want}");
         }
     });
 }

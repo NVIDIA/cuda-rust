@@ -44,9 +44,14 @@ pub enum Sym {
     Recip(Box<Sym>),
     Exp(Box<Sym>),
     Log(Box<Sym>),
+    Exp2(Box<Sym>),
+    Log2(Box<Sym>),
     Pow(Box<Sym>, Rational),
     Max(Box<Sym>, Box<Sym>),
     Min(Box<Sym>, Box<Sym>),
+    BitAnd(Box<Sym>, Box<Sym>),
+    BitOr(Box<Sym>, Box<Sym>),
+    BitXor(Box<Sym>, Box<Sym>),
 }
 
 /// An exact rational number, kept normalized: `den > 0`, reduced by `gcd`, and
@@ -139,6 +144,8 @@ pub struct Conjugation {
 pub enum ConjMap {
     Exp,
     Log,
+    Exp2,
+    Log2,
 }
 
 /// The base monoid combined under a conjugation.
@@ -332,7 +339,16 @@ fn to_poly(f: &Sym, allow_div: bool) -> Option<Poly> {
             }
             acc
         }
-        Sym::Recip(_) | Sym::Exp(_) | Sym::Log(_) | Sym::Max(_, _) | Sym::Min(_, _) => return None,
+        Sym::Recip(_)
+        | Sym::Exp(_)
+        | Sym::Log(_)
+        | Sym::Exp2(_)
+        | Sym::Log2(_)
+        | Sym::Max(_, _)
+        | Sym::Min(_, _)
+        | Sym::BitAnd(_, _)
+        | Sym::BitOr(_, _)
+        | Sym::BitXor(_, _) => return None,
     })
 }
 
@@ -369,9 +385,14 @@ fn subst(f: &Sym, a: &Sym, b: &Sym) -> Sym {
         Sym::Recip(x) => Sym::Recip(Box::new(subst(x, a, b))),
         Sym::Exp(x) => Sym::Exp(Box::new(subst(x, a, b))),
         Sym::Log(x) => Sym::Log(Box::new(subst(x, a, b))),
+        Sym::Exp2(x) => Sym::Exp2(Box::new(subst(x, a, b))),
+        Sym::Log2(x) => Sym::Log2(Box::new(subst(x, a, b))),
         Sym::Pow(x, p) => Sym::Pow(Box::new(subst(x, a, b)), *p),
         Sym::Max(x, y) => Sym::Max(Box::new(subst(x, a, b)), Box::new(subst(y, a, b))),
         Sym::Min(x, y) => Sym::Min(Box::new(subst(x, a, b)), Box::new(subst(y, a, b))),
+        Sym::BitAnd(x, y) => Sym::BitAnd(Box::new(subst(x, a, b)), Box::new(subst(y, a, b))),
+        Sym::BitOr(x, y) => Sym::BitOr(Box::new(subst(x, a, b)), Box::new(subst(y, a, b))),
+        Sym::BitXor(x, y) => Sym::BitXor(Box::new(subst(x, a, b)), Box::new(subst(y, a, b))),
     }
 }
 
@@ -619,6 +640,31 @@ fn classify_conjugation(f: &Sym, elem: ElemKind) -> Option<Classification> {
         }
     }
 
+    // log2-sum-exp2: Log2(Exp2(a) + Exp2(b)), the base-2 analogue, identity -inf.
+    if let Sym::Log2(inner) = f {
+        if let Sym::Add(x, y) = inner.as_ref() {
+            let is_exp2 = |s: &Sym| match s {
+                Sym::Exp2(v) => var_index(v),
+                _ => None,
+            };
+            if wraps_ab(x, y, is_exp2) {
+                return Some(if is_float(elem) {
+                    Classification::ConjugateMonoid {
+                        identity: IdentityValue::NegInf,
+                        conjugation: Conjugation {
+                            pre: ConjMap::Exp2,
+                            post: ConjMap::Log2,
+                            base: ConjBase::Add,
+                            base_identity: IdentityValue::Zero,
+                        },
+                    }
+                } else {
+                    Classification::Semigroup
+                });
+            }
+        }
+    }
+
     // harmonic: Recip(Recip(a) + Recip(b)), identity = Recip(0) = +inf.
     if let Sym::Recip(inner) = f {
         if let Sym::Add(x, y) = inner.as_ref() {
@@ -689,9 +735,45 @@ fn classify_poly(f: &Sym, elem: ElemKind) -> Option<Classification> {
     })
 }
 
+/// Whether an element type is a signed integer.
+fn is_signed_int(elem: ElemKind) -> bool {
+    matches!(
+        elem,
+        ElemKind::I8 | ElemKind::I16 | ElemKind::I32 | ElemKind::I64
+    )
+}
+
+/// Bitwise combines are commutative monoids over the integer element types: AND
+/// (identity all-ones), OR and XOR (identity zero). Bitwise is not polynomial,
+/// so these are recognized structurally. Floats have no bitwise ops, so this
+/// returns `None` for a float element type.
+fn classify_bitwise(f: &Sym, elem: ElemKind) -> Option<Classification> {
+    if is_float(elem) {
+        return None;
+    }
+    let identity = match f {
+        // All-ones: `-1` for signed, the type maximum for unsigned (matching the
+        // named `BitAnd` catalog).
+        Sym::BitAnd(x, y) if is_ab_pair(x, y) => {
+            if is_signed_int(elem) {
+                IdentityValue::Int(-1)
+            } else {
+                IdentityValue::TypeMax
+            }
+        }
+        Sym::BitOr(x, y) if is_ab_pair(x, y) => IdentityValue::Zero,
+        Sym::BitXor(x, y) if is_ab_pair(x, y) => IdentityValue::Zero,
+        _ => return None,
+    };
+    Some(Classification::CommutativeMonoid { identity })
+}
+
 /// Classify a combine expression over a given element type.
 pub fn classify(f: &Sym, elem: ElemKind) -> Classification {
     if let Some(c) = classify_lattice(f, elem) {
+        return c;
+    }
+    if let Some(c) = classify_bitwise(f, elem) {
         return c;
     }
     if let Some(c) = classify_conjugation(f, elem) {
@@ -730,7 +812,16 @@ fn eval_i8(f: &Sym, a: i8, b: i8) -> Option<i8> {
         Sym::Neg(x) => Some(eval_i8(x, a, b)?.wrapping_neg()),
         Sym::Max(x, y) => Some(eval_i8(x, a, b)?.max(eval_i8(y, a, b)?)),
         Sym::Min(x, y) => Some(eval_i8(x, a, b)?.min(eval_i8(y, a, b)?)),
-        Sym::Div(_, _) | Sym::Recip(_) | Sym::Exp(_) | Sym::Log(_) | Sym::Pow(_, _) => None,
+        Sym::BitAnd(x, y) => Some(eval_i8(x, a, b)? & eval_i8(y, a, b)?),
+        Sym::BitOr(x, y) => Some(eval_i8(x, a, b)? | eval_i8(y, a, b)?),
+        Sym::BitXor(x, y) => Some(eval_i8(x, a, b)? ^ eval_i8(y, a, b)?),
+        Sym::Div(_, _)
+        | Sym::Recip(_)
+        | Sym::Exp(_)
+        | Sym::Log(_)
+        | Sym::Exp2(_)
+        | Sym::Log2(_)
+        | Sym::Pow(_, _) => None,
     }
 }
 
@@ -790,6 +881,21 @@ mod tests {
             Sym::Exp(Box::new(a())),
             Sym::Exp(Box::new(b())),
         )))
+    }
+    fn expr_log2sumexp2() -> Sym {
+        Sym::Log2(Box::new(add(
+            Sym::Exp2(Box::new(a())),
+            Sym::Exp2(Box::new(b())),
+        )))
+    }
+    fn expr_bitand() -> Sym {
+        Sym::BitAnd(Box::new(a()), Box::new(b()))
+    }
+    fn expr_bitor() -> Sym {
+        Sym::BitOr(Box::new(a()), Box::new(b()))
+    }
+    fn expr_bitxor() -> Sym {
+        Sym::BitXor(Box::new(a()), Box::new(b()))
     }
     fn expr_lp(p: i128) -> Sym {
         Sym::Pow(
@@ -969,6 +1075,53 @@ mod tests {
         assert_eq!(
             classify(&expr_harmonic(), ElemKind::F64),
             comm_monoid(IdentityValue::PosInf)
+        );
+    }
+
+    #[test]
+    fn log2_sum_exp2_is_conjugate_monoid() {
+        assert_eq!(
+            classify(&expr_log2sumexp2(), ElemKind::F32),
+            Classification::ConjugateMonoid {
+                identity: IdentityValue::NegInf,
+                conjugation: Conjugation {
+                    pre: ConjMap::Exp2,
+                    post: ConjMap::Log2,
+                    base: ConjBase::Add,
+                    base_identity: IdentityValue::Zero,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn bitwise_and_identity_is_all_ones_per_signedness() {
+        // AND's identity is all-ones: `-1` for signed, the type maximum for
+        // unsigned. OR and XOR have identity zero.
+        assert_eq!(
+            classify(&expr_bitand(), ElemKind::I32),
+            comm_monoid(IdentityValue::Int(-1))
+        );
+        assert_eq!(
+            classify(&expr_bitand(), ElemKind::U32),
+            comm_monoid(IdentityValue::TypeMax)
+        );
+        assert_eq!(
+            classify(&expr_bitor(), ElemKind::U32),
+            comm_monoid(IdentityValue::Zero)
+        );
+        assert_eq!(
+            classify(&expr_bitxor(), ElemKind::I16),
+            comm_monoid(IdentityValue::Zero)
+        );
+    }
+
+    #[test]
+    fn bitwise_is_not_certified_over_floats() {
+        // Floats have no bitwise ops, so a bitwise combine is not a float monoid.
+        assert_eq!(
+            classify(&expr_bitand(), ElemKind::F32),
+            Classification::Unknown
         );
     }
 

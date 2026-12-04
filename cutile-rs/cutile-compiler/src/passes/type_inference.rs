@@ -2621,6 +2621,12 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
         method_call: &ExprMethodCall,
         expected: Option<TileRustType>,
     ) -> Result<Option<TileRustType>, JITError> {
+        if let Some(reduce_return) = self.infer_reduce(method_call)? {
+            return Ok(Some(reduce_return));
+        }
+        if let Some(scan_return) = self.infer_scan(method_call)? {
+            return Ok(Some(scan_return));
+        }
         if let Some(global_return) = self.infer_global_method_call(method_call)? {
             return Ok(Some(global_return));
         }
@@ -2631,6 +2637,73 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
         } else {
             Ok(expected)
         }
+    }
+
+    /// Infer the result type of `t.reduce_axis::<DIM>(op)`: the receiver tile's type
+    /// with axis `DIM` removed (mirrors the lowering's `shape.remove(dim)`). The
+    /// method's declared `ReduceAlong` projection can't be resolved by the
+    /// inference pass with a turbofish `DIM`, so we compute the reduced tile
+    /// type here directly. The operand (a combine closure or named monoid) is not
+    /// inferred here; its combine closure is lowered as a region by the reduce op.
+    fn infer_reduce(
+        &mut self,
+        method_call: &ExprMethodCall,
+    ) -> Result<Option<TileRustType>, JITError> {
+        if method_call.method != "reduce_axis" {
+            return Ok(None);
+        }
+        let Some(turbofish) = &method_call.turbofish else {
+            return Ok(None);
+        };
+        let Some(dim_expr) = turbofish.args.iter().find_map(|a| match a {
+            GenericArgument::Const(e) => Some(e.clone()),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let dim = crate::generics::parse_expr_as_i32(&dim_expr, self.generic_vars);
+
+        let Some(recv_ty) = self.infer_expr(&method_call.receiver, None)? else {
+            return Ok(None);
+        };
+        // Use the structured element + shape (form-independent), drop the axis,
+        // and rebuild the surface tile type `Tile<E, {[..]}>`.
+        let crate::generics::TypeInstance::StructuredType(inst) = &recv_ty.type_instance else {
+            return Ok(None);
+        };
+        let shape = inst.shape.clone();
+        let Some(elem) = recv_ty.type_instance.get_rust_element_instance_ty() else {
+            return Ok(None);
+        };
+        if dim < 0 || dim as usize >= shape.len() {
+            return Ok(None);
+        }
+        let mut reduced = shape;
+        reduced.remove(dim as usize);
+        let dims = reduced
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let reduced_str = format!("Tile<{elem}, {{[{dims}]}}>");
+        let reduced_ty: Type = syn::parse_str(&reduced_str)
+            .unwrap_or_else(|e| panic!("reduce reduced type `{reduced_str}`: {e}"));
+        self.compiler
+            .compile_type(&reduced_ty, self.generic_vars, &HashMap::new())
+    }
+
+    /// Infer `t.scan_axis::<DIM>(op, dir)`: scan is shape-preserving, so the
+    /// result type is the receiver tile's own type. The operand (a combine
+    /// closure or named monoid) is not inferred here; its combine closure lowers
+    /// as a region.
+    fn infer_scan(
+        &mut self,
+        method_call: &ExprMethodCall,
+    ) -> Result<Option<TileRustType>, JITError> {
+        if method_call.method != "scan_axis" {
+            return Ok(None);
+        }
+        self.infer_expr(&method_call.receiver, None)
     }
 
     fn infer_global_method_call(
@@ -2872,16 +2945,30 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
             else {
                 return Vec::new();
             };
-            let Some(trait_name) = qself
+            let Some(trait_seg) = qself
                 .position
                 .checked_sub(1)
                 .and_then(|idx| path.path.segments.iter().nth(idx))
-                .map(|segment| segment.ident.to_string())
             else {
                 return Vec::new();
             };
+            // Prefer the concrete impl const's declared type (e.g.
+            // `<Max as Monoid<f32>>::IDENTITY` has impl type `f32`). The trait
+            // declaration's type is the trait's own parameter (`const
+            // IDENTITY: E`), which has no binding on its own.
+            if let Some(item_const) = self.compiler.modules.resolve_qualified_assoc_const(
+                &qself.ty,
+                trait_seg,
+                &const_name,
+            ) {
+                return vec![item_const.ty];
+            }
             return self
-                .trait_associated_const_syn_type(&trait_name, &const_name, &qself.ty)
+                .trait_associated_const_syn_type(
+                    &trait_seg.ident.to_string(),
+                    &const_name,
+                    &qself.ty,
+                )
                 .into_iter()
                 .collect();
         }

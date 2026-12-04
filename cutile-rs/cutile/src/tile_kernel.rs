@@ -1580,8 +1580,29 @@ where
     fn const_grid(self, grid: (u32, u32, u32)) -> Self;
     /// Sets the runtime launch grid dimensions.
     fn grid(self, grid: (u32, u32, u32)) -> Self;
-    /// Sets the runtime compile options (occupancy, num_cta_in_cga).
+    /// Sets the runtime compile options (occupancy, num_cta_in_cga, tile
+    /// libraries). The options replace the launch's current ones, including
+    /// libraries added with [`Self::add_tile_libraries`]: set them first.
     fn compile_options(self, options: CompileOptions) -> Self;
+    /// Returns the compile options this launch currently uses.
+    fn get_compile_options(&self) -> &CompileOptions;
+    /// Links each of `libraries` into this launch, in addition to the
+    /// process-wide defaults and to the libraries the launch already links.
+    /// The launch's other compile options are kept.
+    ///
+    /// The default implementation appends each library to
+    /// [`Self::get_compile_options`] and sets the result with
+    /// [`Self::compile_options`].
+    fn add_tile_libraries(self, libraries: impl IntoIterator<Item = TileLibrarySpec>) -> Self
+    where
+        Self: Sized,
+    {
+        let options = libraries.into_iter().fold(
+            self.get_compile_options().clone(),
+            CompileOptions::tile_library,
+        );
+        self.compile_options(options)
+    }
     /// Infers the launch grid from partitioned tensor inputs, or uses the explicit grid.
     fn infer_launch_grid(&self, bounds: &[GridBound]) -> Result<(u32, u32, u32), Error> {
         let grid = self.get_launch_grid();

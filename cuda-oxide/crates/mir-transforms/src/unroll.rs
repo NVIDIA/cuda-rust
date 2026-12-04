@@ -113,6 +113,7 @@ const MAX_CLONED_BLOCKS: u64 = 8_192;
 /// arbitrarily large straight-line body.
 const MAX_CLONED_OPS: u64 = 65_536;
 
+/// Return whether verbose loop-unroll progress notes are enabled.
 fn verbose() -> bool {
     std::env::var("CUDA_OXIDE_VERBOSE").is_ok()
 }
@@ -271,24 +272,67 @@ pub fn unroll_annotated_loops(
     // afterwards instead. (Kept in the signature to match pliron's pass shape.)
     _analyses: &mut AnalysisManager,
 ) -> Result<Vec<HintWarning>> {
-    // Nothing annotated => leave every function byte-for-byte untouched.
-    let has_hints = collect_functions(module, ctx)
-        .iter()
-        .any(|&f| !collect_hints(ctx, f.deref(ctx).get_region(0)).is_empty());
-    if !has_hints {
+    unroll_hinted_loops(module, ctx, false)
+}
+
+/// [`unroll_annotated_loops`], plus constant-trip loops whose unrolling promotes
+/// a small local numeric array (`<= 512` bytes) to constant-indexed accesses
+/// ([`crate::auto_unroll`]).
+///
+/// Automatic candidates are discovered iteratively from the inside out so
+/// multi-dimensional register tiles (`acc[m][n]`) unroll completely. An
+/// automatic candidate that fails any check stays rolled without a warning;
+/// `#[unroll]` and `#[unroll(N)]` behave as in [`unroll_annotated_loops`].
+pub fn unroll_annotated_and_automatic_loops(
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    _analyses: &mut AnalysisManager,
+) -> Result<Vec<HintWarning>> {
+    unroll_hinted_loops(module, ctx, true)
+}
+
+/// Push `warning`, unless it is about an automatic hint: nobody asked for that
+/// unroll, so a loop that stays rolled is reported only in verbose builds.
+fn report(warnings: &mut Vec<HintWarning>, automatic: bool, warning: HintWarning) {
+    if !automatic {
+        warnings.push(warning);
+    } else if verbose() {
+        eprintln!("loop-unroll: automatic unroll skipped: {}", warning.message);
+    }
+}
+
+/// Unroll hinted loops (and, when `allow_auto` is `true`, iteratively discovered
+/// automatic local-array loops) across every function in `module`.
+fn unroll_hinted_loops(
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    allow_auto: bool,
+) -> Result<Vec<HintWarning>> {
+    // Nothing annotated or eligible => leave every function byte-for-byte untouched.
+    let funcs = collect_functions(module, ctx);
+    let any_work = funcs.iter().any(|&f| {
+        !collect_hints(ctx, f.deref(ctx).get_region(0)).is_empty()
+            || (allow_auto && crate::auto_unroll::has_potential_candidate(ctx, f))
+    });
+    if !any_work {
         return Ok(Vec::new());
     }
 
     let mut warnings = Vec::new();
     let mut changed = false;
-    for func_op in collect_functions(module, ctx) {
+    for func_op in funcs {
         let region = func_op.deref(ctx).get_region(0);
-        if collect_hints(ctx, region).is_empty() {
+        if collect_hints(ctx, region).is_empty()
+            && (!allow_auto || !crate::auto_unroll::has_potential_candidate(ctx, func_op))
+        {
             continue;
         }
         let mut function_changed = false;
+        let mut automatic: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+        let mut skipped_auto_headers: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
+        let mut auto_rounds = 0u32;
 
-        // Normalize only the annotated function. The marker call often gets its
+        // Normalize only the candidate function. The marker call often gets its
         // own MIR block; `simplify_cfg` merges that block back into the loop body
         // without changing unrelated functions in the module.
         simplify_cfg(func_op, ctx)?;
@@ -326,7 +370,33 @@ pub fn unroll_annotated_loops(
                 simplify_cfg(func_op, ctx)?;
             }
 
-            let hints = collect_hints(ctx, region);
+            let mut hints = collect_hints(ctx, region);
+            if hints.is_empty() && allow_auto && auto_rounds < 4 {
+                if function_changed && sccp(func_op, ctx)? == IRStatus::Changed {
+                    simplify_cfg(func_op, ctx)?;
+                }
+                crate::auto_unroll::normalize_candidate_range_loops(
+                    func_op,
+                    module,
+                    ctx,
+                    &mut function_changed,
+                    &mut changed,
+                )?;
+                if sccp(func_op, ctx)? == IRStatus::Changed {
+                    function_changed = true;
+                    changed = true;
+                    simplify_cfg(func_op, ctx)?;
+                }
+                crate::auto_unroll::plant_in_function(
+                    func_op,
+                    module,
+                    ctx,
+                    &skipped_auto_headers,
+                    &mut automatic,
+                )?;
+                auto_rounds += 1;
+                hints = collect_hints(ctx, region);
+            }
             if hints.is_empty() {
                 break;
             }
@@ -354,25 +424,43 @@ pub fn unroll_annotated_loops(
                 // No remaining hint sits in a recognizable loop. The author asked
                 // for unrolling, so say so loudly, then drop the markers and stop.
                 for (op, _block, factor) in &hints {
-                    warnings.push(not_unrolled_warning(
-                        &unroll_kind(*factor),
-                        "the annotation is not inside a recognizable loop",
-                        hint_location(ctx, *op),
-                    ));
+                    report(
+                        &mut warnings,
+                        automatic.contains(op),
+                        not_unrolled_warning(
+                            &unroll_kind(*factor),
+                            "the annotation is not inside a recognizable loop",
+                            hint_location(ctx, *op),
+                        ),
+                    );
                     op.unlink(ctx);
                 }
                 break;
             };
             let kind = unroll_kind(factor);
+            // A loop whose hints were all planted by `auto_unroll`. Its failures
+            // are not reported, and it unrolls only if `auto_unroll::check` agrees.
+            let auto_loop = !automatic.is_empty()
+                && hints
+                    .iter()
+                    .filter(|(_, block, _)| info.innermost_loop(*block) == Some(loop_id))
+                    .all(|(op, _, _)| automatic.contains(op));
 
             let Some(ph) = info.preheader(ctx, region, loop_id) else {
                 // The author asked for unrolling; never silently do nothing.
+                if auto_loop {
+                    skipped_auto_headers.insert(info.loops()[loop_id].header);
+                }
                 let location = take_loop_hints(ctx, &hints, &info, loop_id);
-                warnings.push(not_unrolled_warning(
-                    &kind,
-                    "it has no single preheader (it is entered from more than one place)",
-                    location,
-                ));
+                report(
+                    &mut warnings,
+                    auto_loop,
+                    not_unrolled_warning(
+                        &kind,
+                        "it has no single preheader (it is entered from more than one place)",
+                        location,
+                    ),
+                );
                 continue;
             };
 
@@ -394,8 +482,15 @@ pub fn unroll_annotated_loops(
                     continue;
                 }
                 CanonicalizeOutcome::Unsupported(reason) => {
+                    if auto_loop {
+                        skipped_auto_headers.insert(info.loops()[loop_id].header);
+                    }
                     let location = take_loop_hints(ctx, &hints, &info, loop_id);
-                    warnings.push(not_unrolled_warning(&kind, &reason, location));
+                    report(
+                        &mut warnings,
+                        auto_loop,
+                        not_unrolled_warning(&kind, &reason, location),
+                    );
                     continue;
                 }
             }
@@ -419,12 +514,19 @@ pub fn unroll_annotated_loops(
                 let exiting = info.exiting_blocks(ctx, region, loop_id);
                 let exits = info.exit_blocks(ctx, region, loop_id);
                 if exiting.len() != 1 || exiting[0] != lp.header || exits.len() != 1 {
+                    if auto_loop {
+                        skipped_auto_headers.insert(lp.header);
+                    }
                     let location = take_loop_hints(ctx, &hints, &info, loop_id);
-                    warnings.push(not_unrolled_warning(
-                        &kind,
-                        "partial unrolling does not yet support an early `break` or multiple exits",
-                        location,
-                    ));
+                    report(
+                        &mut warnings,
+                        auto_loop,
+                        not_unrolled_warning(
+                            &kind,
+                            "partial unrolling does not yet support an early `break` or multiple exits",
+                            location,
+                        ),
+                    );
                     continue;
                 }
             }
@@ -442,12 +544,19 @@ pub fn unroll_annotated_loops(
                         continue;
                     }
                     CanonicalizeOutcome::Unsupported(reason) => {
+                        if auto_loop {
+                            skipped_auto_headers.insert(info.loops()[loop_id].header);
+                        }
                         let location = take_loop_hints(ctx, &hints, &info, loop_id);
-                        warnings.push(not_unrolled_warning(
-                            &kind,
-                            &format!("could not route its live-out values: {reason}"),
-                            location,
-                        ));
+                        report(
+                            &mut warnings,
+                            auto_loop,
+                            not_unrolled_warning(
+                                &kind,
+                                &format!("could not route its live-out values: {reason}"),
+                                location,
+                            ),
+                        );
                         continue;
                     }
                 }
@@ -465,12 +574,19 @@ pub fn unroll_annotated_loops(
                     continue;
                 }
                 CanonicalizeOutcome::Unsupported(reason) => {
+                    if auto_loop {
+                        skipped_auto_headers.insert(info.loops()[loop_id].header);
+                    }
                     let location = take_loop_hints(ctx, &hints, &info, loop_id);
-                    warnings.push(not_unrolled_warning(
-                        &kind,
-                        &format!("could not normalize its back-edges: {reason}"),
-                        location,
-                    ));
+                    report(
+                        &mut warnings,
+                        auto_loop,
+                        not_unrolled_warning(
+                            &kind,
+                            &format!("could not normalize its back-edges: {reason}"),
+                            location,
+                        ),
+                    );
                     continue;
                 }
             }
@@ -485,6 +601,13 @@ pub fn unroll_annotated_loops(
                     "loop-unroll: loop#{loop_id} factor={factor} trip={:?} primary_iv={:?}",
                     rec.trip_count, rec.primary_iv,
                 );
+            }
+            if auto_loop && let Err(reason) = crate::auto_unroll::check(ctx, &info, loop_id, &rec) {
+                skipped_auto_headers.insert(info.loops()[loop_id].header);
+                if verbose() {
+                    eprintln!("loop-unroll: automatic unroll of loop#{loop_id} skipped: {reason}");
+                }
+                continue;
             }
             let outcome = if factor == 0 {
                 // Full unroll: only works when the trip count is a constant.
@@ -501,7 +624,14 @@ pub fn unroll_annotated_loops(
                 // Requested but unsupported shape: report exactly why, loudly, so
                 // it is never a silent no-op.
                 UnrollOutcome::Skipped(reason) => {
-                    warnings.push(not_unrolled_warning(&kind, &reason, location));
+                    if auto_loop {
+                        skipped_auto_headers.insert(info.loops()[loop_id].header);
+                    }
+                    report(
+                        &mut warnings,
+                        auto_loop,
+                        not_unrolled_warning(&kind, &reason, location),
+                    );
                 }
             }
         }

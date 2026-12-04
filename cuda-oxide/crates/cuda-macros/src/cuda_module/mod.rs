@@ -21,18 +21,20 @@ use crate::cuda_module::constants::{
 };
 use crate::cuda_module::contract::{
     cuda_module_cluster_dim, cuda_module_cooperative, cuda_module_launch_contract,
+    cuda_module_programmatic_dependent_launch,
 };
 use crate::cuda_module::launchers::{
-    cuda_kernel_marker_name, cuda_module_function_field, generate_cuda_module_async_launch_method,
-    generate_cuda_module_kernel_signature, generate_cuda_module_launch_contract_impl,
-    generate_cuda_module_launch_method, generate_cuda_module_owned_async_launch_method,
-    generate_cuda_module_prepare_launch_methods, has_codegen_generics,
+    collect_occupied_module_method_names, cuda_kernel_marker_name, cuda_module_function_field,
+    generate_cuda_module_async_launch_method, generate_cuda_module_kernel_signature,
+    generate_cuda_module_launch_contract_impl, generate_cuda_module_launch_method,
+    generate_cuda_module_owned_async_launch_method,
+    generate_cuda_module_prepare_contract_diagnostic, generate_cuda_module_prepare_launch_methods,
+    has_codegen_generics,
 };
 use crate::cuda_module::model::{
     CudaModuleKernel, add_cuda_module_disjoint_abi_bounds,
     add_cuda_module_disjoint_contract_bounds, add_cuda_module_uniform_bounds, cuda_module_params,
 };
-use crate::launch_attrs::{add_launch_bounds_evaluatability_from_attrs, rewrite_loop_unroll_attrs};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -211,9 +213,19 @@ pub(crate) fn expand_cuda_module_inner(
     let kernel_signatures = direct_kernels
         .iter()
         .filter_map(generate_cuda_module_kernel_signature);
-    let prepare_launch_methods = direct_kernels
+    let mut occupied_method_names = collect_occupied_module_method_names(
+        direct_kernels.iter(),
+        ["raw_module".to_owned(), "function".to_owned()],
+    );
+    let prepare_launch_methods: Vec<_> = direct_kernels
         .iter()
-        .filter_map(generate_cuda_module_prepare_launch_methods);
+        .filter_map(|kernel| {
+            generate_cuda_module_prepare_launch_methods(kernel, &mut occupied_method_names)
+        })
+        .collect();
+    let prepare_contract_diagnostics = direct_kernels
+        .iter()
+        .filter_map(generate_cuda_module_prepare_contract_diagnostic);
     let launch_methods = direct_kernels
         .iter()
         .map(generate_cuda_module_launch_method);
@@ -375,9 +387,11 @@ pub(crate) fn expand_cuda_module_inner(
     let async_launch_methods = if cfg!(feature = "async") {
         let async_launch_methods = direct_kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_async_launch_method);
         let owned_async_launch_methods = direct_kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_owned_async_launch_method);
         quote! {
             #(#async_launch_methods)*
@@ -395,6 +409,7 @@ pub(crate) fn expand_cuda_module_inner(
         quote! {
             #(#kernel_signatures)*
             #(#launch_contract_impls)*
+            #(#prepare_contract_diagnostics)*
 
             #[derive(Clone, Debug)]
             #[allow(non_snake_case)]
@@ -626,17 +641,11 @@ fn cuda_module_kernel(
     }
     let cluster_dim = cuda_module_cluster_dim(&item_fn.attrs)?;
     let cooperative = cuda_module_cooperative(&item_fn.attrs)?;
+    let programmatic_dependent_launch = cuda_module_programmatic_dependent_launch(&item_fn.attrs)?;
     let params = cuda_module_params(item_fn)?;
     let launch_contract =
         cuda_module_launch_contract(&item_fn.attrs, &item_fn.sig.ident, &params, cluster_dim)?;
-    // `#[cuda_module]` expands before both the nested function attributes and
-    // the recursive module rewrite. Mirror the evaluatability predicates that
-    // `#[launch_bounds]` and `#[kernel]` add to each concrete entry while
-    // retaining the nested module's path and inherited cfg attributes.
-    let mut configured_item = item_fn.clone();
-    rewrite_loop_unroll_attrs(&mut configured_item)?;
-    add_launch_bounds_evaluatability_from_attrs(&mut configured_item)?;
-    let mut generics = configured_item.sig.generics;
+    let mut generics = item_fn.sig.generics.clone();
     if let Some(contract) = launch_contract.as_ref() {
         add_cuda_module_disjoint_contract_bounds(&mut generics, &params, contract.domain);
     }
@@ -664,12 +673,24 @@ fn cuda_module_kernel(
     });
     let mut writes_all_elems_params = Vec::new();
     for attr in &item_fn.attrs {
-        if crate::common::attr_path_ends_with(attr, "verify")
-            && let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>()
-        {
-            for ident in v_args.writes_all_elems {
-                if !writes_all_elems_params.iter().any(|p| p == &ident) {
-                    writes_all_elems_params.push(ident);
+        if crate::common::attr_path_ends_with(attr, "verify") {
+            if let Some(unsafety) = &item_fn.sig.unsafety {
+                return Err(syn::Error::new_spanned(
+                    unsafety,
+                    "`#[verify]` kernels must be safe functions (`fn`, not `unsafe fn`)",
+                ));
+            }
+            if let Ok(v_args) = attr.parse_args::<crate::verify::VerifyArgs>() {
+                for ident in v_args.writes_all_elems {
+                    if launch_contract.as_ref().map(|c| c.domain) != Some(1) {
+                        return Err(syn::Error::new(
+                            ident.span(),
+                            "`writes_all_elems(...)` requires `#[launch_contract(domain = 1, ...)]`",
+                        ));
+                    }
+                    if !writes_all_elems_params.iter().any(|p| p == &ident) {
+                        writes_all_elems_params.push(ident);
+                    }
                 }
             }
         }
@@ -686,12 +707,14 @@ fn cuda_module_kernel(
         params,
         cluster_dim,
         cooperative,
+        programmatic_dependent_launch,
         launch_contract,
         writes_all_elems_params,
         is_generic,
     }))
 }
 
+/// Generates the host-side `LoadedModule` support items for a nested submodule inside `#[cuda_module]`.
 fn generate_nested_cuda_module_support(
     kernels: &[CudaModuleKernel],
     emit_host: bool,
@@ -702,9 +725,19 @@ fn generate_nested_cuda_module_support(
     let kernel_signatures = kernels
         .iter()
         .filter_map(generate_cuda_module_kernel_signature);
-    let prepare_launch_methods = kernels
+    let mut occupied_method_names = collect_occupied_module_method_names(
+        kernels.iter(),
+        ["raw_module".to_owned(), "function".to_owned()],
+    );
+    let prepare_launch_methods: Vec<_> = kernels
         .iter()
-        .filter_map(generate_cuda_module_prepare_launch_methods);
+        .filter_map(|kernel| {
+            generate_cuda_module_prepare_launch_methods(kernel, &mut occupied_method_names)
+        })
+        .collect();
+    let prepare_contract_diagnostics = kernels
+        .iter()
+        .filter_map(generate_cuda_module_prepare_contract_diagnostic);
     let non_generic_kernels = kernels.iter().filter(|kernel| !kernel.is_generic);
     let function_fields = non_generic_kernels.clone().map(|kernel| {
         let cfg_attrs = &kernel.cfg_attrs;
@@ -725,9 +758,13 @@ fn generate_nested_cuda_module_support(
     });
     let launch_methods = kernels.iter().map(generate_cuda_module_launch_method);
     let async_launch_methods = if cfg!(feature = "async") {
-        let borrowed = kernels.iter().map(generate_cuda_module_async_launch_method);
+        let borrowed = kernels
+            .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
+            .map(generate_cuda_module_async_launch_method);
         let owned = kernels
             .iter()
+            .filter(|kernel| !kernel.programmatic_dependent_launch)
             .map(generate_cuda_module_owned_async_launch_method);
         quote! {
             #(#borrowed)*
@@ -745,6 +782,7 @@ fn generate_nested_cuda_module_support(
     quote! {
         #(#kernel_signatures)*
         #(#launch_contract_impls)*
+        #(#prepare_contract_diagnostics)*
 
         #[derive(Clone, Debug)]
         #[allow(non_snake_case)]

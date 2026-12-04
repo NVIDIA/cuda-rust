@@ -23,7 +23,19 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// Monotonic per-process counter guaranteeing unique temp filenames when
+/// `verify_module_kernels` checks multiple kernels concurrently in one process.
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide lock serializing lazy `lake build` initialization when
+/// `CudaOxide.olean` is absent so concurrent kernel threads do not race.
+static LEAN_BUILD_LOCK: Mutex<()> = Mutex::new(());
 
 use dialect_mir::ops::MirFuncOp;
 use pliron::{
@@ -37,7 +49,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ExportError,
-    codegen::{proved_obligation_descriptions, render_lean_module},
+    codegen::{
+        proved_obligation_descriptions, render_lean_module, render_lean_verification_shards,
+    },
     reject,
     spec::has_verification_attributes,
     translate::{TranslatedFunction, translate_function},
@@ -158,9 +172,10 @@ pub fn default_lean_package_dir() -> PathBuf {
 /// Locate the `lake` build tool on `PATH` or inside `~/.elan/bin/lake`.
 /// Returns a fail-closed [`ExportError::Rejected`] error if Lean is not installed.
 fn find_lake_executable() -> Result<PathBuf, ExportError> {
+    let lake_name = if cfg!(windows) { "lake.exe" } else { "lake" };
     if let Some(paths) = env::var_os("PATH") {
         for dir in env::split_paths(&paths) {
-            let candidate = dir.join("lake");
+            let candidate = dir.join(lake_name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -168,14 +183,18 @@ fn find_lake_executable() -> Result<PathBuf, ExportError> {
     }
     let home = env::var_os("ELAN_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")))
+        .or_else(|| {
+            env::var_os("HOME")
+                .or_else(|| env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".elan"))
+        })
         .ok_or_else(|| {
             reject(
                 "lean verifier",
                 "could not locate `lake` on PATH or in ~/.elan/bin",
             )
         })?;
-    let candidate = home.join("bin").join("lake");
+    let candidate = home.join("bin").join(lake_name);
     if candidate.is_file() {
         Ok(candidate)
     } else {
@@ -187,6 +206,84 @@ fn find_lake_executable() -> Result<PathBuf, ExportError> {
             ),
         ))
     }
+}
+
+/// Return `true` when `CudaOxide.olean` is missing or older than `lean-toolchain`,
+/// `lakefile.*`, or any `.lean` source file under `CudaOxide/`.
+fn lean_library_needs_build(olean_file: &Path, lean_package_dir: &Path) -> bool {
+    let Ok(olean_mtime) = fs::metadata(olean_file).and_then(|m| m.modified()) else {
+        return true;
+    };
+    for root_file in ["lean-toolchain", "lakefile.toml", "lakefile.lean"] {
+        if let Ok(mtime) = fs::metadata(lean_package_dir.join(root_file)).and_then(|m| m.modified())
+            && mtime > olean_mtime
+        {
+            return true;
+        }
+    }
+    collect_files_sorted(&lean_package_dir.join("CudaOxide"), "lean")
+        .into_iter()
+        .any(|(_, path)| {
+            fs::metadata(path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime > olean_mtime)
+        })
+}
+
+/// Ensure `CudaOxide.olean` is compiled and up to date inside `lean_package_dir`
+/// before invoking Lean on a generated kernel module.
+///
+/// `lake env lean <file.lean>` only sets `LEAN_PATH` and does not build or
+/// refresh `CudaOxide` when `.lake/build/lib/lean/CudaOxide.olean` is missing
+/// or older than `CudaOxide/**/*.lean` (for example on a fresh clone, fresh
+/// Cargo git checkout, or right after `git pull`). Running `lake build` on
+/// miss or staleness keeps `.olean` artifacts synchronized automatically.
+pub fn ensure_lean_library_built(lean_package_dir: &Path) -> Result<(), ExportError> {
+    if !lean_package_dir.join("lakefile.toml").is_file()
+        && !lean_package_dir.join("lakefile.lean").is_file()
+    {
+        return Ok(());
+    }
+    let olean_file = lean_package_dir.join(".lake/build/lib/lean/CudaOxide.olean");
+    if !lean_library_needs_build(&olean_file, lean_package_dir) {
+        return Ok(());
+    }
+    let lake = find_lake_executable()?;
+    let _guard = LEAN_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !lean_library_needs_build(&olean_file, lean_package_dir) {
+        return Ok(());
+    }
+    let output = Command::new(&lake)
+        .arg("build")
+        .current_dir(lean_package_dir)
+        .output()
+        .map_err(|e| {
+            reject(
+                "lean verifier",
+                format!(
+                    "failed to execute `lake build` in {}: {e}",
+                    lean_package_dir.display()
+                ),
+            )
+        })?;
+    if !output.status.success() {
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Err(reject(
+            "lean verifier",
+            format!(
+                "`lake build` failed in {}:\n{}",
+                lean_package_dir.display(),
+                combined.trim()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Return `true` when `lake` is installed and the pinned toolchain in `lean_package_dir` resolves.
@@ -219,7 +316,8 @@ pub fn check_generated_lean_in_cache(
     cache_dir: Option<&Path>,
 ) -> Result<(), ExportError> {
     let lake = find_lake_executable()?;
-    let lean_bin = lake.with_file_name("lean");
+    ensure_lean_library_built(lean_package_dir)?;
+    let lean_bin = lake.with_file_name(if cfg!(windows) { "lean.exe" } else { "lean" });
     let olean_dir = lean_package_dir.join(".lake/build/lib/lean");
     let use_direct_lean = lean_bin.is_file() && olean_dir.join("CudaOxide.olean").is_file();
 
@@ -237,31 +335,38 @@ pub fn check_generated_lean_in_cache(
         return Ok(());
     }
 
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let temp_path = env::temp_dir().join(format!(
-        "cuda_oxide_verified_{}_{unique}.lean",
+        "cuda_oxide_verified_{}_{seq}_{unique}.lean",
         std::process::id()
     ));
-    fs::write(&temp_path, lean_source).map_err(|e| {
-        reject(
-            "lean verifier",
-            format!("cannot write temporary Lean file: {e}"),
-        )
-    })?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .and_then(|mut f| f.write_all(lean_source.as_bytes()))
+        .map_err(|e| {
+            reject(
+                "lean verifier",
+                format!("cannot write temporary Lean file: {e}"),
+            )
+        })?;
 
     let output = if use_direct_lean {
         Command::new(&lean_bin)
             .current_dir(lean_package_dir)
             .env("LEAN_PATH", &olean_dir)
+            .args(["-j", "2"])
             .arg(&temp_path)
             .output()
     } else {
         Command::new(&lake)
             .current_dir(lean_package_dir)
-            .args(["env", "lean"])
+            .args(["env", "lean", "-j", "2"])
             .arg(&temp_path)
             .output()
     };
@@ -279,9 +384,10 @@ pub fn check_generated_lean_in_cache(
         String::from_utf8_lossy(&output.stderr)
     );
     if !output.status.success() {
+        let summary = summarize_lean_proof_failure(lean_source, &combined);
         return Err(reject(
             "lean proof check failed",
-            combined.trim().to_string(),
+            format!("{summary}{}", combined.trim()),
         ));
     }
     if combined.contains("sorryAx") || combined.contains("declaration uses 'sorry'") {
@@ -305,12 +411,126 @@ pub fn check_generated_lean_in_cache(
         }
     }
     if let Some(marker) = cache_marker {
-        let tmp = marker.with_extension(format!("tmp.{}", std::process::id()));
+        let tmp = marker.with_extension(format!("tmp.{}_{seq}", std::process::id()));
         if fs::write(&tmp, b"ok\n").is_ok() {
             let _ = fs::rename(&tmp, &marker);
         }
     }
     Ok(())
+}
+
+/// Map failing theorem line numbers in Lean 4 compiler output back to plain-English
+/// `#[verify(...)]` obligation hints so users and coding agents get actionable feedback.
+fn summarize_lean_proof_failure(lean_source: &str, combined: &str) -> String {
+    let lines: Vec<&str> = lean_source.lines().collect();
+    let mut hints: Vec<&'static str> = Vec::new();
+    let mut push_unique = |msg: &'static str| {
+        if !hints.contains(&msg) {
+            hints.push(msg);
+        }
+    };
+
+    for out_line in combined.lines() {
+        if let Some((_, rest)) = out_line.split_once(".lean:")
+            && let Some((line_str, _)) = rest.split_once(':')
+            && let Ok(line_no) = line_str.parse::<usize>()
+        {
+            let idx = line_no.saturating_sub(1);
+            let window_start = idx.saturating_sub(6);
+            let window_end = (idx + 2).min(lines.len());
+            let snippet = lines[window_start..window_end].join("\n");
+            if snippet.contains("verify_no_oob_idx_global") || snippet.contains("MirNoOobGlobal") {
+                push_unique(
+                    "`no_oob_idx` failed on a global slice: add a bounds guard (`if idx < slice.len()`) or strengthen `#[launch_contract(requires = (...))]`.",
+                );
+            } else if snippet.contains("verify_no_oob_idx_shared")
+                || snippet.contains("MirNoOobShared")
+            {
+                push_unique(
+                    "`no_oob_idx` failed on a `SharedArray`: prove every thread's shared-memory index is `< N` under the declared `block = (...)`.",
+                );
+            } else if snippet.contains("verify_no_data_race_shared")
+                || snippet.contains("MirNoSharedRace")
+            {
+                push_unique(
+                    "`no_data_race` failed on a `SharedArray`: separate conflicting writes and peer reads with `thread::sync_threads()` (or `warp::sync_mask(u32::MAX)` within one warp) and ensure single-writer slot ownership per phase.",
+                );
+            } else if snippet.contains("verify_no_data_race_global")
+                || snippet.contains("MirNoGlobalRace")
+            {
+                push_unique(
+                    "`no_data_race` failed on an atomic slice: avoid mixing atomic and non-atomic accesses or using `BlockAtomic` across distinct CTAs.",
+                );
+            } else if snippet.contains("verify_disjoint_writes")
+                || snippet.contains("MirDisjointWrites")
+            {
+                push_unique(
+                    "`disjoint_writes` failed: two distinct `(block, thread)` coordinates can write the same output index.",
+                );
+            } else if snippet.contains("verify_writes_all_elems")
+                || snippet.contains("MirWritesAllElems")
+            {
+                push_unique(
+                    "`writes_all_elems` failed: some in-bounds output element `j < out.len()` is left unwritten or guarded by a runtime condition Lean cannot prove covers `0..out.len()`.",
+                );
+            } else if snippet.contains("cfgBarriers_valid")
+                || snippet.contains("cfgBoth_valid")
+                || snippet.contains("verify_uniform_barriers")
+                || snippet.contains("mirUni_valid")
+            {
+                push_unique(
+                    "`uniform_barriers` failed: check that `sync_threads()` / `mbarrier` waits are reached uniformly across threads, `SharedArray` reads follow initialized barriers, and async TMA / proxy fences are ordered and drained before reuse or return.",
+                );
+            } else if snippet.contains("cfgTmem_valid")
+                || snippet.contains("verify_tmem_lifecycle")
+                || snippet.contains("verify_no_oob_tmem")
+            {
+                push_unique(
+                    "`tmem_lifecycle` failed: check full-warp `tcgen05_alloc` / `tcgen05_dealloc` symmetry on all paths, `tcgen05_commit` -> `mbarrier` wait -> `tcgen05_ld` -> `tcgen05_load_wait` ordering, and `TMEM` column/lane bounds.",
+                );
+            } else if snippet.contains("mirFunc_valid") || snippet.contains("validSymFunc") {
+                push_unique(
+                    "inductive loop/CFG invariant check (`validSymFunc`) failed: simplify loop-carried state or hoist complex pointer conditionals outside the loop.",
+                );
+            }
+        }
+    }
+
+    if combined.contains("never_accessed") {
+        push_unique(
+            "a parameter or `SharedArray` listed in `#[verify(...)]` is never accessed in the kernel body; remove unused names from `#[verify(...)]`.",
+        );
+    }
+
+    if hints.is_empty() {
+        String::new()
+    } else {
+        let mut out = String::from("verifier diagnostic summary:\n");
+        for h in hints {
+            out.push_str("  - hint: ");
+            out.push_str(h);
+            out.push('\n');
+        }
+        out.push_str("raw Lean output:\n");
+        out
+    }
+}
+
+/// Return `true` when `module` contains at least one `mir.func` carrying
+/// `#[verify(...)]` obligations.
+pub fn has_verified_kernels(ctx: &Context, module: Ptr<Operation>) -> bool {
+    let module_ref = module.deref(ctx);
+    if module_ref.num_regions() != 1 {
+        return false;
+    }
+    let region = module_ref.get_region(0).deref(ctx);
+    let Some(block) = region.get_head() else {
+        return false;
+    };
+    block
+        .deref(ctx)
+        .iter(ctx)
+        .any(|op| MirFuncOp::wrap(ctx, op).is_some() && has_verification_attributes(ctx, op))
 }
 
 /// Verify every `mir.func` in `module` that carries `#[verify(...)]` attributes,
@@ -353,7 +573,7 @@ pub fn verify_module_kernels(
 
     let lean_dir = default_lean_package_dir();
     let mut prepared = Vec::with_capacity(functions.len());
-    let mut lean_modules = Vec::with_capacity(functions.len());
+    let mut lean_shard_groups: Vec<Vec<String>> = Vec::with_capacity(functions.len());
     for func in functions {
         let name = MirFuncOp::wrap(ctx, func)
             .map(|f| f.get_symbol_name(ctx).to_string())
@@ -369,15 +589,17 @@ pub fn verify_module_kernels(
             None
         };
         let translated = translate_function(ctx, func)?;
-        let lean_code = render_lean_module(&translated)?;
         if let (Some(out_path), Some(mir_src)) = (&export_file, mir_snapshot)
             && export_fn_filter
                 .as_deref()
                 .is_none_or(|wanted| wanted == name)
         {
+            let lean_code = render_lean_module(&translated)?;
             append_inspection_bundle(out_path, &mir_src, &lean_code)?;
         }
-        lean_modules.push(lean_code);
+        if !export_only {
+            lean_shard_groups.push(render_lean_verification_shards(&translated)?);
+        }
         prepared.push((name, translated));
     }
 
@@ -385,24 +607,29 @@ pub fn verify_module_kernels(
         return Ok(());
     }
 
-    if lean_modules.len() == 1 {
-        check_generated_lean(&lean_modules[0], &lean_dir)?;
-    } else {
-        std::thread::scope(|s| -> Result<(), ExportError> {
-            let handles: Vec<_> = lean_modules
-                .iter()
-                .map(|src| {
-                    let lean_dir_ref = &lean_dir;
-                    s.spawn(move || check_generated_lean(src, lean_dir_ref))
-                })
-                .collect();
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| reject("lean verifier", "parallel Lean worker panicked"))??;
+    // Verify kernels one by one (so multi-kernel crates never multiply peak RSS across K kernels),
+    // while overlapping a single kernel's `[ControlFlowOnly, ProgramOnly]` 2-shard pair in parallel
+    // (`2 x lean -j 2` = 4 threads saturating 4-vCPU CI, combined peak RSS ~11 GB < 16 GB).
+    ensure_lean_library_built(&lean_dir)?;
+    for shards in &lean_shard_groups {
+        if shards.len() <= 1 {
+            for src in shards {
+                check_generated_lean(src, &lean_dir)?;
             }
-            Ok(())
-        })?;
+        } else {
+            std::thread::scope(|scope| -> Result<(), ExportError> {
+                let handles: Vec<_> = shards
+                    .iter()
+                    .map(|src| scope.spawn(|| check_generated_lean(src, &lean_dir)))
+                    .collect();
+                for handle in handles {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(reject("lean verifier", "worker thread panicked"))
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
     }
 
     for (name, translated) in &prepared {
@@ -416,12 +643,12 @@ pub fn verify_module_kernels(
                 for &assert_op in proven_assert_ops {
                     Operation::erase(assert_op, ctx);
                 }
-                let requires_list = if spec.requires_len_ge.is_empty() {
+                let requires_list = if spec.requires.is_empty() {
                     "none".to_string()
                 } else {
-                    spec.requires_len_ge
+                    spec.requires
                         .iter()
-                        .map(|(lhs, rhs)| format!("param[{lhs}].len() >= param[{rhs}].len()"))
+                        .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
@@ -435,6 +662,9 @@ pub fn verify_module_kernels(
                 }
                 eprintln!(
                     "  bounds elided: {elided_count} proven `mir.assert` check(s) removed before PTX lowering"
+                );
+                eprintln!(
+                    "  note (TCB):    proofs cover memory/barrier/TMEM safety (not output math); TCB: rustc, mir-importer, lean-exporter, Lean 4, mir-lower, LLVM/libNVVM, ptxas, CUDA driver"
                 );
             }
             TranslatedFunction::Scalar { .. } => {}

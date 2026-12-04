@@ -118,6 +118,7 @@ pub struct CompileOptions {
     target: Target,
     optimization: Optimization,
     fma_contraction: bool,
+    auto_unroll: bool,
     debug_info: DebugInfo,
     verbose: bool,
     linking: Linking,
@@ -131,6 +132,7 @@ impl CompileOptions {
             target,
             optimization: Optimization::O2,
             fma_contraction: true,
+            auto_unroll: true,
             debug_info: DebugInfo::None,
             verbose: false,
             linking: Linking::SelfContained,
@@ -147,6 +149,13 @@ impl CompileOptions {
     /// Allow or forbid ordinary multiply/add contraction into FMA.
     pub fn with_fma_contraction(mut self, allow: bool) -> Self {
         self.fma_contraction = allow;
+        self
+    }
+
+    /// Enable or disable automatic MIR unrolling of constant-trip loops that
+    /// promote small local arrays to registers.
+    pub fn with_auto_unroll(mut self, allow: bool) -> Self {
+        self.auto_unroll = allow;
         self
     }
 
@@ -200,6 +209,11 @@ impl CompileOptions {
     /// Whether ordinary floating-point operations may contract into FMA.
     pub fn fma_contraction(&self) -> bool {
         self.fma_contraction
+    }
+
+    /// Whether automatic MIR unrolling of promotable local-array loops is enabled.
+    pub fn auto_unroll(&self) -> bool {
+        self.auto_unroll
     }
 
     /// Requested device debug-information tier.
@@ -674,6 +688,8 @@ impl Compiler {
             device_arch_hint: None,
             no_opt: options.optimization == Optimization::None,
             no_fma: !options.fma_contraction,
+            no_auto_unroll: !options.auto_unroll,
+            ptx_pointer_width: crate::options::PtxPointerWidth::Short,
             verbose: options.verbose,
             llc_override: None,
             opt_override: None,

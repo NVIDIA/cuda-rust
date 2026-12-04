@@ -5,17 +5,17 @@
 
 #![warn(missing_docs, clippy::missing_docs_in_private_items)]
 
-//! Transcribes `PostMem2Reg` `dialect-mir` functions into Lean 4 (`MirFunc` +
-//! `ControlFlowCfg`, or `Scalar.Expr` for standalone integer functions) so
-//! Lean 4 proves kernel safety before PTX lowering.
+//! Transcribes `PostMem2Reg` `dialect-mir` functions 1-to-1 into Lean 4 (`MirFunc`,
+//! or `Scalar.Expr` for standalone integer functions) so Lean 4 derives the CFG and
+//! proves all kernel safety obligations before PTX lowering.
 //!
 //! ```text
 //!   mir.func (`PostMem2Reg` SSA)
 //!     │
 //!     ├─► 1. `spec.rs`               Read signature, `#[launch_contract]`, & `#[verify(...)]`
 //!     ├─► 2. `translate/scalar.rs`   Single-block `BitVec` AST (`CudaOxide.Mir.Scalar`)
-//!     ├─► 2. `translate/program.rs`  1-to-1 `MirFunc` + `ControlFlowCfg` (`CudaOxide.Mir.Program`)
-//!     ├─► 3. `codegen.rs`            Render `.lean` definitions & `theorem` obligations
+//!     ├─► 2. `translate/program.rs`  1-to-1 `MirFunc` transcriber (`CudaOxide.Mir.Program`)
+//!     ├─► 3. `codegen.rs`            Render `def mirFunc` & `theorem` obligations
 //!     └─► 4. `runner.rs`             Run `lake env lean`, reject `sorryAx`, erase proven `mir.assert`s
 //! ```
 
@@ -25,7 +25,7 @@ pub mod spec;
 pub mod ssa;
 pub mod translate;
 
-pub use runner::verify_module_kernels;
+pub use runner::{has_verified_kernels, verify_module_kernels};
 
 use std::collections::HashSet;
 

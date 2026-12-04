@@ -40,6 +40,10 @@ cluster synchronization, elected-lane results and multicast TMA. The
 [`fp16_gemm_256x352_cute`](../../cute-rs-preview/examples/fp16_gemm_256x352_cute)
 example exercises these together. It also preserves fixed cluster dimensions
 in `nvvm.cluster_dim` and the scalar order of compiler-created register arrays.
+A shared-memory operand descriptor built at runtime inside device code with
+`Tcgen05SmemDescriptor` exports as one `nvvm.tcgen05_mma_smem_desc_v2` operation
+rather than raw shifts and ORs (`const` items still fold at Rust compile time into
+`u64` constants), so downstream MLIR passes see which shared buffer an MMA reads.
 Unsupported primitive selectors and intrinsic identities fail at export.
 
 ## Primitive-only profile
@@ -53,12 +57,27 @@ CuTe profile remains available. Profile identity participates in build caching.
 
 Real Rust fixtures also exercise checked arithmetic, padded tuple carriers,
 Direct/Single enum storage, static shared globals and Rust pointer-address
-semantics. Explicit NVVM shared offsets preserve AS3/AS7; Rust address casts
+semantics. Of the niche enum layouts only the null-pointer `Option<&T>` shape
+is accepted (one generic-space pointer, null meaning `None`); every other
+niche encoding fails closed. Explicit NVVM shared offsets preserve AS3/AS7; Rust address casts
 convert named pointers to generic addresses first. See the
 [cutlass-primitives README](../../cute-rs-preview/cutlass-primitives/README.md).
 
 See [`hoist_enum_scratch`](src/mir/checked.rs) for why enum scratch allocations
 move to the function entry while their loads and stores stay in place.
+
+## Quarantined diagnostic profile (`cuda-device-diag-mlir22`)
+
+Native `cuda_device` SIMT kernels always compile through `cuda-oxide`'s native
+LLVM/PTX pipeline; both `cutlass-full-cute-mlir22` and `cutlass-primitives-mlir22`
+reject raw `cuda_device` operations such as `nvvm.barrier0`, `cp_async_cg_16`,
+`cp_async_wait_all`, raw `tcgen05_mma_f16`, `tcgen05_commit_shared_cluster`, and
+non-CG2 multicast TMA loads.
+
+Select `CUDA_OXIDE_MLIR_PROFILE=cuda-device-diag-mlir22` **only** when exporting
+MLIR for offline static-analysis passes (such as `cutlass-opt --nvvm-diag`) or
+internal cross-checking. Never use it as a production or benchmark compilation
+path for `cuda_device` kernels.
 
 ## Scalar code and control flow
 

@@ -7,7 +7,7 @@
 //! `#[verify(...)]` formal-verification attribute.
 
 use crate::common::attr_path_ends_with;
-use crate::cuda_module::model::{CudaModuleParam, CudaModuleParamMarshal};
+use crate::cuda_module::model::{CudaModuleParam, CudaModuleParamMarshal, ScalarIntClass};
 use crate::launch_attrs::{requires_params_from_inputs, standalone_requires_params};
 use proc_macro::TokenStream;
 use quote::quote;
@@ -19,44 +19,127 @@ use syn::{
     visit_mut::{self, VisitMut},
 };
 
-/// Extract `(lhs_param_index, rhs_param_index)` pairs for `requires` relations
-/// of the form `lhs.len() >= rhs.len()` or `rhs.len() <= lhs.len()`.
-pub(crate) fn extract_requires_len_ge_pairs(
-    relations: &[Expr],
-    params: &[CudaModuleParam],
-) -> Vec<(usize, usize)> {
-    let mut pairs = Vec::new();
-    for relation in relations {
-        let Expr::Binary(binary) = relation else {
-            continue;
-        };
-        let (Some(left_idx), Some(right_idx)) = (
-            slice_len_param_index(&binary.left, params),
-            slice_len_param_index(&binary.right, params),
-        ) else {
-            continue;
-        };
-        match binary.op {
-            syn::BinOp::Ge(_) => pairs.push((left_idx, right_idx)),
-            syn::BinOp::Le(_) => pairs.push((right_idx, left_idx)),
-            _ => {}
+/// Postfix step tag pushing a `u64` literal onto the `requires` expression stack.
+pub(crate) const REQ_STEP_CONST: u8 = 0;
+/// Postfix step tag pushing unsigned scalar parameter `VAL` onto the `requires` stack.
+pub(crate) const REQ_STEP_SCALAR: u8 = 1;
+/// Postfix step tag pushing `param[VAL].len()` onto the `requires` stack.
+pub(crate) const REQ_STEP_SLICE_LEN: u8 = 2;
+/// Postfix step tag applying binary arithmetic (`0 = +`, `1 = -`, `2 = *`).
+pub(crate) const REQ_STEP_BINOP: u8 = 3;
+/// Postfix step tag emitting a comparison (`0 = >=`, `1 = >`, `2 = <=`, `3 = <`, `4 = ==`, `5 = !=`).
+pub(crate) const REQ_STEP_CMP: u8 = 4;
+
+/// Peel outer parentheses and transparent macro [`Expr::Group`] wrappers on a `requires` node.
+fn peel_requires_expr(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(paren) => expr = &paren.expr,
+            Expr::Group(group) => expr = &group.expr,
+            _ => return expr,
         }
     }
-    pairs
 }
 
-fn slice_len_param_index(expr: &Expr, params: &[CudaModuleParam]) -> Option<usize> {
-    let Expr::MethodCall(call) = expr else {
-        return None;
-    };
-    if call.method != "len" || !call.args.is_empty() {
-        return None;
+/// Encode one validated `requires` arithmetic subexpression into postfix `(TAG, VAL)` steps.
+fn encode_requires_operand(
+    expr: &Expr,
+    params: &[CudaModuleParam],
+    out: &mut Vec<(u8, u64)>,
+) -> Option<()> {
+    match peel_requires_expr(expr) {
+        Expr::Lit(literal) => {
+            let syn::Lit::Int(int) = &literal.lit else {
+                return None;
+            };
+            let val = int.base10_parse::<u64>().ok()?;
+            out.push((REQ_STEP_CONST, val));
+            Some(())
+        }
+        Expr::Path(path) => {
+            let ident = path.path.get_ident()?;
+            let (idx, param) = params
+                .iter()
+                .enumerate()
+                .find(|(_, param)| param.name == *ident)?;
+            if matches!(param.marshal, CudaModuleParamMarshal::Scalar)
+                && param.scalar_int == ScalarIntClass::Unsigned
+            {
+                out.push((REQ_STEP_SCALAR, idx as u64));
+                Some(())
+            } else {
+                None
+            }
+        }
+        Expr::MethodCall(call) => {
+            if call.method != "len" || !call.args.is_empty() || call.turbofish.is_some() {
+                return None;
+            }
+            let Expr::Path(path) = peel_requires_expr(&call.receiver) else {
+                return None;
+            };
+            let ident = path.path.get_ident()?;
+            let (idx, param) = params
+                .iter()
+                .enumerate()
+                .find(|(_, param)| param.name == *ident)?;
+            match param.marshal {
+                CudaModuleParamMarshal::ReadOnlyDeviceBuffer { .. }
+                | CudaModuleParamMarshal::WritableDeviceBuffer { .. }
+                | CudaModuleParamMarshal::RowWidthDeviceBuffer { .. } => {
+                    out.push((REQ_STEP_SLICE_LEN, idx as u64));
+                    Some(())
+                }
+                CudaModuleParamMarshal::Scalar => None,
+            }
+        }
+        Expr::Binary(binary) => {
+            let op_code = match binary.op {
+                syn::BinOp::Add(_) => 0,
+                syn::BinOp::Sub(_) => 1,
+                syn::BinOp::Mul(_) => 2,
+                _ => return None,
+            };
+            encode_requires_operand(&binary.left, params, out)?;
+            encode_requires_operand(&binary.right, params, out)?;
+            out.push((REQ_STEP_BINOP, op_code));
+            Some(())
+        }
+        _ => None,
     }
-    let Expr::Path(path) = &*call.receiver else {
-        return None;
-    };
-    let ident = path.path.get_ident()?;
-    params.iter().position(|param| param.name == *ident)
+}
+
+/// Encode validated `#[launch_contract(requires = (...))]` relations into deduplicated
+/// postfix `(TAG, VAL)` steps for `__launch_contract_requires_step_config`.
+pub(crate) fn encode_requires_step_markers(
+    relations: &[Expr],
+    params: &[CudaModuleParam],
+) -> Vec<(u8, u64)> {
+    let mut encoded_rels: Vec<Vec<(u8, u64)>> = Vec::new();
+    for relation in relations {
+        let Expr::Binary(binary) = peel_requires_expr(relation) else {
+            continue;
+        };
+        let cmp_code = match binary.op {
+            syn::BinOp::Ge(_) => 0,
+            syn::BinOp::Gt(_) => 1,
+            syn::BinOp::Le(_) => 2,
+            syn::BinOp::Lt(_) => 3,
+            syn::BinOp::Eq(_) => 4,
+            syn::BinOp::Ne(_) => 5,
+            _ => continue,
+        };
+        let mut steps = Vec::new();
+        if encode_requires_operand(&binary.left, params, &mut steps).is_some()
+            && encode_requires_operand(&binary.right, params, &mut steps).is_some()
+        {
+            steps.push((REQ_STEP_CMP, cmp_code));
+            if !encoded_rels.contains(&steps) {
+                encoded_rels.push(steps);
+            }
+        }
+    }
+    encoded_rels.into_iter().flatten().collect()
 }
 
 /// Parsed clauses of `#[verify(...)]`.
@@ -144,6 +227,15 @@ pub(crate) fn verify_entry(attr: TokenStream, item: TokenStream) -> TokenStream 
     let args = parse_macro_input!(attr as VerifyArgs);
     let mut input = parse_macro_input!(item as ItemFn);
 
+    if let Some(unsafety) = &input.sig.unsafety {
+        return syn::Error::new_spanned(
+            unsafety,
+            "`#[verify]` kernels must be safe functions (`fn`, not `unsafe fn`)",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     if let Some(params) = standalone_requires_params(&input)
         && let Err(error) = resolve_and_inject_verify_markers(&args, &params, &mut input)
     {
@@ -170,6 +262,7 @@ pub(crate) fn validate_routed_verify_attrs(
         if !attr_path_ends_with(attr, "verify") {
             continue;
         }
+        reject_manual_unsafe_blocks(body_stmts)?;
         let args = attr.parse_args::<VerifyArgs>()?;
         markers.extend(build_verify_marker_stmts(&args, &params, &shared_statics)?);
         rewrite_verified_shared_accesses(&args, &shared_statics, body_stmts);
@@ -182,11 +275,57 @@ fn resolve_and_inject_verify_markers(
     params: &[CudaModuleParam],
     input: &mut ItemFn,
 ) -> syn::Result<()> {
+    reject_manual_unsafe_blocks(&input.block.stmts)?;
     let shared_statics = collect_shared_array_statics(&input.block.stmts);
     let stmts = build_verify_marker_stmts(args, params, &shared_statics)?;
     rewrite_verified_shared_accesses(args, &shared_statics, &mut input.block.stmts);
     for (idx, stmt) in stmts.into_iter().enumerate() {
         input.block.stmts.insert(idx, stmt);
+    }
+    Ok(())
+}
+
+/// Reject any user-written `unsafe { ... }` block inside a `#[verify]` kernel body
+/// before `VerifiedSharedArrayRewriter` inserts compiler-scoped `unsafe` blocks.
+fn reject_manual_unsafe_blocks(stmts: &[Stmt]) -> syn::Result<()> {
+    use syn::visit::Visit;
+
+    struct ManualUnsafeVisitor {
+        err: Option<syn::Error>,
+    }
+
+    impl<'ast> Visit<'ast> for ManualUnsafeVisitor {
+        fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+            let rendered = quote!(#node).to_string();
+            if rendered.contains("__cuda_verify_")
+                || rendered.contains("__launch_contract_config")
+                || rendered.contains("__grid_constant_config")
+                || rendered.contains("make_kernel_scope")
+            {
+                return;
+            }
+            if self.err.is_none() {
+                self.err = Some(syn::Error::new_spanned(
+                    node.unsafe_token,
+                    "manual `unsafe` blocks are forbidden inside `#[verify]` kernels; declare the safety obligation in `#[verify(...)]` instead",
+                ));
+            }
+        }
+
+        fn visit_item(&mut self, _node: &'ast Item) {
+            // Do not traverse nested items declared inside the function block.
+        }
+    }
+
+    let mut visitor = ManualUnsafeVisitor { err: None };
+    for stmt in stmts {
+        if crate::kernel::scope::is_kernel_configuration_marker(stmt) {
+            continue;
+        }
+        visitor.visit_stmt(stmt);
+        if let Some(err) = visitor.err {
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -199,6 +338,8 @@ struct VerifiedSharedArrayRewriter {
     verified_shared: Vec<Ident>,
     /// In-body `Barrier` (`mbarrier`) statics declared inside the kernel function.
     barrier_statics: Vec<Ident>,
+    /// True when `uniform_barriers` is present on `#[verify(...)]`.
+    uniform_barriers: bool,
     /// True when `tmem_lifecycle` is present on `#[verify(...)]`.
     tmem_lifecycle: bool,
     /// True while traversing inside an existing `unsafe { ... }` block.
@@ -220,6 +361,16 @@ fn expr_targets_static(expr: &Expr, allowed: &[Ident]) -> bool {
         Expr::Reference(refer) => expr_targets_static(&refer.expr, allowed),
         Expr::Paren(paren) => expr_targets_static(&paren.expr, allowed),
         Expr::Group(group) => expr_targets_static(&group.expr, allowed),
+        Expr::Unsafe(u) => {
+            u.block.stmts.last().is_some_and(
+                |s| matches!(s, Stmt::Expr(e, None) if expr_targets_static(e, allowed)),
+            )
+        }
+        Expr::Block(b) => {
+            b.block.stmts.last().is_some_and(
+                |s| matches!(s, Stmt::Expr(e, None) if expr_targets_static(e, allowed)),
+            )
+        }
         Expr::MethodCall(mc)
             if (mc.args.is_empty()
                 && (mc.method == "as_ptr"
@@ -256,13 +407,31 @@ fn expr_targets_static(expr: &Expr, allowed: &[Ident]) -> bool {
     }
 }
 
+/// Peel transparent `Delimiter::None` [`Expr::Group`] wrappers introduced by
+/// outer attribute macros (`#[cuda_module]`, `#[kernel]`) around an expression.
+fn peel_group(mut expr: &Expr) -> &Expr {
+    while let Expr::Group(g) = expr {
+        expr = &g.expr;
+    }
+    expr
+}
+
+/// Mutable counterpart to [`peel_group`] for in-place AST rewriting across
+/// macro-injected [`Expr::Group`] wrappers.
+fn peel_group_mut(mut expr: &mut Expr) -> &mut Expr {
+    while let Expr::Group(g) = expr {
+        expr = &mut g.expr;
+    }
+    expr
+}
+
 impl VerifiedSharedArrayRewriter {
     /// Return true when `expr` indexes a `SharedArray` static in `self.verified_shared`.
     fn is_verified_shared_index(&self, expr: &Expr) -> bool {
-        let Expr::Index(index_expr) = expr else {
+        let Expr::Index(index_expr) = peel_group(expr) else {
             return false;
         };
-        let Expr::Path(path_expr) = &*index_expr.expr else {
+        let Expr::Path(path_expr) = peel_group(&index_expr.expr) else {
             return false;
         };
         path_expr
@@ -275,10 +444,10 @@ impl VerifiedSharedArrayRewriter {
     /// a `g2s` TMA bulk copy targeting `self.verified_shared` + `self.barrier_statics`,
     /// or (under `tmem_lifecycle`) a scoped `tcgen05` / `cvta_generic_to_shared_offset` call.
     fn is_verified_async_barrier_call(&self, expr: &Expr) -> bool {
-        let Expr::Call(call_expr) = expr else {
+        let Expr::Call(call_expr) = peel_group(expr) else {
             return false;
         };
-        let Expr::Path(path_expr) = &*call_expr.func else {
+        let Expr::Path(path_expr) = peel_group(&call_expr.func) else {
             return false;
         };
         let Some(last) = path_expr.path.segments.last() else {
@@ -286,9 +455,48 @@ impl VerifiedSharedArrayRewriter {
         };
         let name = last.ident.to_string();
         match name.as_str() {
-            "fence_proxy_async_shared_cta" => {
+            "fence_proxy_async_shared_cta" | "fence_mbarrier_init_release_cluster" => {
                 call_expr.args.is_empty()
-                    && (!self.barrier_statics.is_empty() || self.tmem_lifecycle)
+                    && (!self.barrier_statics.is_empty()
+                        || self.uniform_barriers
+                        || self.tmem_lifecycle)
+            }
+            "barrier_cluster_arrive"
+            | "barrier_cluster_arrive_aligned"
+            | "barrier_cluster_arrive_relaxed"
+            | "barrier_cluster_arrive_relaxed_aligned"
+            | "barrier_cluster_wait"
+            | "barrier_cluster_wait_aligned" => call_expr.args.is_empty() && self.uniform_barriers,
+            "barrier_cta_sync" | "barrier_cta_sync_aligned" => {
+                call_expr.args.len() == 2 && (self.uniform_barriers || self.tmem_lifecycle)
+            }
+            "cp_async_commit_group" | "cp_async_wait_all" => {
+                call_expr.args.is_empty() && self.uniform_barriers
+            }
+            "cp_async_wait_group" => call_expr.args.len() == 1 && self.uniform_barriers,
+            "cp_async_ca_4"
+            | "cp_async_ca_8"
+            | "cp_async_ca_16"
+            | "cp_async_cg_16"
+            | "cp_async_ca_zfill_4"
+            | "cp_async_ca_zfill_8"
+            | "cp_async_ca_zfill_16"
+            | "cp_async_cg_zfill_16"
+                if self.uniform_barriers =>
+            {
+                call_expr
+                    .args
+                    .first()
+                    .is_some_and(|dst| expr_targets_static(dst, &self.verified_shared))
+            }
+            "wait" | "trigger_dependents" => {
+                call_expr.args.is_empty()
+                    && self.uniform_barriers
+                    && path_expr
+                        .path
+                        .segments
+                        .iter()
+                        .any(|seg| seg.ident == "dependency")
             }
             "mbarrier_init"
             | "mbarrier_inval"
@@ -336,6 +544,15 @@ impl VerifiedSharedArrayRewriter {
                         .iter()
                         .any(|bar| expr_targets_static(bar, &self.barrier_statics))
             }
+            _ if (self.uniform_barriers || self.tmem_lifecycle)
+                && name.starts_with("cp_async_bulk_tensor_")
+                && name.contains("_s2g") =>
+            {
+                call_expr
+                    .args
+                    .first()
+                    .is_some_and(|src| expr_targets_static(src, &self.verified_shared))
+            }
             "cvta_generic_to_shared_offset" => call_expr.args.first().is_some_and(|ptr| {
                 (self.tmem_lifecycle && expr_targets_static(ptr, &self.verified_shared))
                     || expr_targets_static(ptr, &self.barrier_statics)
@@ -372,7 +589,8 @@ impl VerifiedSharedArrayRewriter {
             _ if self.tmem_lifecycle
                 && (name.starts_with("tcgen05_mma")
                     || name.starts_with("tcgen05_cp")
-                    || name.starts_with("tcgen05_ld_")) =>
+                    || name.starts_with("tcgen05_ld_")
+                    || name.starts_with("tcgen05_st_")) =>
             {
                 true
             }
@@ -383,6 +601,10 @@ impl VerifiedSharedArrayRewriter {
 
 impl VisitMut for VerifiedSharedArrayRewriter {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Expr::Group(group) = expr {
+            self.visit_expr_mut(&mut group.expr);
+            return;
+        }
         if let Expr::Unsafe(expr_unsafe) = expr {
             let prev = self.in_unsafe;
             self.in_unsafe = true;
@@ -392,50 +614,137 @@ impl VisitMut for VerifiedSharedArrayRewriter {
         }
 
         if !self.in_unsafe {
-            if let Expr::Assign(assign) = expr
-                && self.is_verified_shared_index(&assign.left)
-            {
-                self.in_unsafe = true;
-                visit_mut::visit_expr_mut(self, &mut assign.right);
-                if let Expr::Index(idx) = &mut *assign.left {
-                    visit_mut::visit_expr_mut(self, &mut idx.index);
+            if let Expr::Assign(assign) = expr {
+                if self.is_verified_shared_index(&assign.left) {
+                    self.visit_expr_mut(&mut assign.right);
+                    if let Expr::Index(idx) = peel_group_mut(&mut assign.left) {
+                        self.visit_expr_mut(&mut idx.index);
+                        let arr = &idx.expr;
+                        let index_expr = &idx.index;
+                        let rhs_expr = &assign.right;
+                        *expr = parse_quote! {
+                            {
+                                let __cuda_verify_val = #rhs_expr;
+                                let __cuda_verify_idx = #index_expr;
+                                unsafe { #arr[__cuda_verify_idx] = __cuda_verify_val; }
+                            }
+                        };
+                        return;
+                    }
                 }
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
-                return;
+                if let Expr::Unary(unary) = peel_group_mut(&mut assign.left)
+                    && matches!(unary.op, syn::UnOp::Deref(_))
+                    && expr_targets_static(&unary.expr, &self.verified_shared)
+                {
+                    self.visit_expr_mut(&mut assign.right);
+                    self.visit_expr_mut(&mut unary.expr);
+                    let ptr_expr = &unary.expr;
+                    let rhs_expr = &assign.right;
+                    *expr = parse_quote! {
+                        {
+                            let __cuda_verify_val = #rhs_expr;
+                            let __cuda_verify_ptr = #ptr_expr;
+                            unsafe { *__cuda_verify_ptr = __cuda_verify_val; }
+                        }
+                    };
+                    return;
+                }
             }
             if let Expr::RawAddr(raw) = expr
                 && self.is_verified_shared_index(&raw.expr)
+                && let Expr::Index(idx) = peel_group_mut(&mut raw.expr)
             {
-                self.in_unsafe = true;
-                if let Expr::Index(idx) = &mut *raw.expr {
-                    visit_mut::visit_expr_mut(self, &mut idx.index);
-                }
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
+                self.visit_expr_mut(&mut idx.index);
+                let arr = &idx.expr;
+                let index_expr = &idx.index;
+                let mutability = &raw.mutability;
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_idx = #index_expr;
+                        unsafe { &raw #mutability #arr[__cuda_verify_idx] }
+                    }
+                };
                 return;
             }
-            if self.is_verified_shared_index(expr) {
-                self.in_unsafe = true;
-                if let Expr::Index(idx) = expr {
-                    visit_mut::visit_expr_mut(self, &mut idx.index);
+            if let Expr::Reference(refer) = expr
+                && self.is_verified_shared_index(&refer.expr)
+                && let Expr::Index(idx) = peel_group_mut(&mut refer.expr)
+            {
+                self.visit_expr_mut(&mut idx.index);
+                let arr = &idx.expr;
+                let index_expr = &idx.index;
+                let mutability = &refer.mutability;
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_idx = #index_expr;
+                        unsafe { &#mutability #arr[__cuda_verify_idx] }
+                    }
+                };
+                return;
+            }
+            if let Expr::MethodCall(mc) = expr
+                && self.is_verified_shared_index(&mc.receiver)
+                && (matches!(
+                    mc.method.to_string().as_str(),
+                    "load" | "store" | "swap" | "compare_exchange" | "compare_exchange_weak"
+                ) || mc.method.to_string().starts_with("fetch_"))
+                && let Expr::Index(idx) = peel_group_mut(&mut mc.receiver)
+            {
+                self.visit_expr_mut(&mut idx.index);
+                for arg in &mut mc.args {
+                    self.visit_expr_mut(arg);
                 }
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
+                let arr = idx.expr.clone();
+                let index_expr = idx.index.clone();
+                let method = mc.method.clone();
+                let turbofish = mc.turbofish.clone();
+                let mut arg_bindings: Vec<Stmt> = Vec::with_capacity(mc.args.len());
+                let mut arg_idents: Vec<Ident> = Vec::with_capacity(mc.args.len());
+                for (i, arg_expr) in mc.args.iter().enumerate() {
+                    let arg_id = Ident::new(
+                        &format!("__cuda_verify_arg_{i}"),
+                        proc_macro2::Span::call_site(),
+                    );
+                    arg_bindings.push(parse_quote! {
+                        let #arg_id = #arg_expr;
+                    });
+                    arg_idents.push(arg_id);
+                }
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_idx = #index_expr;
+                        #(#arg_bindings)*
+                        (unsafe { &#arr[__cuda_verify_idx] }).#method #turbofish (#(#arg_idents),*)
+                    }
+                };
+                return;
+            }
+            if self.is_verified_shared_index(expr)
+                && let Expr::Index(idx) = peel_group_mut(expr)
+            {
+                self.visit_expr_mut(&mut idx.index);
+                let arr = idx.expr.clone();
+                let index_expr = idx.index.clone();
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_idx = #index_expr;
+                        unsafe { #arr[__cuda_verify_idx] }
+                    }
+                };
                 return;
             }
             if let Expr::Unary(unary) = expr
                 && matches!(unary.op, syn::UnOp::Deref(_))
                 && expr_targets_static(&unary.expr, &self.verified_shared)
             {
-                self.in_unsafe = true;
-                visit_mut::visit_expr_mut(self, &mut unary.expr);
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
+                self.visit_expr_mut(&mut unary.expr);
+                let ptr_expr = &unary.expr;
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_ptr = #ptr_expr;
+                        unsafe { *__cuda_verify_ptr }
+                    }
+                };
                 return;
             }
             if let Expr::MethodCall(mc) = expr
@@ -444,26 +753,46 @@ impl VisitMut for VerifiedSharedArrayRewriter {
                 && (expr_targets_static(&mc.receiver, &self.verified_shared)
                     || expr_targets_static(&mc.receiver, &self.barrier_statics))
             {
-                self.in_unsafe = true;
-                visit_mut::visit_expr_mut(self, &mut mc.receiver);
+                self.visit_expr_mut(&mut mc.receiver);
                 for arg in &mut mc.args {
-                    visit_mut::visit_expr_mut(self, arg);
+                    self.visit_expr_mut(arg);
                 }
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
+                let recv = &mc.receiver;
+                let off = &mc.args[0];
+                *expr = parse_quote! {
+                    {
+                        let __cuda_verify_ptr = #recv;
+                        let __cuda_verify_off = #off;
+                        unsafe { __cuda_verify_ptr.add(__cuda_verify_off) }
+                    }
+                };
                 return;
             }
-            if self.is_verified_async_barrier_call(expr) {
-                self.in_unsafe = true;
-                if let Expr::Call(call_expr) = expr {
-                    for arg in &mut call_expr.args {
-                        visit_mut::visit_expr_mut(self, arg);
-                    }
+            if self.is_verified_async_barrier_call(expr)
+                && let Expr::Call(call_expr) = peel_group_mut(expr)
+            {
+                for arg in &mut call_expr.args {
+                    self.visit_expr_mut(arg);
                 }
-                self.in_unsafe = false;
-                let inner = expr.clone();
-                *expr = parse_quote! { unsafe { #inner } };
+                let func = call_expr.func.clone();
+                let mut arg_bindings: Vec<Stmt> = Vec::with_capacity(call_expr.args.len());
+                let mut arg_idents: Vec<Ident> = Vec::with_capacity(call_expr.args.len());
+                for (idx, arg_expr) in call_expr.args.iter().enumerate() {
+                    let arg_id = Ident::new(
+                        &format!("__cuda_verify_arg_{idx}"),
+                        proc_macro2::Span::call_site(),
+                    );
+                    arg_bindings.push(parse_quote! {
+                        let #arg_id = #arg_expr;
+                    });
+                    arg_idents.push(arg_id);
+                }
+                *expr = parse_quote! {
+                    {
+                        #(#arg_bindings)*
+                        unsafe { (#func)(#(#arg_idents),*) }
+                    }
+                };
                 return;
             }
         }
@@ -524,6 +853,7 @@ fn rewrite_verified_shared_accesses(
     let mut rewriter = VerifiedSharedArrayRewriter {
         verified_shared,
         barrier_statics,
+        uniform_barriers: args.uniform_barriers.is_some(),
         tmem_lifecycle: args.tmem_lifecycle.is_some(),
         in_unsafe: false,
     };
@@ -655,10 +985,34 @@ fn build_verify_marker_stmts(
     params: &[CudaModuleParam],
     shared_statics: &[Ident],
 ) -> syn::Result<Vec<Stmt>> {
+    for param in params {
+        if matches!(param.device_ty, Type::Ptr(_)) {
+            return Err(syn::Error::new(
+                param.name.span(),
+                format!(
+                    "raw pointer parameter `{}` is forbidden in `#[verify]` kernels; use `&[T]`, `&mut [T]`, `DisjointSlice<T>`, or `#[grid_constant] &TmaDescriptor`",
+                    param.name
+                ),
+            ));
+        }
+    }
     validate_mutable_slice_verify_coverage(Some(args), params)?;
     let mut stmts = Vec::new();
     for ident in &args.no_oob_idx {
         if let Some(shared_idx) = shared_statics.iter().position(|name| name == ident) {
+            stmts.push(parse_quote! {
+                const _: () = {
+                    fn __assert_verified_shared_element<
+                        T: ::cuda_device::shared::VerifiedSharedElement,
+                        const N: usize,
+                        const A: usize,
+                    >(
+                        _: *const ::cuda_device::SharedArray<T, N, A>,
+                    ) {
+                    }
+                    let _ = || __assert_verified_shared_element(&raw const #ident);
+                };
+            });
             stmts.push(parse_quote! {
                 ::cuda_device::thread::__verify_no_oob_shared_config::<#shared_idx>();
             });
@@ -683,13 +1037,21 @@ fn build_verify_marker_stmts(
     }
     for ident in &args.no_data_race {
         if let Some(shared_idx) = shared_statics.iter().position(|name| name == ident) {
+            if args.uniform_barriers.is_none() {
+                return Err(syn::Error::new(
+                    ident.span(),
+                    format!(
+                        "`no_data_race({ident})` on a `SharedArray` requires `uniform_barriers`"
+                    ),
+                ));
+            }
             stmts.push(parse_quote! {
                 ::cuda_device::thread::__verify_no_data_race_config::<#shared_idx>();
             });
         } else {
             let index = resolve_verify_slice_param(ident, params, true, "no_data_race")?;
             stmts.push(parse_quote! {
-                ::cuda_device::thread::__verify_disjoint_writes_config::<#index>();
+                ::cuda_device::thread::__verify_no_global_race_config::<#index>();
             });
         }
     }
@@ -800,10 +1162,18 @@ mod tests {
         let tiled_args: VerifyArgs =
             syn::parse_str("no_oob_idx(TILE_A), no_data_race(TILE_A), uniform_barriers").unwrap();
         let markers = build_verify_marker_stmts(&tiled_args, &params, &shared).unwrap();
-        assert_eq!(markers.len(), 3);
+        assert_eq!(markers.len(), 4);
 
-        // `rewrite_verified_shared_accesses` must wrap `g2s` TMA copies on verified `TILE_A`
-        // + `BAR`, while leaving unverified `OTHER_TILE` and `s2g` TMA copies unwrapped.
+        // `no_data_race(TILE_A)` without `uniform_barriers` must be rejected.
+        let no_uniform: VerifyArgs =
+            syn::parse_str("no_oob_idx(TILE_A), no_data_race(TILE_A)").unwrap();
+        let Err(err) = build_verify_marker_stmts(&no_uniform, &params, &shared) else {
+            panic!("no_data_race on SharedArray needs uniform_barriers");
+        };
+        assert!(err.to_string().contains("requires `uniform_barriers`"));
+
+        // `rewrite_verified_shared_accesses` must wrap `g2s` and `s2g` TMA copies on verified
+        // `TILE_A` while leaving unverified `OTHER_TILE` copies unwrapped.
         let mut async_fn: ItemFn = parse_quote! {
             pub fn async_k(a: &[f32], mut c: DisjointSlice<f32>) {
                 static mut TILE_A: SharedArray<f32, 4096, 128> = SharedArray::UNINIT;
@@ -812,6 +1182,7 @@ mod tests {
                 cp_async_bulk_tensor_2d_g2s_cta(&raw mut TILE_A as *mut u8, tmap, 0, 0, &raw mut BAR);
                 cp_async_bulk_tensor_2d_g2s_cta(&raw mut OTHER_TILE as *mut u8, tmap, 0, 0, &raw mut BAR);
                 cp_async_bulk_tensor_2d_s2g(&raw const TILE_A as *const u8, tmap, 0, 0);
+                cp_async_bulk_tensor_2d_s2g(&raw const OTHER_TILE as *const u8, tmap, 0, 0);
             }
         };
         let shared_all = collect_shared_array_statics(&async_fn.block.stmts);
@@ -819,8 +1190,32 @@ mod tests {
         let rendered = quote!(#async_fn).to_string();
         assert_eq!(
             rendered.matches("unsafe").count(),
-            1,
-            "only verified g2s TMA copy on TILE_A should be wrapped in unsafe: {rendered}"
+            2,
+            "verified g2s and s2g TMA copies on TILE_A should be wrapped in unsafe (leaving OTHER_TILE unwrapped): {rendered}"
+        );
+
+        // Manual `unsafe` blocks and raw pointer parameters on `#[verify]` kernels must be rejected.
+        let mut manual_unsafe_fn: ItemFn = parse_quote! {
+            pub fn bad_unsafe_k(a: &[f32], mut c: DisjointSlice<f32>) {
+                unsafe { *c.as_mut_ptr() = 1.0; }
+            }
+        };
+        let err = resolve_and_inject_verify_markers(&tiled_args, &params, &mut manual_unsafe_fn)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("manual `unsafe` blocks are forbidden")
+        );
+
+        let raw_ptr_fn: ItemFn = parse_quote! {
+            pub fn bad_ptr_k(p: *mut f32) {}
+        };
+        let raw_params = standalone_requires_params(&raw_ptr_fn).expect("raw params");
+        let empty_verify: VerifyArgs = syn::parse_str("uniform_barriers").unwrap();
+        let err = build_verify_marker_stmts(&empty_verify, &raw_params, &[]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("raw pointer parameter `p` is forbidden")
         );
 
         // `tmem_lifecycle(a)` with arguments must be rejected.
@@ -877,8 +1272,8 @@ mod tests {
         let rendered_tmem = quote!(#tmem_fn).to_string();
         assert_eq!(
             rendered_tmem.matches("unsafe").count(),
-            7,
-            "expected 7 scoped tcgen05/cvta calls wrapped in unsafe (leaving OTHER_TILE and OTHER_BAR unwrapped): {rendered_tmem}"
+            8,
+            "expected 1 TMEM_ADDR[0] index + 7 scoped tcgen05/cvta calls wrapped in isolated unsafe blocks (leaving OTHER_TILE and OTHER_BAR unwrapped): {rendered_tmem}"
         );
 
         // Stage 8: `SharedArray<Barrier, 4, 8>` listed in `no_oob_idx(...)` lifts indexed
@@ -903,8 +1298,105 @@ mod tests {
         let rendered_ring = quote!(#ring_fn).to_string();
         assert_eq!(
             rendered_ring.matches("unsafe").count(),
-            3,
-            "expected 3 FULL_BAR mbarrier calls wrapped in unsafe while leaving UNVERIFIED_BAR unwrapped: {rendered_ring}"
+            6,
+            "expected 3 FULL_BAR[0] index + 3 mbarrier calls wrapped in isolated unsafe blocks while leaving UNVERIFIED_BAR unwrapped: {rendered_ring}"
+        );
+        assert!(
+            !rendered_ring.contains("unsafe { mbarrier_init (& raw mut UNVERIFIED_BAR"),
+            "UNVERIFIED_BAR must never be wrapped in unsafe: {rendered_ring}"
+        );
+
+        // Hygiene: user subexpressions inside `TILE_A[idx_fn()] = val_fn()` and call arguments
+        // must be evaluated OUTSIDE `unsafe { ... }` so unverified `unsafe` calls still fail rustc.
+        let mut hygiene_fn: ItemFn = parse_quote! {
+            pub fn hygiene_k(a: &[f32], mut c: DisjointSlice<f32>) {
+                static mut TILE_A: SharedArray<f32, 64> = SharedArray::UNINIT;
+                static mut BAR: Barrier = Barrier::UNINIT;
+                TILE_A[danger_idx()] = danger_rhs();
+                let _x = TILE_A[danger_read_idx()];
+                mbarrier_init(&raw mut BAR, danger_count());
+            }
+        };
+        let h_shared = collect_shared_array_statics(&hygiene_fn.block.stmts);
+        rewrite_verified_shared_accesses(&tiled_args, &h_shared, &mut hygiene_fn.block.stmts);
+        for stmt in &hygiene_fn.block.stmts {
+            let s = quote!(#stmt).to_string();
+            if let Some((_, after_unsafe)) = s.split_once("unsafe") {
+                assert!(
+                    !after_unsafe.contains("danger_"),
+                    "user subexpression leaked inside `unsafe` block: {s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn encode_requires_step_markers_handles_scalars_slices_arith_and_all_cmps() {
+        let func: ItemFn = parse_quote! {
+            pub fn k(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>, n: u32, m: Uniform<u32>) {}
+        };
+        let params = standalone_requires_params(&func).expect("params");
+        let parse_rels = |src: &str| -> Vec<Expr> {
+            let args: crate::cuda_module::contract::LaunchContractArgs =
+                syn::parse_str(&format!("domain = 1, requires = ({src})")).unwrap();
+            args.requires
+        };
+
+        // Slice-length & scalar relations: `a.len() == c.len()` and `b.len() >= n`.
+        let steps = encode_requires_step_markers(
+            &parse_rels("a.len() == c.len(), (b.len()) >= (n)"),
+            &params,
+        );
+        assert_eq!(
+            steps,
+            vec![
+                (REQ_STEP_SLICE_LEN, 0),
+                (REQ_STEP_SLICE_LEN, 2),
+                (REQ_STEP_CMP, 4),
+                (REQ_STEP_SLICE_LEN, 1),
+                (REQ_STEP_SCALAR, 3),
+                (REQ_STEP_CMP, 0),
+            ]
+        );
+
+        // Linear & product expressions (`c.len() >= 4 * a.len()`, `a.len() >= (n - 1) * m + 2`, `n != 0`).
+        let arith_steps = encode_requires_step_markers(
+            &parse_rels("c.len() >= 4 * a.len(), a.len() >= (n - 1) * m + 2, n != 0"),
+            &params,
+        );
+        assert_eq!(
+            arith_steps,
+            vec![
+                (REQ_STEP_SLICE_LEN, 2),
+                (REQ_STEP_CONST, 4),
+                (REQ_STEP_SLICE_LEN, 0),
+                (REQ_STEP_BINOP, 2),
+                (REQ_STEP_CMP, 0),
+                (REQ_STEP_SLICE_LEN, 0),
+                (REQ_STEP_SCALAR, 3),
+                (REQ_STEP_CONST, 1),
+                (REQ_STEP_BINOP, 1),
+                (REQ_STEP_SCALAR, 4),
+                (REQ_STEP_BINOP, 2),
+                (REQ_STEP_CONST, 2),
+                (REQ_STEP_BINOP, 0),
+                (REQ_STEP_CMP, 0),
+                (REQ_STEP_SCALAR, 3),
+                (REQ_STEP_CONST, 0),
+                (REQ_STEP_CMP, 5),
+            ]
+        );
+
+        // Duplicate relations are deduplicated.
+        let dedup =
+            encode_requires_step_markers(&parse_rels("a.len() >= n, a.len() >= n"), &params);
+        assert_eq!(
+            dedup,
+            vec![
+                (REQ_STEP_SLICE_LEN, 0),
+                (REQ_STEP_SCALAR, 3),
+                (REQ_STEP_CMP, 0),
+            ]
         );
     }
 }

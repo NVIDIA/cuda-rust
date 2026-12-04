@@ -33,6 +33,7 @@ pub(crate) struct CudaModuleKernel {
     pub(super) params: Vec<CudaModuleParam>,
     pub(super) cluster_dim: Option<(u32, u32, u32)>,
     pub(super) cooperative: bool,
+    pub(super) programmatic_dependent_launch: bool,
     pub(super) launch_contract: Option<CudaModuleLaunchContract>,
     /// Output slice parameters declared in `#[verify(writes_all_elems(...))]`,
     /// checked at host launch time via `param.len() <= grid.x * block.x`.

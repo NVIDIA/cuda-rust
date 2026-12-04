@@ -972,7 +972,8 @@ fn clear_cache_contents(cache_dir: &Path) {
 /// Rebuild the backend for the project in `project_dir` (external projects):
 /// from the commit its cuda-oxide dependency resolves to, in place for a path
 /// dependency, or from a fresh `main` clone without any dependency. The shared
-/// cache is cleared first whenever the project uses it.
+/// cache is cleared first whenever the project uses it. Also prebuilds the
+/// Lean 4 proof library (`oxide-proofs-preview`) when `lake` is installed.
 ///
 /// Returns the path to the freshly built `.so`.
 pub fn refresh_cached_backend(project_dir: &Path) -> PathBuf {
@@ -983,7 +984,124 @@ pub fn refresh_cached_backend(project_dir: &Path) -> PathBuf {
     if clears_cache {
         let _ = clear_cached_backend();
     }
-    backend_for_dependency(source)
+    let dep_codegen_crate = source.as_ref().map(DependencySource::codegen_crate);
+    let so_path = backend_for_dependency(source);
+    if let Some(codegen_crate) = dep_codegen_crate
+        .or_else(|| cache_directory().map(|dir| codegen_crate_path(&dir.join("src"))))
+    {
+        prebuild_lean_proofs_for_codegen_crate(&codegen_crate);
+    }
+    so_path
+}
+
+/// Locate the `oxide-proofs-preview` Lean 4 package directory sibling to
+/// `crates/rustc-codegen-cuda` inside a SIMT workspace or checkout.
+pub fn lean_package_dir_for_codegen_crate(codegen_crate: &Path) -> Option<PathBuf> {
+    let candidate = codegen_crate
+        .parent()?
+        .parent()?
+        .join("oxide-proofs-preview");
+    (candidate.join("lakefile.toml").is_file() || candidate.join("lakefile.lean").is_file())
+        .then_some(candidate)
+}
+
+/// Locate the `lake` executable on `paths` (`PATH`) or inside `elan_home` /
+/// `~/.elan/bin` when Lean 4 is installed on the host.
+pub(crate) fn find_lake_executable_with_env(
+    paths: Option<&OsStr>,
+    elan_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let lake_name = if cfg!(windows) { "lake.exe" } else { "lake" };
+    if let Some(paths) = paths {
+        for dir in std::env::split_paths(paths) {
+            let candidate = dir.join(lake_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let elan_dir = elan_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".elan")))?;
+    let candidate = elan_dir.join("bin").join(lake_name);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Outcome of prebuilding `oxide-proofs-preview` with `lake build`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeanPrebuildOutcome {
+    /// No `oxide-proofs-preview` directory or `lake` executable was found.
+    Skipped,
+    /// `lake build` succeeded in `lean_dir`.
+    Built(PathBuf),
+    /// `lake build` returned an error (non-fatal during `setup` / `update`).
+    Failed { lean_dir: PathBuf, reason: String },
+}
+
+/// Run `lake build` in the `oxide-proofs-preview` directory corresponding to
+/// `codegen_crate` when `lake` is available.
+pub(crate) fn prebuild_lean_proofs_with_lake(
+    codegen_crate: &Path,
+    lake: Option<&Path>,
+) -> LeanPrebuildOutcome {
+    let (Some(lean_dir), Some(lake)) = (lean_package_dir_for_codegen_crate(codegen_crate), lake)
+    else {
+        return LeanPrebuildOutcome::Skipped;
+    };
+    match Command::new(lake)
+        .arg("build")
+        .current_dir(&lean_dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => LeanPrebuildOutcome::Built(lean_dir),
+        Ok(output) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            LeanPrebuildOutcome::Failed {
+                lean_dir,
+                reason: combined.trim().to_string(),
+            }
+        }
+        Err(error) => LeanPrebuildOutcome::Failed {
+            lean_dir,
+            reason: error.to_string(),
+        },
+    }
+}
+
+/// Prebuild the Lean 4 formal-verification library (`oxide-proofs-preview`)
+/// during `cargo oxide setup` / `cargo oxide update` when `lake` is installed.
+///
+/// Lean 4 is only needed for `#[verify(...)]` kernels, so missing `lake` is a
+/// silent no-op and a failed `lake build` emits a warning without aborting
+/// Rust backend setup.
+pub fn prebuild_lean_proofs_for_codegen_crate(codegen_crate: &Path) {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let lake = find_lake_executable_with_env(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ELAN_HOME").as_deref(),
+        home.as_deref(),
+    );
+    if lake.is_some() && lean_package_dir_for_codegen_crate(codegen_crate).is_some() {
+        println!();
+        println!("Building Lean 4 proof library (oxide-proofs-preview)...");
+    }
+    match prebuild_lean_proofs_with_lake(codegen_crate, lake.as_deref()) {
+        LeanPrebuildOutcome::Skipped => {}
+        LeanPrebuildOutcome::Built(lean_dir) => {
+            println!("✓ Lean 4 proof library ready: {}", lean_dir.display());
+        }
+        LeanPrebuildOutcome::Failed { lean_dir, reason } => {
+            eprintln!(
+                "Warning: `lake build` failed in {} (only needed for #[verify] kernels): {reason}",
+                lean_dir.display()
+            );
+        }
+    }
 }
 
 /// The dependency a refresh of `project_dir` rebuilds from, and whether the
@@ -1786,8 +1904,12 @@ mod tests {
     /// cargo-oxide builds or looks for `librustc_codegen_cuda.so`.
     #[test]
     fn backend_build_command_isolates_target_dir_and_forces_the_host() {
-        let command =
-            backend_build_command_in(Path::new("/tmp/codegen"), None, Some("/tmp/rustc/lib"));
+        let root = tempdir();
+        let codegen = root.join("codegen");
+        let rustc_lib = root.join("rustc").join("lib");
+        let target_dir = codegen.join("target");
+        let rustc_lib_str = rustc_lib.to_string_lossy().into_owned();
+        let command = backend_build_command_in(&codegen, None, Some(&rustc_lib_str));
 
         let cargo_target_dir = command
             .get_envs()
@@ -1818,20 +1940,18 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
+        let target_dir_arg = target_dir.to_string_lossy().into_owned();
 
-        assert_eq!(
-            cargo_target_dir.flatten(),
-            Some(OsStr::new("/tmp/codegen/target"))
-        );
+        assert_eq!(cargo_target_dir.flatten(), Some(target_dir.as_os_str()));
         assert_eq!(cargo_build_target, Some(None));
-        assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/codegen")));
+        assert_eq!(command.get_current_dir(), Some(codegen.as_path()));
         assert!(
             args.windows(2)
                 .any(|args| args == ["--target", "host-tuple"])
         );
         assert!(
             args.windows(2)
-                .any(|args| args == ["--target-dir", "/tmp/codegen/target"])
+                .any(|args| args[0] == "--target-dir" && args[1] == target_dir_arg)
         );
         assert!(
             args.iter()
@@ -1936,15 +2056,18 @@ mod tests {
     #[test]
     fn clear_cache_contents_removes_so_src_tree_and_commit_record() {
         let dir = tempdir();
+        let host_backend = dir.join(backend_filename_for_target(&active_host_target()));
         let so = dir.join("librustc_codegen_cuda.so");
         let src = dir.join("src/crates/rustc-codegen-cuda");
         std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&host_backend, b"old").unwrap();
         std::fs::write(&so, b"old").unwrap();
         std::fs::write(src.join("lib.rs"), b"fn main() {}").unwrap();
         std::fs::write(dir.join(SOURCE_REV_FILE), "aaaa1111").unwrap();
 
         clear_cache_contents(&dir);
 
+        assert!(!host_backend.exists());
         assert!(!so.exists());
         assert!(!dir.join("src").exists());
         assert!(
@@ -2217,7 +2340,7 @@ mod tests {
 
         assert_eq!(
             installed,
-            cache.join("librustc_codegen_cuda.so"),
+            cache.join(backend_filename_for_target(&active_host_target())),
             "the backend must land under the cache directory"
         );
         assert_eq!(
@@ -2244,7 +2367,8 @@ mod tests {
         let dir = tempdir();
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::write(cache.join("librustc_codegen_cuda.so"), b"stale").unwrap();
+        let cached_name = backend_filename_for_target(&active_host_target());
+        std::fs::write(cache.join(&cached_name), b"stale").unwrap();
 
         let source = dir.join("built.so");
         std::fs::write(&source, b"fresh").unwrap();
@@ -2406,7 +2530,8 @@ mod tests {
     fn a_failed_rename_removes_the_temporary_copy() {
         let dir = tempdir();
         let cache = dir.join("cache");
-        std::fs::create_dir_all(cache.join("librustc_codegen_cuda.so").join("occupied")).unwrap();
+        let cached_name = backend_filename_for_target(&active_host_target());
+        std::fs::create_dir_all(cache.join(cached_name).join("occupied")).unwrap();
         let source = dir.join("built.so");
         std::fs::write(&source, b"built").unwrap();
 
@@ -2564,7 +2689,7 @@ mod tests {
         };
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_filename_for_target(&active_host_target()));
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         std::fs::write(dir.join(TOOLCHAIN_FINGERPRINT_FILE), fp).unwrap();
         std::fs::write(dir.join(TOOLCHAIN_HEAL_MARKER_FILE), "stale heal memory").unwrap();
@@ -2721,7 +2846,7 @@ mod tests {
     fn dependency_mismatch_keeps_the_old_cache_until_replaced() {
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_filename_for_target(&active_host_target()));
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         std::fs::write(dir.join(SOURCE_REV_FILE), "aaaa1111\n").unwrap();
 
@@ -2759,7 +2884,7 @@ mod tests {
         };
         let year = Duration::from_secs(365 * 24 * 60 * 60);
         let dir = tempdir();
-        let so = dir.join("librustc_codegen_cuda.so");
+        let so = dir.join(backend_filename_for_target(&active_host_target()));
         write_with_mtime(&so, b"built", SystemTime::now() + year);
         let recorded = "rustc 0.0.0 (deadbeef 1970-01-01)";
         std::fs::write(dir.join(TOOLCHAIN_FINGERPRINT_FILE), recorded).unwrap();
@@ -2802,36 +2927,34 @@ mod tests {
     /// Cargo's checkout; the in-repo default stays `<crate>/target`.
     #[test]
     fn backend_build_command_honours_a_target_dir_override() {
-        let command = backend_build_command_in(
-            Path::new("/tmp/codegen"),
-            Some(Path::new("/tmp/cache/target")),
-            None,
-        );
+        let dir = tempdir();
+        let codegen = dir.join("codegen");
+        let target = dir.join("cache").join("target");
+        let target_arg = target.to_string_lossy().into_owned();
+        let default_target_arg = codegen.join("target").to_string_lossy().into_owned();
+        let command = backend_build_command_in(&codegen, Some(&target), None);
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert!(
             args.windows(2)
-                .any(|args| args == ["--target-dir", "/tmp/cache/target"])
+                .any(|args| args[0] == "--target-dir" && args[1] == target_arg)
         );
         let cargo_target_dir = command
             .get_envs()
             .find_map(|(key, value)| (key == OsStr::new("CARGO_TARGET_DIR")).then_some(value));
-        assert_eq!(
-            cargo_target_dir.flatten(),
-            Some(OsStr::new("/tmp/cache/target"))
-        );
-        assert_eq!(command.get_current_dir(), Some(Path::new("/tmp/codegen")));
+        assert_eq!(cargo_target_dir.flatten(), Some(target.as_os_str()));
+        assert_eq!(command.get_current_dir(), Some(codegen.as_path()));
 
-        let default = backend_build_command_in(Path::new("/tmp/codegen"), None, None);
+        let default = backend_build_command_in(&codegen, None, None);
         let args = default
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
         assert!(
             args.windows(2)
-                .any(|args| args == ["--target-dir", "/tmp/codegen/target"])
+                .any(|args| args[0] == "--target-dir" && args[1] == default_target_arg)
         );
     }
 
@@ -3221,7 +3344,9 @@ mod tests {
 
     /// Names in `cache` other than the backend and the two records beside it.
     fn unexpected_cache_entries(cache: &Path) -> Vec<String> {
+        let backend_filename = backend_filename_for_target(&active_host_target());
         let known = [
+            backend_filename.as_str(),
             "librustc_codegen_cuda.so",
             TOOLCHAIN_FINGERPRINT_FILE,
             SOURCE_REV_FILE,

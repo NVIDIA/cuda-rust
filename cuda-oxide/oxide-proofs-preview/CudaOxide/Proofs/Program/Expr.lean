@@ -26,6 +26,8 @@ inductive SymInt where
   | ctaidX
   /-- Hardware `blockIdx.y`. -/
   | ctaidY
+  /-- Hardware 32-bit `gridDim.{x, y, z}` (`dim = 0, 1, 2`). -/
+  | nctaid (dim : Nat)
   /-- 64-bit 1D global thread index `(bx * blockDimX + tx) % 2^64`. -/
   | index1D (blockDimX : Nat)
   /-- Scalar kernel parameter `param`. -/
@@ -50,6 +52,8 @@ inductive SymBool where
   | lit (b : Bool)
   /-- Hardware `mbarrier_try_wait_parity(&BAR[slot], parity)` ready predicate on `(barId, slot)`. -/
   | mbarReady (barId : Nat) (slot : SymInt)
+  /-- Hardware `elect.sync` warp-leader predicate (`lane == env.electLane warp % 32`). -/
+  | warpElect (blockDimX : Nat)
   /-- Integer comparison `evalCmpOp op lhs rhs`. -/
   | cmp (op : CmpOp) (lhs rhs : SymInt)
   /-- Logical negation `!p`. -/
@@ -68,7 +72,7 @@ mutual
 def SymInt.beq : SymInt → SymInt → Bool
   | .const a, .const b => a == b
   | .tidX, .tidX | .tidY, .tidY | .ctaidX, .ctaidX | .ctaidY, .ctaidY => true
-  | .index1D a, .index1D b | .paramScalar a, .paramScalar b | .sliceLen a, .sliceLen b => a == b
+  | .nctaid a, .nctaid b | .index1D a, .index1D b | .paramScalar a, .paramScalar b | .sliceLen a, .sliceLen b => a == b
   | .havoc v1 w1, .havoc v2 w2 | .opaqueUint v1 w1, .opaqueUint v2 w2 => v1 == v2 && w1 == w2
   | .binOp o1 w1 l1 r1, .binOp o2 w2 l2 r2 =>
       o1 == o2 && w1 == w2 && SymInt.beq l1 l2 && SymInt.beq r1 r2
@@ -81,6 +85,7 @@ def SymInt.beq : SymInt → SymInt → Bool
 def SymBool.beq : SymBool → SymBool → Bool
   | .lit a, .lit b => a == b
   | .mbarReady b1 s1, .mbarReady b2 s2 => b1 == b2 && SymInt.beq s1 s2
+  | .warpElect d1, .warpElect d2 => d1 == d2
   | .cmp o1 l1 r1, .cmp o2 l2 r2 => o1 == o2 && SymInt.beq l1 l2 && SymInt.beq r1 r2
   | .not p1, .not p2 => SymBool.beq p1 p2
   | .and p1 q1, .and p2 q2 | .or p1 q1, .or p2 q2 => SymBool.beq p1 p2 && SymBool.beq q1 q2
@@ -97,7 +102,7 @@ mutual
 theorem symInt_beq_refl : ∀ a : SymInt, SymInt.beq a a = true
   | .const _ => by simp [SymInt.beq]
   | .tidX | .tidY | .ctaidX | .ctaidY => rfl
-  | .index1D _ | .paramScalar _ | .sliceLen _ => by simp [SymInt.beq]
+  | .nctaid _ | .index1D _ | .paramScalar _ | .sliceLen _ => by simp [SymInt.beq]
   | .havoc _ _ | .opaqueUint _ _ => by simp [SymInt.beq]
   | .binOp _ _ l r => by simp [SymInt.beq, symInt_beq_refl l, symInt_beq_refl r]
   | .intCast _ s => by simp [SymInt.beq, symInt_beq_refl s]
@@ -106,6 +111,7 @@ theorem symInt_beq_refl : ∀ a : SymInt, SymInt.beq a a = true
 theorem symBool_beq_refl : ∀ p : SymBool, SymBool.beq p p = true
   | .lit _ => by simp [SymBool.beq]
   | .mbarReady _ s => by simp [SymBool.beq, symInt_beq_refl s]
+  | .warpElect _ => by simp [SymBool.beq]
   | .cmp _ l r => by simp [SymBool.beq, symInt_beq_refl l, symInt_beq_refl r]
   | .not p => by simp [SymBool.beq, symBool_beq_refl p]
   | .and p q | .or p q => by simp [SymBool.beq, symBool_beq_refl p, symBool_beq_refl q]
@@ -119,6 +125,7 @@ theorem symInt_eq_of_beq : (a b : SymInt) → SymInt.beq a b = true → a = b
   | .tidY, b, h => by cases b <;> simp [SymInt.beq] at h; rfl
   | .ctaidX, b, h => by cases b <;> simp [SymInt.beq] at h; rfl
   | .ctaidY, b, h => by cases b <;> simp [SymInt.beq] at h; rfl
+  | .nctaid _, b, h => by cases b <;> simp [SymInt.beq] at h; exact congrArg _ h
   | .index1D _, b, h => by cases b <;> simp [SymInt.beq] at h; exact congrArg _ h
   | .paramScalar _, b, h => by cases b <;> simp [SymInt.beq] at h; exact congrArg _ h
   | .sliceLen _, b, h => by cases b <;> simp [SymInt.beq] at h; exact congrArg _ h
@@ -143,6 +150,7 @@ theorem symBool_eq_of_beq : (p q : SymBool) → SymBool.beq p q = true → p = q
       cases q <;> simp [SymBool.beq] at h
       rename_i b2 s2
       rw [h.1, symInt_eq_of_beq s1 s2 h.2]
+  | .warpElect _, q, h => by cases q <;> simp [SymBool.beq] at h; exact congrArg _ h
   | .cmp _ l1 r1, q, h => by
       cases q <;> simp [SymBool.beq] at h
       rename_i o2 l2 r2
@@ -181,6 +189,7 @@ def SymInt.eval (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymInt 
   | .tidY => t.ty
   | .ctaidX => t.bx
   | .ctaidY => t.by_
+  | .nctaid d => wordMod 32 (env.nctaid d)
   | .index1D bdx => wordMod 64 (t.bx * bdx + t.tx)
   | .paramScalar p => env.scalar p
   | .sliceLen p => env.sliceLen p
@@ -194,6 +203,9 @@ def SymInt.eval (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymInt 
 def SymBool.eval (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) : SymBool → Bool
   | .lit b => b
   | .mbarReady barId slot => env.mbarFlag barId (slot.eval env t havoc)
+  | .warpElect bdx =>
+      let lin := t.ty * bdx + t.tx
+      decide (lin % 32 = env.electLane (lin / 32) % 32)
   | .cmp op a b => evalCmpOp op (a.eval env t havoc) (b.eval env t havoc)
   | .not p => !(p.eval env t havoc)
   | .and p q => p.eval env t havoc && q.eval env t havoc
@@ -204,7 +216,7 @@ end
 mutual
 /-- True when `SymInt` references no `.havoc` variable in `keys`. -/
 def SymInt.disjointHavoc (keys : List Nat) : SymInt → Bool
-  | .const _ | .tidX | .tidY | .ctaidX | .ctaidY | .index1D _ | .paramScalar _ | .sliceLen _ | .opaqueUint _ _ => true
+  | .const _ | .tidX | .tidY | .ctaidX | .ctaidY | .nctaid _ | .index1D _ | .paramScalar _ | .sliceLen _ | .opaqueUint _ _ => true
   | .havoc vid _ => !(keys.contains vid)
   | .binOp _ _ a b => a.disjointHavoc keys && b.disjointHavoc keys
   | .intCast _ s => s.disjointHavoc keys
@@ -212,7 +224,7 @@ def SymInt.disjointHavoc (keys : List Nat) : SymInt → Bool
 
 /-- True when `SymBool` references no `.havoc` variable in `keys`. -/
 def SymBool.disjointHavoc (keys : List Nat) : SymBool → Bool
-  | .lit _ => true
+  | .lit _ | .warpElect _ => true
   | .mbarReady _ s => s.disjointHavoc keys
   | .cmp _ a b => a.disjointHavoc keys && b.disjointHavoc keys
   | .not p => p.disjointHavoc keys
@@ -225,7 +237,7 @@ mutual
 theorem symInt_eval_congr {keys : List Nat} {env : InputEnv} {t : ThreadCtx}
     {h₁ h₂ : Nat → Nat} (hagree : ∀ k, k ∉ keys → h₁ k = h₂ k) :
     ∀ e : SymInt, e.disjointHavoc keys = true → e.eval env t h₁ = e.eval env t h₂
-  | .const _, _ | .tidX, _ | .tidY, _ | .ctaidX, _ | .ctaidY, _
+  | .const _, _ | .tidX, _ | .tidY, _ | .ctaidX, _ | .ctaidY, _ | .nctaid _, _
   | .index1D _, _ | .paramScalar _, _ | .sliceLen _, _ | .opaqueUint _ _, _ => rfl
   | .havoc vid _, hd => by
       simp only [SymInt.disjointHavoc, Bool.not_eq_true', List.contains_eq_mem,
@@ -246,7 +258,7 @@ theorem symInt_eval_congr {keys : List Nat} {env : InputEnv} {t : ThreadCtx}
 theorem symBool_eval_congr {keys : List Nat} {env : InputEnv} {t : ThreadCtx}
     {h₁ h₂ : Nat → Nat} (hagree : ∀ k, k ∉ keys → h₁ k = h₂ k) :
     ∀ p : SymBool, p.disjointHavoc keys = true → p.eval env t h₁ = p.eval env t h₂
-  | .lit _, _ => rfl
+  | .lit _, _ | .warpElect _, _ => rfl
   | .mbarReady _ s, hd => by
       simp only [SymBool.disjointHavoc] at hd
       simp only [SymBool.eval, symInt_eval_congr hagree s hd]
@@ -455,7 +467,7 @@ theorem hypImpliesAtomFuel_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
       · rename_i hm; exact directAtomMatch_sound hm hhyp
       · cases hyp with
         | lit b => cases b <;> simp [SymBool.eval] at hhyp himp
-        | mbarReady _ _ | ite _ _ _ => simp at himp
+        | mbarReady _ _ | warpElect _ | ite _ _ _ => simp at himp
         | and p q =>
             dsimp only at himp
             simp only [SymBool.eval, Bool.and_eq_true] at hhyp
@@ -534,7 +546,7 @@ theorem symImpliesTarget_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat →
       split at himp
       · rename_i ha; exact hypImpliesAtom_sound hyp ha hhyp
       · exact beq_iff_eq.mp himp
-  | .mbarReady _ _, want, himp => by
+  | .mbarReady _ _, want, himp | .warpElect _, want, himp => by
       unfold symImpliesTarget at himp
       split at himp
       · rename_i ha; exact hypImpliesAtom_sound hyp ha hhyp
@@ -626,7 +638,7 @@ theorem symImpliesValFuel_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
                 · exact symImpliesValFuel_sound fuel (by simp [SymBool.eval, hhyp.1, hq1]) target want h1
                 · exact symImpliesValFuel_sound fuel (by simp [SymBool.eval, hhyp.1, hq2]) target want h2
             | _ => contradiction
-        | lit _ | mbarReady _ _ | cmp _ _ _ | not _ | ite _ _ _ => contradiction
+        | lit _ | mbarReady _ _ | warpElect _ | cmp _ _ _ | not _ | ite _ _ _ => contradiction
 
 /-- Soundness of `symImpliesVal`. -/
 theorem symImpliesVal_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat}
@@ -663,7 +675,7 @@ theorem symIntEquivUnder_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat →
           simp [SymInt.eval, hc, symIntEquivUnder_sound hhyp tv act htv]
         · have hc := symImpliesVal_sound hhyp c false hcf
           simp [SymInt.eval, hc, symIntEquivUnder_sound hhyp fv act hfv]
-  | .const _, _, heq | .tidX, _, heq | .tidY, _, heq | .ctaidX, _, heq | .ctaidY, _, heq
+  | .const _, _, heq | .tidX, _, heq | .tidY, _, heq | .ctaidX, _, heq | .ctaidY, _, heq | .nctaid _, _, heq
   | .index1D _, _, heq | .paramScalar _, _, heq | .sliceLen _, _, heq | .havoc _ _, _, heq
   | .opaqueUint _ _, _, heq | .binOp _ _ _ _, _, heq | .intCast _ _, _, heq => by
       unfold symIntEquivUnder at heq
@@ -698,7 +710,7 @@ theorem symBoolEquivUnder_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
           simp [SymBool.eval, hc, symBoolEquivUnder_sound hhyp tb act htb]
         · have hc := symImpliesVal_sound hhyp c false hcf
           simp [SymBool.eval, hc, symBoolEquivUnder_sound hhyp fb act hfb]
-  | .lit _, _, heq | .mbarReady _ _, _, heq | .cmp _ _ _, _, heq | .not _, _, heq
+  | .lit _, _, heq | .mbarReady _ _, _, heq | .warpElect _, _, heq | .cmp _ _ _, _, heq | .not _, _, heq
   | .and _ _, _, heq | .or _ _, _, heq => by
       unfold symBoolEquivUnder at heq
       split at heq
@@ -917,6 +929,36 @@ theorem phaseSpec_disjoint_sound {ps1 ps2 : PhaseSpec} {p1 p2 : Nat}
     · subst hm2; exact hne hm1.2
   · rw [← hdisj.1.2] at hm2                               -- `.modGe` vs `.modGe` with equal modulus `m` and distinct residues `r1 != r2`
     exact hdisj.2 (hm1.2.symm.trans hm2.2)
+
+/-- Pairwise `(phaseSpec, warpPhaseSpec)` match against `(phase, warpPhase)`. -/
+def matchesPhasePair (pss : PhaseSpec × PhaseSpec) (phases : Nat × Nat) : Bool :=
+  pss.1.matchesPhase phases.1 && pss.2.matchesPhase phases.2
+
+/-- Soundness of stepping CTA `phase + 1` in `matchesPhasePair`. -/
+theorem matchesPhasePair_stepCta {pss : PhaseSpec × PhaseSpec} {phases : Nat × Nat}
+    (hm : matchesPhasePair pss phases = true) :
+    matchesPhasePair (pss.1.stepSync, pss.2) (phases.1 + 1, phases.2) = true := by
+  unfold matchesPhasePair at hm ⊢
+  rcases Bool.and_eq_true_iff.mp hm with ⟨hm1, hm2⟩
+  exact Bool.and_eq_true_iff.mpr ⟨phaseSpec_stepSync_sound hm1, hm2⟩
+
+/-- Soundness of stepping intra-warp `warpPhase + 1` in `matchesPhasePair`. -/
+theorem matchesPhasePair_stepWarp {pss : PhaseSpec × PhaseSpec} {phases : Nat × Nat}
+    (hm : matchesPhasePair pss phases = true) :
+    matchesPhasePair (pss.1, pss.2.stepSync) (phases.1, phases.2 + 1) = true := by
+  unfold matchesPhasePair at hm ⊢
+  rcases Bool.and_eq_true_iff.mp hm with ⟨hm1, hm2⟩
+  exact Bool.and_eq_true_iff.mpr ⟨hm1, phaseSpec_stepSync_sound hm2⟩
+
+/-- Soundness of pairwise subsumption on `(PhaseSpec × PhaseSpec)`. -/
+theorem matchesPhasePair_subsumes {dst src : PhaseSpec × PhaseSpec} {phases : Nat × Nat}
+    (h1 : dst.1.subsumes src.1 = true)
+    (h2 : dst.2.subsumes src.2 = true)
+    (hm : matchesPhasePair src phases = true) :
+    matchesPhasePair dst phases = true := by
+  unfold matchesPhasePair at hm ⊢
+  rcases Bool.and_eq_true_iff.mp hm with ⟨hm1, hm2⟩
+  exact Bool.and_eq_true_iff.mpr ⟨phaseSpec_subsumes_sound h1 hm1, phaseSpec_subsumes_sound h2 hm2⟩
 
 
 end CudaOxide.Proofs.Program

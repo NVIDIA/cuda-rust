@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use dialect_mir::types::MirStructType;
+use dialect_mir::types::{MirPtrType, MirStructType};
 use pliron::{
     attribute::AttributeDict,
     basic_block::BasicBlock,
@@ -77,12 +77,6 @@ impl BlockGraph {
             succs,
             pure_unreachable,
         }
-    }
-
-    /// Return the total number of basic blocks in the function region.
-    /// Entry block is always index `0` when non-empty.
-    pub(super) fn len(&self) -> usize {
-        self.blocks.len()
     }
 
     /// Look up the 0-based block index of `target` in `self.blocks`.
@@ -172,6 +166,35 @@ fn peel_single_field_structs(ctx: &Context, mut ty: TypeHandle) -> TypeHandle {
     ty
 }
 
+/// Compute the byte width of a `dialect-mir` element `TypeHandle` (`0` if unknown).
+/// Resolves integer bit widths (`u8..u128`), floats, and 1-field wrapper structs.
+pub(super) fn mir_type_elem_bytes(ctx: &Context, ty: TypeHandle) -> u64 {
+    let ty_handle = peel_single_field_structs(ctx, ty);
+    let ty_ref = ty_handle.deref(ctx);
+    if let Some(int_ty) = ty_ref.downcast_ref::<IntegerType>() {
+        u64::from(int_ty.width()).div_ceil(8)
+    } else if let Some(st) = ty_ref.downcast_ref::<MirStructType>()
+        && st.total_size > 0
+    {
+        st.total_size
+    } else {
+        match ty_handle.disp(ctx).to_string().trim() {
+            "builtin.fp16" | "builtin.bf16" | "mir.fp16" => 2,
+            "builtin.fp32" => 4,
+            "builtin.fp64" => 8,
+            _ => 0,
+        }
+    }
+}
+
+/// Extract the pointee byte width of a `MirPtrType` (`0` if not a `MirPtrType` or unknown).
+pub(super) fn ptr_pointee_elem_bytes(ctx: &Context, ptr_ty: TypeHandle) -> u64 {
+    ptr_ty
+        .deref(ctx)
+        .downcast_ref::<MirPtrType>()
+        .map_or(0, |pt| mir_type_elem_bytes(ctx, pt.pointee))
+}
+
 /// Compute the byte width of one element in a `mir.shared_alloc` operation (`0` if unknown).
 /// Resolves integer bit widths (`u8`, `u16`, `u32`, `u64`), floats, and 1-field wrapper structs.
 pub(super) fn shared_alloc_elem_bytes(ctx: &Context, op: &Operation) -> u64 {
@@ -180,21 +203,7 @@ pub(super) fn shared_alloc_elem_bytes(ctx: &Context, op: &Operation) -> u64 {
         .iter()
         .find(|(k, _)| k.to_string() == "elem_type")
         .and_then(|(_, v)| v.downcast_ref::<TypeAttr>())
-        .map(|ta| {
-            let ty_handle = peel_single_field_structs(ctx, ta.get_type(ctx));
-            let ty_ref = ty_handle.deref(ctx);
-            if let Some(int_ty) = ty_ref.downcast_ref::<IntegerType>() {
-                u64::from(int_ty.width()).div_ceil(8)
-            } else {
-                match ty_handle.disp(ctx).to_string().trim() {
-                    "builtin.fp16" | "builtin.bf16" => 2,
-                    "builtin.fp32" => 4,
-                    "builtin.fp64" => 8,
-                    _ => 0,
-                }
-            }
-        })
-        .unwrap_or(0)
+        .map_or(0, |ta| mir_type_elem_bytes(ctx, ta.get_type(ctx)))
 }
 
 /// Return true if `op` is a `mir.shared_alloc` for a scalar `static mut BAR: Barrier`.
@@ -238,6 +247,24 @@ pub(super) fn parse_tcgen05_ld_shape(opid: &str) -> Option<(u64, u64)> {
     }
 }
 
+/// Parse `(height_lanes, width_cols)` from an `nvvm.tcgen05_st_*` operation name.
+/// Covers `32x32b`, `16x64b`, `16x128b`, `16x256b`, and `16x32bx2` register store shapes.
+pub(super) fn parse_tcgen05_st_shape(opid: &str) -> Option<(u64, u64)> {
+    let rest = opid.strip_prefix("nvvm.tcgen05_st_")?;
+    let rest = rest.strip_suffix("_raw").unwrap_or(rest);
+    let rest = rest.strip_suffix("_unpack16").unwrap_or(rest);
+    let (shape_part, mult_part) = rest.split_once("_x")?;
+    let mult = mult_part.parse::<u64>().ok()?;
+    match shape_part {
+        "32x32b" => Some((32, mult)),
+        "16x64b" => Some((16, 2 * mult)),
+        "16x128b" => Some((16, 4 * mult)),
+        "16x256b" => Some((16, 8 * mult)),
+        "16x32bx2" => Some((32, mult)),
+        _ => None,
+    }
+}
+
 /// Parse `(height_lanes, width_cols)` from an `nvvm.tcgen05_cp_*` operation name.
 /// Covers 128-lane and warpx2/warpx4 SMEM-to-TMEM async matrix copy shapes.
 pub(super) fn parse_tcgen05_cp_shape(opid: &str) -> Option<(u64, u64)> {
@@ -251,16 +278,4 @@ pub(super) fn parse_tcgen05_cp_shape(opid: &str) -> Option<(u64, u64)> {
         "32x128b_warpx4" => Some((128, 4)),
         _ => None,
     }
-}
-
-/// Decode `(height_lanes, width_cols)` from a constant 32-bit `Tcgen05InstructionDescriptor`.
-/// Halves the per-CTA `M` lane height when `.cta_group::2` (`is_cg2`) is active.
-pub(super) fn decode_tcgen05_idesc_shape(raw: u128, is_cg2: bool) -> Option<(u64, u64)> {
-    let v = u32::try_from(raw).ok()?;
-    let n_dim = u64::from(((v >> 17) & 0x3F) * 8);
-    let m_full = u64::from(((v >> 24) & 0x1F) * 16);
-    if n_dim == 0 || m_full == 0 {
-        return None;
-    }
-    Some((if is_cg2 { m_full / 2 } else { m_full }, n_dim))
 }

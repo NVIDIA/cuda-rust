@@ -450,9 +450,9 @@ pub fn cuda_module(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// A factor may also be a typed `u32` policy constant, such as
-/// `#[unroll(P::UNROLL)]`. A generic expression currently requires Rust's
-/// `generic_const_exprs` feature. Partial factors must be in `2..=1024`; an
-/// invalid specialization fails compilation instead of becoming a no-op.
+/// `#[unroll(P::UNROLL)]`, which is evaluated for each specialization. Partial
+/// factors must be in `2..=1024`; an invalid specialization fails compilation
+/// instead of becoming a no-op.
 ///
 /// The pass currently recognizes explicit counted `while` loops and range `for`
 /// loops (`for i in a..b` and `(a..b).rev()`) over any integer counter,
@@ -598,9 +598,10 @@ pub fn constant(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// - First parameter (required): Maximum threads per block
 /// - Second parameter (optional): Minimum blocks per SM for occupancy hints
-/// - Both parameters may be typed `u32` const expressions. Expressions that
-///   depend on a generic parameter currently require Rust's
-///   `generic_const_exprs` feature.
+/// - Both parameters may be typed `u32` const expressions, including ones that
+///   depend on the kernel's generic parameters. Each is evaluated for every
+///   instance, and a maximum of zero fails compilation for the instance that
+///   has it.
 ///
 /// The first value is a maximum, not an exact launch shape. When a kernel also
 /// has `#[launch_contract(domain = ...)]`, each policy specialization carries
@@ -759,6 +760,7 @@ pub fn launch_contract(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// hardware contracts:
 /// - `no_oob_idx(a, TILE)`: every indexed read or write stays in bounds
 /// - `no_data_race(TILE)`: no two CTA threads conflict on shared memory in one phase
+///   (requires `uniform_barriers` on `SharedArray` statics)
 /// - `disjoint_writes(c)`: distinct launched threads never write the same slot
 /// - `writes_all_elems(c)`: every element in `0..c.len()` has a writer thread
 /// - `uniform_barriers`: CTA/cluster barriers and `mbarrier` waits are safe
@@ -900,6 +902,20 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
     launch_attrs::cooperative_launch_entry(attr, item)
 }
 
+/// Marks a kernel inside `#[cuda_module]` for Programmatic Dependent Launch
+/// (`CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION`).
+///
+/// Enabling programmatic dependent launch lets a successor kernel launch onto
+/// idle SMs as soon as the predecessor kernel executes
+/// `cuda_device::grid::dependency::trigger_dependents()`, and requires the
+/// successor kernel to call `cuda_device::grid::dependency::wait()` before
+/// accessing dependent global memory. May be combined with
+/// `#[cluster_launch(x, y, z)]`.
+#[proc_macro_attribute]
+pub fn programmatic_dependent_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
+    launch_attrs::programmatic_dependent_launch_entry(attr, item)
+}
+
 /// Marks a function as a CUDA device function.
 ///
 /// Device functions run on the GPU and can be called from kernels or other device functions,
@@ -973,9 +989,28 @@ pub fn cooperative_launch(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     let result = unsafe { cub_block_reduce_sum_f32(*data, temp_ptr) };
 /// }
 /// ```
+/// # Exporting Uncalled `.func` Roots Alongside Kernels
+///
+/// When a crate also contains `#[kernel]` entry points, plain `#[device]`
+/// functions are collected transitively from those kernels. Use
+/// `#[device(export)]` (or `#[device(export_name = "...")]`) to keep a concrete
+/// `.visible .func` rooted for external callers such as C++ LTOIR linkers,
+/// dynamic parallelism, or OptiX Shader Binding Table callables:
+///
+/// ```ignore
+/// use cuda_device::{device, kernel};
+///
+/// #[device(export_name = "__direct_callable__shade")]
+/// pub fn shade(x: f32) -> f32 {
+///     x * 2.0 + 1.0
+/// }
+///
+/// #[kernel]
+/// pub fn raygen() {}
+/// ```
 #[proc_macro_attribute]
-pub fn device(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    device::device_entry(_attr, item)
+pub fn device(attr: TokenStream, item: TokenStream) -> TokenStream {
+    device::device_entry(attr, item)
 }
 
 /// Exports a device function to cuTile programs through a tile library.

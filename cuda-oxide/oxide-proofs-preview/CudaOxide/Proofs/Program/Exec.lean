@@ -103,7 +103,7 @@ def symBoolRemNodes : Nat → SymBool → Option Nat
       match symIntRemNodes fuel a with
       | none => none
       | some f1 => symIntRemNodes f1 b
-  | fuel + 1, .lit _ => some fuel
+  | fuel + 1, .lit _ | fuel + 1, .warpElect _ => some fuel
 end
 
 /-- Soundly widen large (`> 36` AST nodes) non-index `SymInt` / `SymBool` expressions to `.unk` in `O(1)`. -/
@@ -132,7 +132,11 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
   | .sreg .ctaidY => .int .ctaidY
   | .sreg .ntidX => .int (.const f.blockDimX)
   | .sreg .ntidY => .int (.const f.blockDimY)
-  | .sreg .laneId => .int (.binOp .rem 32 .tidX (.const 32))
+  | .sreg .nctaidX => .int (.nctaid 0)
+  | .sreg .nctaidY => .int (.nctaid 1)
+  | .sreg .nctaidZ => .int (.nctaid 2)
+  | .sreg .laneId =>
+      .int (.binOp .rem 0 (.binOp .add 0 (.binOp .mul 0 .tidY (.const f.blockDimX)) .tidX) (.const 32))
   | .sreg .clusterCtaidX => .int (.binOp .rem 0 .ctaidX (.const (max 1 f.clusterDimX)))
   | .index1D => .int (.index1D f.blockDimX)
   | .coord2DU32 =>
@@ -143,6 +147,7 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
   | .slicePtr p => .ptr .global p (.const 0)
   | .sliceLen p => .int (.sliceLen p)
   | .sharedBase s => .ptr .shared s (.const 0)
+  | .mapSharedRank ptr _ => sregs.getVar ptr
   | .binOp op w l r =>
       match sregs.getVar l, sregs.getVar r with
       | .int a, .int b => .int (.binOp op w a b)
@@ -169,6 +174,22 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
       match sregs.getVar l, sregs.getVar r with
       | .int a, .int b => .bool (.cmp op a b)
       | _, _ => .unk
+  | .checkedOvf op w l r =>
+      if w == 0 then
+        match sregs.getVar l, sregs.getVar r with
+        | .int _, .int _ => .bool (.lit false)
+        | _, _ => .unk
+      else
+        match sregs.getVar l, sregs.getVar r with
+        | .int a, .int b =>
+            let wa : SymInt := .intCast w a
+            let wb : SymInt := .intCast w b
+            match op with
+            | .add => .bool (.cmp .le (.const (2 ^ w)) (.binOp .add 0 wa wb))
+            | .sub => .bool (.cmp .lt wa wb)
+            | .mul => .bool (.cmp .le (.const (2 ^ w)) (.binOp .mul 0 wa wb))
+            | _ => .bool (.lit true)
+        | _, _ => .unk
   | .notBool src =>
       match sregs.getVar src with
       | .bool b => .bool (.not b)
@@ -182,19 +203,32 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
       match sregs.getVar base, sregs.getVar idx with
       | .ptr sp bid off, .int delta => .ptr sp bid (.binOp .add 0 off delta)
       | _, _ => .unk
-  | .load _ | .loadTmemBase _ _ => .unk
-  | .mbarTryWait barId slotVar =>
-      match sregs.getVar slotVar with
-      | .int s => .bool (.mbarReady barId s)
-      | _ => .unk
+  | .load _ _ | .loadTmemBase _ _ _ => .unk
+  | .mbarTryWait barId slotVar _ waitKind =>
+      if waitKind == .clusterRelaxed then .unk
+      else
+        match sregs.getVar slotVar with
+        | .int s => .bool (.mbarReady barId s)
+        | _ => .unk
   | .cvtaShared ptr =>
       match sregs.getVar ptr with
       | .ptr .shared sid off =>
           let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
           .smemOff sid (.binOp .mul 0 off (.const eb))
       | _ => .unk
-  | .opaqueUint id w => .int (.opaqueUint id w)
-  | .opaqueVal => .unk
+  | .tcgen05SmemDesc addr lbo sbo base mode swizzle =>
+      match sregs.getVar addr, sregs.getVar lbo, sregs.getVar sbo,
+            sregs.getVar base, sregs.getVar mode, sregs.getVar swizzle with
+      | .smemOff sid byteOff, .int (.const lboV), .int (.const sboV),
+        .int (.const baseV), .bool (.lit modeB), .int (.const swzV) =>
+          if f.validTcgen05Desc sid lboV sboV baseV modeB swzV then
+            .smemDesc sid byteOff
+          else .unk
+      | _, _, _, _, _, _ => .unk
+  | .atomicOp _ _ _ id w => if 1 < w then .int (.opaqueUint id w) else .unk
+  | .opaqueUint id w | .ctaUint1 id w _ => .int (.opaqueUint id w)
+  | .warpElectPred => .bool (.warpElect f.blockDimX)
+  | .ctaConst | .ctaUnary _ | .ctaBin _ _ | .opaqueVal => .unk
 
 /-- Symbolically evaluate one `Rhs` expression with depth-10 widening on deep arithmetic chains. -/
 def symEvalRhs (f : MirFunc) (sregs : SymRegList) (rhs : Rhs) : SymVal :=
@@ -207,18 +241,26 @@ theorem symEvalRhs_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
     (symEvalRhs f sregs rhs).matchesVal env t havoc (evalRhs f env t regs rhs) := by
   apply widenDeepVal_matches
   cases rhs with
-  | copy src => exact hmatch src
+  | copy src | mapSharedRank src _ => exact hmatch src
   | constInt _ _ | constBool _ | index1D | coord2DU32 | paramScalar _ | slicePtr _
-  | sliceLen _ | sharedBase _ | load _ | loadTmemBase _ _
-  | opaqueUint _ _ | opaqueVal =>
+  | sliceLen _ | sharedBase _ | load _ _ | loadTmemBase _ _ _ | warpElectPred
+  | opaqueUint _ _ | ctaUint1 _ _ _ | ctaConst | ctaUnary _ | ctaBin _ _ | opaqueVal =>
       simp [symEvalRhsRaw, evalRhs, SymVal.matchesVal, SymInt.eval, SymBool.eval]
-  | mbarTryWait barId slotVar =>
-      have hs := hmatch slotVar
-      dsimp only [symEvalRhsRaw]
-      cases hss : sregs.getVar slotVar <;> simp [hss, SymVal.matchesVal] at hs ⊢
-      simp [evalRhs, hs, SymBool.eval]
+  | atomicOp _ _ _ id w =>
+      by_cases hw : 1 < w <;> simp [symEvalRhsRaw, evalRhs, hw, SymVal.matchesVal, SymInt.eval]
+  | mbarTryWait barId slotVar _ waitKind =>
+      cases waitKind
+      · have hs := hmatch slotVar
+        dsimp only [symEvalRhsRaw]
+        cases hss : sregs.getVar slotVar <;> simp [hss, SymVal.matchesVal] at hs ⊢
+        simp [evalRhs, hs, SymBool.eval]
+      · have hs := hmatch slotVar
+        dsimp only [symEvalRhsRaw]
+        cases hss : sregs.getVar slotVar <;> simp [hss, SymVal.matchesVal] at hs ⊢
+        simp [evalRhs, hs, SymBool.eval]
+      · simp [symEvalRhsRaw, SymVal.matchesVal]
   | sreg r =>
-      cases r <;> simp [symEvalRhsRaw, evalRhs, SymVal.matchesVal, SymInt.eval, evalBinOp]
+      cases r <;> simp [symEvalRhsRaw, evalRhs, SymVal.matchesVal, SymInt.eval, evalBinOp, wordMod]
   | cvtaShared ptr =>
       have hp := hmatch ptr
       dsimp only [symEvalRhsRaw]
@@ -226,6 +268,53 @@ theorem symEvalRhs_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       | ptr sp bid off =>
           cases sp <;> simp [hsp, SymVal.matchesVal] at hp ⊢
           simp [evalRhs, hp, SymInt.eval, evalBinOp, wordMod]
+      | _ => simp [SymVal.matchesVal]
+  | tcgen05SmemDesc addr lbo sbo base mode swizzle =>       -- 1-to-1 `nvvm.tcgen05_smem_descriptor` check:
+      have ha := hmatch addr; have hlbo := hmatch lbo; have hsbo := hmatch sbo
+      have hbase := hmatch base; have hmode := hmatch mode; have hswz := hmatch swizzle
+      dsimp only [symEvalRhsRaw]
+      cases hsa : sregs.getVar addr with                    --   Step 1: `addr` must be a byte-offset `.smemOff` (never `.smemDesc`)
+      | smemOff sid byteOff =>
+          cases hsl : sregs.getVar lbo with                 --   Step 2: unpack constant `lbo`, `sbo`, `base`, `mode`, `swizzle`
+          | int el =>
+              cases el with
+              | const lboV =>
+                  cases hss : sregs.getVar sbo with
+                  | int es =>
+                      cases es with
+                      | const sboV =>
+                          cases hsb : sregs.getVar base with
+                          | int eb =>
+                              cases eb with
+                              | const baseV =>
+                                  cases hsm : sregs.getVar mode with
+                                  | bool bm =>
+                                      cases bm with
+                                      | lit modeB =>
+                                          cases hsw : sregs.getVar swizzle with
+                                          | int ew =>
+                                              cases ew with
+                                              | const swzV =>
+                                                  rw [hsa, SymVal.matchesVal] at ha
+                                                  rw [hsl, SymVal.matchesVal] at hlbo
+                                                  rw [hss, SymVal.matchesVal] at hsbo
+                                                  rw [hsb, SymVal.matchesVal] at hbase
+                                                  rw [hsm, SymVal.matchesVal] at hmode
+                                                  rw [hsw, SymVal.matchesVal] at hswz
+                                                  dsimp only [SymInt.eval, SymBool.eval] at hlbo hsbo hbase hmode hswz
+                                                  by_cases hcfg : f.validTcgen05Desc sid lboV sboV baseV modeB swzV = true
+                                                  · simp [hcfg, evalRhs, ha, hlbo, hsbo, hbase, hmode, hswz, SymVal.matchesVal]
+                                                  · simp [hcfg, SymVal.matchesVal]
+                                              | _ => simp [SymVal.matchesVal]
+                                          | _ => simp [SymVal.matchesVal]
+                                      | _ => simp [SymVal.matchesVal]
+                                  | _ => simp [SymVal.matchesVal]
+                              | _ => simp [SymVal.matchesVal]
+                          | _ => simp [SymVal.matchesVal]
+                      | _ => simp [SymVal.matchesVal]
+                  | _ => simp [SymVal.matchesVal]
+              | _ => simp [SymVal.matchesVal]
+          | _ => simp [SymVal.matchesVal]
       | _ => simp [SymVal.matchesVal]
   | binOp op w l r =>
       have hl := hmatch l; have hr := hmatch r
@@ -249,6 +338,18 @@ theorem symEvalRhs_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       cases hsl : sregs.getVar l <;> cases hsr : sregs.getVar r <;>
         simp [hsl, hsr, SymVal.matchesVal] at hl hr ⊢
       simp [evalRhs, hl, hr, SymBool.eval]
+  | checkedOvf op w l r =>
+      have hl := hmatch l; have hr := hmatch r
+      dsimp only [symEvalRhsRaw]
+      cases w with
+      | zero =>
+          cases hsl : sregs.getVar l <;> cases hsr : sregs.getVar r <;>
+            simp [hsl, hsr, SymVal.matchesVal] at hl hr ⊢
+          simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval]
+      | succ w' =>
+          cases hsl : sregs.getVar l <;> cases hsr : sregs.getVar r <;>
+            simp [hsl, hsr, SymVal.matchesVal] at hl hr ⊢
+          cases op <;> simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval, SymInt.eval, evalCmpOp, evalBinOp, wordMod] <;> rfl
   | notBool src =>
       have hs := hmatch src
       dsimp only [symEvalRhsRaw]
@@ -285,11 +386,27 @@ structure SymMemEvent where
   elemDiv : Nat := 1
   /-- `some (barId, slot)` when released by an `mbarrier` arrival or TMA transfer on `BAR[slot]`. -/
   syncBar : Option (Nat × SymInt) := none
+  /-- `some scope` when executed via a PTX atomic operation, or `none` for non-atomic accesses. -/
+  atomicScope : Option AtomicScope := none
   /-- Path condition active at this access site. -/
   pathCond : SymBool
-  /-- Symbolic barrier phase active at this access site. -/
+  /-- Symbolic CTA barrier phase active at this access site. -/
   phaseSpec : PhaseSpec
-  deriving Repr, DecidableEq, Lean.ToExpr
+  /-- Symbolic intra-warp `sync_mask` phase active at this access site. -/
+  warpPhaseSpec : PhaseSpec := .any
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+instance : LawfulBEq SymMemEvent where
+  rfl := by
+    intro a; cases a
+    change instBEqSymMemEvent.beq _ _ = true
+    simp [instBEqSymMemEvent.beq]
+  eq_of_beq := by
+    intro a b h; cases a; cases b
+    change instBEqSymMemEvent.beq _ _ = true at h
+    simp only [instBEqSymMemEvent.beq, Bool.and_eq_true, beq_iff_eq] at h
+    rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩
+    subst h1; subst h2; subst h3; subst h4; subst h5; subst h6; subst h7; subst h8; subst h9; subst h10; subst h11; rfl
 
 /-- Evaluate an optional symbolic `(barId, slotSym)` handle to `Option (Nat × Nat)`. -/
 def evalSyncBar (env : InputEnv) (t : ThreadCtx) (havoc : Nat → Nat) :
@@ -324,42 +441,56 @@ structure SymTmemEvent where
   deriving Repr, DecidableEq, Lean.ToExpr
 
 /-- Resolve a pointer `SymVal` under `pCond` into a 1-element `SymMemEvent` (or `indexOpt := none` on failure). -/
-def symSinglePtrEvent (pCond : SymBool) (ps : PhaseSpec) (isWrite : Bool) (sv : SymVal) : SymMemEvent :=
+def symSinglePtrEvent (pCond : SymBool) (pss : PhaseSpec × PhaseSpec) (isWrite : Bool) (sv : SymVal)
+    (aScope : Option AtomicScope := none) : SymMemEvent :=
   match sv with
   | .ptr sp bid off =>
-      { isWrite := isWrite, space := sp, bufId := bid, indexOpt := some off, pathCond := pCond, phaseSpec := ps }
+      { isWrite := isWrite, space := sp, bufId := bid, indexOpt := some off,
+        atomicScope := aScope, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
   | .condPtr g sp bid off =>
       if symImpliesVal pCond g true then
-        { isWrite := isWrite, space := sp, bufId := bid, indexOpt := some off, pathCond := pCond, phaseSpec := ps }
+        { isWrite := isWrite, space := sp, bufId := bid, indexOpt := some off,
+          atomicScope := aScope, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
       else
-        { isWrite := isWrite, space := .global, bufId := 0, indexOpt := none, pathCond := pCond, phaseSpec := ps }
+        { isWrite := isWrite, space := .global, bufId := 0, indexOpt := none,
+          atomicScope := aScope, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
   | _ =>
-      { isWrite := isWrite, space := .global, bufId := 0, indexOpt := none, pathCond := pCond, phaseSpec := ps }
+      { isWrite := isWrite, space := .global, bufId := 0, indexOpt := none,
+        atomicScope := aScope, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
 
-/-- Execute a block's statements symbolically from `(pCond, sregs, ps)`.
-    - **What it does**: Steps through a basic block's `List Stmt`, updating `sregs` and `ps`
-      and recording every global/shared memory event (`SymMemEvent`), assertion (`SymAssertEvent`),
-      and Blackwell `TMEM` event (`SymTmemEvent`).
-    - **Fail-closed invariant**: Any memory or `TMEM` instruction on an unresolved handle emits
-      `indexOpt := none` / `relAddrOpt := none`, causing `validSymFunc` to return `false`. -/
-def symExecStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) (ps : PhaseSpec) (term : Terminator) :
-    List Stmt → SymRegList × PhaseSpec × List SymMemEvent × List SymAssertEvent × List SymTmemEvent
-  | [] => (sregs, ps, [], [], [])
+/-- Execute a block's statements symbolically from `(pCond, sregs, pss)`. -/
+def symExecStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) (pss : PhaseSpec × PhaseSpec) (term : Terminator) :
+    List Stmt → SymRegList × (PhaseSpec × PhaseSpec) × List SymMemEvent × List SymAssertEvent × List SymTmemEvent
+  | [] => (sregs, pss, [], [], [])
   | stmt :: rest =>
       match stmt with
-      | .assign dst (.load ptr) =>
-          let mev := [symSinglePtrEvent pCond ps false (sregs.getVar ptr)]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond (sregs.setVar dst .unk) ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
-      | .assign dst (.loadTmemBase ptr cols) =>
-          let mev := [symSinglePtrEvent pCond ps false (sregs.getVar ptr)]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond (sregs.setVar dst (.tmemPtr cols (.const 0))) ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
+      | .assign dst (.load ptr nOpt) =>
+          let baseEv := symSinglePtrEvent pCond pss false (sregs.getVar ptr)
+          let nbarSym := match nOpt with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond (sregs.setVar dst .unk) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assign dst (.loadTmemBase ptr colsHint nOpt) =>
+          let cols := f.resolveTmemCols colsHint
+          let baseEv := symSinglePtrEvent pCond pss false (sregs.getVar ptr)
+          let nbarSym := match nOpt with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond (sregs.setVar dst (.tmemPtr cols (.const 0))) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assign dst (.atomicOp isW scope ptr id w) =>
+          let mev := [symSinglePtrEvent pCond pss isW (sregs.getVar ptr) (some scope)]
+          let sv := symEvalRhs f sregs (.atomicOp isW scope ptr id w)
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond (sregs.setVar dst sv) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
       | .assign dst rhs =>
           let sv := symEvalRhs f sregs rhs
-          symExecStmts f pCond (sregs.setVar dst sv) ps term rest
-      | .store ptr _ =>
-          let baseEv := symSinglePtrEvent pCond ps true (sregs.getVar ptr)
+          symExecStmts f pCond (sregs.setVar dst sv) pss term rest
+      | .store ptr _ _ =>
+          let baseEv := symSinglePtrEvent pCond pss true (sregs.getVar ptr)
           let mev := match findTrailArrive f 8 term rest with
             | none => [baseEv]
             | some (b, sv) =>
@@ -368,50 +499,136 @@ def symExecStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) (ps : Phas
                     [{ baseEv with syncBar := if baseEv.space == .shared then some (b, sSym) else none }]
                 | _ =>
                     [{ baseEv with indexOpt := none }]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
-      | .barrierSlotCheck ptr =>
-          let mev := [symSinglePtrEvent pCond ps false (sregs.getVar ptr)]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .atomicStore scope ptr _ =>
+          let mev := [symSinglePtrEvent pCond pss true (sregs.getVar ptr) (some scope)]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .barrierSlotCheck ptr | .tmaCopyS2G ptr =>
+          let mev := [symSinglePtrEvent pCond pss false (sregs.getVar ptr)]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
       | .assertCond aid cond =>
           let cOpt := match sregs.getVar cond with | .bool b => some b | _ => none
           let aev : SymAssertEvent := { assertId := aid, pathCond := pCond, condOpt := cOpt }
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mevs, aev :: aevs, tevs)
-      | .clusterRankCheck _ | .mbarArrive _ _ | .mbarArriveExpectTx _ _ _ =>
-          symExecStmts f pCond sregs ps term rest
-      | .syncThreads =>
-          symExecStmts f pCond sregs ps.stepSync term rest
-      | .tmaCopyG2S ptr barId slotVar spanElems =>
-          let span := max 1 spanElems
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mevs, aev :: aevs, tevs)
+      | .clusterRankCheck _ | .mbarArrive _ _ _ _ | .mbarArriveExpectTx _ _ _ _ | .cfgNote _ =>
+          symExecStmts f pCond sregs pss term rest
+      | .syncThreads | .clusterSync _ =>
+          symExecStmts f pCond sregs (pss.1.stepSync, pss.2) term rest
+      | .syncWarp maskVarOpt =>
+          let nextPss := if f.resolveSyncWarpFull maskVarOpt then (pss.1, pss.2.stepSync) else pss
+          symExecStmts f pCond sregs nextPss term rest
+      | .tmaCopyG2S ptr barId slotVar spanHint _ _ =>
+          let span := max 1 (f.resolveTmaSpan ptr barId spanHint)
           let mev := match sregs.getVar ptr, sregs.getVar slotVar with
             | .ptr sp bid off, .int sSym =>
                 [{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
-                   span := span, elemDiv := 1, syncBar := some (barId, sSym), pathCond := pCond, phaseSpec := ps }]
+                   span := span, elemDiv := 1, syncBar := some (barId, sSym),
+                   pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
             | _, _ =>
                 [{ isWrite := true, space := .shared, bufId := 0, indexOpt := none,
-                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := ps }]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
-      | .tmemAlloc ptr _cols =>
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .clcTryCancel ptr barId slotVar _ =>
+          let mev := match sregs.getVar ptr, sregs.getVar slotVar with
+            | .ptr sp bid off, .int sSym =>
+                let eb := max 1 (f.sharedDecls.getD bid { size := 0, elemBytes := 8 }).elemBytes
+                let span := max 1 ((16 + eb - 1) / eb)
+                [{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
+                   span := span, elemDiv := 1, syncBar := some (barId, sSym),
+                   pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _, _ =>
+                [{ isWrite := true, space := .shared, bufId := 0, indexOpt := none,
+                   span := 1, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .tmemAlloc ptr _cols _ _ =>
           let lane0Cond : SymBool :=
             .and pCond (.cmp .eq (.binOp .rem 0 .tidX (.const 32)) (.const 0))
-          let mev := [symSinglePtrEvent lane0Cond ps true (sregs.getVar ptr)]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
+          let baseEv := symSinglePtrEvent lane0Cond pss true (sregs.getVar ptr)
+          let nbarSym := match findTrailNamedBar f 4 term rest with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .tmemDealloc addrVar colsVar _ =>
+          let cols := f.resolveDeallocCols colsVar
+          let tev := match sregs.getVar addrVar with
+            | .tmemPtr aCols rel =>
+                [{ allocCols := aCols, relAddrOpt := some rel, heightLanes := 128,
+                   widthCols := cols, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := 128,
+                   widthCols := cols, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
+      | .tcgen05Mma tmemVar idescVar descVars isCg2 =>
+          let (hl, wc) := f.resolveIdescShape idescVar isCg2
+          let descMevs := descVars.zipIdx.map fun (dv, rank) =>
+            let span := max 1 (if rank == 0 then hl * 32 else (if isCg2 then wc / 2 else wc) * 32)
+            match sregs.getVar dv with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                { isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                  span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
+            | _ =>
+                { isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                  span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', descMevs ++ mevs, aevs, tev ++ tevs)
+      | .tcgen05Cp tmemVar descVar hl wc _ =>
+          let span := max 1 (hl * wc * 4)
+          let descMev := match sregs.getVar descVar with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                [{ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                   span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _ =>
+                [{ isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', descMev ++ mevs, aevs, tev ++ tevs)
+      | .tcgen05Ld _ tmemVar hl wc =>
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := true, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := true, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
       | .smemDescRead descVar tileBytes =>
           let span := max 1 tileBytes
           let mev := match sregs.getVar descVar with
             | .smemDesc sid byteOff =>
                 let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
                 [{ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
-                   span := span, elemDiv := eb, pathCond := pCond, phaseSpec := ps }]
+                   span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
             | _ =>
                 [{ isWrite := false, space := .shared, bufId := 0, indexOpt := none,
-                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := ps }]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mev ++ mevs, aevs, tevs)
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
       | .tmemAccess tmemVar hl wc wr =>
           let tev := match sregs.getVar tmemVar with
             | .tmemPtr cols rel =>
@@ -420,30 +637,234 @@ def symExecStmts (f : MirFunc) (pCond : SymBool) (sregs : SymRegList) (ps : Phas
             | _ =>
                 [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
                    widthCols := wc, warpRestricted := wr, pathCond := pCond }]
-          let (r', ps', mevs, aevs, tevs) := symExecStmts f pCond sregs ps term rest
-          (r', ps', mevs, aevs, tev ++ tevs)
+          let (r', pss', mevs, aevs, tevs) := symExecStmts f pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
+
+/-- Precomputed-summary fast path of `symExecStmts` (`symExecStmtsWith f (computeMirStaticSummary f) = symExecStmts f`). -/
+def symExecStmtsWith (f : MirFunc) (sum : MirStaticSummary) (pCond : SymBool) (sregs : SymRegList)
+    (pss : PhaseSpec × PhaseSpec) (term : Terminator) :
+    List Stmt → SymRegList × (PhaseSpec × PhaseSpec) × List SymMemEvent × List SymAssertEvent × List SymTmemEvent
+  | [] => (sregs, pss, [], [], [])
+  | stmt :: rest =>
+      match stmt with
+      | .assign dst (.load ptr nOpt) =>
+          let baseEv := symSinglePtrEvent pCond pss false (sregs.getVar ptr)
+          let nbarSym := match nOpt with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond (sregs.setVar dst .unk) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assign dst (.loadTmemBase ptr colsHint nOpt) =>
+          let cols := sum.resolveTmemCols colsHint
+          let baseEv := symSinglePtrEvent pCond pss false (sregs.getVar ptr)
+          let nbarSym := match nOpt with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond (sregs.setVar dst (.tmemPtr cols (.const 0))) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assign dst (.atomicOp isW scope ptr id w) =>
+          let mev := [symSinglePtrEvent pCond pss isW (sregs.getVar ptr) (some scope)]
+          let sv := symEvalRhs f sregs (.atomicOp isW scope ptr id w)
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond (sregs.setVar dst sv) pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assign dst rhs =>
+          let sv := symEvalRhs f sregs rhs
+          symExecStmtsWith f sum pCond (sregs.setVar dst sv) pss term rest
+      | .store ptr _ _ =>
+          let baseEv := symSinglePtrEvent pCond pss true (sregs.getVar ptr)
+          let mev := match findTrailArrive f 8 term rest with
+            | none => [baseEv]
+            | some (b, sv) =>
+                match sregs.getVar sv with
+                | .int sSym =>
+                    [{ baseEv with syncBar := if baseEv.space == .shared then some (b, sSym) else none }]
+                | _ =>
+                    [{ baseEv with indexOpt := none }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .atomicStore scope ptr _ =>
+          let mev := [symSinglePtrEvent pCond pss true (sregs.getVar ptr) (some scope)]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .barrierSlotCheck ptr | .tmaCopyS2G ptr =>
+          let mev := [symSinglePtrEvent pCond pss false (sregs.getVar ptr)]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .assertCond aid cond =>
+          let cOpt := match sregs.getVar cond with | .bool b => some b | _ => none
+          let aev : SymAssertEvent := { assertId := aid, pathCond := pCond, condOpt := cOpt }
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mevs, aev :: aevs, tevs)
+      | .clusterRankCheck _ | .mbarArrive _ _ _ _ | .mbarArriveExpectTx _ _ _ _ | .cfgNote _ =>
+          symExecStmtsWith f sum pCond sregs pss term rest
+      | .syncThreads | .clusterSync _ =>
+          symExecStmtsWith f sum pCond sregs (pss.1.stepSync, pss.2) term rest
+      | .syncWarp maskVarOpt =>
+          let nextPss := if sum.resolveSyncWarpFull maskVarOpt then (pss.1, pss.2.stepSync) else pss
+          symExecStmtsWith f sum pCond sregs nextPss term rest
+      | .tmaCopyG2S ptr barId slotVar spanHint _ _ =>
+          let span := max 1 (sum.resolveTmaSpan ptr barId spanHint)
+          let mev := match sregs.getVar ptr, sregs.getVar slotVar with
+            | .ptr sp bid off, .int sSym =>
+                [{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
+                   span := span, elemDiv := 1, syncBar := some (barId, sSym),
+                   pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _, _ =>
+                [{ isWrite := true, space := .shared, bufId := 0, indexOpt := none,
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .clcTryCancel ptr barId slotVar _ =>
+          let mev := match sregs.getVar ptr, sregs.getVar slotVar with
+            | .ptr sp bid off, .int sSym =>
+                let eb := max 1 (f.sharedDecls.getD bid { size := 0, elemBytes := 8 }).elemBytes
+                let span := max 1 ((16 + eb - 1) / eb)
+                [{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
+                   span := span, elemDiv := 1, syncBar := some (barId, sSym),
+                   pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _, _ =>
+                [{ isWrite := true, space := .shared, bufId := 0, indexOpt := none,
+                   span := 1, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .tmemAlloc ptr _cols _ _ =>
+          let lane0Cond : SymBool :=
+            .and pCond (.cmp .eq (.binOp .rem 0 .tidX (.const 32)) (.const 0))
+          let baseEv := symSinglePtrEvent lane0Cond pss true (sregs.getVar ptr)
+          let nbarSym := match findTrailNamedBar f 4 term rest with
+            | some nb => if baseEv.space == .shared then some (2000, SymInt.const (nb + 1)) else none
+            | none => none
+          let mev := [{ baseEv with syncBar := nbarSym }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .tmemDealloc addrVar colsVar _ =>
+          let cols := sum.resolveDeallocCols colsVar
+          let tev := match sregs.getVar addrVar with
+            | .tmemPtr aCols rel =>
+                [{ allocCols := aCols, relAddrOpt := some rel, heightLanes := 128,
+                   widthCols := cols, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := 128,
+                   widthCols := cols, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
+      | .tcgen05Mma tmemVar idescVar descVars isCg2 =>
+          let (hl, wc) := sum.resolveIdescShape idescVar isCg2
+          let descMevs := descVars.zipIdx.map fun (dv, rank) =>
+            let span := max 1 (if rank == 0 then hl * 32 else (if isCg2 then wc / 2 else wc) * 32)
+            match sregs.getVar dv with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                { isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                  span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
+            | _ =>
+                { isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                  span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', descMevs ++ mevs, aevs, tev ++ tevs)
+      | .tcgen05Cp tmemVar descVar hl wc _ =>
+          let span := max 1 (hl * wc * 4)
+          let descMev := match sregs.getVar descVar with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                [{ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                   span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _ =>
+                [{ isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := false, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', descMev ++ mevs, aevs, tev ++ tevs)
+      | .tcgen05Ld _ tmemVar hl wc =>
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := true, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := true, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
+      | .smemDescRead descVar tileBytes =>
+          let span := max 1 tileBytes
+          let mev := match sregs.getVar descVar with
+            | .smemDesc sid byteOff =>
+                let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                [{ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                   span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+            | _ =>
+                [{ isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                   span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mev ++ mevs, aevs, tevs)
+      | .tmemAccess tmemVar hl wc wr =>
+          let tev := match sregs.getVar tmemVar with
+            | .tmemPtr cols rel =>
+                [{ allocCols := cols, relAddrOpt := some rel, heightLanes := hl,
+                   widthCols := wc, warpRestricted := wr, pathCond := pCond }]
+            | _ =>
+                [{ allocCols := 0, relAddrOpt := none, heightLanes := hl,
+                   widthCols := wc, warpRestricted := wr, pathCond := pCond }]
+          let (r', pss', mevs, aevs, tevs) := symExecStmtsWith f sum pCond sregs pss term rest
+          (r', pss', mevs, aevs, tev ++ tevs)
+
+/-- `symExecStmtsWith f (computeMirStaticSummary f)` is definitionally equal per step to `symExecStmts f`. -/
+theorem symExecStmtsWith_eq (f : MirFunc) (pCond : SymBool) (term : Terminator) :
+    ∀ (stmts : List Stmt) (sregs : SymRegList) (pss : PhaseSpec × PhaseSpec),
+      symExecStmtsWith f (computeMirStaticSummary f) pCond sregs pss term stmts =
+      symExecStmts f pCond sregs pss term stmts
+  | [], _, _ => rfl
+  | stmt :: rest, sregs, pss => by
+      cases stmt with
+      | assign dst rhs =>
+          cases rhs <;>
+            simp [symExecStmtsWith, symExecStmts, MirFunc.resolveTmemCols, symExecStmtsWith_eq f pCond term rest]
+      | _ =>
+          simp only [symExecStmtsWith, symExecStmts, MirFunc.resolveSyncWarpFull, MirFunc.resolveTmaSpan,
+                     MirFunc.resolveDeallocCols, MirFunc.resolveIdescShape, symExecStmtsWith_eq f pCond term rest] <;> rfl
 
 /-- Helper lemma discharging single-pointer `symSinglePtrEvent` correspondence in `symExecStmts_correct`. -/
 theorem symSinglePtrEvent_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat → Nat}
     {pCond : SymBool} (hpc : pCond.eval env t havoc = true)
-    {ps : PhaseSpec} {phase : Nat} (hps : ps.matchesPhase phase = true)
-    {isW : Bool} {sv : SymVal} {v : Val} {ev : MemEvent}
+    {pss : PhaseSpec × PhaseSpec} {phases : Nat × Nat} (hps : matchesPhasePair pss phases = true)
+    {isW : Bool} {aSc : Option AtomicScope} {sv : SymVal} {v : Val} {ev : MemEvent}
     (hmatch : sv.matchesVal env t havoc v)
-    (hsome : (symSinglePtrEvent pCond ps isW sv).indexOpt.isSome = true)
-    (hmem : ev ∈ (match v with | .ptr sp bid off => [{ isWrite := isW, space := sp, bufId := bid, index := off, phase := phase : MemEvent }] | _ => [])) :
+    (hsome : (symSinglePtrEvent pCond pss isW sv aSc).indexOpt.isSome = true)
+    (hmem : ev ∈ (match v with
+      | .ptr sp bid off => [{ isWrite := isW, space := sp, bufId := bid, index := off, phase := phases.1, warpPhase := phases.2, atomicScope := aSc : MemEvent }]
+      | _ => [])) :
     ∃ idxSym : SymInt, ∃ k : Nat,
-      let sev := symSinglePtrEvent pCond ps isW sv
+      let sev := symSinglePtrEvent pCond pss isW sv aSc
       k < sev.span ∧ 0 < sev.elemDiv ∧
       sev.isWrite = ev.isWrite ∧ sev.space = ev.space ∧ sev.bufId = ev.bufId ∧
-      evalSyncBar env t havoc sev.syncBar = ev.syncBar ∧ sev.indexOpt = some idxSym ∧
+      evalSyncBar env t havoc sev.syncBar = ev.syncBar ∧ sev.atomicScope = ev.atomicScope ∧
+      sev.indexOpt = some idxSym ∧
       (idxSym.eval env t havoc + k) / sev.elemDiv = ev.index ∧
-      sev.pathCond.eval env t havoc = true ∧ sev.phaseSpec.matchesPhase ev.phase = true := by
+      sev.pathCond.eval env t havoc = true ∧
+      sev.phaseSpec.matchesPhase ev.phase = true ∧
+      sev.warpPhaseSpec.matchesPhase ev.warpPhase = true := by
+  rcases Bool.and_eq_true_iff.mp hps with ⟨hps1, hps2⟩
   cases sv with
   | ptr sp bid off =>
       dsimp only [symSinglePtrEvent]
       rw [SymVal.matchesVal] at hmatch; subst hmatch
       simp only [List.mem_singleton] at hmem; subst hmem
-      exact ⟨off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, by simp, hpc, hps⟩
+      exact ⟨off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, rfl, by simp, hpc, hps1, hps2⟩
   | condPtr g sp bid off =>
       dsimp only [symSinglePtrEvent] at hsome ⊢
       by_cases himp : symImpliesVal pCond g true = true
@@ -451,7 +872,7 @@ theorem symSinglePtrEvent_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
         rw [SymVal.matchesVal] at hmatch
         rw [hmatch (symImpliesVal_sound hpc g true himp)] at hmem
         simp only [List.mem_singleton] at hmem; subst hmem
-        exact ⟨off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, by simp, hpc, hps⟩
+        exact ⟨off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, rfl, by simp, hpc, hps1, hps2⟩
       · rw [if_neg himp] at hsome; simp at hsome
   | int _ | bool _ | smemOff _ _ | smemDesc _ _ | tmemPtr _ _ | unk =>
       dsimp only [symSinglePtrEvent] at hsome; simp at hsome
@@ -461,30 +882,33 @@ theorem symSinglePtrEvent_sound {env : InputEnv} {t : ThreadCtx} {havoc : Nat �
 theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
     (havoc : Nat → Nat) (pCond : SymBool) (hpc : pCond.eval env t havoc = true) (term : Terminator) :
     ∀ stmts : List Stmt, ∀ regs : RegFile, ∀ sregs : SymRegList,
-      ∀ phase : Nat, ∀ ps : PhaseSpec,
+      ∀ phases : Nat × Nat, ∀ pss : PhaseSpec × PhaseSpec,
       (∀ v, (sregs.getVar v).matchesVal env t havoc (regs v)) →
-      ps.matchesPhase phase = true →
-      ((symExecStmts f pCond sregs ps term stmts).2.2.1.all (fun m => m.indexOpt.isSome)) = true →
-      ((symExecStmts f pCond sregs ps term stmts).2.2.2.2.all (fun tm => tm.relAddrOpt.isSome)) = true →
-      (∀ v, ((symExecStmts f pCond sregs ps term stmts).1.getVar v).matchesVal env t havoc
-              ((execStmts f env t regs phase term stmts).1 v)) ∧
-      (symExecStmts f pCond sregs ps term stmts).2.1.matchesPhase
-        (execStmts f env t regs phase term stmts).2.1 = true ∧
-      (∀ ev ∈ (execStmts f env t regs phase term stmts).2.2.1,
-        ∃ sev ∈ (symExecStmts f pCond sregs ps term stmts).2.2.1, ∃ idxSym : SymInt, ∃ k : Nat,
+      matchesPhasePair pss phases = true →
+      ((symExecStmts f pCond sregs pss term stmts).2.2.1.all (fun m => m.indexOpt.isSome)) = true →
+      ((symExecStmts f pCond sregs pss term stmts).2.2.2.2.all (fun tm => tm.relAddrOpt.isSome)) = true →
+      (∀ v, ((symExecStmts f pCond sregs pss term stmts).1.getVar v).matchesVal env t havoc
+              ((execStmts f env t regs phases term stmts).1 v)) ∧
+      matchesPhasePair (symExecStmts f pCond sregs pss term stmts).2.1
+        (execStmts f env t regs phases term stmts).2.1 = true ∧
+      (∀ ev ∈ (execStmts f env t regs phases term stmts).2.2.1,
+        ∃ sev ∈ (symExecStmts f pCond sregs pss term stmts).2.2.1, ∃ idxSym : SymInt, ∃ k : Nat,
           k < sev.span ∧ 0 < sev.elemDiv ∧
           sev.isWrite = ev.isWrite ∧ sev.space = ev.space ∧ sev.bufId = ev.bufId ∧
-          evalSyncBar env t havoc sev.syncBar = ev.syncBar ∧ sev.indexOpt = some idxSym ∧
+          evalSyncBar env t havoc sev.syncBar = ev.syncBar ∧ sev.atomicScope = ev.atomicScope ∧
+          sev.indexOpt = some idxSym ∧
           (idxSym.eval env t havoc + k) / sev.elemDiv = ev.index ∧
-          sev.pathCond.eval env t havoc = true ∧ sev.phaseSpec.matchesPhase ev.phase = true) ∧
+          sev.pathCond.eval env t havoc = true ∧
+          sev.phaseSpec.matchesPhase ev.phase = true ∧
+          sev.warpPhaseSpec.matchesPhase ev.warpPhase = true) ∧
       (∀ pfx sfx : List Stmt, ∀ aid cond : Nat,
         stmts = pfx ++ (.assertCond aid cond :: sfx) →
-        ∃ aev ∈ (symExecStmts f pCond sregs ps term stmts).2.2.2.1,
+        ∃ aev ∈ (symExecStmts f pCond sregs pss term stmts).2.2.2.1,
           aev.assertId = aid ∧ aev.pathCond = pCond ∧
           ∀ bSym : SymBool, aev.condOpt = some bSym →
-            (execStmts f env t regs phase term pfx).1 cond = .bool (bSym.eval env t havoc)) ∧
-      (∀ tev ∈ (execStmts f env t regs phase term stmts).2.2.2,
-        ∃ stev ∈ (symExecStmts f pCond sregs ps term stmts).2.2.2.2, ∃ relSym : SymInt,
+            (execStmts f env t regs phases term pfx).1 cond = .bool (bSym.eval env t havoc)) ∧
+      (∀ tev ∈ (execStmts f env t regs phases term stmts).2.2.2,
+        ∃ stev ∈ (symExecStmts f pCond sregs pss term stmts).2.2.2.2, ∃ relSym : SymInt,
           stev.allocCols = tev.allocCols ∧ stev.heightLanes = tev.heightLanes ∧
           stev.widthCols = tev.widthCols ∧ stev.warpRestricted = tev.warpRestricted ∧
           stev.relAddrOpt = some relSym ∧ relSym.eval env t havoc = tev.relAddr ∧
@@ -492,13 +916,14 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
   intro stmts
   induction stmts with                                    -- Structural induction on `stmts`
   | nil =>                                                -- Base case (`[]`): registers & phase match immediately
-      intro regs sregs phase ps hmatch hps _ _
+      intro regs sregs phases pss hmatch hps _ _
       refine ⟨hmatch, hps, ?_, ?_, ?_⟩
       · intro _ hmem; cases hmem
       · intro pfx _ _ _ heq; cases pfx <;> contradiction
       · intro _ hmem; cases hmem
   | cons stmt rest ih =>                                  -- Inductive step (`stmt :: rest`): case-split by MIR statement
-      intro regs sregs phase ps hmatch hps hallSome hallTmem
+      intro regs sregs phases pss hmatch hps hallSome hallTmem
+      rcases Bool.and_eq_true_iff.mp hps with ⟨hps1, hps2⟩
       cases stmt with
       | assign dst rhs =>                                 -- Case 1: `dst = rhs` register assignment
           have hnextGen : ∀ v, ((sregs.setVar dst (symEvalRhs f sregs rhs)).getVar v).matchesVal env t havoc
@@ -508,7 +933,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
             · simp [hv]; exact symEvalRhs_correct f env t havoc regs sregs hmatch rhs
             · simp [hv]; exact hmatch v
           cases rhs with
-          | load ptr =>                                   --   Subcase 1a: `mir.load(ptr)` emits 1 read `SymMemEvent` + sets `dst := .unk`
+          | load ptr nOpt =>                              --   Subcase 1a: `mir.load(ptr)` emits 1 read `SymMemEvent` + sets `dst := .unk`
               simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
               have hnext : ∀ v, ((sregs.setVar dst .unk).getVar v).matchesVal env t havoc
                   ((regs.set dst .unk) v) := by
@@ -516,14 +941,25 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 by_cases hv : (v == dst) = true
                 · simp [hv, SymVal.matchesVal]
                 · simp [hv]; exact hmatch v
-              obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih (regs.set dst .unk) (sregs.setVar dst .unk) phase ps hnext hps hallSome.2 hallTmem
+              obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih (regs.set dst .unk) (sregs.setVar dst .unk) phases pss hnext hps hallSome.2 hallTmem
               simp only [execStmts, symExecStmts]
               refine ⟨hmR, hmP, ?_, ?_, hmT⟩
               · intro ev hev
                 rw [List.mem_append] at hev
                 rcases hev with hhead | htail
-                · obtain ⟨idxS, k, hrest⟩ := symSinglePtrEvent_sound hpc hps (hmatch ptr) hallSome.1 hhead
-                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hrest⟩
+                · cases hpv : regs ptr <;> rw [hpv] at hhead <;> try (cases hhead; done)
+                  rename_i sp0 bid0 off0
+                  have hEq := List.mem_singleton.mp hhead
+                  let evBase : MemEvent := { isWrite := false, space := sp0, bufId := bid0, index := off0, phase := phases.1, warpPhase := phases.2 }
+                  have hbaseMem : evBase ∈ (match regs ptr with | .ptr sp bid off => [{ isWrite := false, space := sp, bufId := bid, index := off, phase := phases.1, warpPhase := phases.2 : MemEvent }] | _ => []) := by
+                    rw [hpv]; exact List.Mem.head _
+                  obtain ⟨idxS, k, hk, heb, hw, hspE, hbid, _, hasc, hio, hidx, hpc0, hp1, hp2⟩ :=
+                    symSinglePtrEvent_sound hpc hps (hmatch ptr) hallSome.1 hbaseMem
+                  subst hEq
+                  dsimp only [evBase] at hw hspE hbid hasc hidx hp1 hp2
+                  refine ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hk, heb, hw, hspE, hbid, ?_, hasc, hio, hidx, hpc0, hp1, hp2⟩
+                  rw [hspE]
+                  cases nOpt <;> cases sp0 <;> rfl
                 · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
                   exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
               · intro pfx sfx aid cond heq
@@ -533,7 +969,8 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                     simp only [List.cons_append, List.cons.injEq] at heq
                     rcases heq with ⟨rfl, htl⟩
                     simpa [execStmts] using hmA tl sfx aid cond htl
-          | loadTmemBase ptr cols =>                      --   Subcase 1b: `TMEM_ADDR` load emits 1 shared read + sets `.tmemPtr cols 0`
+          | loadTmemBase ptr colsHint nOpt =>             --   Subcase 1b: `TMEM_ADDR` load emits 1 shared read + sets `.tmemPtr cols 0`
+              let cols := f.resolveTmemCols colsHint
               simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
               have hnext : ∀ v, ((sregs.setVar dst (.tmemPtr cols (.const 0))).getVar v).matchesVal env t havoc
                   ((regs.set dst (.tmemPtr cols 0)) v) := by
@@ -542,14 +979,25 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 · simp [hv, SymVal.matchesVal, SymInt.eval]
                 · simp [hv]; exact hmatch v
               obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ :=
-                ih (regs.set dst (.tmemPtr cols 0)) (sregs.setVar dst (.tmemPtr cols (.const 0))) phase ps hnext hps hallSome.2 hallTmem
+                ih (regs.set dst (.tmemPtr cols 0)) (sregs.setVar dst (.tmemPtr cols (.const 0))) phases pss hnext hps hallSome.2 hallTmem
               simp only [execStmts, symExecStmts]
               refine ⟨hmR, hmP, ?_, ?_, hmT⟩
               · intro ev hev
                 rw [List.mem_append] at hev
                 rcases hev with hhead | htail
-                · obtain ⟨idxS, k, hrest⟩ := symSinglePtrEvent_sound hpc hps (hmatch ptr) hallSome.1 hhead
-                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hrest⟩
+                · cases hpv : regs ptr <;> rw [hpv] at hhead <;> try (cases hhead; done)
+                  rename_i sp0 bid0 off0
+                  have hEq := List.mem_singleton.mp hhead
+                  let evBase : MemEvent := { isWrite := false, space := sp0, bufId := bid0, index := off0, phase := phases.1, warpPhase := phases.2 }
+                  have hbaseMem : evBase ∈ (match regs ptr with | .ptr sp bid off => [{ isWrite := false, space := sp, bufId := bid, index := off, phase := phases.1, warpPhase := phases.2 : MemEvent }] | _ => []) := by
+                    rw [hpv]; exact List.Mem.head _
+                  obtain ⟨idxS, k, hk, heb, hw, hspE, hbid, _, hasc, hio, hidx, hpc0, hp1, hp2⟩ :=
+                    symSinglePtrEvent_sound hpc hps (hmatch ptr) hallSome.1 hbaseMem
+                  subst hEq
+                  dsimp only [evBase] at hw hspE hbid hasc hidx hp1 hp2
+                  refine ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hk, heb, hw, hspE, hbid, ?_, hasc, hio, hidx, hpc0, hp1, hp2⟩
+                  rw [hspE]
+                  cases nOpt <;> cases sp0 <;> rfl
                 · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
                   exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
               · intro pfx sfx aid cond heq
@@ -559,9 +1007,31 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                     simp only [List.cons_append, List.cons.injEq] at heq
                     rcases heq with ⟨rfl, htl⟩
                     simpa [execStmts] using hmA tl sfx aid cond htl
+          | atomicOp isW scope ptr id w =>                --   Subcase 1b': `atomicOp` emits 1 atomic `SymMemEvent` + updates `dst`
+              simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
+              obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ :=
+                ih (regs.set dst (evalRhs f env t regs (.atomicOp isW scope ptr id w)))
+                   (sregs.setVar dst (symEvalRhs f sregs (.atomicOp isW scope ptr id w)))
+                   phases pss hnextGen hps hallSome.2 hallTmem
+              simp only [execStmts, evalRhs, symExecStmts] at hmR hmP hmE hmA hmT ⊢
+              refine ⟨hmR, hmP, ?_, ?_, hmT⟩
+              · intro ev hev
+                rw [List.mem_append] at hev
+                rcases hev with hhead | htail
+                · obtain ⟨idxS, k, hrest⟩ := symSinglePtrEvent_sound (aSc := some scope) hpc hps (hmatch ptr) hallSome.1 hhead
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hrest⟩
+                · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
+                  exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
+              · intro pfx sfx aid cond heq
+                cases pfx with
+                | nil => simp at heq
+                | cons hd tl =>
+                    simp only [List.cons_append, List.cons.injEq] at heq
+                    rcases heq with ⟨rfl, htl⟩
+                    simpa [execStmts, evalRhs] using hmA tl sfx aid cond htl
           | _ =>                                          --   Subcase 1c: Pure arithmetic/pointer `Rhs` via `symEvalRhs_correct`
               simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
-              obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih _ _ phase ps hnextGen hps hallSome hallTmem
+              obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih _ _ phases pss hnextGen hps hallSome hallTmem
               refine ⟨hmR, hmP, hmE, ?_, hmT⟩
               intro pfx sfx aid cond heq
               cases pfx with
@@ -570,9 +1040,9 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                   simp only [List.cons_append, List.cons.injEq] at heq
                   rcases heq with ⟨rfl, htl⟩
                   simpa [execStmts] using hmA tl sfx aid cond htl
-      | store ptr _ =>                                    -- Case 2: `mir.store(ptr, val)` emits 1 write `SymMemEvent` (+ optional `syncBar`)
+      | store ptr _ _ =>                                  -- Case 2: `mir.store(ptr, val)` emits 1 write `SymMemEvent` (+ optional `syncBar`)
           simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome.2 hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, ?_, ?_, hmT⟩
           · intro ev hev
@@ -604,7 +1074,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                           rw [hsp, SymVal.matchesVal] at hp; rw [hp] at hhead
                           simp only [List.mem_singleton] at hhead; subst hhead
                           refine ⟨_, List.mem_append_left _ (List.Mem.head _),
-                                  off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, ?_, rfl, by simp, hpc, hps⟩
+                                  off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, ?_, rfl, rfl, by simp, hpc, hps1, hps2⟩
                           dsimp only [evalSyncBar]
                           cases sp <;> rfl
                       | condPtr g sp bid off =>
@@ -615,7 +1085,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                             rw [hp (symImpliesVal_sound hpc g true himp)] at hhead
                             simp only [List.mem_singleton] at hhead; subst hhead
                             refine ⟨_, List.mem_append_left _ (List.Mem.head _),
-                                    off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, ?_, rfl, by simp, hpc, hps⟩
+                                    off, 0, Nat.zero_lt_one, Nat.zero_lt_one, rfl, rfl, rfl, ?_, rfl, rfl, by simp, hpc, hps1, hps2⟩
                             dsimp only [evalSyncBar]
                             cases sp <;> rfl
                           · simp [symSinglePtrEvent, himp] at hallSome
@@ -631,9 +1101,28 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simp only [List.cons_append, List.cons.injEq] at heq
                 rcases heq with ⟨rfl, htl⟩
                 simpa [execStmts] using hmA tl sfx aid cond htl
-      | barrierSlotCheck ptr =>                           -- Case 3: `SharedArray<Barrier, N>` slot bounds check
+      | atomicStore scope ptr _ =>                        -- Case 2b: `nvvm.atomic_store` emits 1 atomic write `SymMemEvent`
           simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome.2 hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, ?_, ?_, hmT⟩
+          · intro ev hev
+            rw [List.mem_append] at hev
+            rcases hev with hhead | htail
+            · obtain ⟨idxS, k, hrest⟩ := symSinglePtrEvent_sound (aSc := some scope) hpc hps (hmatch ptr) hallSome.1 hhead
+              exact ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hrest⟩
+            · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
+              exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+      | barrierSlotCheck ptr | tmaCopyS2G ptr =>             -- Case 3: `SharedArray` slot / TMA `S2G` source bounds check
+          simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, ?_, ?_, hmT⟩
           · intro ev hev
@@ -652,7 +1141,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simpa [execStmts] using hmA tl sfx aid cond htl
       | assertCond aid0 cond0 =>                          -- Case 4: `mir.assert` records `SymAssertEvent` for `MirAssertRedundant`
           simp only [symExecStmts] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, hmE, ?_, hmT⟩
           intro pfx sfx aid cond heq
@@ -679,7 +1168,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               exact ⟨aev, List.Mem.tail _ haev, ha, hp, by simpa [execStmts] using hc⟩
       | clusterRankCheck _ =>                             -- Case 5: `map_shared_rank` peer-rank check (no register/phase change)
           simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem
           refine ⟨hmR, hmP, hmE, ?_, hmT⟩
           intro pfx sfx aid cond heq
           cases pfx with
@@ -688,9 +1177,9 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               simp only [List.cons_append, List.cons.injEq] at heq
               rcases heq with ⟨rfl, htl⟩
               simpa [execStmts] using hmA tl sfx aid cond htl
-      | mbarArrive _ _ =>                                 -- Case 6: `mbarrier_arrive` (tracked in `ControlFlowCfg` & `findTrailArrive`)
+      | mbarArrive _ _ _ _ =>                             -- Case 6: `mbarrier_arrive` (tracked in `ControlFlowCfg` & `findTrailArrive`)
           simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem
           refine ⟨hmR, hmP, hmE, ?_, hmT⟩
           intro pfx sfx aid cond heq
           cases pfx with
@@ -699,9 +1188,9 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               simp only [List.cons_append, List.cons.injEq] at heq
               rcases heq with ⟨rfl, htl⟩
               simpa [execStmts] using hmA tl sfx aid cond htl
-      | mbarArriveExpectTx _ _ _ =>                       -- Case 7: `mbarrier_arrive_expect_tx`
+      | mbarArriveExpectTx _ _ _ _ =>                     -- Case 7: `mbarrier_arrive_expect_tx`
           simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem
           refine ⟨hmR, hmP, hmE, ?_, hmT⟩
           intro pfx sfx aid cond heq
           cases pfx with
@@ -710,9 +1199,9 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               simp only [List.cons_append, List.cons.injEq] at heq
               rcases heq with ⟨rfl, htl⟩
               simpa [execStmts] using hmA tl sfx aid cond htl
-      | syncThreads =>                                    -- Case 8: `sync_threads()` increments `phase` and `ps.stepSync`
+      | cfgNote _ =>                                      -- Case 7b: Control-flow-only lifecycle note
           simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs (phase + 1) ps.stepSync hmatch (phaseSpec_stepSync_sound hps) hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem
           refine ⟨hmR, hmP, hmE, ?_, hmT⟩
           intro pfx sfx aid cond heq
           cases pfx with
@@ -721,9 +1210,47 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               simp only [List.cons_append, List.cons.injEq] at heq
               rcases heq with ⟨rfl, htl⟩
               simpa [execStmts] using hmA tl sfx aid cond htl
-      | tmaCopyG2S ptr barId slotVar spanElems =>         -- Case 9: 2D TMA `g2s` emits `spanElems`-wide write released on `BAR[slot]`
+      | syncThreads =>                                    -- Case 8a: `sync_threads()` increments CTA `phase`
+          simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs (phases.1 + 1, phases.2) (pss.1.stepSync, pss.2) hmatch (matchesPhasePair_stepCta hps) hallSome hallTmem
+          refine ⟨hmR, hmP, hmE, ?_, hmT⟩
+          intro pfx sfx aid cond heq
+          cases pfx with
+          | nil => simp at heq
+          | cons hd tl =>
+              simp only [List.cons_append, List.cons.injEq] at heq
+              rcases heq with ⟨rfl, htl⟩
+              simpa [execStmts] using hmA tl sfx aid cond htl
+      | clusterSync _ =>                                  -- Case 8a': `cluster_sync()` increments CTA `phase`
+          simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs (phases.1 + 1, phases.2) (pss.1.stepSync, pss.2) hmatch (matchesPhasePair_stepCta hps) hallSome hallTmem
+          refine ⟨hmR, hmP, hmE, ?_, hmT⟩
+          intro pfx sfx aid cond heq
+          cases pfx with
+          | nil => simp at heq
+          | cons hd tl =>
+              simp only [List.cons_append, List.cons.injEq] at heq
+              rcases heq with ⟨rfl, htl⟩
+              simpa [execStmts] using hmA tl sfx aid cond htl
+      | syncWarp maskVarOpt =>                            -- Case 8b: `sync_mask()` increments intra-warp `warpPhase` when full-mask
+          simp only [execStmts, symExecStmts] at hallSome hallTmem ⊢
+          have hpsNext : matchesPhasePair (if f.resolveSyncWarpFull maskVarOpt then (pss.1, pss.2.stepSync) else pss)
+              (if f.resolveSyncWarpFull maskVarOpt then (phases.1, phases.2 + 1) else phases) = true := by
+            by_cases hf : f.resolveSyncWarpFull maskVarOpt = true
+            · simp [hf, matchesPhasePair_stepWarp hps]
+            · simp [hf, hps]
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs _ _ hmatch hpsNext hallSome hallTmem
+          refine ⟨hmR, hmP, hmE, ?_, hmT⟩
+          intro pfx sfx aid cond heq
+          cases pfx with
+          | nil => simp at heq
+          | cons hd tl =>
+              simp only [List.cons_append, List.cons.injEq] at heq
+              rcases heq with ⟨rfl, htl⟩
+              simpa [execStmts] using hmA tl sfx aid cond htl
+      | tmaCopyG2S ptr barId slotVar spanHint isCg2 isMc => -- Case 9: 2D TMA `g2s` emits `resolveTmaSpan`-wide write released on `BAR[slot]`
           simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome.2 hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, ?_, ?_, hmT⟩
           · intro ev hev
@@ -740,11 +1267,11 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
               obtain ⟨k, hkRange, hkEq⟩ := List.mem_map.mp hhead
               subst hkEq
               exact ⟨{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
-                       span := max 1 spanElems, elemDiv := 1, syncBar := some (barId, sSym),
-                       pathCond := pCond, phaseSpec := ps },
+                       span := max 1 (f.resolveTmaSpan ptr barId spanHint), elemDiv := 1, syncBar := some (barId, sSym),
+                       pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 },
                      List.mem_append_left _ (List.Mem.head _), off, k,
-                     List.mem_range.mp hkRange, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl,
-                     by simp, hpc, hps⟩
+                     List.mem_range.mp hkRange, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, rfl,
+                     by simp, hpc, hps1, hps2⟩
             · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
               exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
           · intro pfx sfx aid cond heq
@@ -754,9 +1281,43 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simp only [List.cons_append, List.cons.injEq] at heq
                 rcases heq with ⟨rfl, htl⟩
                 simpa [execStmts] using hmA tl sfx aid cond htl
-      | tmemAlloc ptr _cols =>                            -- Case 10: `tcgen05_alloc` writes `TMEM_ADDR` on warp lane `tx % 32 == 0`
+      | clcTryCancel ptr barId slotVar isMc =>            -- Case 9b: 16-byte `clc_try_cancel` response write released on `BAR[slot]`
+          simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, ?_, ?_, hmT⟩
+          · intro ev hev
+            rw [List.mem_append] at hev
+            rcases hev with hhead | htail
+            · have hp := hmatch ptr
+              have hs := hmatch slotVar
+              cases hsp : sregs.getVar ptr <;> cases hss : sregs.getVar slotVar
+              all_goals try (rw [hsp, hss] at hallSome; simp at hallSome)
+              rename_i sp bid off sSym
+              rw [hsp, SymVal.matchesVal] at hp; rw [hss, SymVal.matchesVal] at hs
+              rw [hp, hs] at hhead
+              dsimp only at hhead
+              obtain ⟨k, hkRange, hkEq⟩ := List.mem_map.mp hhead
+              subst hkEq
+              let eb := max 1 (f.sharedDecls.getD bid { size := 0, elemBytes := 8 }).elemBytes
+              exact ⟨{ isWrite := true, space := sp, bufId := bid, indexOpt := some off,
+                       span := max 1 ((16 + eb - 1) / eb), elemDiv := 1, syncBar := some (barId, sSym),
+                       pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 },
+                     List.mem_append_left _ (List.Mem.head _), off, k,
+                     List.mem_range.mp hkRange, Nat.zero_lt_one, rfl, rfl, rfl, rfl, rfl, rfl,
+                     by simp, hpc, hps1, hps2⟩
+            · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
+              exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+      | tmemAlloc ptr _cols _ _ =>                        -- Case 10: `tcgen05_alloc` writes `TMEM_ADDR` on warp lane `tx % 32 == 0`
           simp only [symExecStmts, List.all_append, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome.2 hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, ?_, ?_, hmT⟩
           · intro ev hev
@@ -767,8 +1328,19 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 have hlane0 : (SymBool.and pCond (.cmp .eq (.binOp .rem 0 .tidX (.const 32)) (.const 0))).eval env t havoc = true := by
                   simp only [SymBool.eval, SymInt.eval, evalCmpOp, evalBinOp, Bool.and_eq_true]
                   exact ⟨hpc, decide_eq_true (beq_iff_eq.mp hl0)⟩
-                obtain ⟨idxS, k, hrest⟩ := symSinglePtrEvent_sound hlane0 hps (hmatch ptr) hallSome.1 hhead
-                exact ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hrest⟩
+                cases hpv : regs ptr <;> rw [hpv] at hhead <;> try (cases hhead; done)
+                rename_i sp0 bid0 off0
+                have hEq := List.mem_singleton.mp hhead
+                let evBase : MemEvent := { isWrite := true, space := sp0, bufId := bid0, index := off0, phase := phases.1, warpPhase := phases.2 }
+                have hbaseMem : evBase ∈ (match regs ptr with | .ptr sp bid off => [{ isWrite := true, space := sp, bufId := bid, index := off, phase := phases.1, warpPhase := phases.2 : MemEvent }] | _ => []) := by
+                  rw [hpv]; exact List.Mem.head _
+                obtain ⟨idxS, k, hk, heb, hw, hspE, hbid, _, hasc, hio, hidx, hpc0, hp1, hp2⟩ :=
+                  symSinglePtrEvent_sound hlane0 hps (hmatch ptr) hallSome.1 hbaseMem
+                subst hEq
+                dsimp only [evBase] at hw hspE hbid hasc hidx hp1 hp2
+                refine ⟨_, List.mem_append_left _ (List.Mem.head _), idxS, k, hk, heb, hw, hspE, hbid, ?_, hasc, hio, hidx, hpc0, hp1, hp2⟩
+                rw [hspE]
+                cases findTrailNamedBar f 4 term rest <;> cases sp0 <;> rfl
               · rw [if_neg hl0] at hhead; cases hhead
             · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
               exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
@@ -779,9 +1351,157 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simp only [List.cons_append, List.cons.injEq] at heq
                 rcases heq with ⟨rfl, htl⟩
                 simpa [execStmts] using hmA tl sfx aid cond htl
+      | tmemDealloc addrVar colsVar _ =>                  -- Case 10b: `tcgen05_dealloc` checks `TMEM` columns
+          simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem.2
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, hmE, ?_, ?_⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+          · intro tev htev
+            rw [List.mem_append] at htev
+            rcases htev with hhead | htail
+            · have ht := hmatch addrVar
+              cases hst : sregs.getVar addrVar with
+              | tmemPtr cols rel =>
+                  rw [hst, SymVal.matchesVal] at ht; rw [ht] at hhead
+                  simp only [List.mem_singleton] at hhead; subst hhead
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), rel, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              | _ => rw [hst] at hallTmem; simp at hallTmem
+            · obtain ⟨stev, hstev, relS, hrest⟩ := hmT tev htail
+              exact ⟨stev, List.mem_append_right _ hstev, relS, hrest⟩
+      | tcgen05Mma tmemVar idescVar descVars isCg2 =>     -- Case 10c: `tcgen05.mma` decodes `idesc` in Lean + checks SMEM descriptors & TMEM
+          simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem.2
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, ?_, ?_, ?_⟩
+          · intro ev hev
+            rw [List.mem_append] at hev
+            rcases hev with hhead | htail
+            · rw [List.mem_flatMap] at hhead
+              obtain ⟨⟨dv, rank⟩, hmemZip, hevDv⟩ := hhead
+              have hsomeAll := List.all_eq_true.mp hallSome.1
+              have hdvMem := List.mem_map_of_mem (f := fun (dv, rank) =>
+                let (hl, wc) := f.resolveIdescShape idescVar isCg2
+                let span := max 1 (if rank == 0 then hl * 32 else (if isCg2 then wc / 2 else wc) * 32)
+                match sregs.getVar dv with
+                | .smemDesc sid byteOff =>
+                    let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                    ({ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
+                       span := span, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 } : SymMemEvent)
+                | _ =>
+                    { isWrite := false, space := .shared, bufId := 0, indexOpt := none,
+                      span := span, elemDiv := 1, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 }) hmemZip
+              have hdvSome := hsomeAll _ hdvMem
+              dsimp only at hdvMem hdvSome
+              have hd := hmatch dv
+              cases hsd : sregs.getVar dv with
+              | smemDesc sid byteOff =>
+                  rw [hsd] at hdvMem; rw [hsd, SymVal.matchesVal] at hd; rw [hd] at hevDv
+                  dsimp only at hevDv
+                  obtain ⟨k, hkRange, hkEq⟩ := List.mem_map.mp hevDv
+                  subst hkEq
+                  let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                  have hebPos : 0 < eb := by dsimp only [eb]; omega
+                  exact ⟨_, List.mem_append_left _ hdvMem, byteOff, k,
+                         List.mem_range.mp hkRange, hebPos, rfl, rfl, rfl, rfl, rfl, rfl,
+                         rfl, hpc, hps1, hps2⟩
+              | _ => rw [hsd] at hdvSome; simp at hdvSome
+            · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
+              exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+          · intro tev htev
+            rw [List.mem_append] at htev
+            rcases htev with hhead | htail
+            · have ht := hmatch tmemVar
+              cases hst : sregs.getVar tmemVar with
+              | tmemPtr cols rel =>
+                  rw [hst, SymVal.matchesVal] at ht; rw [ht] at hhead
+                  simp only [List.mem_singleton] at hhead; subst hhead
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), rel, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              | _ => rw [hst] at hallTmem; simp at hallTmem
+            · obtain ⟨stev, hstev, relS, hrest⟩ := hmT tev htail
+              exact ⟨stev, List.mem_append_right _ hstev, relS, hrest⟩
+      | tcgen05Cp tmemVar descVar hl wc _ =>              -- Case 10d: `tcgen05.cp` checks SMEM descriptor & TMEM
+          simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem.2
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, ?_, ?_, ?_⟩
+          · intro ev hev
+            rw [List.mem_append] at hev
+            rcases hev with hhead | htail
+            · have hd := hmatch descVar
+              cases hsd : sregs.getVar descVar with
+              | smemDesc sid byteOff =>
+                  rw [hsd, SymVal.matchesVal] at hd; rw [hd] at hhead
+                  dsimp only at hhead
+                  obtain ⟨k, hkRange, hkEq⟩ := List.mem_map.mp hhead
+                  subst hkEq
+                  let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
+                  have hebPos : 0 < eb := by dsimp only [eb]; omega
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), byteOff, k,
+                         List.mem_range.mp hkRange, hebPos, rfl, rfl, rfl, rfl, rfl, rfl,
+                         rfl, hpc, hps1, hps2⟩
+              | _ => rw [hsd] at hallSome; simp at hallSome
+            · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
+              exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+          · intro tev htev
+            rw [List.mem_append] at htev
+            rcases htev with hhead | htail
+            · have ht := hmatch tmemVar
+              cases hst : sregs.getVar tmemVar with
+              | tmemPtr cols rel =>
+                  rw [hst, SymVal.matchesVal] at ht; rw [ht] at hhead
+                  simp only [List.mem_singleton] at hhead; subst hhead
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), rel, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              | _ => rw [hst] at hallTmem; simp at hallTmem
+            · obtain ⟨stev, hstev, relS, hrest⟩ := hmT tev htail
+              exact ⟨stev, List.mem_append_right _ hstev, relS, hrest⟩
+      | tcgen05Ld _ tmemVar hl wc =>                      -- Case 10e: `tcgen05.ld` checks warp-restricted TMEM slice
+          simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem.2
+          simp only [execStmts, symExecStmts]
+          refine ⟨hmR, hmP, hmE, ?_, ?_⟩
+          · intro pfx sfx aid cond heq
+            cases pfx with
+            | nil => simp at heq
+            | cons hd tl =>
+                simp only [List.cons_append, List.cons.injEq] at heq
+                rcases heq with ⟨rfl, htl⟩
+                simpa [execStmts] using hmA tl sfx aid cond htl
+          · intro tev htev
+            rw [List.mem_append] at htev
+            rcases htev with hhead | htail
+            · have ht := hmatch tmemVar
+              cases hst : sregs.getVar tmemVar with
+              | tmemPtr cols rel =>
+                  rw [hst, SymVal.matchesVal] at ht; rw [ht] at hhead
+                  simp only [List.mem_singleton] at hhead; subst hhead
+                  exact ⟨_, List.mem_append_left _ (List.Mem.head _), rel, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+              | _ => rw [hst] at hallTmem; simp at hallTmem
+            · obtain ⟨stev, hstev, relS, hrest⟩ := hmT tev htail
+              exact ⟨stev, List.mem_append_right _ hstev, relS, hrest⟩
       | smemDescRead descVar tileBytes =>                 -- Case 11: `tcgen05.mma` SMEM descriptor read (`tileBytes` span)
           simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome.2 hallTmem
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome.2 hallTmem
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, ?_, ?_, hmT⟩
           · intro ev hev
@@ -797,10 +1517,10 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                   let eb := max 1 (f.sharedDecls.getD sid { size := 0 }).elemBytes
                   have hebPos : 0 < eb := by dsimp only [eb]; omega
                   exact ⟨{ isWrite := false, space := .shared, bufId := sid, indexOpt := some byteOff,
-                           span := max 1 tileBytes, elemDiv := eb, pathCond := pCond, phaseSpec := ps },
+                           span := max 1 tileBytes, elemDiv := eb, pathCond := pCond, phaseSpec := pss.1, warpPhaseSpec := pss.2 },
                          List.mem_append_left _ (List.Mem.head _), byteOff, k,
-                         List.mem_range.mp hkRange, hebPos, rfl, rfl, rfl, rfl, rfl,
-                         rfl, hpc, hps⟩
+                         List.mem_range.mp hkRange, hebPos, rfl, rfl, rfl, rfl, rfl, rfl,
+                         rfl, hpc, hps1, hps2⟩
               | _ => rw [hsd] at hallSome; simp at hallSome
             · obtain ⟨sev, hsev, idxS, k, hrest⟩ := hmE ev htail
               exact ⟨sev, List.mem_append_right _ hsev, idxS, k, hrest⟩
@@ -813,7 +1533,7 @@ theorem symExecStmts_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
                 simpa [execStmts] using hmA tl sfx aid cond htl
       | tmemAccess tmemVar hl wc wr =>
           simp only [symExecStmts, List.all_append, Bool.and_eq_true] at hallSome hallTmem
-          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phase ps hmatch hps hallSome hallTmem.2
+          obtain ⟨hmR, hmP, hmE, hmA, hmT⟩ := ih regs sregs phases pss hmatch hps hallSome hallTmem.2
           simp only [execStmts, symExecStmts]
           refine ⟨hmR, hmP, hmE, ?_, ?_⟩
           · intro pfx sfx aid cond heq

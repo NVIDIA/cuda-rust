@@ -353,6 +353,8 @@ pub struct DeviceCodegenConfig {
     pub output_name: String,
     /// Optional exact path for the prepared semantic CUTLASS MLIR module.
     pub mlir_output: Option<PathBuf>,
+    /// Optional explicit MLIR consumer profile (`CUDA_OXIDE_MLIR_PROFILE`).
+    pub mlir_profile: Option<String>,
     /// Device artifact backend selected by the rustc frontend.
     pub device_backend: mir_importer::DeviceBackend,
     /// Print verbose progress to stderr.
@@ -371,6 +373,7 @@ impl Default for DeviceCodegenConfig {
             output_dir: std::env::current_dir().unwrap_or_else(|_| ".".into()),
             output_name: "kernel".to_string(),
             mlir_output: None,
+            mlir_profile: None,
             device_backend: mir_importer::DeviceBackend::Native,
             verbose: false,
             dump_rustc_mir: false,
@@ -1029,6 +1032,7 @@ pub fn generate_device_code<'tcx>(
     let output_dir = config.output_dir.clone();
     let output_name = config.output_name.clone();
     let mlir_output = config.mlir_output.clone();
+    let mlir_profile = config.mlir_profile.clone();
     let device_backend = config.device_backend.clone();
     let verbose = config.verbose;
     let show_rustc_mir = config.dump_rustc_mir;
@@ -1122,6 +1126,13 @@ pub fn generate_device_code<'tcx>(
         .map(|func| crate::collector::device_mono_reachability(tcx, func.instance))
         .collect();
 
+    // Hold the cross-process pipeline lock across both `run_pipeline` and
+    // `read_compilation_artifact` so parallel `rustc` invocations for the same
+    // crate name (e.g. `--lib` and `--test` in `cargo oxide test`) cannot
+    // delete or overwrite `<output_name>.ll` / `.ptx` before readback finishes.
+    let _output_lock = mir_importer::pipeline::lock_pipeline_output(&output_dir, &output_name)
+        .map_err(|e| DeviceCodegenError::PtxGeneration(format!("{e}")))?;
+
     let result = rustc_internal::run(tcx, || {
         let mut debug_global_variables = BTreeMap::new();
         for owned in &static_debug_identities {
@@ -1129,7 +1140,7 @@ pub fn generate_device_code<'tcx>(
             let rustc_public::mir::mono::MonoItem::Static(static_def) = stable_item else {
                 unreachable!("internal static MonoItem must remain a stable static MonoItem")
             };
-            let static_ty = static_def.ty();
+            let static_ty = mir_importer::device_static_ty(&static_def);
             let info = match owned.storage {
                 StaticDebugStorage::SharedArrayAs3 => {
                     mir_importer::build_debug_shared_array_variable_info(
@@ -1258,6 +1269,7 @@ pub fn generate_device_code<'tcx>(
             output_dir: output_dir.clone(),
             output_name: output_name.clone(),
             mlir_output: mlir_output.clone(),
+            mlir_profile: mlir_profile.clone(),
             device_backend: device_backend.clone(),
             verbose,
             show_mir_dialect: show_mir,

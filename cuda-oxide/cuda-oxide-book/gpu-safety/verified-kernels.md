@@ -3,6 +3,8 @@
 :::{admonition} Preview
 :class: warning
 Compile-time Lean 4 verification (`#[verify(...)]` and `cuda-oxide/oxide-proofs-preview/`) is in preview. It covers a validated subset of `PostMem2Reg` integer, shared-memory, barrier, 2-CTA cluster, and Blackwell `tcgen05` / `TMEM` MIR through the pinned Lean `v4.33.1` toolchain. Kernels outside that subset fail closed at compile time, and attribute syntax and supported operations may change between releases.
+
+The Dev Container and `nix develop` shell include Lean `v4.33.1` out of the box; for manual host setup, see the {ref}`installation guide <installation-lean-verifier>`.
 :::
 
 On a CPU, **Safe Rust** means your program has zero undefined behavior:
@@ -35,12 +37,14 @@ We do not prove functional correctness or floating-point math formulas. Instead,
 
 | Property You Write  | What Lean 4 Proves at Compile Time                        | What Is Not Claimed                       |
 |:--------------------|:----------------------------------------------------------|:------------------------------------------|
-| `no_oob_idx`        | Every buffer read and write index stays below its length  | Values stored at those indices (`NaN`)    |
-| `no_data_race`      | No two threads conflict on shared memory in the same step | Shared-memory bank conflicts (speed only) |
+| `no_oob_idx`        | Every buffer read, write, and atomic index stays in range | Values stored at those indices (`NaN`)    |
+| `no_data_race`      | No non-serialized or wrong-scope races on shared/global   | Shared-memory bank conflicts (speed only) |
 | `disjoint_writes`   | Two different threads never write to the same output slot | Which formula is written (`a - b` vs `+`) |
 | `writes_all_elems`  | Every output slot is written by a launched thread         | Whether the written value is right        |
-| `uniform_barriers`  | Every thread in the block reaches every barrier           | Waiting across different thread blocks    |
+| `uniform_barriers`  | Convergent barriers, warp votes, and CTA-uniform exits    | Waiting across different thread blocks    |
 | `tmem_lifecycle`    | Valid `TMEM` bounds, warpgroup slices, and async order    | Floating-point Tensor Core rounding       |
+
+Because shared-memory race checks group accesses by each thread's barrier phase, `no_data_race(TILE)` on a `SharedArray` always requires `uniform_barriers` in the same `#[verify(...)]` attribute.
 
 ---
 
@@ -69,7 +73,7 @@ Almost all of the safety checking happens once when you build the kernel. Only t
   - Async DMA copies, producer-consumer ring buffers, 2-CTA cluster ranks, and Tensor Memory lifecycles happen in the right order.
 - **Checked once per launch (Host CPU)**:
   - Block and cluster dimensions match what the kernel declared.
-  - Runtime buffer sizes satisfy the contract's length rules (for example, inputs are at least as long as the output).
+  - Runtime buffer sizes and unsigned scalar extents satisfy every `requires` relation in `#[launch_contract(requires = (...))]` (slice `.len()`, unsigned integer scalars, literals, `+`, `-`, `*`, and `>=`, `>`, `<=`, `<`, `==`, `!=`, evaluated with checked `u64` arithmetic and forwarded 1-to-1 into Lean 4).
   - The launch grid is large enough when the kernel promises to write every output element.
 - **Paid per element on the GPU**:
   - **Nothing.** Proven bounds checks are stripped out before PTX codegen, so inner loops compile down to the exact same machine instructions as hand-written unchecked code.
@@ -107,17 +111,19 @@ Unlike a C or CUDA C++ verifier, Lean 4 does not need to prove pointer validity,
 
 cuda-oxide translates the kernel instruction by instruction before loop unrolling (while loops are still small and compact):
 - **Index math and branches** (adds, shifts, masks, loop counters, and `if` checks) are copied one-for-one into Lean 4.
-- **Floating-point math is ignored**, because float values cannot change which memory slot a thread touches.
+- **Floating-point and per-lane scalar/packed math is ignored for indexing** (including standard float operators, math functions like `.sin()`, and explicit-rounding intrinsics like `mul_rn_f32` / `add_rn_f32`), because float values cannot change which memory slot a thread touches.
 - **Barriers and async hardware ops** (block syncs, cluster syncs, hardware barriers, DMA copies, work-stealing, and Tensor Memory) are tracked in a small control-flow state machine.
 - **Lean 4 does all the proving**: it turns every memory access and thread pair into plain integer math, checks the hardware ordering rules, and only lets the compiler delete a bounds check once the proof succeeds.
 
 ### Trusted Computing Base
 
-Lean 4 checks every proof from scratch and rejects anything that leaves a gap or adds custom assumptions. Everything outside that proof check is part of the **Trusted Computing Base (TCB)**:
-- **MIR import and SSA promotion**: Lowering Rust into compiler IR and turning stack variables into SSA registers.
-- **The Lean transcriber**: Copying basic blocks and control-flow ops into Lean 4, and stopping immediately if it sees an unsupported instruction or attribute.
-- **Downstream lowering**: Deleting proven bounds checks, unrolling loops, and generating LLVM IR and PTX after verification passes.
-- **Host launch checks and CUDA runtime**: Checking block sizes and buffer lengths on the CPU before launching the kernel.
+Lean 4 checks every proof from scratch and rejects anything that leaves a gap or adds custom assumptions. Keep two boundaries in mind when reading a verification result:
+- **Safety scope (not functional math)**: `#[verify(...)]` proves memory bounds, thread/shared race freedom, barrier convergence, and async hardware lifecycles (`mbarrier`, TMA, `tcgen05` / `TMEM`) so proven bounds checks can be erased safely. It does **not** prove functional correctness of floating-point values, numerical rounding, or tail-loop math formulas.
+- **Trusted Computing Base (TCB)**:
+  - **MIR import and SSA promotion**: `rustc`, `mir-importer`, and `mem2reg` lowering Rust into compiler IR and promoting stack variables to SSA registers (`--device-debug` skips SSA promotion and is rejected on `#[verify]` modules; pass `--lineinfo` for source-line info instead).
+  - **The Lean transcriber and kernel**: `lean-exporter` copying `PostMem2Reg` basic blocks 1-to-1 into Lean 4 (failing closed on unsupported ops) and the Lean 4 proof kernel checking the generated theorems.
+  - **Downstream lowering (`Emitted PTX`)**: Deleting proven bounds checks, unrolling loops, and lowering through `mir-lower`, LLVM / `libNVVM`, and `ptxas` after verification passes.
+  - **Host launch checks and CUDA driver**: Checking block sizes and `requires` buffer lengths on the CPU before launching the kernel on the GPU.
 
 ---
 
@@ -721,4 +727,17 @@ Build and benchmark on B200 with:
 ```console
 $ cargo oxide build safe_gemm_sol_final --arch sm_100a
 $ cargo oxide run safe_gemm_sol_final --arch sm_100a
+```
+
+---
+
+### Example 10: Scoped Atomics & Warp Votes (`safe_atomics`)
+
+Histograms, stream compaction, and sticky fault words intentionally let multiple threads update the same slot through hardware atomics while voting across 32-lane warps:
+- **Warp convergence**: Lean 4 checks that full-warp collectives (`warp::ballot`, `redux`, `match`) execute with all 32 warp lanes converged, rejecting votes hidden inside lane-divergent branches (`if lane == 0`).
+- **Scope-aware `no_data_race`**: `BlockAtomic*` serializes threads inside one block (accepted on `SharedArray` or per-block global partitions, rejected when shared across blocks), while `DeviceAtomic*` and `SystemAtomic*` serialize across the entire grid. Mixing an atomic with a plain read or write in the same step is rejected.
+
+```console
+$ cargo oxide lean-export safe_atomics --function two_level_histogram
+$ cargo oxide run safe_atomics
 ```

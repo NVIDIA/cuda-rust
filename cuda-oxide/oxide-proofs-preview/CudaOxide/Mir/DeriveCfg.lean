@@ -900,18 +900,22 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
       let locPOMap := finalPerBlk.zipIdx.foldl (fun acc (((lPO, _, _, _, _, _, _, _), _), b) =>
         acc.insert b lPO) Assoc16.empty
       let lkPOB := fun b v => (assocLookup v ((locPOMap.lookup b).getD [])).orElse fun _ => gPO.lookup v
+      let locConstMap : Assoc16 (List (Nat × Nat)) :=
+        locCs.zipIdx.foldl (fun acc (lc, b) => acc.insert b lc) Assoc16.empty
       let blkConstAt (b : Nat) (v : Nat) : Option Nat :=
-        let localOpt := (f.blockAt b).stmts.foldl (fun cur st =>
-          match st with
-          | .assign dst (.constInt _ c) => if dst == v then some c else cur
-          | .assign dst _ => if dst == v then none else cur
-          | _ => cur) none
-        localOpt.orElse fun _ => gConstMap.lookup v
+        (assocLookup v ((locConstMap.lookup b).getD [])).orElse fun _ => gConstMap.lookup v
+      let blkMap : Assoc16 BasicBlock :=
+        f.blocks.zipIdx.foldl (fun acc (blk, b) => acc.insert b blk) Assoc16.empty
+      let blkAtFast (b : Nat) : BasicBlock :=
+        (blkMap.lookup b).getD { stmts := [], term := .unreachable }
+      let inEdgesByArg : Assoc16 (List (Nat × Nat × Nat × Nat × Nat × Nat)) :=
+        allEdges.foldl (fun acc e =>
+          acc.insert e.2.2.1 (e :: (acc.lookup e.2.2.1).getD [])) Assoc16.empty
       let seedHdrArgs : List (Nat × Nat) := f.blocks.zipIdx.flatMap fun (blk, hdr) =>
         if !blk.isLoopHeader then []
         else
           blk.args.filterMap fun fa =>
-            let fwd := allEdges.filter fun e => e.1 == hdr && e.2.2.1 == fa.varId && e.2.2.2.1 < hdr
+            let fwd := ((inEdgesByArg.lookup fa.varId).getD []).filter fun e => e.1 == hdr && e.2.2.2.1 < hdr
             if !fwd.isEmpty && fwd.all (fun e => blkConstAt e.2.2.2.1 e.2.2.2.2.2 == some 0) then
               some (hdr, fa.varId)
             else none
@@ -948,7 +952,7 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
                           else (s2, p2)
                       | _ => (s2, p2)) (sa, pa)) (sc, ptrs)
                   let sc2 := allEdges.foldl (fun sa e =>
-                    if e.2.2.2.2.2 ∈ sa && (allEdges.filter (·.2.2.1 == e.2.2.1)).all (·.2.2.2.2.2 ∈ sa) then
+                    if e.2.2.2.2.2 ∈ sa && ((inEdgesByArg.lookup e.2.2.1).getD []).all (·.2.2.2.2.2 ∈ sa) then
                       insertSortedNat e.2.2.1 sa
                     else sa) sc1
                   if sc2 == sc && pt1 == ptrs then (sc2, pt1) else growScaled fuel' sc2 pt1
@@ -998,10 +1002,10 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
                             | _ => false
                           if !isEq2 then (gB, fB, wAcc)
                           else
-                            match (f.blockAt tBlk).term, (f.blockAt fBlk).term with
+                            match (blkAtFast tBlk).term, (blkAtFast fBlk).term with
                             | .goto j1 [zVar], .goto j2 [incVar] =>
                                 if j1 == j2 && blkConstAt tBlk zVar == some 0 && incPairs.any (·.1 == incVar) then
-                                  match (f.blockAt j1).args with
+                                  match (blkAtFast j1).args with
                                   | [jFa] =>
                                       (insertSortedNat jFa.varId gB, insertSortedNat j1 fB, insertSortedNat j1 wAcc)
                                   | _ => (gB, fB, wAcc)
@@ -1024,12 +1028,13 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
           -- Pattern B: bounded `+1` loop counter `chunk = 0 .. N` (`0 < N <= 65536`) indexed via `(chunk % 2)` / `(chunk & 1)`:
           toggleOpt.orElse fun _ =>
             seedHdrArgs.findSome? fun (seedHdr, seedVar) =>
-              let fwdEdges := allEdges.filter fun e => e.1 == seedHdr && e.2.2.1 == seedVar && e.2.2.2.1 < seedHdr
-              let backEdges := allEdges.filter fun e => e.1 == seedHdr && e.2.2.1 == seedVar && e.2.2.2.1 ≥ seedHdr
+              let hdrIn := ((inEdgesByArg.lookup seedVar).getD []).filter fun e => e.1 == seedHdr
+              let fwdEdges := hdrIn.filter fun e => e.2.2.2.1 < seedHdr
+              let backEdges := hdrIn.filter fun e => e.2.2.2.1 ≥ seedHdr
               if fwdEdges.isEmpty || backEdges.isEmpty then none
               else
                 let resetBlks := fwdEdges.map (·.2.2.2.1)
-                let hdrBlk := f.blockAt seedHdr
+                let hdrBlk := blkAtFast seedHdr
                 let boundExitOpt : Option (Nat × Nat) := match hdrBlk.term with
                   | .condBr cv tBlk _ fBlk _ =>
                       let ltOpt := hdrBlk.stmts.findSome? fun
@@ -1053,7 +1058,7 @@ def deriveControlFlowCfg (f : MirFunc) (uniConds warpUniConds : List Nat) : Cont
                 let backStep1 := backEdges.all fun e =>
                   let sb := e.2.2.2.1
                   let valV := e.2.2.2.2.2
-                  (f.blockAt sb).stmts.any fun
+                  (blkAtFast sb).stmts.any fun
                     | .assign d (.binOp .add _ l r) =>
                         d == valV && ((l == seedVar && blkConstAt sb r == some 1) || (r == seedVar && blkConstAt sb l == some 1))
                     | _ => false

@@ -58,6 +58,7 @@ run_step \
     cargo test -p cutile --test ui
 
 for test_target in \
+    argmax_pack \
     basics_and_inlining \
     binary_math_ops \
     bitwise_and_bitcast_ops \

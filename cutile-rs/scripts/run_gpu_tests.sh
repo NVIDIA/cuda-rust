@@ -213,6 +213,7 @@ run_gpu_step \
 # The monoid-typed reduce_axis/scan_axis execution checks are `#[ignore]`d so the
 # CPU suite builds them without a device; here they run against a real GPU.
 for test_target in \
+    argmax_pack \
     reduce_axis \
     monoid_catalog \
     scan_lowering

@@ -61,6 +61,7 @@ theorem swapped2D_valid :
 theorem swapped2D_events :
     CudaOxide.Proofs.Program.collectSymMemEvents swapped2DMirFunc symTable = symMemEvents := rfl
 
+set_option maxHeartbeats 500000 in
 /-- False claim: swapped coordinate guards do NOT ensure disjoint writes. -/
 theorem false_swapped2D_disjoint_writes :
     CudaOxide.Contracts.Program.MirDisjointWrites swapped2DMirFunc 0 := by

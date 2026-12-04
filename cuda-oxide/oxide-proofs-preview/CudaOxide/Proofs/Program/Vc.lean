@@ -944,6 +944,107 @@ theorem mem_upperTriPairs {α : Type} {x y : α} :
       | Or.inl h1 => Or.inl (List.mem_append_right _ h1)
       | Or.inr h2 => Or.inr (List.mem_append_right _ h2)
 
+mutual
+/-- Collect all `havoc` variable IDs appearing in `SymInt`. -/
+def SymInt.collectHavocs : SymInt → List Nat
+  | .havoc id _ => [id]
+  | .intCast _ a => a.collectHavocs
+  | .binOp _ _ a b => a.collectHavocs ++ b.collectHavocs
+  | .ite _ t f => t.collectHavocs ++ f.collectHavocs
+  | _ => []
+
+/-- Collect all `havoc` variable IDs appearing in `SymBool`. -/
+def SymBool.collectHavocs : SymBool → List Nat
+  | .mbarReady _ s => s.collectHavocs
+  | .cmp _ a b => a.collectHavocs ++ b.collectHavocs
+  | .not p => p.collectHavocs
+  | .and p q | .or p q => p.collectHavocs ++ q.collectHavocs
+  | .ite c t f => c.collectHavocs ++ t.collectHavocs ++ f.collectHavocs
+  | _ => []
+end
+
+mutual
+/-- True when `SymInt` references an intra-CTA thread coordinate (`tidX`, `tidY`, `warpElect`). -/
+def SymInt.hasThreadCoord : SymInt → Bool
+  | .tidX | .tidY => true
+  | .intCast _ a => a.hasThreadCoord
+  | .binOp _ _ a b => a.hasThreadCoord || b.hasThreadCoord
+  | .ite _ t f => t.hasThreadCoord || f.hasThreadCoord
+  | _ => false
+
+/-- True when `SymBool` references an intra-CTA thread coordinate (`tidX`, `tidY`, `warpElect`). -/
+def SymBool.hasThreadCoord : SymBool → Bool
+  | .warpElect _ => true
+  | .mbarReady _ s => s.hasThreadCoord
+  | .cmp _ a b => a.hasThreadCoord || b.hasThreadCoord
+  | .not p => p.hasThreadCoord
+  | .and p q | .or p q => p.hasThreadCoord || q.hasThreadCoord
+  | .ite c t f => c.hasThreadCoord || t.hasThreadCoord || f.hasThreadCoord
+  | .lit _ => false
+end
+
+/-- Weaken `SymBool` across `.and` and `.or` trees by dropping atoms where `keep` is `false`. -/
+def SymBool.filterConj (keep : SymBool → Bool) : SymBool → SymBool
+  | .and p q =>
+      match p.filterConj keep, q.filterConj keep with
+      | .lit true, r => r
+      | l, .lit true => l
+      | l, r => .and l r
+  | .or p q =>
+      match p.filterConj keep, q.filterConj keep with
+      | .lit true, _ => .lit true
+      | _, .lit true => .lit true
+      | l, r => .or l r
+  | atom => if keep atom then atom else .lit true
+
+/-- Soundness of `SymBool.filterConj`: dropping conjuncts inside `.and`/`.or` preserves truth (`pc = true → filtered = true`). -/
+theorem SymBool.filterConj_eval_of_eval {env : InputEnv} {t : ThreadCtx} {h : Nat → Nat}
+    (keep : SymBool → Bool) :
+    ∀ pc : SymBool, pc.eval env t h = true → (pc.filterConj keep).eval env t h = true
+  | .and p q, hev => by
+      simp only [SymBool.eval, Bool.and_eq_true] at hev
+      have hp := filterConj_eval_of_eval keep p hev.1
+      have hq := filterConj_eval_of_eval keep q hev.2
+      dsimp only [SymBool.filterConj]
+      split <;> simp_all [SymBool.eval]
+  | .or p q, hev => by
+      simp only [SymBool.eval, Bool.or_eq_true] at hev
+      dsimp only [SymBool.filterConj]
+      rcases hev with hp0 | hq0
+      · have hp := filterConj_eval_of_eval keep p hp0
+        split <;> simp_all [SymBool.eval]
+      · have hq := filterConj_eval_of_eval keep q hq0
+        split <;> simp_all [SymBool.eval]
+  | .lit _, hev | .warpElect _, hev | .mbarReady _ _, hev | .cmp _ _ _, hev
+  | .not _, hev | .ite _ _ _, hev => by
+      unfold SymBool.filterConj
+      split
+      · exact hev
+      · rfl
+
+/-- Cone-of-influence pruning on `SymMemEvent.pathCond` for `MirNoSharedRace`: retains every conjunct
+    mentioning intra-CTA thread coordinates or variables transitive from `(s.indexOpt, slotOpt)`. -/
+def pruneRaceEvent (s : SymMemEvent) (slotOpt : Option SymInt) : SymMemEvent :=
+  let seeds := (s.indexOpt.map SymInt.collectHavocs).getD [] ++ (slotOpt.map SymInt.collectHavocs).getD []
+  let growOnce (ids : List Nat) (pc : SymBool) : List Nat :=
+    let rec scan : SymBool → List Nat → List Nat
+      | .and p q, acc | .or p q, acc => scan q (scan p acc)
+      | atom, acc =>
+          let hs := atom.collectHavocs
+          if atom.hasThreadCoord || hs.any (· ∈ acc) then hs ++ acc else acc
+    scan pc ids
+  let relIds := growOnce (growOnce seeds s.pathCond) s.pathCond
+  let keep := fun (atom : SymBool) =>
+    atom == .lit false || atom.hasThreadCoord || atom.collectHavocs.any (· ∈ relIds)
+  { s with pathCond := s.pathCond.filterConj keep }
+
+/-- Soundness of `pruneRaceEvent`: concrete `s.pathCond.eval = true` entails `(pruneRaceEvent s slotOpt).pathCond.eval = true`. -/
+theorem pruneRaceEvent_pathCond_eval {env : InputEnv} {t : ThreadCtx} {h : Nat → Nat}
+    (s : SymMemEvent) (slotOpt : Option SymInt)
+    (hpc : s.pathCond.eval env t h = true) :
+    (pruneRaceEvent s slotOpt).pathCond.eval env t h = true :=
+  SymBool.filterConj_eval_of_eval _ s.pathCond hpc
+
 /-- Bridge theorem for `MirNoSharedRace`: requires `UniformBarriers f` to align barrier
     phases across CTA threads, then prunes barrier-disjoint, mbarrier-ordered, same-single-thread,
     and symmetric duplicate event pairs, reducing remaining conflicts on `sharedId` to `tx₁ = tx₂ ∧ ty₁ = ty₂`. -/
@@ -960,7 +1061,11 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
                  !(symAsyncOrdered f p.1 p.2) &&
                  !(symSharedAtomicOrdered p.1 p.2) &&
                  !(symPinsSameThread f p.1 p.2)).map fun p =>
-                   (p.1, p.2, p.1.warpPhaseSpec.disjoint p.2.warpPhaseSpec, extractAsyncSlotPair f p.1 p.2)) = pairs)
+                   let sl := extractAsyncSlotPair f p.1 p.2
+                   (pruneRaceEvent p.1 (sl.map Prod.fst),
+                    pruneRaceEvent p.2 (sl.map Prod.snd),
+                    p.1.warpPhaseSpec.disjoint p.2.warpPhaseSpec,
+                    sl)) = pairs)
     (hvc : ∀ env : InputEnv, ∀ t₁ t₂ : ThreadCtx, ∀ h₁ h₂ : Nat → Nat, -- For ANY two threads `t₁, t₂` in the same CTA:
       f.validInput env → f.validThread t₁ → f.validThread t₂ →
       t₁.bx = t₂.bx → t₁.by_ = t₂.by_ →
@@ -1007,17 +1112,25 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
           have hnp : (!(symPinsSameThread f s1 s2)) = true := by
             cases hc : symPinsSameThread f s1 s2 <;> simp_all
           rcases mem_upperTriPairs hm1 hm2 with h12 | h21
-          · have hpair : (s1, s2, s1.warpPhaseSpec.disjoint s2.warpPhaseSpec, extractAsyncSlotPair f s1 s2) ∈ pairs := by
+          · let sl12 := extractAsyncSlotPair f s1 s2
+            let s1p := pruneRaceEvent s1 (sl12.map Prod.fst)
+            let s2p := pruneRaceEvent s2 (sl12.map Prod.snd)
+            have hpair : (s1p, s2p, s1.warpPhaseSpec.disjoint s2.warpPhaseSpec, sl12) ∈ pairs := by
               rw [← hpairs, List.mem_map]
               refine ⟨(s1, s2), List.mem_filter.mpr ⟨h12, ?_⟩, rfl⟩
               simp [hwOr, hnd, hna, hnat, hnp]
             have hp0 := foldr_and_of_mem _ (foldr_holds2_to_eval pairs (hvc env t₁ t₂ h₁ h₂ hIn hT1 hT2 hbx hby))
-              (s1, s2, s1.warpPhaseSpec.disjoint s2.warpPhaseSpec, extractAsyncSlotPair f s1 s2) hpair hpc1 hpc2
+              (s1p, s2p, s1.warpPhaseSpec.disjoint s2.warpPhaseSpec, sl12) hpair
+              (pruneRaceEvent_pathCond_eval s1 (sl12.map Prod.fst) hpc1)
+              (pruneRaceEvent_pathCond_eval s2 (sl12.map Prod.snd) hpc2)
             have hp := symAsyncSlotGuard_sound hab1 hab2 hpc1 hpc2 hnotOrd hp0
-            rw [ho1, ho2] at hp; dsimp only [Option.getD] at hp
-            have heqIdx : (i1.eval env t₁ h₁ + k1) / s1.elemDiv = (i2.eval env t₂ h₂ + k2) / s2.elemDiv := by
+            have ho1p : s1p.indexOpt = some i1 := ho1
+            have ho2p : s2p.indexOpt = some i2 := ho2
+            rw [ho1p, ho2p] at hp; dsimp only [Option.getD] at hp
+            have heqIdx : (i1.eval env t₁ h₁ + k1) / s1p.elemDiv = (i2.eval env t₂ h₂ + k2) / s2p.elemDiv := by
+              change (i1.eval env t₁ h₁ + k1) / s1.elemDiv = (i2.eval env t₂ h₂ + k2) / s2.elemDiv
               rw [hi1, hi2, hidx]
-            have hconc := symPairRaceOblig_sound hk1 hd1 hk2 hd2 hp heqIdx
+            have hconc := symPairRaceOblig_sound (s1 := s1p) (s2 := s2p) hk1 hd1 hk2 hd2 hp heqIdx
             cases hwdisj : s1.warpPhaseSpec.disjoint s2.warpPhaseSpec
             · rw [hwdisj] at hconc
               rcases hconc with ⟨htx, hty⟩
@@ -1050,7 +1163,10 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
                 · exact False.elim (hnotAt2 (symSharedAtomicOrdered_sound hbx.symm hby.symm hatm2 hasc2 hasc1))
                 · by_cases hpin2 : symPinsSameThread f s2 s1 = true
                   · exact (symPinsSameThread_sound hT2 hT1 hbx.symm hby.symm hpin2 hpc2 hpc1).symm
-                  · have hpair : (s2, s1, s2.warpPhaseSpec.disjoint s1.warpPhaseSpec, extractAsyncSlotPair f s2 s1) ∈ pairs := by
+                  · let sl21 := extractAsyncSlotPair f s2 s1
+                    let s2p := pruneRaceEvent s2 (sl21.map Prod.fst)
+                    let s1p := pruneRaceEvent s1 (sl21.map Prod.snd)
+                    have hpair : (s2p, s1p, s2.warpPhaseSpec.disjoint s1.warpPhaseSpec, sl21) ∈ pairs := by
                       rw [← hpairs, List.mem_map]
                       refine ⟨(s2, s1), List.mem_filter.mpr ⟨h21, ?_⟩, rfl⟩
                       have hwOr2 : (s2.isWrite || s1.isWrite) = true := by rw [Bool.or_comm]; exact hwOr
@@ -1064,12 +1180,17 @@ theorem vcNoSharedRace_of_table {f : MirFunc} {tbl : List SymBlockInv}
                         cases hc : symPinsSameThread f s2 s1 <;> simp_all
                       simp [hwOr2, hnd2, hna2, hnat2, hnp2]
                     have hp0 := foldr_and_of_mem _ (foldr_holds2_to_eval pairs (hvc env t₂ t₁ h₂ h₁ hIn hT2 hT1 hbx.symm hby.symm))
-                      (s2, s1, s2.warpPhaseSpec.disjoint s1.warpPhaseSpec, extractAsyncSlotPair f s2 s1) hpair hpc2 hpc1
+                      (s2p, s1p, s2.warpPhaseSpec.disjoint s1.warpPhaseSpec, sl21) hpair
+                      (pruneRaceEvent_pathCond_eval s2 (sl21.map Prod.fst) hpc2)
+                      (pruneRaceEvent_pathCond_eval s1 (sl21.map Prod.snd) hpc1)
                     have hp := symAsyncSlotGuard_sound hab2 hab1 hpc2 hpc1 hnotOrd2 hp0
-                    rw [ho2, ho1] at hp; dsimp only [Option.getD] at hp
-                    have heqIdx : (i2.eval env t₂ h₂ + k2) / s2.elemDiv = (i1.eval env t₁ h₁ + k1) / s1.elemDiv := by
+                    have ho2p : s2p.indexOpt = some i2 := ho2
+                    have ho1p : s1p.indexOpt = some i1 := ho1
+                    rw [ho2p, ho1p] at hp; dsimp only [Option.getD] at hp
+                    have heqIdx : (i2.eval env t₂ h₂ + k2) / s2p.elemDiv = (i1.eval env t₁ h₁ + k1) / s1p.elemDiv := by
+                      change (i2.eval env t₂ h₂ + k2) / s2.elemDiv = (i1.eval env t₁ h₁ + k1) / s1.elemDiv
                       rw [hi2, hi1, hidx]
-                    have hconc := symPairRaceOblig_sound hk2 hd2 hk1 hd1 hp heqIdx
+                    have hconc := symPairRaceOblig_sound (s1 := s2p) (s2 := s1p) hk2 hd2 hk1 hd1 hp heqIdx
                     cases hwdisj2 : s2.warpPhaseSpec.disjoint s1.warpPhaseSpec
                     · rw [hwdisj2] at hconc
                       rcases hconc with ⟨htx, hty⟩

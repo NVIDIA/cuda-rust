@@ -848,8 +848,18 @@ def barSignalBlocks (cfg : ControlFlowCfg) (barId : Nat) : List Nat :=
       | .mbarArriveExpectTx bid _ _ | .tmemCommit bid _ _ => bid == barId
       | _ => false
 
-/-- Collect acyclic `.uniform` split `(uniKey, armIdx)` pairs that strictly gate block `b`. -/
-def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List (Nat × Nat) :=
+/-- Lossless identity of an acyclic `.uniform` branch arm dominating a block. -/
+inductive UniGuardKey where
+  /-- Exact canonical comparison on globally immutable operands / constants. -/
+  | cmp (isOrd : Bool) (lhsIsConst : Bool) (lhsVal : Nat) (rhsIsConst : Bool) (rhsVal : Nat) (armSense : Bool)
+  /-- Exact globally immutable boolean condition variable (`condVarOpt = some cv`). -/
+  | condVar (varId : Nat) (armSense : Bool)
+  /-- Site-local identity for an opaque or multi-assigned `.uniform` split at CFG block `blkIdx`. -/
+  | block (blkIdx : Nat) (armSense : Bool)
+  deriving Repr, BEq, DecidableEq
+
+/-- Collect acyclic `.uniform` split guards (`UniGuardKey`) that strictly gate block `b`. -/
+def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List UniGuardKey :=
   let reach0 := reachableNodesAvoiding cfg 0 []
   if !reach0.contains b then []
   else
@@ -857,17 +867,22 @@ def uniformGuardsAt (cfg : ControlFlowCfg) (b : Nat) : List (Nat × Nat) :=
       if u == b || !reach0.contains u || isCyclicBlockBool cfg u || canReachAvoiding cfg 0 b [u] then
         none
       else
-        match (cfg.blockAt u).condVarOpt, (cfg.blockAt u).succs with
-        | some cv, [(.uniform uk0, d0), (.uniform uk1, d1)] =>
-            if uk0 ≥ 2 && uk1 ≥ 2 then
-              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (uk0 / 2, uk0 % 2)
-              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (uk1 / 2, uk1 % 2)
-              else none
+        let blk := cfg.blockAt u
+        match blk.succs with
+        | [(.uniform uk0, d0), (.uniform uk1, d1)] =>
+            if d0 == d1 then none
             else
-              if d0 != d1 && !canReachAvoiding cfg d1 b [u] then some (cv + 10000000, 0)
-              else if d0 != d1 && !canReachAvoiding cfg d0 b [u] then some (cv + 10000000, 1)
+              let pickArm (uk : UniBranchKey) (arm : Bool) : UniGuardKey :=
+                match uk with
+                | .cmp isOrd lc lv rc rv sense => .cmp isOrd lc lv rc rv sense
+                | .none =>
+                    match blk.condVarOpt with
+                    | some cv => .condVar cv arm
+                    | none => .block u arm
+              if !canReachAvoiding cfg d1 b [u] then some (pickArm uk0 false)
+              else if !canReachAvoiding cfg d0 b [u] then some (pickArm uk1 true)
               else none
-        | _, _ => none
+        | _ => none
 
 /-- True when `barId` is signaled either by a distinct warp outside `srcBlk`'s warp guard, or
     along an intra-warp path reachable from entry `0` strictly before `srcBlk`, with matching
@@ -884,7 +899,7 @@ def validWarpWaitSignal (cfg : ControlFlowCfg) (srcBlk barId : Nat) : Bool :=
       let sigGuard := activeGuardAt cfg sBlk
       let sigWarp := sigGuard.exactWarpOpt cfg.blockDimX cfg.blockDimY
       let sigUni := uniformGuardsAt cfg sBlk
-      let uniAgrees := sigUni.all (· ∈ waitUni)
+      let uniAgrees := sigUni.all waitUni.contains
       let otherWarp :=
         match waitWarp, sigWarp with
         | some wW, some wS => wW != wS
@@ -1474,10 +1489,11 @@ def validCpAsyncGroups (cfg : ControlFlowCfg) : Bool :=
     rejecting any overwrite of an in-flight `(sharedId, stage)` slot (`wait_group_read(N)` retires
     only groups older than the `N` newest committed groups, followed by thread/warp sync). -/
 def validTmaS2GGroups (cfg : ControlFlowCfg) : Bool :=
-  let s2gBlks := (List.range cfg.blocks.length).filter fun b =>
-    (cfg.blockAt b).ops.any fun | .tmaCopyS2G _ => true | _ => false
+  let s2gBlks := cfg.blocks.zipIdx.filterMap fun (blk, b) =>
+    if (blk.ops.any fun | .tmaCopyS2G _ => true | _ => false) then some b else none
   if s2gBlks.isEmpty then true
   else
+    let numBlks := cfg.blocks.length
     let s2gSids := cfg.blocks.foldl (fun acc blk =>
       blk.ops.foldl (fun a op =>
         match op with
@@ -1534,16 +1550,30 @@ def validTmaS2GGroups (cfg : ControlFlowCfg) : Bool :=
       let g := (List.range mx).map fun i => unionSortedNat (a.2.1.getD i []) (b.2.1.getD i [])
       let w := unionSortedNat a.2.2 b.2.2
       (u, g, w)
-    let rec mergePhaseList (q : List (Nat × Nat) × List Nat × List (List Nat) × List Nat) :
+    let rec mergePhaseListChanged (q : List (Nat × Nat) × List Nat × List (List Nat) × List Nat) :
         List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat) →
-        List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)
-      | [] => [q]
+        List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat) × Bool
+      | [] => ([q], true)
       | cur :: rest =>
           if cur.1 == q.1 then
             let jp := joinPay cur.2 q.2
-            (cur.1, jp.1, jp.2.1, jp.2.2) :: rest
+            let nw := (cur.1, jp.1, jp.2.1, jp.2.2)
+            (nw :: rest, nw != cur)
           else
-            cur :: mergePhaseList q rest
+            let (r', ch) := mergePhaseListChanged q rest
+            (cur :: r', ch)
+    -- 16-bucket map (`b % 16`) avoids `O(blocks)` `List.getD` / `List.set` inside kernel WHNF (`:= rfl`).
+    let bLookup := fun (m : List (List (Nat × List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)))) (k : Nat) =>
+      match (m.getD (k % 16) []).find? (fun p => p.1 == k) with
+      | some (_, v) => v
+      | none => []
+    let rec assocPut {α : Type} (k : Nat) (v : α) : List (Nat × α) → List (Nat × α)
+      | [] => [(k, v)]
+      | (k', v') :: rest => if k == k' then (k, v) :: rest else (k', v') :: assocPut k v rest
+    let bInsert := fun (m : List (List (Nat × List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat))))
+                       (k : Nat) (v : List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) =>
+      let idx := k % 16
+      m.set idx (assocPut k v (m.getD idx []))
     let candTxs :=
       ((List.range ((cfg.blockDimX + 31) / 32)).map (· * 32)) ++
       (List.range (min 32 cfg.blockDimX))
@@ -1551,45 +1581,50 @@ def validTmaS2GGroups (cfg : ControlFlowCfg) : Bool :=
       let g := activeGuardAt cfg sb
       let tx := (candTxs.find? fun t => g.evalBool t 0 0 0 != some false).getD 0
       insertSortedNat tx acc) []
+    let indexedBlks := cfg.blocks.zipIdx
     leaders.all fun tx0 =>
-      let initMap : List (List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) :=
-        match cfg.blocks.length with
-        | 0 => []
-        | n + 1 => [(initSlots, [], [], [])] :: List.replicate n []
+      let empty16 : List (List (Nat × List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat))) :=
+        List.replicate 16 []
+      let initMap := if numBlks == 0 then empty16 else bInsert empty16 0 [(initSlots, [], [], [])]
       let rec prop : Nat →
-          List (List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat)) → Bool
+          List (List (Nat × List (List (Nat × Nat) × List Nat × List (List Nat) × List Nat))) → Bool
         | 0, m =>
-            (List.range cfg.blocks.length).all fun b =>
-              (m.getD b []).all fun q => (stepOps q (cfg.blockAt b).ops).isSome
+            indexedBlks.all fun (blk, b) =>
+              (bLookup m b).all fun q => (stepOps q blk.ops).isSome
         | fuel + 1, m =>
-            let res := (List.range cfg.blocks.length).foldl (fun (ok, curM) b =>
-              if !ok then (false, curM)
+            let (ok, changed, nextM) := indexedBlks.foldl (fun (ok, ch, curM) (blk, b) =>
+              if !ok then (false, ch, curM)
               else
-                let qs := curM.getD b []
-                qs.foldl (fun (ok2, m2) q =>
-                  if !ok2 then (false, m2)
-                  else
-                    match stepOps q (cfg.blockAt b).ops with
-                    | none => (false, m2)
-                    | some none => (true, m2)
-                    | some (some outQ) =>
-                        if (cfg.blockAt b).isReturn && (!outQ.2.1.isEmpty || outQ.2.2.1.any (!·.isEmpty)) then
-                          (false, m2)
-                        else
-                          let nextM := ((cfg.blockAt b).succs).foldl (fun m3 (cond, dst) =>
-                            if dst ≥ cfg.blocks.length then m3
-                            else
-                              let takeEdge := match cond with
-                                | .mbarSpin _ => false
-                                | .coord g => g.evalBool tx0 0 0 0 != some false
-                                | _ => true
-                              if !takeEdge then m3
-                              else m3.set dst (mergePhaseList outQ (m3.getD dst []))) m2
-                          (true, nextM)) (true, curM)) (true, m)
-            if !res.1 then false
-            else if res.2 == m then true
-            else prop fuel res.2
-      prop (3 * cfg.blocks.length + 4) initMap
+                let qs := bLookup curM b
+                if qs.isEmpty then (true, ch, curM)
+                else
+                  qs.foldl (fun (ok2, ch2, m2) q =>
+                    if !ok2 then (false, ch2, m2)
+                    else
+                      match stepOps q blk.ops with
+                      | none => (false, ch2, m2)
+                      | some none => (true, ch2, m2)
+                      | some (some outQ) =>
+                          if blk.isReturn && (!outQ.2.1.isEmpty || outQ.2.2.1.any (!·.isEmpty)) then
+                            (false, ch2, m2)
+                          else
+                            let (ch3, m3) := blk.succs.foldl (fun (cAcc, mAcc) (cond, dst) =>
+                              if dst ≥ numBlks then (cAcc, mAcc)
+                              else
+                                let takeEdge := match cond with
+                                  | .mbarSpin _ => false
+                                  | .coord g => g.evalBool tx0 0 0 0 != some false
+                                  | _ => true
+                                if !takeEdge then (cAcc, mAcc)
+                                else
+                                  let (merged, didCh) := mergePhaseListChanged outQ (bLookup mAcc dst)
+                                  if !didCh then (cAcc, mAcc)
+                                  else (true, bInsert mAcc dst merged)) (ch2, m2)
+                            (true, ch3, m3)) (true, ch, curM)) (true, false, m)
+            if !ok then false
+            else if !changed then true
+            else prop fuel nextM
+      prop (3 * numBlks + 4) initMap
 
 /-- Check that every named CTA barrier ID `id` used in `cfg` has participating warps summing to `threadCount`. -/
 def validNamedBarriers (cfg : ControlFlowCfg) : Bool :=

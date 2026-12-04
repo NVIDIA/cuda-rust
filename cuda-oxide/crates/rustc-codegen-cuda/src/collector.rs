@@ -358,7 +358,7 @@ fn is_cute_recognition_stub_identity(
         CuteImplOwner::SharedTensor => method == "from_raw_parts",
         CuteImplOwner::Mxf4TiledMma => matches!(
             method,
-            "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64"
+            "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64" | "gemm"
         ),
         CuteImplOwner::Mxf4AccumulatorTile2x8 => matches!(method, "zero" | "gemm"),
         CuteImplOwner::Mxf4ScaleTile128 => method == "pairs_at_unchecked",
@@ -366,7 +366,7 @@ fn is_cute_recognition_stub_identity(
             method,
             "from_raw" | "get_slice" | "sync_reusable" | "sync_ready_for_tma" | "tma_half"
         ),
-        CuteImplOwner::Sm120EpilogueWarp128x128 => method == "store_tile",
+        CuteImplOwner::Sm120EpilogueWarp128x128 => matches!(method, "store_tile" | "store_atom"),
         CuteImplOwner::PipelineTmaStore => {
             matches!(
                 method,
@@ -3508,6 +3508,14 @@ mod tests {
             "::nvgpu::warp::block_scaled::tiled::{impl#7}::load_a_128",
             Some(CuteImplOwner::Mxf4TiledMma),
         ));
+        assert!(
+            is_cute_recognition_stub_identity(
+                "cute_rs",
+                "::nvgpu::warp::block_scaled::tiled::{impl#7}::gemm",
+                Some(CuteImplOwner::Mxf4TiledMma),
+            ),
+            "the rejected wrapper-only Mxf4TiledMma::gemm stub must not be body-translated"
+        );
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
             "::nvgpu::warp::block_scaled::fragments::{impl#4}::zero",
@@ -3533,6 +3541,14 @@ mod tests {
             "::nvgpu::warp::epilogue::{impl#9}::store_tile",
             Some(CuteImplOwner::Sm120EpilogueWarp128x128),
         ));
+        assert!(
+            is_cute_recognition_stub_identity(
+                "cute_rs",
+                "::nvgpu::warp::epilogue::{impl#3}::store_atom",
+                Some(CuteImplOwner::Sm120EpilogueWarp128x128),
+            ),
+            "the rejected wrapper-only store_atom stub must not be body-translated"
+        );
         // Free functions with host-panicking bodies are recognized through the
         // importer registry at their defining paths.
         for path in [
@@ -3613,11 +3629,6 @@ mod tests {
             "cute_rs",
             "::nvgpu::warp::block_scaled::tiled::{impl#7}::load_b_pair",
             Some(CuteImplOwner::Mxf4TiledMma),
-        ));
-        assert!(!is_cute_recognition_stub_identity(
-            "cute_rs",
-            "::nvgpu::warp::epilogue::{impl#3}::store_atom",
-            Some(CuteImplOwner::Sm120EpilogueWarp128x128),
         ));
         assert!(!is_cute_recognition_stub_identity(
             "other",

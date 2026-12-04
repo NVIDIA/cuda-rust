@@ -164,7 +164,7 @@ cutedsl_root = next((p for p in cutedsl_candidates if os.path.isdir(p)), None)
 
 cutedsl_symbols = set()
 if cutedsl_root is not None:
-    for sub in ("cute", "pipeline", "utils"):
+    for sub in ("cute", "memory", "pipeline", "utils"):
         for path in glob.glob(os.path.join(cutedsl_root, sub, "**", "*.py"), recursive=True):
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=path)

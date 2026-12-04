@@ -66,7 +66,7 @@ impl Args {
             match key.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "sm100_fmha_prefill_cute [--shape B,Sq,Sk,Hq,Hkv] [--causal]\n  [--warmup 10] [--iters 100] [--windows 3] [--check-only] [--json FILE]\nDefault: compare the Rust cubin and pinned CuTeDSL on identical FP16 inputs.\nPrints CuTeDSL and CuTe-RS timings; --json saves the full report.\nD=128, top-left causal or dense, MHA/GQA, persistent schedule, SM100 required.\nAdapter interface: --input-dir DIR --oracle oracle.f32 --output o.f16 [--atol 0.1]\nPython: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, then python3."
+                        "sm100_fmha_prefill_cute [--shape B,Sq,Sk,Hq,Hkv] [--causal]\n  [--warmup 10] [--iters 100] [--windows 3] [--check-only] [--json FILE]\nDefault: compare the Rust cubin and pinned CuTeDSL on identical FP16 inputs.\nPrints CuTeDSL and CuTe-RS timings; --json saves the full report.\nD=128, top-left causal or dense, MHA/GQA, persistent schedule, SM100 required.\nAdapter interface: --input-dir DIR --oracle oracle.f32 --output o.f16 [--atol 0.1]\nPython: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, otherwise set up cute-rs-preview/.venv automatically."
                     );
                     std::process::exit(0);
                 }
@@ -139,20 +139,67 @@ impl Args {
     }
 }
 
+/// Return `cute-rs-preview/.venv/bin/python` when it is already populated and up to date.
+/// Incomplete auto-installs (`.setup.lock` without a current `.requirements.sha256` stamp)
+/// return `None` so `setup_venv.py` repairs or updates the shared environment.
+fn prepared_shared_python(preview_dir: &std::path::Path) -> Option<PathBuf> {
+    let venv = preview_dir.join(".venv");
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(python);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview_dir.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(python)
+}
+
+/// Select `CUDA_OXIDE_CUTE_PYTHON`, example `.venv`, or shared `cute-rs-preview/.venv`,
+/// provisioning `cute-rs-preview/.venv` automatically when no prepared environment exists.
+fn select_python(directory: &std::path::Path) -> Result<PathBuf> {
+    if let Some(python) = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON") {
+        return Ok(PathBuf::from(python));
+    }
+    let local_python = directory.join(".venv/bin/python");
+    if local_python.is_file() {
+        return Ok(local_python);
+    }
+    let preview_dir = directory.join("../..");
+    if let Some(shared_python) = prepared_shared_python(&preview_dir) {
+        return Ok(shared_python);
+    }
+    let setup = preview_dir.join("setup_venv.py");
+    if !setup.is_file() {
+        return Err(format!("missing comparison setup helper: {}", setup.display()).into());
+    }
+    let output = std::process::Command::new("python3")
+        .arg(&setup)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not start comparison setup with python3: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("comparison environment setup failed ({})", output.status).into());
+    }
+    let python = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    if !python.is_file() {
+        return Err(format!("setup returned an unavailable Python: {}", python.display()).into());
+    }
+    Ok(python)
+}
+
 /// Run the pinned Python comparison harness, forwarding shape and timing options.
 fn compare(args: &Args) -> Result<()> {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let python = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| {
-            [
-                directory.join(".venv/bin/python"),
-                directory.join("../../.venv/bin/python"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from("python3"));
+    let python = select_python(&directory)?;
     let shape = args.shape.map(|n| n.to_string()).join(",");
     let mut command = std::process::Command::new(&python);
     command

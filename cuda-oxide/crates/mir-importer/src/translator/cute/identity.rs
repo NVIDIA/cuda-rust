@@ -538,6 +538,20 @@ mod canonical_path_tests {
             ),
             None
         );
+        assert_eq!(
+            smem_mma_method_name_from_path(
+                "cute_rs::nvgpu::warp::block_scaled::tiled::Mxf4TiledMma<...>>::gemm",
+                "nvgpu::warp::block_scaled::tiled"
+            ),
+            Some("gemm")
+        );
+        assert_eq!(
+            smem_mma_method_name_from_path(
+                "cute_rs::nvgpu::warp::epilogue::Sm120EpilogueWarp128x128::store_atom",
+                "nvgpu::warp::epilogue"
+            ),
+            Some("store_atom")
+        );
     }
 
     /// Check that epilogue matching requires each exact owner module.

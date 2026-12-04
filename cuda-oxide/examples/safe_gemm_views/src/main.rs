@@ -199,17 +199,25 @@ mod kernels {
         static mut TILE_A: SharedArray<f32, 256> = SharedArray::UNINIT;
         static mut TILE_B: SharedArray<f32, 256> = SharedArray::UNINIT;
 
-        let _ = m;
         let coord = thread::coord_2d_u32(lc);
         let row = coord.row();
         let col = coord.col();
         let tx = thread::threadIdx_x();
         let ty = thread::threadIdx_y();
+        let n_val = n.get();
 
         let a_mat = MatrixView32::new(a, k);
-        let b_mat = MatrixView32::new(b, n.get());
-        let a_row = a_mat.row(row, k).unwrap_or(RowView32::empty());
-        let b_col = b_mat.col(col, k).unwrap_or(ColView32::empty());
+        let b_mat = MatrixView32::new(b, n_val);
+        let a_row = if row < m {
+            a_mat.row(row, k).unwrap_or(RowView32::empty())
+        } else {
+            RowView32::empty()
+        };
+        let b_col = if col < n_val {
+            b_mat.col(col, k).unwrap_or(ColView32::empty())
+        } else {
+            ColView32::empty()
+        };
 
         let num_tiles = k.div_ceil(TILE);
         let mut sum = 0.0f32;
@@ -245,7 +253,10 @@ mod kernels {
             tile = tile.wrapping_add(1);
         }
 
-        if let Some(mut cell) = c.tile_2d32_rt(coord) {
+        if row < m
+            && col < n_val
+            && let Some(mut cell) = c.tile_2d32_rt(coord)
+        {
             let previous = cell.at_const::<0, 0>().read();
             cell.at_const::<0, 0>().write(alpha * sum + beta * previous);
         }
@@ -284,7 +295,6 @@ mod kernels {
         static mut TILE_A: SharedArray<f32, 256> = SharedArray::UNINIT;
         static mut TILE_B: SharedArray<f32, 256> = SharedArray::UNINIT;
 
-        let _ = m;
         let coord = thread::coord_2d_u32(lc);
         let row = coord.row();
         let col = coord.col();
@@ -294,8 +304,12 @@ mod kernels {
 
         let a_start = checked_raw_row_band_start(row, k, k, a.len());
         let b_start = checked_raw_col_band_start(col, n_val, k, b.len());
-        let a_eff = if a_start != u64::MAX { k } else { 0 };
-        let b_eff = if b_start != u64::MAX { k } else { 0 };
+        let a_eff = if row < m && a_start != u64::MAX { k } else { 0 };
+        let b_eff = if col < n_val && b_start != u64::MAX {
+            k
+        } else {
+            0
+        };
 
         let num_tiles = k.div_ceil(TILE);
         let mut sum = 0.0f32;
@@ -339,7 +353,10 @@ mod kernels {
             tile = tile.wrapping_add(1);
         }
 
-        if let Some(mut cell) = c.tile_2d32_rt(coord) {
+        if row < m
+            && col < n_val
+            && let Some(mut cell) = c.tile_2d32_rt(coord)
+        {
             let previous = cell.at_const::<0, 0>().read();
             cell.at_const::<0, 0>().write(alpha * sum + beta * previous);
         }
@@ -617,6 +634,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("tiled safe vs raw: max diff = {tiled_pair_diff:.3e}");
     if naive_pair_diff > TOLERANCE || tiled_pair_diff > TOLERANCE {
         return Err("safe and raw twins disagree".into());
+    }
+
+    // Verify oversized C buffer + extra grid_y blocks leave rows >= m untouched.
+    {
+        const PM: u32 = 128;
+        const PN: u32 = 96;
+        const PK: u32 = 64;
+        const C_EXTRA: usize = 1536;
+        const SENTINEL: f32 = -42.5;
+        let pa = DeviceBuffer::from_host(&stream, &vec![1.0f32; (PM * PK) as usize])?;
+        let pb = DeviceBuffer::from_host(&stream, &vec![1.0f32; (PK * PN) as usize])?;
+        let mut init_c = vec![2.0f32; (PM * PN) as usize];
+        init_c.resize((PM * PN) as usize + C_EXTRA, SENTINEL);
+        let pad_cfg = LaunchConfig2D::new((PN / BLOCK, PM / BLOCK + 1), (BLOCK, BLOCK), 0);
+        let pv = module.prepare_sgemm_tiled_views(pad_cfg)?;
+        let pr = module.prepare_sgemm_tiled_raw(pad_cfg)?;
+        let mut cv = DeviceBuffer::from_host(&stream, &init_c)?;
+        let mut cr = DeviceBuffer::from_host(&stream, &init_c)?;
+        module.sgemm_tiled_views(
+            &stream,
+            &pv,
+            PM,
+            PN,
+            PK,
+            ALPHA,
+            &pa,
+            &pb,
+            BETA,
+            cuda_host::RowWidth::new(&mut cv, PN),
+        )?;
+        module.sgemm_tiled_raw(
+            &stream,
+            &pr,
+            PM,
+            PN,
+            PK,
+            ALPHA,
+            &pa,
+            &pb,
+            BETA,
+            cuda_host::RowWidth::new(&mut cr, PN),
+        )?;
+        for (label, got) in [
+            ("sgemm_tiled_views", cv.to_host_vec(&stream)?),
+            ("sgemm_tiled_raw", cr.to_host_vec(&stream)?),
+        ] {
+            if got[(PM * PN) as usize..].iter().any(|&v| v != SENTINEL) {
+                return Err(format!("{label} overwrote elements past m * n").into());
+            }
+        }
     }
 
     println!();

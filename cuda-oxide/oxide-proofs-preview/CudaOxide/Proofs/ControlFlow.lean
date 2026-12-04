@@ -6,6 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 import CudaOxide.Proofs.ControlFlow.Lattice
 import CudaOxide.Proofs.ControlFlow.Soundness
 import CudaOxide.Proofs.ControlFlow.Uniformity
+import CudaOxide.Proofs.ControlFlow.DeriveCfg
 
 /-!
 # Certified Control-Flow Verification (`CudaOxide.Proofs.ControlFlow`)

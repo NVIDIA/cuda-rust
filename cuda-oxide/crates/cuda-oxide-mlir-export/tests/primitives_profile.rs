@@ -70,7 +70,7 @@ fn primitives_profile_pins_consumer_and_target() {
         manifest.interop_revision,
         cuda_oxide_mlir_export::INTEROP_REVISION
     );
-    for arch in ["sm_103a", "sm_107a", "sm_120a"] {
+    for arch in ["sm_103a", "sm_107a", "sm_120a", "sm_121a"] {
         assert_eq!(
             CutlassPrimitivesMlir22::new(arch)
                 .unwrap()
@@ -79,7 +79,9 @@ fn primitives_profile_pins_consumer_and_target() {
             arch
         );
     }
-    for arch in ["sm_90a", "sm_120", "sm_100", "sm_103", "sm_107", "garbage"] {
+    for arch in [
+        "sm_90a", "sm_120", "sm_121", "sm_100", "sm_103", "sm_107", "garbage",
+    ] {
         assert!(CutlassPrimitivesMlir22::new(arch).is_err());
     }
 }

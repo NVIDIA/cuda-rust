@@ -280,6 +280,9 @@
             rustToolchain
             leanToolchain
 
+            pkgs.python312
+            pkgs.uv
+
             llvmPkgs.clang
             llvmPkgs.libclang
 
@@ -303,6 +306,15 @@
             export CUDA_HOME="${cudaSymlinked}"
             export LIBCLANG_PATH="${llvmPkgs.libclang.lib}/lib"
             export RUSTC_BOOTSTRAP="1"
+
+            # Native C++ / zlib runtime libraries needed by PyPI manylinux wheels
+            # (`torch`, `nvidia-cutlass-dsl`, `numpy`, `cuda-bindings`) in cute-rs-preview/.venv.
+            export LD_LIBRARY_PATH="${
+              pkgs.lib.makeLibraryPath [
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
+              ]
+            }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
             # GPU driver setup borrowed from https://github.com/NVlabs/cutile-rs
             # NixOS provides /run/opengl-driver/lib
@@ -339,9 +351,10 @@
             fi
 
             echo "🦀 cuda-oxide dev environment loaded"
-            echo " ✓ CUDA $(nvcc  --version | grep 'release'      | awk '{print $6}' | cut -c 2-)"
-            echo " ✓ Rust $(rustc --version |                       awk '{print $2}')"
-            echo " ✓ Lean $(lean  --version |                       awk '{print $3}' | tr -d ',')"
+            echo " ✓ CUDA   $(nvcc    --version | grep 'release'      | awk '{print $6}' | cut -c 2-)"
+            echo " ✓ Rust   $(rustc   --version |                       awk '{print $2}')"
+            echo " ✓ Lean   $(lean    --version |                       awk '{print $3}' | tr -d ',')"
+            echo " ✓ Python $(python3 --version |                       awk '{print $2}')"
           '';
         };
       }

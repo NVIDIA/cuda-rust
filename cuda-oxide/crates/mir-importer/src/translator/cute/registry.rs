@@ -101,6 +101,8 @@ pub(crate) enum CuteFn {
     MmaPartitionB,
     /// Accumulate a tiled MXF4 product using paired data and scale operands.
     TiledGemm,
+    /// Reject direct calls to `Mxf4TiledMma::gemm`, which only lowers inside `Mxf4AccumulatorTile2x8::gemm`.
+    Mxf4TiledMmaGemmRejected,
     /// Issue one 16x8x64 NVFP4 (E2M1 + E4M3, SF_VEC = 16) Tensor-Core MMA atom.
     Nvfp4MmaAtom,
     /// Overlay the fixed output layout on shared storage.
@@ -109,6 +111,8 @@ pub(crate) enum CuteFn {
     EpilogueWarpSlice,
     /// Convert and scatter an accumulator fragment into shared FP16 output.
     EpilogueStoreFragment,
+    /// Reject direct calls to `Sm120EpilogueWarp128x128::store_atom`, which only lowers inside `store_tile`.
+    EpilogueStoreAtomRejected,
     /// Synchronize participating warps before output-buffer reuse.
     EpilogueSyncReusable,
     /// Publish shared output writes and synchronize before TMA stores.

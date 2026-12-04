@@ -20,11 +20,11 @@
 
 #![feature(f16)]
 
-use cuda_core::LaunchConfig;
-use cuda_core::{CudaContext, DeviceBuffer};
+use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig, LaunchConfig1D};
 use cutlass_primitives as prims;
-use prims::memory::DisjointSlice;
-use prims::{cuda_module, kernel, thread};
+use prims::launch_contract;
+use prims::memory::{DisjointSlice, LinearTiles};
+use prims::{cuda_module, kernel, launch_bounds, thread};
 
 /// Deliberately not divisible by the tiles: f32 tail of 3, f16 tail of 5.
 const N_F32: usize = 1003;
@@ -88,6 +88,26 @@ mod kernels {
             }
         }
     }
+
+    /// Zero-`unsafe` FP32 tiled addition writing through `TensorMut::write_disjoint_tile`.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn add_f32_safe(a: &[f32], b: &[f32], mut c: DisjointSlice<f32, LinearTiles<TILE_F32>>) {
+        let idx = thread::index_1d();
+        let tid = idx.get();
+        let t_a = cute_rs::Tensor::from_slice(a).local_tile::<TILE_F32>(tid);
+        let base = t_a.base();
+        let vals = cute_rs::RegisterTile::<f32, TILE_F32>::from_fn(|lane| {
+            let k = base + lane;
+            if k < a.len() && k < b.len() {
+                a[k] + b[k]
+            } else {
+                0.0
+            }
+        });
+        let _ = cute_rs::TensorMut::write_disjoint_tile::<TILE_F32>(&mut c, idx, vals);
+    }
 }
 
 /// Round the work size up to a whole number of nonzero-sized tiles.
@@ -101,7 +121,8 @@ fn main() {
 
     let ctx = CudaContext::new(0).expect("Failed to create CUDA context");
     let stream = ctx.default_stream();
-    let module = kernels::load(&ctx).expect("Failed to load embedded CUDA module");
+    // SAFETY: this standalone binary embeds the single device module generated above.
+    let module = unsafe { kernels::load(&ctx) }.expect("Failed to load embedded CUDA module");
 
     // f32
     let a32: Vec<f32> = (0..N_F32).map(|i| i as f32).collect();
@@ -135,6 +156,27 @@ fn main() {
         "f32 numeric check: all {N_F32} elements correct (tail of {})",
         N_F32 % TILE_F32
     );
+
+    // Zero-`unsafe` f32 kernel + host launch via `TensorMut::from_disjoint_tiles`
+    let mut c32_safe_dev = DeviceBuffer::<f32>::zeroed(&stream, N_F32).unwrap();
+    let blocks32 = threads32.div_ceil(256);
+    let prep32 = module
+        .prepare_add_f32_safe(LaunchConfig1D::new(blocks32, 256, 0))
+        .expect("prepare_add_f32_safe failed");
+    module
+        .add_f32_safe(&stream, &prep32, &a32_dev, &b32_dev, &mut c32_safe_dev)
+        .expect("safe f32 kernel launch failed");
+    let c32_safe = c32_safe_dev.to_host_vec(&stream).unwrap();
+    for i in 0..N_F32 {
+        let expected = a32[i] + b32[i];
+        assert_eq!(
+            c32_safe[i].to_bits(),
+            expected.to_bits(),
+            "safe f32 bit mismatch at {i}: expected {expected}, got {}",
+            c32_safe[i],
+        );
+    }
+    println!("safe f32 numeric check (0 unsafe): all {N_F32} elements bit-exact");
 
     // f16
     let a16: Vec<f16> = (0..N_F16)

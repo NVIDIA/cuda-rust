@@ -44,11 +44,14 @@ pub fn register_nvvm_numeric_pack(
 
 /// Preserve each architecture's validated CUTLASS math lowering while sharing
 /// the remaining arithmetic and asynchronous-copy control registrations.
+///
+/// Both SM12x targets (`sm_120a` and `sm_121a`) use the SM12x attention math
+/// and shuffle pack rather than the SM100 numeric pack.
 pub(crate) fn register_nvvm_profile_numeric_pack(
     registry: &mut TranslationRegistry,
     gpu_arch: &str,
 ) -> Result<(), TranslationError> {
-    if gpu_arch == "sm_120a" {
+    if crate::profile::is_sm12x(gpu_arch) {
         register_nvvm_numeric_common_pack(registry)?;
         crate::register_nvvm_attention_pack(registry)
     } else {

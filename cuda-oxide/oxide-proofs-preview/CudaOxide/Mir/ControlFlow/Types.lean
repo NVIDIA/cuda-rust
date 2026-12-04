@@ -73,6 +73,13 @@ def IdxExpr.hasClusterRank : IdxExpr → Bool
   | .div a _ | .mod a _ => a.hasClusterRank
   | _ => false
 
+/-- True when `e` depends only on constants and `.clusterCtaidX` (independent of `tx`, `ty`, `loopVar`). -/
+def IdxExpr.isClusterOnly : IdxExpr → Bool
+  | .clusterCtaidX | .const _ => true
+  | .add a b | .mul a b | .bitXor a b => a.isClusterOnly && b.isClusterOnly
+  | .div a _ | .mod a _ => a.isClusterOnly
+  | .tx | .ty | .loopVar => false
+
 /-- Compositional thread-coordinate branch predicate over `(tx, ty, i)`. -/
 inductive GuardExpr where
   /-- Unguarded (`True`). -/
@@ -296,6 +303,24 @@ inductive MbarWaitKind where
   | clusterRelaxed
   deriving Repr, BEq, DecidableEq, Lean.ToExpr
 
+/-- Canonical lossless key for a CTA-uniform comparison branch arm, proving two distinct
+    `.uniform` splits test the exact same immutable scalar predicate without modular hashing. -/
+inductive UniBranchKey where
+  /-- No provably immutable comparison key (local/unstable operand or non-comparison branch). -/
+  | none
+  /-- Exact comparison `(isOrd, lhsIsConst, lhsVal, rhsIsConst, rhsVal, armSense)`:
+      - `isOrd = false`: equality (`armSense = false` means `lhs = rhs`, `true` means `lhs ≠ rhs`),
+        with operands ordered canonically so `a == b` and `b == a` match;
+      - `isOrd = true`: strict order (`armSense = false` means `lhs < rhs`, `true` means `lhs ≥ rhs`,
+        with `a > b` normalized to `b < a` and `a ≤ b` normalized to `b ≥ a`). -/
+  | cmp (isOrd : Bool) (lhsIsConst : Bool) (lhsVal : Nat) (rhsIsConst : Bool) (rhsVal : Nat) (armSense : Bool)
+  deriving Repr, BEq, DecidableEq, Lean.ToExpr
+
+/-- Flip the boolean polarity of a `UniBranchKey` (`.none` stays `.none`). -/
+def UniBranchKey.negate : UniBranchKey → UniBranchKey
+  | .none => .none
+  | .cmp isOrd lc lv rc rv sense => .cmp isOrd lc lv rc rv (!sense)
+
 /-- Branch label on an outgoing basic-block terminator edge in `PostMem2Reg` MIR. -/
 inductive BranchCond where
   /-- Unconditional `mir.goto`. -/
@@ -309,8 +334,8 @@ inductive BranchCond where
   | mbarSpin (barId : Nat)
   /-- Exit edge of a positive-trip counted loop (`0 < bound`) whose body starts at `bodyBlk`. -/
   | posLoopExit (bodyBlk : Nat)
-  /-- CTA-uniform loop bound or scalar branch (`uniKey` = canonical comparison key, `0` when unset). -/
-  | uniform (uniKey : Nat := 0)
+  /-- CTA-uniform loop bound or scalar branch (`uniKey` = canonical lossless comparison key, `.none` when unset). -/
+  | uniform (uniKey : UniBranchKey := .none)
   /-- Warp-convergent runtime branch (`!lane_divergent`, all 32 lanes of each warp take same arm). -/
   | warpUniform
   /-- Per-thread data-dependent or unmodeled runtime branch (`data[tid] > 0.0`). -/
@@ -368,6 +393,12 @@ inductive CfgOp where
   | tmaBulkCommitGroup
   /-- `cp_async_bulk_wait_group_read(maxPending)` / `cp_async_bulk_wait_group(maxPending)`. -/
   | tmaBulkWaitGroupRead (maxPending : Nat)
+  /-- Advance 2-stage `S2G` shared-memory ring parity (`0 <-> 1`) for `sharedId`. -/
+  | s2gFlipStage (sharedId : Nat)
+  /-- Reset 2-stage `S2G` shared-memory ring parity to `0` (`chunk = 0` loop entry) for `sharedId`. -/
+  | s2gResetStage (sharedId : Nat)
+  /-- Counted-loop exit parity invariant (`chunk == N` implies `chunk % 2 == exitParity`) for `sharedId`. -/
+  | s2gExitParity (sharedId exitParity : Nat)
   /-- Asynchronous Blackwell CLC `clc_try_cancel*` writing `sharedId` on `barId` (`isMulticast` = `.multicast::cluster::all`). -/
   | clcTryCancel (sharedId barId : Nat) (isMulticast : Bool := false)
   /-- Warp-collective `tcgen05_alloc(&TMEM_ADDR[0], cols)` (`isCg2` = 2-CTA mode). -/
@@ -428,6 +459,8 @@ structure ControlFlowCfg where
   numShared : Nat
   /-- Number of static `Barrier` (`mbarrier`) allocations in the kernel. -/
   numBarriers : Nat
+  /-- `SharedArray` IDs partitioned into 2 alternating `S2G` ring stages (`0` and `size / 2`). -/
+  s2gTwoStageShared : List Nat := []
   /-- Basic blocks indexed `0 .. blocks.length - 1` (`0` is the entry block). -/
   blocks : List CfgBlock
   deriving Repr, BEq, DecidableEq, Lean.ToExpr

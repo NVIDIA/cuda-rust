@@ -454,9 +454,10 @@ pub fn check_generated_lean_in_cache(
         String::from_utf8_lossy(&output.stderr)
     );
     if !output.status.success() {
+        let summary = summarize_lean_proof_failure(lean_source, &combined);
         return Err(reject(
             "lean proof check failed",
-            combined.trim().to_string(),
+            format!("{summary}{}", combined.trim()),
         ));
     }
     if combined.contains("sorryAx") || combined.contains("declaration uses 'sorry'") {
@@ -506,6 +507,103 @@ mod tests {
             "timeout message missing: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+/// Map failing theorem line numbers in Lean 4 compiler output back to plain-English
+/// `#[verify(...)]` obligation hints so users and coding agents get actionable feedback.
+fn summarize_lean_proof_failure(lean_source: &str, combined: &str) -> String {
+    let lines: Vec<&str> = lean_source.lines().collect();
+    let mut hints: Vec<&'static str> = Vec::new();
+    let mut push_unique = |msg: &'static str| {
+        if !hints.contains(&msg) {
+            hints.push(msg);
+        }
+    };
+
+    for out_line in combined.lines() {
+        if let Some((_, rest)) = out_line.split_once(".lean:")
+            && let Some((line_str, _)) = rest.split_once(':')
+            && let Ok(line_no) = line_str.parse::<usize>()
+        {
+            let idx = line_no.saturating_sub(1);
+            let window_start = idx.saturating_sub(6);
+            let window_end = (idx + 2).min(lines.len());
+            let snippet = lines[window_start..window_end].join("\n");
+            if snippet.contains("verify_no_oob_idx_global") || snippet.contains("MirNoOobGlobal") {
+                push_unique(
+                    "`no_oob_idx` failed on a global slice: add a bounds guard (`if idx < slice.len()`) or strengthen `#[launch_contract(requires = (...))]`.",
+                );
+            } else if snippet.contains("verify_no_oob_idx_shared")
+                || snippet.contains("MirNoOobShared")
+            {
+                push_unique(
+                    "`no_oob_idx` failed on a `SharedArray`: prove every thread's shared-memory index is `< N` under the declared `block = (...)`.",
+                );
+            } else if snippet.contains("verify_no_data_race_shared")
+                || snippet.contains("MirNoSharedRace")
+            {
+                push_unique(
+                    "`no_data_race` failed on a `SharedArray`: separate conflicting writes and peer reads with `thread::sync_threads()` (or `warp::sync_mask(u32::MAX)` within one warp) and ensure single-writer slot ownership per phase.",
+                );
+            } else if snippet.contains("verify_no_data_race_global")
+                || snippet.contains("MirNoGlobalRace")
+            {
+                push_unique(
+                    "`no_data_race` failed on an atomic slice: avoid mixing atomic and non-atomic accesses or using `BlockAtomic` across distinct CTAs.",
+                );
+            } else if snippet.contains("verify_disjoint_writes")
+                || snippet.contains("MirDisjointWrites")
+            {
+                push_unique(
+                    "`disjoint_writes` failed: two distinct `(block, thread)` coordinates can write the same output index.",
+                );
+            } else if snippet.contains("verify_writes_all_elems")
+                || snippet.contains("MirWritesAllElems")
+            {
+                push_unique(
+                    "`writes_all_elems` failed: some in-bounds output element `j < out.len()` is left unwritten or guarded by a runtime condition Lean cannot prove covers `0..out.len()`.",
+                );
+            } else if snippet.contains("cfgBarriers_valid")
+                || snippet.contains("cfgBoth_valid")
+                || snippet.contains("verify_uniform_barriers")
+                || snippet.contains("mirUni_valid")
+            {
+                push_unique(
+                    "`uniform_barriers` failed: check that `sync_threads()` / `mbarrier` waits are reached uniformly across threads, `SharedArray` reads follow initialized barriers, and async TMA / proxy fences are ordered and drained before reuse or return.",
+                );
+            } else if snippet.contains("cfgTmem_valid")
+                || snippet.contains("verify_tmem_lifecycle")
+                || snippet.contains("verify_no_oob_tmem")
+            {
+                push_unique(
+                    "`tmem_lifecycle` failed: check full-warp `tcgen05_alloc` / `tcgen05_dealloc` symmetry on all paths, `tcgen05_commit` -> `mbarrier` wait -> `tcgen05_ld` -> `tcgen05_load_wait` ordering, and `TMEM` column/lane bounds.",
+                );
+            } else if snippet.contains("mirFunc_valid") || snippet.contains("validSymFunc") {
+                push_unique(
+                    "inductive loop/CFG invariant check (`validSymFunc`) failed: simplify loop-carried state or hoist complex pointer conditionals outside the loop.",
+                );
+            }
+        }
+    }
+
+    if combined.contains("never_accessed") {
+        push_unique(
+            "a parameter or `SharedArray` listed in `#[verify(...)]` is never accessed in the kernel body; remove unused names from `#[verify(...)]`.",
+        );
+    }
+
+    if hints.is_empty() {
+        String::new()
+    } else {
+        let mut out = String::from("verifier diagnostic summary:\n");
+        for h in hints {
+            out.push_str("  - hint: ");
+            out.push_str(h);
+            out.push('\n');
+        }
+        out.push_str("raw Lean output:\n");
+        out
     }
 }
 
@@ -655,6 +753,9 @@ pub fn verify_module_kernels(
                 }
                 eprintln!(
                     "  bounds elided: {elided_count} proven `mir.assert` check(s) removed before PTX lowering"
+                );
+                eprintln!(
+                    "  note (TCB):    proofs cover memory/barrier/TMEM safety (not output math); TCB: rustc, mir-importer, lean-exporter, Lean 4, mir-lower, LLVM/libNVVM, ptxas, CUDA driver"
                 );
             }
             TranslatedFunction::Scalar { .. } => {}

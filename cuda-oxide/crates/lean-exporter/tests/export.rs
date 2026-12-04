@@ -30,6 +30,7 @@ const CLUSTER_CLC_FIXTURE: &str = include_str!("../fixtures/cluster_clc_stage.mi
 const DIVERGENT_UNIFORMITY_FIXTURE: &str = include_str!("../fixtures/divergent_uniformity.mir");
 const RUNTIME_STRIDE_2D_FIXTURE: &str =
     include_str!("../fixtures/2d_runtime_stride.mir");
+const RED_BLACK_2D_FIXTURE: &str = include_str!("../fixtures/red_black_2d.mir");
 
 fn export(source: &str) -> String {
     export_named_source(source, "global_index").expect("valid scalar MIR")
@@ -3922,6 +3923,19 @@ fn verifies_2d_runtime_stride_and_rejects_insufficient_extent() {
         .expect("exports row-major 2D runtime-stride MIR");
     lean_exporter::runner::check_generated_lean(&insufficient, &lean_dir)
          .expect_err("Lean must reject a 2D index with only half the required buffer length");
+}
+#[test]
+fn verifies_2d_red_black() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    let red_black_fixture = export_named_source(RED_BLACK_2D_FIXTURE, "red_black_test")
+        .expect("exports 2D red-black MIR");
+
+    // Keep this regression focused on bounds; the fixture's disjoint-write theorem is separate.
+    lean_exporter::runner::check_generated_lean(&red_black_fixture, &lean_dir)
+    .expect("Lean must prove 2D red-black bounds with a sufficient extent");
 }
 
 #[test]

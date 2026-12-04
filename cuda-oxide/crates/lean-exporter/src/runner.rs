@@ -20,22 +20,88 @@
 use std::{
     env,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
 
 /// Monotonic per-process counter guaranteeing unique temp filenames when
 /// `verify_module_kernels` checks multiple kernels concurrently in one process.
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Bound each Lean verification process while leaving headroom for slow proof obligations.
+const LEAN_PROCESS_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Process-wide lock serializing lazy `lake build` initialization when
 /// `CudaOxide.olean` is absent so concurrent kernel threads do not race.
 static LEAN_BUILD_LOCK: Mutex<()> = Mutex::new(());
+
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Lean verifier stdout was not captured"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("Lean verifier stderr was not captured"))?;
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break true;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+    let status = child.wait()?;
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| io::Error::other("Lean stdout reader panicked"))??;
+    let mut stderr = stderr_reader
+        .join()
+        .map_err(|_| io::Error::other("Lean stderr reader panicked"))??;
+    if timed_out {
+        stderr.extend_from_slice(
+            format!(
+                "Lean verifier exceeded its {} second timeout",
+                timeout.as_secs()
+            )
+            .as_bytes(),
+        );
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 use dialect_mir::ops::MirFuncOp;
 use pliron::{
@@ -357,18 +423,22 @@ pub fn check_generated_lean_in_cache(
         })?;
 
     let output = if use_direct_lean {
-        Command::new(&lean_bin)
-            .current_dir(lean_package_dir)
-            .env("LEAN_PATH", &olean_dir)
-            .args(["-j", "2"])
-            .arg(&temp_path)
-            .output()
+        run_with_timeout(
+            Command::new(&lean_bin)
+                .current_dir(lean_package_dir)
+                .env("LEAN_PATH", &olean_dir)
+                .args(["-j", "2"])
+                .arg(&temp_path),
+            LEAN_PROCESS_TIMEOUT,
+        )
     } else {
-        Command::new(&lake)
-            .current_dir(lean_package_dir)
-            .args(["env", "lean", "-j", "2"])
-            .arg(&temp_path)
-            .output()
+        run_with_timeout(
+            Command::new(&lake)
+                .current_dir(lean_package_dir)
+                .args(["env", "lean", "-j", "2"])
+                .arg(&temp_path),
+            LEAN_PROCESS_TIMEOUT,
+        )
     };
     let _ = fs::remove_file(&temp_path);
 
@@ -416,6 +486,27 @@ pub fn check_generated_lean_in_cache(
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lean_process_timeout_kills_child_and_reports_timeout() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 1"]);
+
+        let output = run_with_timeout(&mut command, Duration::from_millis(10))
+            .expect("starts timeout test child");
+
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("exceeded its 0 second timeout"),
+            "timeout message missing: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// Return `true` when `module` contains at least one `mir.func` carrying

@@ -47,30 +47,30 @@ mod kernels {
         }
     }
 
-    // Red-Black style 2D indexing
-    // #[kernel]
-    // #[launch_bounds(512)]
-    // #[launch_contract(
-    //     domain = 2,
-    //     block = (32, 16, 1),
-    //     requires = (
-    //         vec_a.len() == vec_b.len(),
-    //         dim_x * dim_y <= vec_a.len(),
-    //     ),
-    // )]
-    // #[verify(no_oob_idx(vec_a, vec_b), disjoint_writes(vec_a, vec_b))]
-    // pub fn kernel_init_rhs_test(vec_a: &mut [f64], vec_b: &mut [f64], dim_x: usize, dim_y: usize) {
-    //     let i = thread::index_2d_row();
-    //     let j = thread::index_2d_col();
-    //     let idx = j * (dim_x + 1) / 2 + i / 2;
-    //     if i < dim_x && j < dim_y {
-    //         if (i + j) % 2 == 0 {
-    //             vec_a[idx] = 0.;
-    //         } else {
-    //             vec_b[idx] = 0.;
-    //         }
-    //     }
-    // }
+    /// Red-Black style 2D indexing
+    #[kernel]
+    #[launch_bounds(512)]
+    #[launch_contract(
+        domain = 2,
+        block = (32, 16, 1),
+        requires = (
+            vec_a.len() == vec_b.len(),
+            dim_x * dim_y <= vec_a.len(),
+        ),
+    )]
+    #[verify(no_oob_idx(vec_a, vec_b), disjoint_writes(vec_a, vec_b))]
+    pub fn red_black_test(vec_a: &mut [f64], vec_b: &mut [f64], dim_x: usize, dim_y: usize) {
+        let i = thread::index_2d_row();
+        let j = thread::index_2d_col();
+        let idx = j * (dim_x + 1) / 2 + i / 2;
+        if i < dim_x && j < dim_y {
+            if (i + j) % 2 == 0 {
+                vec_a[idx] = 0.;
+            } else {
+                vec_b[idx] = 0.;
+            }
+        }
+    }
 }
 
 /// Entry point required by trybuild pass harness.

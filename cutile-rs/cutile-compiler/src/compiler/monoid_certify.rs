@@ -65,7 +65,7 @@ pub struct Rational {
 /// The element type the combine will run over. Governs which identity values
 /// are representable.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ElemKind {
+pub enum ElementKind {
     F16,
     BF16,
     F32,
@@ -130,18 +130,18 @@ pub enum Classification {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Conjugation {
     /// `pre` (φ), mapped over the whole tile before the reduction.
-    pub pre: ConjMap,
+    pub pre: ConjugateMap,
     /// `post` (φ⁻¹), mapped over the reduced result.
-    pub post: ConjMap,
+    pub post: ConjugateMap,
     /// The base monoid combined element-wise in the reduction region.
-    pub base: ConjBase,
+    pub base: ConjugateBase,
     /// The base monoid's identity, seeding the reduction.
     pub base_identity: IdentityValue,
 }
 
 /// A tile-level element-wise map usable as a conjugation `pre`/`post`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ConjMap {
+pub enum ConjugateMap {
     Exp,
     Log,
     Exp2,
@@ -150,7 +150,7 @@ pub enum ConjMap {
 
 /// The base monoid combined under a conjugation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ConjBase {
+pub enum ConjugateBase {
     Add,
 }
 
@@ -511,30 +511,30 @@ fn solve_identity_value(p: &Poly) -> Option<Rational> {
 // Element-type helpers
 // ---------------------------------------------------------------------------
 
-fn is_float(elem: ElemKind) -> bool {
+fn is_float(elem: ElementKind) -> bool {
     matches!(
         elem,
-        ElemKind::F16 | ElemKind::BF16 | ElemKind::F32 | ElemKind::F64
+        ElementKind::F16 | ElementKind::BF16 | ElementKind::F32 | ElementKind::F64
     )
 }
 
-fn int_range(elem: ElemKind) -> Option<(i128, i128)> {
+fn int_range(elem: ElementKind) -> Option<(i128, i128)> {
     Some(match elem {
-        ElemKind::I8 => (i8::MIN as i128, i8::MAX as i128),
-        ElemKind::I16 => (i16::MIN as i128, i16::MAX as i128),
-        ElemKind::I32 => (i32::MIN as i128, i32::MAX as i128),
-        ElemKind::I64 => (i64::MIN as i128, i64::MAX as i128),
-        ElemKind::U8 => (0, u8::MAX as i128),
-        ElemKind::U16 => (0, u16::MAX as i128),
-        ElemKind::U32 => (0, u32::MAX as i128),
-        ElemKind::U64 => (0, u64::MAX as i128),
+        ElementKind::I8 => (i8::MIN as i128, i8::MAX as i128),
+        ElementKind::I16 => (i16::MIN as i128, i16::MAX as i128),
+        ElementKind::I32 => (i32::MIN as i128, i32::MAX as i128),
+        ElementKind::I64 => (i64::MIN as i128, i64::MAX as i128),
+        ElementKind::U8 => (0, u8::MAX as i128),
+        ElementKind::U16 => (0, u16::MAX as i128),
+        ElementKind::U32 => (0, u32::MAX as i128),
+        ElementKind::U64 => (0, u64::MAX as i128),
         _ => return None,
     })
 }
 
 /// Map a rational identity to an in-type `IdentityValue`, or `None` when it is
 /// not representable in `elem`.
-fn map_identity(e: Rational, elem: ElemKind) -> Option<IdentityValue> {
+fn map_identity(e: Rational, elem: ElementKind) -> Option<IdentityValue> {
     if e.is_zero() {
         return Some(IdentityValue::Zero);
     }
@@ -579,7 +579,7 @@ fn commutative_with(identity: Option<IdentityValue>) -> Classification {
 }
 
 /// A bare `max`/`min` of the two operands.
-fn classify_lattice(f: &Sym, elem: ElemKind) -> Option<Classification> {
+fn classify_lattice(f: &Sym, elem: ElementKind) -> Option<Classification> {
     let identity = match f {
         Sym::Max(x, y) if is_ab_pair(x, y) => {
             if is_float(elem) {
@@ -611,7 +611,7 @@ fn wraps_ab(x: &Sym, y: &Sym, is_wrap: impl Fn(&Sym) -> Option<u8>) -> bool {
 
 /// Transport-of-structure templates: `outer(inner(wrap(a), wrap(b)))` with
 /// `(outer, wrap)` an inverse pair and `inner = Add`.
-fn classify_conjugation(f: &Sym, elem: ElemKind) -> Option<Classification> {
+fn classify_conjugation(f: &Sym, elem: ElementKind) -> Option<Classification> {
     // log-sum-exp: Log(Exp(a) + Exp(b)), identity = Log(0) = -inf.
     if let Sym::Log(inner) = f {
         if let Sym::Add(x, y) = inner.as_ref() {
@@ -627,9 +627,9 @@ fn classify_conjugation(f: &Sym, elem: ElemKind) -> Option<Classification> {
                     Classification::ConjugateMonoid {
                         identity: IdentityValue::NegInf,
                         conjugation: Conjugation {
-                            pre: ConjMap::Exp,
-                            post: ConjMap::Log,
-                            base: ConjBase::Add,
+                            pre: ConjugateMap::Exp,
+                            post: ConjugateMap::Log,
+                            base: ConjugateBase::Add,
                             base_identity: IdentityValue::Zero,
                         },
                     }
@@ -652,9 +652,9 @@ fn classify_conjugation(f: &Sym, elem: ElemKind) -> Option<Classification> {
                     Classification::ConjugateMonoid {
                         identity: IdentityValue::NegInf,
                         conjugation: Conjugation {
-                            pre: ConjMap::Exp2,
-                            post: ConjMap::Log2,
-                            base: ConjBase::Add,
+                            pre: ConjugateMap::Exp2,
+                            post: ConjugateMap::Log2,
+                            base: ConjugateBase::Add,
                             base_identity: IdentityValue::Zero,
                         },
                     }
@@ -701,7 +701,7 @@ fn var_index(s: &Sym) -> Option<u8> {
 }
 
 /// The arithmetic family, decided exactly through polynomial normal forms.
-fn classify_poly(f: &Sym, elem: ElemKind) -> Option<Classification> {
+fn classify_poly(f: &Sym, elem: ElementKind) -> Option<Classification> {
     // Rational reciprocals only model division faithfully over the reals.
     let allow_div = is_float(elem);
     let p_ab = to_poly(f, allow_div)?;
@@ -736,10 +736,10 @@ fn classify_poly(f: &Sym, elem: ElemKind) -> Option<Classification> {
 }
 
 /// Whether an element type is a signed integer.
-fn is_signed_int(elem: ElemKind) -> bool {
+fn is_signed_int(elem: ElementKind) -> bool {
     matches!(
         elem,
-        ElemKind::I8 | ElemKind::I16 | ElemKind::I32 | ElemKind::I64
+        ElementKind::I8 | ElementKind::I16 | ElementKind::I32 | ElementKind::I64
     )
 }
 
@@ -747,7 +747,7 @@ fn is_signed_int(elem: ElemKind) -> bool {
 /// (identity all-ones), OR and XOR (identity zero). Bitwise is not polynomial,
 /// so these are recognized structurally. Floats have no bitwise ops, so this
 /// returns `None` for a float element type.
-fn classify_bitwise(f: &Sym, elem: ElemKind) -> Option<Classification> {
+fn classify_bitwise(f: &Sym, elem: ElementKind) -> Option<Classification> {
     if is_float(elem) {
         return None;
     }
@@ -769,7 +769,7 @@ fn classify_bitwise(f: &Sym, elem: ElemKind) -> Option<Classification> {
 }
 
 /// Classify a combine expression over a given element type.
-pub fn classify(f: &Sym, elem: ElemKind) -> Classification {
+pub fn classify(f: &Sym, elem: ElementKind) -> Classification {
     if let Some(c) = classify_lattice(f, elem) {
         return c;
     }
@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn add_is_monoid_with_zero() {
         assert_eq!(
-            classify(&expr_add(), ElemKind::F32),
+            classify(&expr_add(), ElementKind::F32),
             comm_monoid(IdentityValue::Zero)
         );
     }
@@ -928,7 +928,7 @@ mod tests {
     #[test]
     fn mul_is_monoid_with_one() {
         assert_eq!(
-            classify(&expr_mul(), ElemKind::F32),
+            classify(&expr_mul(), ElementKind::F32),
             comm_monoid(IdentityValue::One)
         );
     }
@@ -936,11 +936,11 @@ mod tests {
     #[test]
     fn max_identity_depends_on_type() {
         assert_eq!(
-            classify(&expr_max(), ElemKind::F32),
+            classify(&expr_max(), ElementKind::F32),
             comm_monoid(IdentityValue::NegInf)
         );
         assert_eq!(
-            classify(&expr_max(), ElemKind::I32),
+            classify(&expr_max(), ElementKind::I32),
             comm_monoid(IdentityValue::TypeMin)
         );
     }
@@ -948,11 +948,11 @@ mod tests {
     #[test]
     fn min_identity_depends_on_type() {
         assert_eq!(
-            classify(&expr_min(), ElemKind::F32),
+            classify(&expr_min(), ElementKind::F32),
             comm_monoid(IdentityValue::PosInf)
         );
         assert_eq!(
-            classify(&expr_min(), ElemKind::I32),
+            classify(&expr_min(), ElementKind::I32),
             comm_monoid(IdentityValue::TypeMax)
         );
     }
@@ -960,7 +960,7 @@ mod tests {
     #[test]
     fn affine_identity_maps_to_minus_three() {
         assert_eq!(
-            classify(&expr_affine3(), ElemKind::I32),
+            classify(&expr_affine3(), ElementKind::I32),
             comm_monoid(IdentityValue::Int(-3))
         );
     }
@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn scaled_product_splits_by_element_type() {
         // 2*a*b is a commutative monoid over F32 with identity 1/2 ...
-        match classify(&expr_2ab(), ElemKind::F32) {
+        match classify(&expr_2ab(), ElementKind::F32) {
             Classification::CommutativeMonoid {
                 identity: IdentityValue::Float(x),
             } => assert!((x - 0.5).abs() < 1e-12),
@@ -976,7 +976,7 @@ mod tests {
         }
         // ... but only a semigroup over I32 (1/2 is not an integer).
         assert_eq!(
-            classify(&expr_2ab(), ElemKind::I32),
+            classify(&expr_2ab(), ElementKind::I32),
             Classification::Semigroup
         );
     }
@@ -984,7 +984,7 @@ mod tests {
     #[test]
     fn subtraction_is_not_associative() {
         assert_eq!(
-            classify(&expr_sub(), ElemKind::F32),
+            classify(&expr_sub(), ElementKind::F32),
             Classification::NotAssociative
         );
     }
@@ -994,7 +994,7 @@ mod tests {
         // Division by a non-constant leaves the polynomial family, so the
         // combine is neither proven nor disproven — not disproven-associative.
         assert_eq!(
-            classify(&div(a(), b()), ElemKind::F32),
+            classify(&div(a(), b()), ElementKind::F32),
             Classification::Unknown
         );
     }
@@ -1005,10 +1005,10 @@ mod tests {
         // integer division truncates, so over i32 it leaves the polynomial
         // family and is reported `Unknown` (not falsely disproven).
         let f = add(mul(div(a(), c(2)), c(2)), b());
-        assert_eq!(classify(&f, ElemKind::I32), Classification::Unknown);
+        assert_eq!(classify(&f, ElementKind::I32), Classification::Unknown);
         // Over f32 the same expression is exact (`a + b`) and is a monoid.
         assert_eq!(
-            classify(&f, ElemKind::F32),
+            classify(&f, ElementKind::F32),
             comm_monoid(IdentityValue::Zero)
         );
     }
@@ -1016,7 +1016,7 @@ mod tests {
     #[test]
     fn a_plus_2b_is_not_associative() {
         assert_eq!(
-            classify(&expr_a_plus_b_plus_b(), ElemKind::F32),
+            classify(&expr_a_plus_b_plus_b(), ElementKind::F32),
             Classification::NotAssociative
         );
     }
@@ -1024,19 +1024,19 @@ mod tests {
     #[test]
     fn projection_is_semigroup() {
         // f(a, b) = a is associative but not commutative and has no identity.
-        assert_eq!(classify(&a(), ElemKind::F32), Classification::Semigroup);
+        assert_eq!(classify(&a(), ElementKind::F32), Classification::Semigroup);
     }
 
     #[test]
     fn log_sum_exp_is_conjugate_monoid() {
         assert_eq!(
-            classify(&expr_logsumexp(), ElemKind::F32),
+            classify(&expr_logsumexp(), ElementKind::F32),
             Classification::ConjugateMonoid {
                 identity: IdentityValue::NegInf,
                 conjugation: Conjugation {
-                    pre: ConjMap::Exp,
-                    post: ConjMap::Log,
-                    base: ConjBase::Add,
+                    pre: ConjugateMap::Exp,
+                    post: ConjugateMap::Log,
+                    base: ConjugateBase::Add,
                     base_identity: IdentityValue::Zero,
                 },
             }
@@ -1048,7 +1048,7 @@ mod tests {
         // exp/log are not meaningful over integers, so there is no in-type
         // identity: a semigroup, not a certified monoid.
         assert_eq!(
-            classify(&expr_logsumexp(), ElemKind::I32),
+            classify(&expr_logsumexp(), ElementKind::I32),
             Classification::Semigroup
         );
     }
@@ -1061,11 +1061,11 @@ mod tests {
         // non-negative-float element type to gate on, so these fall through to
         // `Unknown` (not certified) rather than being a false-positive monoid.
         assert_eq!(
-            classify(&expr_lp(2), ElemKind::F32),
+            classify(&expr_lp(2), ElementKind::F32),
             Classification::Unknown
         );
         assert_eq!(
-            classify(&expr_lp(3), ElemKind::F32),
+            classify(&expr_lp(3), ElementKind::F32),
             Classification::Unknown
         );
     }
@@ -1073,7 +1073,7 @@ mod tests {
     #[test]
     fn harmonic_is_commutative_monoid() {
         assert_eq!(
-            classify(&expr_harmonic(), ElemKind::F64),
+            classify(&expr_harmonic(), ElementKind::F64),
             comm_monoid(IdentityValue::PosInf)
         );
     }
@@ -1081,13 +1081,13 @@ mod tests {
     #[test]
     fn log2_sum_exp2_is_conjugate_monoid() {
         assert_eq!(
-            classify(&expr_log2sumexp2(), ElemKind::F32),
+            classify(&expr_log2sumexp2(), ElementKind::F32),
             Classification::ConjugateMonoid {
                 identity: IdentityValue::NegInf,
                 conjugation: Conjugation {
-                    pre: ConjMap::Exp2,
-                    post: ConjMap::Log2,
-                    base: ConjBase::Add,
+                    pre: ConjugateMap::Exp2,
+                    post: ConjugateMap::Log2,
+                    base: ConjugateBase::Add,
                     base_identity: IdentityValue::Zero,
                 },
             }
@@ -1099,19 +1099,19 @@ mod tests {
         // AND's identity is all-ones: `-1` for signed, the type maximum for
         // unsigned. OR and XOR have identity zero.
         assert_eq!(
-            classify(&expr_bitand(), ElemKind::I32),
+            classify(&expr_bitand(), ElementKind::I32),
             comm_monoid(IdentityValue::Int(-1))
         );
         assert_eq!(
-            classify(&expr_bitand(), ElemKind::U32),
+            classify(&expr_bitand(), ElementKind::U32),
             comm_monoid(IdentityValue::TypeMax)
         );
         assert_eq!(
-            classify(&expr_bitor(), ElemKind::U32),
+            classify(&expr_bitor(), ElementKind::U32),
             comm_monoid(IdentityValue::Zero)
         );
         assert_eq!(
-            classify(&expr_bitxor(), ElemKind::I16),
+            classify(&expr_bitxor(), ElementKind::I16),
             comm_monoid(IdentityValue::Zero)
         );
     }
@@ -1120,7 +1120,7 @@ mod tests {
     fn bitwise_is_not_certified_over_floats() {
         // Floats have no bitwise ops, so a bitwise combine is not a float monoid.
         assert_eq!(
-            classify(&expr_bitand(), ElemKind::F32),
+            classify(&expr_bitand(), ElementKind::F32),
             Classification::Unknown
         );
     }
@@ -1161,7 +1161,7 @@ mod tests {
             // The three associative-holding verdicts count as "proved
             // associative"; `NotAssociative`/`Unknown` do not.
             let proved = matches!(
-                classify(&f, ElemKind::I8),
+                classify(&f, ElementKind::I8),
                 Classification::CommutativeMonoid { .. }
                     | Classification::ConjugateMonoid { .. }
                     | Classification::Monoid { .. }

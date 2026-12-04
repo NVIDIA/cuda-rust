@@ -2582,6 +2582,12 @@ pub mod core {
     /// impl (the catalog `Sum`/`Max`/… or your own type) is the **vouch**: it is
     /// trusted and bypasses certification, which is the escape hatch for monoids
     /// the certifier cannot prove.
+    ///
+    /// Note the distinction from [`Monoid`]/[`Semigroup`]: `Monoidal` is the
+    /// operand *admission* marker (what `reduce_axis`/`scan_axis` bind), while
+    /// `Monoid`/`Semigroup` are the *algebra* that a named type declares
+    /// (`combine` and `IDENTITY`). A closure is `Monoidal` but not `Monoid` — its
+    /// identity is solved by the compiler, not declared.
     pub trait Monoidal<E: ElementType> {}
     /// A commutative monoid: a [`Monoidal`] whose operation is also commutative,
     /// so it is valid under the unordered tree reduction `reduce_axis` performs.

@@ -498,7 +498,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             .ok_or_else(|| {
                 self.jit_error(&receiver.span(), "could not resolve the element type")
             })?;
-        let kind = Self::elem_kind(&elem).ok_or_else(|| {
+        let kind = Self::element_kind(&elem).ok_or_else(|| {
             self.jit_error(
                 &receiver.span(),
                 &format!("inline monoid is not supported for element type `{elem}`"),
@@ -532,8 +532,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             // both reduce and scan, and lowers through the three-stage path.
             Classification::ConjugateMonoid { conjugation, .. } => {
                 InlineLowering::Conjugate(ConjugateLowering {
-                    pre: Self::conj_map_name(conjugation.pre),
-                    post: Self::conj_map_name(conjugation.post),
+                    pre: Self::conjugate_map_name(conjugation.pre),
+                    post: Self::conjugate_map_name(conjugation.post),
                     base_identity: Self::identity_expr(conjugation.base_identity),
                 })
             }
@@ -576,13 +576,13 @@ impl<'m> CUDATileFunctionCompiler<'m> {
     }
 
     /// The tile-level function name for a conjugation map.
-    fn conj_map_name(map: super::monoid_certify::ConjMap) -> &'static str {
-        use super::monoid_certify::ConjMap;
+    fn conjugate_map_name(map: super::monoid_certify::ConjugateMap) -> &'static str {
+        use super::monoid_certify::ConjugateMap;
         match map {
-            ConjMap::Exp => "exp",
-            ConjMap::Log => "log",
-            ConjMap::Exp2 => "exp2",
-            ConjMap::Log2 => "log2",
+            ConjugateMap::Exp => "exp",
+            ConjugateMap::Log => "log",
+            ConjugateMap::Exp2 => "exp2",
+            ConjugateMap::Log2 => "log2",
         }
     }
 
@@ -776,8 +776,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         Some(Rational::new(num, den))
     }
 
-    fn elem_kind(elem: &str) -> Option<super::monoid_certify::ElemKind> {
-        use super::monoid_certify::ElemKind::*;
+    fn element_kind(elem: &str) -> Option<super::monoid_certify::ElementKind> {
+        use super::monoid_certify::ElementKind::*;
         Some(match elem {
             "f16" => F16,
             "bf16" => BF16,

@@ -55,9 +55,8 @@ impl Config {
         }
         let (bm, bk, group_m, programs, cga) = match (self.profile, capability, p.m) {
             (Profile::Ctk135, (12, 1), m) => (if m <= 256 { 32 } else { 128 }, 64, 8, 0, 1),
-            (Profile::Ctk135, (10, 0), 256) => (128, 64, 8, 0, 1),
-            // On longer grids, persistent CTAs traverse different heads before advancing M.
-            (Profile::Ctk135, (10, 0), 512 | 2048 | 4096 | 8192) => (64, 64, 1, sm_count, 1),
+            // Partition the wider row tile across two CTAs and reuse weights across its rows.
+            (Profile::Ctk135, (10, 0), m) if m >= 256 => (256, 64, 1, sm_count, 2),
             (Profile::B200 | Profile::Ctk135, (10, 0), m) => (
                 128,
                 if m >= 4096 { 64 } else { 128 },
@@ -80,21 +79,24 @@ impl Config {
             println!(
                 "fused_qkv [--bench] [--m-list 128,256,512,1024,2048,4096,8192]\n\
                 [--k 4096] [--q-heads 32] [--kv-heads 8] [--bm 64] [--bk 64]\n\
-                [--group-m 8] [--programs 0] [--samples 20] [--replays 1000]\n\
+                [--group-m 8] [--programs 0] [--ctas-per-cluster 1|2] [--samples 20] [--replays 1000]\n\
                 [--warmups 50] [--nontrivial] [--profile default|b200|ctk13.5]\n\
                 No arguments runs the small correctness fixture on ordinary/persistent grids.\n\
                 --bench enables timing; ctk13.5 selects schedules for SM100 or SM121, b200 for SM100.\n\
                 Named schedules require standard benchmark dimensions and cannot mix with manual schedules.\n\
-                programs=0 launches one CTA per output tile.\n\
+                programs=0 uses the output tile count as the grid size.\n\
                 --nontrivial uses non-unit gamma/scales and permuted cache slots.\n\
                 Other options require --bench. Head dimension is fixed at 128."
             );
             return Ok(None);
         }
         let bench = args.iter().any(|arg| arg == "--bench");
-        let manual_schedule = args
-            .iter()
-            .any(|arg| matches!(arg.as_str(), "--bm" | "--bk" | "--group-m" | "--programs"));
+        let manual_schedule = args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--bm" | "--bk" | "--group-m" | "--programs" | "--ctas-per-cluster"
+            )
+        });
         let mut config = Self {
             bench,
             profile: Profile::Default,
@@ -141,6 +143,7 @@ impl Config {
                 "--bk" => config.bk = value.parse()?,
                 "--group-m" => config.group_m = value.parse()?,
                 "--programs" => config.programs = value.parse()?,
+                "--ctas-per-cluster" => config.cga = value.parse()?,
                 "--profile" => config.profile = value.parse()?,
                 "--samples" => config.samples = value.parse()?,
                 "--replays" => config.replays = value.parse()?,
@@ -170,10 +173,13 @@ impl Config {
                 "samples, replays and group-m must be positive; programs must fit i32".into(),
             );
         }
-        for tile in [config.bm, config.bk] {
-            if ![16, 32, 64, 128].contains(&tile) {
-                return Err("bm and bk must be 16, 32, 64 or 128".into());
-            }
+        if ![16, 32, 64, 128, 256].contains(&config.bm) || ![16, 32, 64, 128].contains(&config.bk) {
+            return Err(
+                "bm must be 16, 32, 64, 128 or 256 and bk must be 16, 32, 64 or 128".into(),
+            );
+        }
+        if !matches!(config.cga, 1 | 2) {
+            return Err("ctas-per-cluster must be 1 or 2".into());
         }
         for &m in &config.m_list {
             Problem::new(m, &config)?;
@@ -232,7 +238,15 @@ impl Problem {
         checked_extent(&[m, problem.hq, D])?;
         checked_extent(&[capacity, problem.hkv, D])?;
         checked_extent(&[config.group_m, problem.heads()])?;
-        checked_extent(&[m.div_ceil(config.bm), problem.heads()])?;
+        let tiles = checked_extent(&[m.div_ceil(config.bm), problem.heads()])?;
+        let grid = if config.programs == 0 {
+            tiles
+        } else {
+            config.programs
+        };
+        if !grid.is_multiple_of(config.cga) {
+            return Err("the QKV grid must contain complete clusters; set --programs to a multiple of --ctas-per-cluster".into());
+        }
         checked_extent(&[m + config.bm - 1])?;
         checked_extent(&[problem.k + config.bk - 1])?;
         Ok(problem)
@@ -714,9 +728,7 @@ fn run(config: Config) -> Result<()> {
             }
         }
     }
-    println!(
-        "fused_qkv passed. B200 performance and epilogue overlap require separate evaluation."
-    );
+    println!("fused_qkv passed.");
     Ok(())
 }
 
@@ -748,6 +760,8 @@ mod tests {
             "--bench --q-heads 0",
             "--bench --kv-heads 0",
             "--bench --bm 3",
+            "--bench --ctas-per-cluster 0",
+            "--bench --programs 3 --ctas-per-cluster 2",
             "--bench --bk 256",
             "--bench --group-m 0",
             "--bench --programs 2147483648",
@@ -845,8 +859,9 @@ mod schedule_tests {
         let config = Config::parse(&args).unwrap().unwrap();
         for (device, sms, m, expect) in [
             ((10, 0), 147, 128, (128, 128, 8, 148, 2)),
-            ((10, 0), 148, 256, (128, 64, 8, 0, 1)),
-            ((10, 0), 148, 8192, (64, 64, 1, 148, 1)),
+            ((10, 0), 148, 256, (256, 64, 1, 148, 2)),
+            ((10, 0), 147, 512, (256, 64, 1, 148, 2)),
+            ((10, 0), 148, 8192, (256, 64, 1, 148, 2)),
             ((12, 1), 48, 128, (32, 64, 8, 0, 1)),
             ((12, 1), 48, 1024, (128, 64, 8, 0, 1)),
         ] {
@@ -885,6 +900,7 @@ mod schedule_tests {
             "--bk",
             "--group-m",
             "--programs",
+            "--ctas-per-cluster",
             "--m-list",
             "--k",
             "--q-heads",

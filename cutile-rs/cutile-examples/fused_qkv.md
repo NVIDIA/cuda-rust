@@ -49,17 +49,18 @@ sizes use a persistent grid with one CTA per SM. M=128 uses two CTAs per cluster
 With `--profile ctk13.5`, DGX Spark (SM121) uses one CTA per tile. Smaller
 M uses 32-row tiles to expose more work in parallel, and M of 512 or more
 uses 128-row tiles to reuse the weights. On B200 (SM100), the profile uses
-64-row tiles and a persistent grid for M=512 and M≥2048. Both named profiles
+256-row tiles, two CTAs per cluster and a persistent grid for M≥256. Both named profiles
 require the standard benchmark dimensions. The runner prints the selected
 tile, grid and cluster for each row count.
 
 The default profile retains BM=64, BN=128, BK=64, GROUP_M=8, occupancy=1 and
 one CTA per cluster on all architectures. `--profile b200` rejects other
 architectures/nonstandard shapes and cannot mix with manual schedule controls.
-With the default profile, `--bm`, `--bk`, `--group-m` and `--programs` start from
-the original defaults. `--bm` and `--bk` accept 16,32,64,128; `--group-m` controls
-grouped-M traversal. `--programs 0` launches one CTA per output tile; a positive
-count sets a persistent grid. These controls enable evaluation, not an implicit
+With the default profile, `--bm` accepts 16, 32, 64, 128 or 256, and `--bk`
+accepts 16, 32, 64 or 128. Use `--group-m` for grouped-M traversal and
+`--ctas-per-cluster` to request one or two CTAs. `--programs 0` uses the
+output tile count as the grid size. Set a positive count for a persistent
+grid with complete clusters. These controls enable evaluation, not an implicit
 claim that a configuration is optimal. This kernel does not explicitly implement
 the CuTe example's two-CTA, two-accumulator, warp-specialized schedule.
 

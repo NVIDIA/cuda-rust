@@ -31,6 +31,65 @@ fn upload(values: &[f16], shape: &[usize], stream: &Arc<Stream>) -> Tensor<f16> 
 
 #[test]
 #[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn mixed_precision_gemm_with_dynamic_output_dimensions() {
+    use cutile_kernels::cutile::linalg::kernels::gemm;
+
+    on_test_thread(|| {
+        let (m, n, k) = (64, 64, 16);
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let a: Vec<_> = (0..m * k)
+            .map(|i| f16::from_f32(((i % 13) as f32 - 6.0) / 8.0))
+            .collect();
+        let b: Vec<_> = (0..k * n)
+            .map(|i| f16::from_f32(((i % 17) as f32 - 8.0) / 16.0))
+            .collect();
+        let x = upload(&a, &[m, k], &stream);
+        let y = upload(&b, &[k, n], &stream);
+        let out = api::zeros::<f32>(&[m, n]).sync_on(&stream).unwrap();
+        let values = gemm(out.partition([16, 32]), &x, &y)
+            .generics(
+                ["f32", "f16", "16", "32", "16", "-1", "-1", "16", "0"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            )
+            .first()
+            .unpartition()
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
+        assert_eq!(values.len(), m * n);
+        for (i, &got) in values.iter().enumerate() {
+            let expected: f32 = (0..k)
+                .map(|p| a[i / n * k + p].to_f32() * b[p * n + i % n].to_f32())
+                .sum();
+            // These dyadic products and their sums are exactly representable in FP32.
+            assert_eq!(got, expected, "element {i}");
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn saxpy_preserves_f64_precision() {
+    use cutile_kernels::cutile::pointwise::vector_ops::saxpy;
+
+    on_test_thread(|| {
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let x = api::ones::<f64>(&[4, 8]).sync_on(&stream).unwrap();
+        let y = api::ones::<f64>(&[4, 8]).sync_on(&stream).unwrap();
+        let a = 2.0_f64.powi(-40);
+        let result = saxpy(y.partition([1, 8]), a, &x)
+            .first()
+            .unpartition()
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
+        assert_eq!(result, vec![1.0 + a; 32]);
+    });
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
 fn query_grid_attention_masks_partial_rows_and_keys() {
     use cutile_kernels::cutile::attention_f32::kernels::fmha_query_grid;
 

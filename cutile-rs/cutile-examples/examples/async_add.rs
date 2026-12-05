@@ -5,7 +5,7 @@
 use cutile::prelude::*;
 use cutile_kernels::cutile::pointwise::vector_ops::add;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 16)]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), cuda_async::error::DeviceError> {
     if !cutile_examples::requirements::BASELINE.check("async_add", 0)? {
         return Ok(());

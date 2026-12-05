@@ -52,6 +52,8 @@ Add `--check-only` after `--` to run eager and graph correctness checks without
 timing. Every candidate is checked against an FP32 reference rounded to FP16,
 including every output of the last partial tile and an output guard row. See the
 [kernel contracts and imports](../cutile-kernels/README.md#fp16-gemm-with-transposed-weights).
+`scripts/run_examples.sh` uses correctness mode for split-K GEMM and NVFP4 MoE.
+Run the examples directly to collect timings.
 
 ## Toolkit and GPU requirements
 

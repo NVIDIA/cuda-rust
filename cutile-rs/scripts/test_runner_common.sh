@@ -86,7 +86,13 @@ run_examples() {
 
         echo -e "  Running example: ${example}"
         local output skip_reason
-        if output=$(cargo run --example "$example" "${cargo_extra[@]}" --quiet 2>&1); then
+        local command=(cargo run --example "$example" "${cargo_extra[@]}" --quiet)
+        case "$example" in
+            # Check every default shape and schedule, including the large FP32 CPU oracle.
+            gemm_split_k) command+=(--release -- --check-only) ;;
+            nvfp4_moe) command+=(-- --check-only) ;;
+        esac
+        if output=$("${command[@]}" 2>&1); then
             # Examples print this marker only for unmet runtime prerequisites.
             # A nonzero exit is always a failure, even if it printed a marker.
             skip_reason=$(printf '%s\n' "$output" | sed -n "/^SKIP ${example}: /p")

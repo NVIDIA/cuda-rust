@@ -256,6 +256,39 @@ fn roundtrip_overflow_ops() {
     }
 }
 
+/// The complement of `roundtrip_overflow_ops`: the same ops with `overflow`
+/// left unset must still serialize. `overflow::None` in the DSL emits no
+/// attribute, and the writer defaults it rather than rejecting the op (#1894).
+/// `roundtrip_overflow_ops` always set the attribute, so it never exercised
+/// this path.
+#[test]
+fn roundtrip_overflow_ops_without_an_explicit_attribute() {
+    for opcode in [
+        Opcode::AddI,
+        Opcode::MulI,
+        Opcode::SubI,
+        Opcode::ShLI,
+        Opcode::TruncI,
+    ] {
+        let module = build_kernel(
+            &format!("{opcode:?}"),
+            &[tile_i32(), tile_i32()],
+            |m, b, args| {
+                let mut builder = OpBuilder::new(opcode, Location::Unknown)
+                    .operand(args[0])
+                    .result(tile_i32());
+                // Deliberately no `.attr("overflow", ...)`.
+                if !matches!(opcode, Opcode::TruncI) {
+                    builder = builder.operand(args[1]);
+                }
+                let (op, _) = builder.build(m);
+                append_op(m, b, op);
+            },
+        );
+        assert_roundtrip(&module);
+    }
+}
+
 #[test]
 fn roundtrip_signedness_ops() {
     for opcode in [

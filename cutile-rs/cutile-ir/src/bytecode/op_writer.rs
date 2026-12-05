@@ -154,10 +154,12 @@ pub(super) fn write_op_body(
             write_result_types(op, w, ctx)?;
         }
 
-        // ----- Required attributes only -----
+        // overflow defaults to NONE (0) if not set, matching NegI above:
+        // `overflow::None` emits no attribute, so requiring one here rejected
+        // a valid, documented choice at serialization time.
         AddI | MulI | SubI | ShLI | TruncI => {
             write_result_types(op, w, ctx)?;
-            write_inline_attr(op, "overflow", w, ctx)?;
+            write_inline_attr_or_default(op, "overflow", 0, w, ctx)?;
             write_operands(op, w, ctx, false)?;
         }
         ShRI | ExtI => {

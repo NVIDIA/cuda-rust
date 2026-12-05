@@ -26,10 +26,6 @@ name = "autotune"
 required-features = ["experimental-tune"]
 
 [[example]]
-name = "flash_attention"
-required-features = ["reference-cpu"]
-
-[[example]]
 name = "async_gemm"
 required-features = ["reference-cpu"]
 

@@ -96,5 +96,5 @@ host crates. Every published crate declares `license = "Apache-2.0"`.
 
 Third-party attributions are listed in
 [`cuda-oxide/THIRD_PARTY_NOTICES`](./cuda-oxide/THIRD_PARTY_NOTICES).
-The TileGym-derived [fused QKV kernel](cutile-rs/cutile-kernels/src/experimental/qkv.rs)
+The TileGym-derived [fused QKV kernel](cutile-rs/cutile-kernels/tileir/qkv.rs)
 retains its MIT license and notice in the source.

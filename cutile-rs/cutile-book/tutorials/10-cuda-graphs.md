@@ -48,39 +48,14 @@ input
 
 ### Kernels
 
-Three cutile kernels handle the compute. Each follows the output-first
-convention (`&mut Tensor` as the first parameter):
+Both graph examples import the same [FP32 library kernels](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels/cutile).
+Each takes the output partition first, so the DeviceOp example can use `.first()`
+to pass that output to the next operation.
 
 ```rust
-#[cutile::module]
-mod kernels {
-    use cutile::core::*;
-
-    /// RMS normalization: out = rms_norm(x) * w
-    #[cutile::entry()]
-    pub fn rms_norm<const D: i32, const BS: i32>(
-        out: &mut Tensor<f32, { [1, D] }>,
-        x: &Tensor<f32, { [-1, D] }>,
-        w: &Tensor<f32, { [D] }>,
-        eps: f32,
-    ) { /* tile-level implementation */ }
-
-    /// Matrix-vector multiply: out = x @ w^T
-    #[cutile::entry()]
-    pub fn matvec<const BN: i32, const BK: i32, const K: i32>(
-        out: &mut Tensor<f32, { [BN] }>,
-        x: &Tensor<f32, { [-1, K] }>,
-        w: &Tensor<f32, { [-1, K] }>,
-    ) { /* tile-level implementation */ }
-
-    /// Element-wise add: out = a + b
-    #[cutile::entry()]
-    pub fn add<const B: i32>(
-        out: &mut Tensor<f32, { [B] }>,
-        a: &Tensor<f32, { [-1] }>,
-        b: &Tensor<f32, { [-1] }>,
-    ) { /* tile-level implementation */ }
-}
+use cutile_kernels::cutile::linalg::kernels::matvec;
+use cutile_kernels::cutile::pointwise::vector_ops::add;
+use cutile_kernels::cutile::rowwise::kernels::rms_norm;
 ```
 
 ### Model State

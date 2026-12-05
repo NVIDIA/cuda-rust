@@ -16,7 +16,7 @@ use cuda_core::{f8e4m3fn, Context, Stream};
 use cutile::half::f16;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
-use cutile_kernels::experimental::fused_qkv;
+use cutile_kernels::tileir::qkv::fused_qkv;
 use std::error::Error;
 use std::sync::Arc;
 

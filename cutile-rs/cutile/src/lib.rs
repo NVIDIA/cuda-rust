@@ -89,6 +89,7 @@
 //! ## Module Organization
 //!
 //! - [`core`] - Core GPU types: `Tile`, `Tensor`, `Partition`, and tile operations
+//! - [`tileir`] - Direct Tile IR instruction bindings, including raw memory access and MMA
 //! - [`api`] - High-level tensor creation and manipulation functions
 //! - [`tensor`] - GPU tensor type, partitioning, and memory management
 //! - [`tile_kernel`] - Async execution primitives and kernel compilation infrastructure
@@ -167,17 +168,10 @@ pub mod _core;
 pub mod _tileir;
 pub mod error;
 pub use _core::core;
+#[doc(inline)]
 pub use _tileir::tileir;
 
-// LINKING Phase B: register an additional registry entry at the public
-// `cutile::core` path so kernel `use cutile::core::*` statements resolve
-// to the same module that `cutile::_core::core::__module_ast_self()`
-// builds. Without this alias, the registry-driven JIT path misses the
-// cutile DSL core module when kernels use the public re-export name.
-//
-// Per-`pub use ...::module` re-exports of cuTile modules will need a
-// similar alias entry. A future macro could generate these automatically;
-// for now the cutile crate's single re-export is hand-registered here.
+// The JIT recognizes both public module paths and their defining modules.
 #[linkme::distributed_slice(cutile_compiler::registry::CUTILE_MODULES)]
 static __CUTILE_REEXPORT_CORE: cutile_compiler::registry::CutileModuleEntry =
     cutile_compiler::registry::CutileModuleEntry {

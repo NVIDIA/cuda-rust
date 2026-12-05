@@ -30,7 +30,7 @@ use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
 use std::sync::Arc;
 
-use cutile_kernels::experimental::nvfp4_moe as kernels;
+use cutile_kernels::tileir::nvfp4_moe as kernels;
 
 use kernels::{
     finalize_kernel, grouped_fc1_kernel, grouped_fc2_kernel, nvfp4_quantize_kernel,

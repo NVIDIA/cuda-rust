@@ -92,7 +92,7 @@ partition's `iter_indices()` carries bounds from that tensor. Using it to
 index another tensor produces a launch check over tile counts, such as
 `ceil(dim(x, 1)/BK) <= ceil(dim(y, 0)/BK)`.
 
-The persistent GEMM in `cutile-examples/examples/persistent_gemm.rs` uses
+The persistent GEMM in [cutile-kernels](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/linalg.rs) uses
 these derived checks. Its mapped components index `x` and `y`, and its K-loop
 iterates over `num_tiles`. All shape checks run at launch, so it builds with
 `deny_in_kernel_checks = true` without annotations or extra const generics.

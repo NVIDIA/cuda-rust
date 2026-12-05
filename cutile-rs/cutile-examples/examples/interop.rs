@@ -24,28 +24,9 @@ use cuda_async::launch::AsyncKernelLaunchBuilder;
 use cuda_core::{Function, LaunchConfig};
 use cutile::api::{arange, zeros};
 use cutile::tensor::{IntoPartition, Tensor, ToHostVec};
+use cutile_kernels::cutile::pointwise::vector_ops::add;
 use std::future::IntoFuture;
 use std::sync::Arc;
-
-// ---------------------------------------------------------------------------
-// Tile kernel: element-wise add — z = x + y
-// ---------------------------------------------------------------------------
-
-#[cutile::module]
-mod tile_add {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn add<const S: [i32; 1]>(
-        z: &mut Tensor<f32, S>,
-        x: &Tensor<f32, { [-1] }>,
-        y: &Tensor<f32, { [-1] }>,
-    ) {
-        let tile_x = x.load_like(z);
-        let tile_y = y.load_like(z);
-        z.store(tile_x + tile_y);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Custom CUDA kernel: element-wise scale — out[i] = scale * in[i]
@@ -206,7 +187,7 @@ async fn main() -> Result<(), cutile::error::Error> {
     let z: Tensor<f32> = zeros::<f32>(&[num_elements]).await?;
 
     // Step 3: Run tile add kernel — z = x + y.
-    let (z_part, _x, _y) = tile_add::add(z.partition([tile_size]), x.clone(), y.clone()).await?;
+    let (z_part, _x, _y) = add(z.partition([tile_size]), x.clone(), y.clone()).await?;
     let z: Tensor<f32> = z_part.unpartition();
 
     // Step 4: Run custom scale kernel — w = scale * z.

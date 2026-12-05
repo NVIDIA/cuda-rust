@@ -32,6 +32,8 @@ use std::sync::Arc;
 
 use cutile_kernels::tileir::nvfp4_moe as kernels;
 
+use cutile_examples::profiles::BlackwellProfile as Profile;
+
 use kernels::{
     finalize_kernel, grouped_fc1_kernel, grouped_fc2_kernel, nvfp4_quantize_kernel,
     routing_group_histogram_kernel, routing_group_pairwise_kernel,
@@ -85,7 +87,7 @@ impl Shape {
 #[derive(Debug)]
 struct Config {
     shape: Shape,
-    tuned: bool,
+    profile: Profile,
     check_only: bool,
     batches: Vec<usize>,
 }
@@ -94,19 +96,19 @@ impl Config {
     fn parse(args: &[String]) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         if args.iter().any(|arg| arg == "--help") {
             println!(
-                "nvfp4_moe [--shape small|large] [--profile default|b200] \\
-                 [--batch 1|2|4|8|16|32|64|128|256] [--check-only]\\n\\
-                 small: H=I=1024, experts=8; large: H=6144, I=1536, experts=192.\\n\\
-                 Both use the same synthetic fixture, four active experts and top-k=4.\\n\\
-                 b200 selects SM100 profiles; support depends on the selected assembler.\\n\\
-                 --check-only validates direct launches and graph replay without timing.\\n\\
+                "nvfp4_moe [--shape small|large] [--profile default|b200|ctk13.5] \
+                 [--batch 1|2|4|8|16|32|64|128|256] [--check-only]\n\
+                 small: H=I=1024, experts=8; large: H=6144, I=1536, experts=192.\n\
+                 Both use the same synthetic fixture, four active experts and top-k=4.\n\
+                 ctk13.5 selects a schedule for SM100 or SM121. b200 selects the original SM100 profile.\n\
+                 --check-only validates direct launches and graph replay without timing.\n\
                  No arguments preserves the original small fixture, profiles and full batch sweep."
             );
             return Ok(None);
         }
         let mut config = Self {
             shape: SMALL_SHAPE,
-            tuned: false,
+            profile: Profile::Default,
             check_only: false,
             batches: BATCH_SIZES.to_vec(),
         };
@@ -122,8 +124,7 @@ impl Config {
             match (arg.as_str(), value.as_str()) {
                 ("--shape", "small") => config.shape = SMALL_SHAPE,
                 ("--shape", "large") => config.shape = LARGE_SHAPE,
-                ("--profile", "default") => config.tuned = false,
-                ("--profile", "b200") => config.tuned = true,
+                ("--profile", name) => config.profile = name.parse()?,
                 ("--batch", _) => {
                     let batch = value.parse()?;
                     if !BATCH_SIZES.contains(&batch) {
@@ -184,7 +185,13 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn new(batch: usize, sm_count: usize, tuned: bool, shape: Shape) -> Self {
+    fn new(
+        batch: usize,
+        sm_count: usize,
+        profile: Profile,
+        shape: Shape,
+        capability: (i32, i32),
+    ) -> Self {
         let routed = batch * TOP_K;
         let baseline = Self {
             tile_n: TILE_N,
@@ -198,7 +205,31 @@ impl Schedule {
             finalize_occupancy: 1,
             tuned: false,
         };
-        if !tuned || sm_count == 0 {
+        if profile == Profile::Default || sm_count == 0 {
+            return baseline;
+        }
+        let stock = match (profile, capability) {
+            (Profile::Ctk135, (10, 0)) if batch <= 32 => Some((64, 1, 1, 1024)),
+            (Profile::Ctk135, (12, 1)) if batch >= 32 => Some((16, 2, 3, 512)),
+            _ => None,
+        };
+        if let Some((tile_n, occupancy, weight_latency, finalize_tile)) = stock {
+            let capacity = shape.max_num_groups(routed, tile_n);
+            let workers = |width: usize| capacity.min((2 * sm_count / (width / TILE_M)).max(1));
+            return Self {
+                tile_n,
+                fc1_workers: workers(shape.intermediate),
+                fc2_workers: workers(shape.hidden),
+                fc1_occupancy: occupancy,
+                fc2_occupancy: occupancy,
+                fc1_latencies: [1, weight_latency],
+                fc2_latencies: [1, weight_latency, weight_latency],
+                finalize_tile: finalize_tile.min(shape.hidden),
+                finalize_occupancy: 2,
+                tuned: true,
+            };
+        }
+        if capability != (10, 0) {
             return baseline;
         }
         let (
@@ -310,8 +341,9 @@ fn allocate_tensors(
     let schedule = Schedule::new(
         num_tokens,
         stream.context().multiprocessor_count()? as usize,
-        config.tuned,
+        config.profile,
         shape,
+        stream.context().compute_capability()?,
     );
     let tile_n = schedule.tile_n;
     let routed_size = num_tokens * TOP_K;
@@ -763,9 +795,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let device = Context::new(0)?;
-    if config.tuned && device.compute_capability()? != (10, 0) {
-        return Err("the b200 profile requires an SM100 device".into());
-    }
+    config.profile.check_device(device.compute_capability()?)?;
     let stream = device.new_stream()?;
     println!("NVFP4 MoE batch-size benchmark");
     println!(
@@ -773,7 +803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.shape.hidden,
         config.shape.intermediate,
         config.shape.experts,
-        if config.tuned { "b200" } else { "default" }
+        config.profile.name()
     );
     if config.check_only {
         println!("Correctness only: direct launches and graph replay; timing disabled");
@@ -842,10 +872,10 @@ mod tests {
     fn default_fixture_and_profile_are_unchanged() {
         let config = parse(&[]).unwrap().unwrap();
         assert_eq!(config.shape, SMALL_SHAPE);
-        assert!(!config.tuned);
+        assert_eq!(config.profile, Profile::Default);
         assert!(!config.check_only);
         assert_eq!(config.batches, BATCH_SIZES);
-        let schedule = Schedule::new(256, 148, config.tuned, config.shape);
+        let schedule = Schedule::new(256, 148, config.profile, config.shape, (10, 0));
         assert!(!schedule.tuned);
         assert_eq!(schedule.tile_n, TILE_N);
         assert_eq!(
@@ -869,7 +899,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(config.shape, LARGE_SHAPE);
-        assert!(config.tuned);
+        assert_eq!(config.profile, Profile::B200);
         assert!(config.check_only);
         assert_eq!(config.batches, [16]);
     }
@@ -893,7 +923,7 @@ mod tests {
     fn b200_schedules_cover_every_batch_with_bounded_workers() {
         for shape in [SMALL_SHAPE, LARGE_SHAPE] {
             for batch in BATCH_SIZES {
-                let schedule = Schedule::new(batch, 148, true, shape);
+                let schedule = Schedule::new(batch, 148, Profile::B200, shape, (10, 0));
                 let capacity = shape.max_num_groups(batch * TOP_K, schedule.tile_n);
                 assert!(schedule.tuned);
                 assert!((1..=capacity).contains(&schedule.fc1_workers));
@@ -907,9 +937,33 @@ mod tests {
     }
 
     #[test]
+    fn ctk135_keeps_token_tiles_and_scratch_capacity_target_specific() {
+        for shape in [SMALL_SHAPE, LARGE_SHAPE] {
+            for batch in BATCH_SIZES {
+                for (capability, sm_count, tile_n) in [((10, 0), 148, 64), ((12, 1), 48, TILE_N)] {
+                    let schedule =
+                        Schedule::new(batch, sm_count, Profile::Ctk135, shape, capability);
+                    let capacity = shape.max_num_groups(batch * TOP_K, tile_n);
+                    assert_eq!(schedule.tile_n, tile_n);
+                    if capability == (12, 1) {
+                        assert_eq!(schedule.tuned, batch >= 32);
+                        if schedule.tuned {
+                            assert_eq!(schedule.fc1_latencies, [1, 3]);
+                            assert_eq!(schedule.fc2_latencies, [1, 3, 3]);
+                        }
+                    }
+                    assert!((1..=capacity).contains(&schedule.fc1_workers));
+                    assert!((1..=capacity).contains(&schedule.fc2_workers));
+                    assert!(shape.hidden.is_multiple_of(schedule.finalize_tile));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn large_shape_keeps_the_evaluated_schedule() {
-        let small = Schedule::new(256, 148, true, SMALL_SHAPE);
-        let large = Schedule::new(256, 148, true, LARGE_SHAPE);
+        let small = Schedule::new(256, 148, Profile::B200, SMALL_SHAPE, (10, 0));
+        let large = Schedule::new(256, 148, Profile::B200, LARGE_SHAPE, (10, 0));
         assert_eq!(
             (
                 large.tile_n,

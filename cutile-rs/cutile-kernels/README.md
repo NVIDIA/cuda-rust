@@ -25,12 +25,11 @@ performance.
 checks compilation and GPU results. See [`cutile-examples`](../cutile-examples/README.md)
 for runnable host programs.
 
-**Peak performance requires CUDA Toolkit (CTK) 13.5 and its Tile IR assembler.**
-This is a performance recommendation, not a new minimum for all kernels.
-NVFP4 MoE requires block-scaled MMA support: Tile IR 13.3 or newer and SM100+
-(including SM120/121). Other kernels retain their existing target requirements.
-Select the 13.5 `tileiras` binary, for example via `CUTILE_TILEIRAS_PATH`;
-the kernels can use the existing supported bytecode formats.
+For fused QKV and NVFP4 MoE, use CUDA Toolkit 13.5 and its Tile IR assembler
+with the B200 and DGX Spark [launch profiles](../cutile-examples/README.md#nvfp4-moe).
+Select the assembler with `CUTILE_TILEIRAS_PATH` if you have multiple toolkits.
+NVFP4 MoE requires block-scaled MMA support (Tile IR 13.3 or newer and a
+compatible Blackwell target, including SM100 and SM120/121).
 
 This crate contains Rust source kernels launched from the host. To find
 `.tilelib` packages whose device functions can be called from inside a kernel,

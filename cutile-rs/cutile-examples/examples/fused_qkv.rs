@@ -7,7 +7,7 @@
 //!
 //! No arguments: full-output correctness checks on a small tail/scatter fixture.
 //! `--bench`: opt-in CUDA graph timing; `--help` lists shapes and tuning options.
-//! Use `--profile b200` to evaluate SM100 schedules with CUDA 13.5 tooling.
+//! Use `--profile ctk13.5` for schedules evaluated on B200 and DGX Spark.
 //! Compiler support for individual schedules can vary. Defaults remain unchanged;
 //! timings do not imply GEMM/epilogue overlap.
 
@@ -16,6 +16,7 @@ use cuda_core::{f8e4m3fn, Context, Stream};
 use cutile::half::f16;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
+use cutile_examples::profiles::BlackwellProfile as Profile;
 use cutile_kernels::tileir::qkv::fused_qkv;
 use std::error::Error;
 use std::sync::Arc;
@@ -25,10 +26,12 @@ const D: usize = 128;
 const EPS: f32 = 1e-6;
 const SENTINEL: u8 = 0x55;
 
+const BENCH_ROWS: [usize; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
+
 #[derive(Clone, Debug)]
 struct Config {
     bench: bool,
-    automatic_schedule: bool,
+    profile: Profile,
     cga: usize,
     m_list: Vec<usize>,
     k: usize,
@@ -45,25 +48,30 @@ struct Config {
 }
 
 impl Config {
-    fn for_problem(&self, problem: Problem, sm_count: usize, sm100: bool) -> Self {
+    fn for_problem(&self, p: Problem, sm_count: usize, capability: (i32, i32)) -> Self {
         let mut config = self.clone();
-        if self.automatic_schedule
-            && sm100
-            && sm_count > 0
-            && problem.k == 4096
-            && problem.hq == 32
-            && problem.hkv == 8
-            && [128, 256, 512, 1024, 2048, 4096, 8192].contains(&problem.m)
-        {
-            config.bm = 128;
-            config.bk = if problem.m >= 4096 { 64 } else { 128 };
-            config.group_m = if problem.m == 2048 { 1 } else { 8 };
-            config.programs = if problem.m == 256 { 0 } else { sm_count };
-            config.cga = if problem.m == 128 { 2 } else { 1 };
-            if config.programs > 0 {
-                config.programs = config.programs.div_ceil(config.cga) * config.cga;
-            }
+        if sm_count == 0 || (p.k, p.hq, p.hkv) != (4096, 32, 8) || !BENCH_ROWS.contains(&p.m) {
+            return config;
         }
+        let (bm, bk, group_m, programs, cga) = match (self.profile, capability, p.m) {
+            (Profile::Ctk135, (12, 1), m) => (if m <= 256 { 32 } else { 128 }, 64, 8, 0, 1),
+            (Profile::Ctk135, (10, 0), 256) => (128, 64, 8, 0, 1),
+            // On longer grids, persistent CTAs traverse different heads before advancing M.
+            (Profile::Ctk135, (10, 0), 512 | 2048 | 4096 | 8192) => (64, 64, 1, sm_count, 1),
+            (Profile::B200 | Profile::Ctk135, (10, 0), m) => (
+                128,
+                if m >= 4096 { 64 } else { 128 },
+                if m == 2048 { 1 } else { 8 },
+                if m == 256 { 0 } else { sm_count },
+                if m == 128 { 2 } else { 1 },
+            ),
+            _ => return config,
+        };
+        config.bm = bm;
+        config.bk = bk;
+        config.group_m = group_m;
+        config.programs = programs.div_ceil(cga) * cga;
+        config.cga = cga;
         config
     }
 
@@ -73,10 +81,10 @@ impl Config {
                 "fused_qkv [--bench] [--m-list 128,256,512,1024,2048,4096,8192]\n\
                 [--k 4096] [--q-heads 32] [--kv-heads 8] [--bm 64] [--bk 64]\n\
                 [--group-m 8] [--programs 0] [--samples 20] [--replays 1000]\n\
-                [--warmups 50] [--nontrivial] [--profile default|b200]\n\
+                [--warmups 50] [--nontrivial] [--profile default|b200|ctk13.5]\n\
                 No arguments runs the small correctness fixture on ordinary/persistent grids.\n\
-                --bench enables timing; --profile b200 selects evaluated SM100 schedules.\n\
-                b200 requires standard benchmark dimensions and cannot mix with manual schedules.\n\
+                --bench enables timing; ctk13.5 selects schedules for SM100 or SM121, b200 for SM100.\n\
+                Named schedules require standard benchmark dimensions and cannot mix with manual schedules.\n\
                 programs=0 launches one CTA per output tile.\n\
                 --nontrivial uses non-unit gamma/scales and permuted cache slots.\n\
                 Other options require --bench. Head dimension is fixed at 128."
@@ -89,13 +97,9 @@ impl Config {
             .any(|arg| matches!(arg.as_str(), "--bm" | "--bk" | "--group-m" | "--programs"));
         let mut config = Self {
             bench,
-            automatic_schedule: false,
+            profile: Profile::Default,
             cga: 1,
-            m_list: if bench {
-                vec![128, 256, 512, 1024, 2048, 4096, 8192]
-            } else {
-                vec![67]
-            },
+            m_list: if bench { BENCH_ROWS.to_vec() } else { vec![67] },
             k: if bench { 4096 } else { 96 },
             q_heads: if bench { 32 } else { 4 },
             kv_heads: if bench { 8 } else { 2 },
@@ -137,29 +141,23 @@ impl Config {
                 "--bk" => config.bk = value.parse()?,
                 "--group-m" => config.group_m = value.parse()?,
                 "--programs" => config.programs = value.parse()?,
-                "--profile" => match value.as_str() {
-                    "default" => config.automatic_schedule = false,
-                    "b200" => config.automatic_schedule = true,
-                    _ => return Err("profile must be default or b200".into()),
-                },
+                "--profile" => config.profile = value.parse()?,
                 "--samples" => config.samples = value.parse()?,
                 "--replays" => config.replays = value.parse()?,
                 "--warmups" => config.warmups = value.parse()?,
                 _ => return Err(format!("unknown option {arg}").into()),
             }
         }
-        if config.automatic_schedule
+        if config.profile != Profile::Default
             && (manual_schedule
                 || config.k != 4096
                 || config.q_heads != 32
                 || config.kv_heads != 8
-                || config
-                    .m_list
-                    .iter()
-                    .any(|m| ![128, 256, 512, 1024, 2048, 4096, 8192].contains(m)))
+                || config.m_list.iter().any(|m| !BENCH_ROWS.contains(m)))
         {
             return Err(
-                "b200 requires standard benchmark shapes and no manual schedule options".into(),
+                "named profiles require standard benchmark shapes and no manual schedule options"
+                    .into(),
             );
         }
         if config.samples == 0
@@ -632,18 +630,14 @@ fn run(config: Config) -> Result<()> {
         return Ok(());
     }
     let context = Context::new(0)?;
-    if config.automatic_schedule && context.compute_capability()? != (10, 0) {
-        return Err("the b200 profile requires an SM100 device".into());
-    }
+    let capability = context.compute_capability()?;
+    let sm_count = context.multiprocessor_count()? as usize;
+    config.profile.check_device(capability)?;
     let stream = context.new_stream()?;
     println!("fused_qkv {config:?}; FP16 X/W, FP32 accumulation/norm, E4M3FN outputs, head_dim={D}, eps={EPS}, occupancy=1");
     for &m in &config.m_list {
         let p = Problem::new(m, &config)?;
-        let config = config.for_problem(
-            p,
-            context.multiprocessor_count()? as usize,
-            context.compute_capability()? == (10, 0),
-        );
+        let config = config.for_problem(p, sm_count, capability);
         let fixture = Fixture::new(p, &config);
         fixture.validate_slots(p)?;
         let rows: Vec<_> = if config.bench && m > 8 {
@@ -837,12 +831,30 @@ mod schedule_tests {
         ];
         let config = Config::parse(&args).unwrap().unwrap();
         let problem = Problem::new(4096, &config).unwrap();
-        let schedule = config.for_problem(problem, 148, true);
+        let schedule = config.for_problem(problem, 148, (10, 0));
         assert_eq!(
             (schedule.bm, schedule.bk, schedule.programs, schedule.cga),
             (128, 64, 148, 1)
         );
-        assert_eq!(config.for_problem(problem, 148, false).bm, 64);
+        assert_eq!(config.for_problem(problem, 148, (12, 1)).bm, 64);
+    }
+
+    #[test]
+    fn ctk135_profiles_select_grids_by_target_and_token_count() {
+        let args = ["--bench", "--profile", "ctk13.5"].map(str::to_string);
+        let config = Config::parse(&args).unwrap().unwrap();
+        for (device, sms, m, expect) in [
+            ((10, 0), 147, 128, (128, 128, 8, 148, 2)),
+            ((10, 0), 148, 256, (128, 64, 8, 0, 1)),
+            ((10, 0), 148, 8192, (64, 64, 1, 148, 1)),
+            ((12, 1), 48, 128, (32, 64, 8, 0, 1)),
+            ((12, 1), 48, 1024, (128, 64, 8, 0, 1)),
+        ] {
+            config.profile.check_device(device).unwrap();
+            let s = config.for_problem(Problem::new(m, &config).unwrap(), sms, device);
+            assert_eq!((s.bm, s.bk, s.group_m, s.programs, s.cga), expect);
+        }
+        assert!(config.profile.check_device((12, 0)).is_err());
     }
 
     #[test]
@@ -850,7 +862,7 @@ mod schedule_tests {
         let args = vec!["--bench".to_string(), "--bm".to_string(), "32".to_string()];
         let config = Config::parse(&args).unwrap().unwrap();
         let problem = Problem::new(4096, &config).unwrap();
-        let schedule = config.for_problem(problem, 148, true);
+        let schedule = config.for_problem(problem, 148, (10, 0));
         assert_eq!((schedule.bm, schedule.bk, schedule.programs), (32, 64, 0));
     }
 
@@ -858,7 +870,7 @@ mod schedule_tests {
     fn default_schedule_is_not_overridden() {
         let config = Config::parse(&["--bench".to_string()]).unwrap().unwrap();
         for &m in &config.m_list {
-            let schedule = config.for_problem(Problem::new(m, &config).unwrap(), 148, true);
+            let schedule = config.for_problem(Problem::new(m, &config).unwrap(), 148, (10, 0));
             assert_eq!(
                 (schedule.bm, schedule.bk, schedule.programs, schedule.cga),
                 (64, 64, 0, 1)

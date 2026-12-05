@@ -5,6 +5,7 @@
 
 //! Shared utilities and reference implementations for cutile examples.
 
+pub mod profiles;
 pub mod requirements;
 
 #[cfg(feature = "reference-cpu")]

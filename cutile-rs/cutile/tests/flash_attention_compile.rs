@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Compile-only coverage for the example flash-attention kernels.
+//! Compile-only regression for causal attention with dynamic rank-four input views.
 
 use cutile::compile_api::KernelCompiler;
 
@@ -130,7 +130,7 @@ mod flash_attention_compile_module {
 use flash_attention_compile_module::__module_ast_self;
 
 #[test]
-fn compile_flash_attention_causal_example() {
+fn compile_causal_attention_with_rank_four_inputs() {
     common::with_test_stack(|| {
         let artifacts =
             KernelCompiler::new(__module_ast_self, "flash_attention_compile_module", "fmha")

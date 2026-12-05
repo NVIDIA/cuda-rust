@@ -13,11 +13,14 @@ example_count=${#example_files[@]}
 output=$(
     cargo() {
         local example=""
+        local arguments=" $* "
         while [[ $# -gt 0 ]]; do
             if [[ "$1" == --example ]]; then example="$2"; break; fi
             shift
         done
         case "$example" in
+            gemm_split_k) [[ "$arguments" == *" --release -- --check-only "* ]] ;;
+            nvfp4_moe) [[ "$arguments" == *" -- --check-only "* ]] ;;
             pdl) echo 'SKIP pdl: requires Tile IR 13.4'; return 0 ;;
             nvfp4)
                 echo 'SKIP nvfp4: must not override the failing exit status'

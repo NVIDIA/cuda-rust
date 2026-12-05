@@ -24,28 +24,9 @@ use cuda_async::launch::AsyncKernelLaunchBuilder;
 use cuda_core::{Function, LaunchConfig};
 use cutile::api::{arange, zeros};
 use cutile::tensor::{IntoPartition, Tensor, ToHostVec};
+use cutile_kernels::cutile::pointwise::vector_ops::add;
 use std::future::IntoFuture;
 use std::sync::Arc;
-
-// ---------------------------------------------------------------------------
-// Tile kernel: element-wise add — z = x + y
-// ---------------------------------------------------------------------------
-
-#[cutile::module]
-mod tile_add {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn add<const S: [i32; 1]>(
-        z: &mut Tensor<f32, S>,
-        x: &Tensor<f32, { [-1] }>,
-        y: &Tensor<f32, { [-1] }>,
-    ) {
-        let tile_x = x.load_like(z);
-        let tile_y = y.load_like(z);
-        z.store(tile_x + tile_y);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Custom CUDA kernel: element-wise scale — out[i] = scale * in[i]
@@ -185,8 +166,7 @@ impl IntoFuture for ScaleKernel {
 // Main: run the tile add kernel, then the custom scale kernel, and verify.
 // ---------------------------------------------------------------------------
 
-#[tokio::main()]
-async fn main() -> Result<(), cutile::error::Error> {
+fn main() -> Result<(), cutile::error::Error> {
     if !cutile_examples::requirements::BASELINE.check("interop", 0)? {
         return Ok(());
     }
@@ -198,19 +178,20 @@ async fn main() -> Result<(), cutile::error::Error> {
 
     // Step 1: Load the custom scale kernel from PTX.
     let module = load_module_from_ptx(SCALE_PTX, device_id)?;
+    let stream = module.context().new_stream()?;
     let scale_function = Arc::new(module.load_function("scale_f32")?);
 
     // Step 2: Allocate input tensors.
-    let x: Arc<Tensor<f32>> = arange(num_elements).await?.into();
-    let y: Arc<Tensor<f32>> = arange(num_elements).await?.into();
-    let z: Tensor<f32> = zeros::<f32>(&[num_elements]).await?;
+    let x: Arc<Tensor<f32>> = arange(num_elements).sync_on(&stream)?.into();
+    let y: Arc<Tensor<f32>> = arange(num_elements).sync_on(&stream)?.into();
+    let z: Tensor<f32> = zeros::<f32>(&[num_elements]).sync_on(&stream)?;
 
     // Step 3: Run tile add kernel — z = x + y.
-    let (z_part, _x, _y) = tile_add::add(z.partition([tile_size]), x.clone(), y.clone()).await?;
+    let (z_part, _x, _y) = add(z.partition([tile_size]), x.clone(), y.clone()).sync_on(&stream)?;
     let z: Tensor<f32> = z_part.unpartition();
 
     // Step 4: Run custom scale kernel — w = scale * z.
-    let w: Tensor<f32> = zeros::<f32>(&[num_elements]).await?;
+    let w: Tensor<f32> = zeros::<f32>(&[num_elements]).sync_on(&stream)?;
     let (_z, w) = ScaleKernel {
         function: scale_function,
         n: num_elements as u32,
@@ -218,12 +199,12 @@ async fn main() -> Result<(), cutile::error::Error> {
         input: Arc::new(z),
         output: w,
     }
-    .await?;
+    .sync_on(&stream)?;
 
     // Step 5: Verify w[i] == scale * (x[i] + y[i]).
-    let x_host = x.to_host_vec().await?;
-    let y_host = y.to_host_vec().await?;
-    let w_host = w.to_host_vec().await?;
+    let x_host = x.to_host_vec().sync_on(&stream)?;
+    let y_host = y.to_host_vec().sync_on(&stream)?;
+    let w_host = w.to_host_vec().sync_on(&stream)?;
     for i in 0..num_elements {
         let expected = scale * (x_host[i] + y_host[i]);
         println!(

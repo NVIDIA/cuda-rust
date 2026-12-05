@@ -5,25 +5,20 @@
 
 #![allow(clippy::too_many_arguments)]
 
-//! Reusable cuTile kernels.
+//! Reusable kernels for cuTile Rust.
 //!
-//! Kernel modules are grouped by function: attention, norms, positional
-//! encoding, KV-cache updates, argmax/sampling, embeddings, and pointwise
-//! transformer utilities. Raw-pointer and benchmark-oriented kernels live under
-//! `experimental`.
-//!
-//! Peak performance for these kernels, including NVFP4 MoE, requires the
-//! CUDA Toolkit 13.5 Tile IR assembler. See the crate README for requirements
-//! and launch examples.
+//! [`cutile`] contains kernels with safe launchers and exclusive outputs.
+//! [`tileir`] contains low-level and experimental implementations, including
+//! FP16 split-K GEMM, fused QKV and NVFP4 MoE. See the crate README for
+//! toolkit requirements and runnable examples.
 
-pub mod argmax;
-pub mod attention;
-pub mod embeddings;
-pub mod experimental;
-pub mod kv_cache;
-pub mod norms;
-pub mod pointwise;
-pub mod positional;
+#[path = "../cutile/mod.rs"]
+pub mod cutile;
+#[path = "../tileir/mod.rs"]
+pub mod tileir;
+
+// Preserve the original Rust imports and the module paths accepted by the device JIT.
+include!("compat.rs");
 
 pub use argmax::{argmax_blocks_f16, argmax_reduce_blocks_to_u32, lm_head_argmax_blocks_f16};
 pub use attention::{

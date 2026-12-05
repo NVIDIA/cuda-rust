@@ -23,6 +23,7 @@ use cuda_core::sys::CUdeviceptr;
 use cuda_core::{free_async, malloc_async, memcpy_dtoh_async, memcpy_htod_async, Context, Stream};
 use cutile::error::Error;
 use cutile::prelude::*;
+use cutile_kernels::cutile::pointwise::vector_ops::add;
 use std::sync::Arc;
 
 /// A foreign framework's device allocation: owns the memory, frees it on drop.
@@ -76,22 +77,6 @@ mod foreign {
     }
 }
 
-#[cutile::module]
-mod tile_add {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    pub fn add<const S: [i32; 1]>(
-        z: &mut Tensor<f32, S>,
-        x: &Tensor<f32, { [-1] }>,
-        y: &Tensor<f32, { [-1] }>,
-    ) {
-        let tx = x.load_like(z);
-        let ty = y.load_like(z);
-        z.store(tx + ty);
-    }
-}
-
 fn main() -> Result<(), Error> {
     if !cutile_examples::requirements::BASELINE.check("cudarc_interop", 0)? {
         return Ok(());
@@ -136,7 +121,7 @@ fn main() -> Result<(), Error> {
     println!("foreign dropped its z handle; memory still alive (cutile holds it)");
 
     // cutile runs the kernel over the borrowed memory.
-    let (tz, _tx, _ty) = tile_add::add(tz.partition([TILE]), tx, ty).sync_on(&stream)?;
+    let (tz, _tx, _ty) = add(tz.partition([TILE]), tx, ty).sync_on(&stream)?;
 
     // Read the result back out of the (still-live) foreign z buffer.
     let mut host = [0.0f32; N];

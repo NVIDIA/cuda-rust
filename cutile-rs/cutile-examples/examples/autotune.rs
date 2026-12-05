@@ -26,51 +26,7 @@ use cutile::tune::{Config, ParamValue, Trial};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cutile::module]
-mod my_module {
-    use cutile::core::*;
-
-    /// Row-wise RMS normalization; BLOCK_SIZE is the tuned axis.
-    #[cutile::entry()]
-    fn rms_norm<const N: i32, const BLOCK_SIZE: i32>(
-        x: &Tensor<f32, { [-1, N] }>,
-        w: &Tensor<f32, { [N] }>,
-        out: &mut Tensor<f32, { [1, N] }>,
-        eps: f32,
-    ) {
-        let tile_shape: Shape<{ [1, BLOCK_SIZE] }> = shape![1, BLOCK_SIZE];
-        let num_tiles: i32 = N / BLOCK_SIZE;
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let row = pid.0;
-
-        let x_part: Partition<f32, { [1, BLOCK_SIZE] }> = x.partition(tile_shape);
-        let mut rms: Tile<f32, { [1, BLOCK_SIZE] }> = constant(0.0, tile_shape);
-        for j in 0i32..num_tiles {
-            let tx: Tile<f32, { [1, BLOCK_SIZE] }> = x_part.load([row, j]);
-            rms = rms + tx * tx;
-        }
-        let rms: Tile<f32, { [1] }> = reduce_sum(rms, 1i32);
-        let rms: Tile<f32, { [] }> = rms.reshape(shape![]);
-        let rms: f32 = tile_to_scalar(rms);
-        let n: f32 = convert_scalar(N);
-        let rms: f32 = 1.0f32 / (rms / n + eps);
-        let rms: Tile<f32, { [] }> =
-            sqrt(scalar_to_tile(rms), rounding::NegativeInf, ftz::Disabled);
-        let rms: f32 = tile_to_scalar(rms);
-        let rms: Tile<f32, { [1, BLOCK_SIZE] }> = rms.broadcast(tile_shape);
-
-        let w_part: Partition<f32, { [BLOCK_SIZE] }> = w.partition(shape![BLOCK_SIZE]);
-        let mut out_part: PartitionMut<f32, { [1, BLOCK_SIZE] }> = out.partition_mut(tile_shape);
-        for j in 0i32..num_tiles {
-            let tx: Tile<f32, { [1, BLOCK_SIZE] }> = x_part.load([row, j]);
-            let tw: Tile<f32, { [1, BLOCK_SIZE] }> = w_part.load([j]).reshape(tile_shape);
-            let tout: Tile<f32, { [1, BLOCK_SIZE] }> = tx * rms * tw;
-            out_part.store(tout, [0i32, j]);
-        }
-    }
-}
-
-use my_module::rms_norm;
+use cutile_kernels::cutile::rowwise::kernels::rms_norm;
 
 struct Problem {
     x: Arc<Tensor<f32>>,
@@ -83,18 +39,23 @@ struct Problem {
 }
 
 impl Problem {
+    fn rows(config: &Config) -> usize {
+        config.int("ROWS_PER_BLOCK").unwrap() as usize
+    }
+
     fn generics(&self, config: &Config) -> Vec<String> {
         vec![
+            Self::rows(config).to_string(),
+            self.n.next_power_of_two().to_string(),
             self.n.to_string(),
-            config.int("BLOCK_SIZE").unwrap().to_string(),
         ]
     }
 
     fn launch(&self, config: &Config, out: &mut Tensor<f32>) -> Result<(), Error> {
         rms_norm(
+            out.partition([Self::rows(config), self.n.next_power_of_two()]),
             self.x.clone(),
             self.w.clone(),
-            out.partition([1, self.n]),
             self.eps,
         )
         .generics(self.generics(config))
@@ -114,9 +75,9 @@ impl Problem {
         // An incumbent need not have been screened. Keep a possible first
         // compilation under the confirmation deadline too.
         let specialization = rms_norm(
+            (&mut out).partition([Self::rows(config), self.n.next_power_of_two()]),
             self.x.clone(),
             self.w.clone(),
-            (&mut out).partition([1, self.n]),
             self.eps,
         )
         .generics(self.generics(config))
@@ -231,9 +192,9 @@ fn main() -> Result<(), Error> {
                 .map(|(&v, &weight)| f64::from(v) * f64::from(weight) / rms),
         );
     }
-    let configs: Vec<Config> = [128i64, 16, 32, 64, 256, 512, 1024]
+    let configs: Vec<Config> = [1i64, 2, 4, 8, 16, 32]
         .into_iter()
-        .map(|bs| Config::new([("BLOCK_SIZE", ParamValue::Int(bs))]))
+        .map(|bs| Config::new([("ROWS_PER_BLOCK", ParamValue::Int(bs))]))
         .collect();
     let problem = Problem {
         x,
@@ -246,7 +207,7 @@ fn main() -> Result<(), Error> {
     };
     let bayesian_options = BayesianOptions {
         seed,
-        scales: [("BLOCK_SIZE".into(), ParameterScale::Log2)].into(),
+        scales: [("ROWS_PER_BLOCK".into(), ParameterScale::Log2)].into(),
         ..Default::default()
     };
     // All methods start at the shipping incumbent for a fair comparison.
@@ -276,9 +237,9 @@ fn main() -> Result<(), Error> {
                 // no tensors or CUDA stream and builds its AST on a CPU worker.
                 let mut out = problem.output()?;
                 rms_norm(
+                    (&mut out).partition([Problem::rows(config), n.next_power_of_two()]),
                     problem.x.clone(),
                     problem.w.clone(),
-                    (&mut out).partition([1, n]),
                     eps,
                 )
                 .generics(problem.generics(config))
@@ -292,9 +253,9 @@ fn main() -> Result<(), Error> {
             |config, prepared, opts, control| {
                 let mut out = problem.output()?;
                 let actual = rms_norm(
+                    (&mut out).partition([Problem::rows(config), n.next_power_of_two()]),
                     problem.x.clone(),
                     problem.w.clone(),
-                    (&mut out).partition([1, n]),
                     eps,
                 )
                 .generics(problem.generics(config))

@@ -18,6 +18,8 @@ Broadcasting takes a smaller value and replicates it to match a larger shape:
 ![Broadcasting transforms a scalar into a tile](../_static/images/saxpy-broadcasting.svg)
 
 The compiler implements broadcasting without allocating memory for the copies.
+The synchronous and asynchronous runners use the same
+[generic SAXPY kernel](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/pointwise.rs). The following example specializes it to FP32.
 
 ---
 
@@ -58,7 +60,7 @@ fn main() -> Result<(), Error> {
     // Create x and y as [0, 1, 2, ..., 31] reshaped to 4×8
     let input: Arc<Tensor<f32>> = arange(32usize).sync_on(&stream)?.into();
     let x: Arc<Tensor<f32>> = input.dup().sync_on(&stream)?.reshape(&[4, 8])?.into();
-    let y = input.dup().sync_on(&stream)?.reshape(&[4, 8])?.partition([2, 2]);
+    let y = input.dup().sync_on(&stream)?.reshape(&[4, 8])?.partition([1, 8]);
     
     // Run: y = 2.0 * x + y = 2*x + x = 3*x
     let (y, a, _x) = saxpy(y, a, x).sync_on(&stream)?;
@@ -119,7 +121,7 @@ In the kernel:
 let tile_a = a.broadcast(y.shape());
 ```
 
-`y.shape()` returns the compile-time known shape of the output partition (`[2, 2]` in our case). This tells broadcast exactly what size tile to create.
+`y.shape()` returns the compile-time known shape of the output partition (`[1, 8]` in our case). This tells broadcast exactly what size tile to create.
 
 ---
 

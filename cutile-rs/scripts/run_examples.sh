@@ -7,8 +7,8 @@ set -u
 
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test_runner_common.sh"
 
-# Enable the features required by the CPU-reference and autotune examples.
-EXTRA_FEATURES="--features reference-cpu,experimental-tune"
+# The autotune runner is the only example with a required feature.
+EXTRA_FEATURES="--features experimental-tune"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --features) EXTRA_FEATURES="--features $2"; shift 2 ;;

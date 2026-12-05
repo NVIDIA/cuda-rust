@@ -6,11 +6,10 @@ use cuda_async::device_operation::DeviceOp;
 use cuda_core::Context;
 use cutile::api::{randn, zeros};
 use cutile::error::Error;
-use cutile::tensor::{IntoPartition, Partition, Tensor, ToHostVec};
+use cutile::tensor::{IntoPartition, ToHostVec};
 use cutile::tile_kernel::TileKernel;
-use std::sync::Arc;
 
-use cutile_kernels::cutile::attention_f32::kernels::fmha;
+use cutile_kernels::cutile::attention_f32::kernels::{fmha, fmha_query_grid};
 
 #[allow(clippy::too_many_arguments)]
 fn idx4(
@@ -38,11 +37,18 @@ fn fmha_ref_cpu(
     dsz: usize,
     qk_scale: f32,
     input_pos: usize,
-    query_group_size: usize,
     causal: bool,
 ) -> Vec<f32> {
     let mut out = vec![0.0f32; bsz * hsz * m * dsz];
     let mut scores = vec![0.0f32; m];
+    let query_group_size = hsz / hkv;
+    let query_index = |b, h, i, d| {
+        if hsz == hkv {
+            ((i * bsz * hsz + b * hsz + h) * dsz) + d
+        } else {
+            idx4(b, h, i, d, bsz, hsz, m, dsz)
+        }
+    };
 
     for b in 0..bsz {
         for h in 0..hsz {
@@ -57,8 +63,8 @@ fn fmha_ref_cpu(
                     }
                     let mut dot = 0.0f32;
                     for dd in 0..dsz {
-                        dot += q[idx4(b, h, i, dd, bsz, hsz, m, dsz)]
-                            * k[idx4(b, kv_h, j, dd, bsz, hkv, m, dsz)];
+                        dot +=
+                            q[query_index(b, h, i, dd)] * k[idx4(b, kv_h, j, dd, bsz, hkv, m, dsz)];
                     }
                     *score = dot * qk_scale;
                     max_logit = max_logit.max(*score);
@@ -76,7 +82,7 @@ fn fmha_ref_cpu(
                         let p = *score / denom;
                         val += p * v[idx4(b, kv_h, j, dd, bsz, hkv, m, dsz)];
                     }
-                    out[idx4(b, h, i, dd, bsz, hsz, m, dsz)] = val;
+                    out[query_index(b, h, i, dd)] = val;
                 }
             }
         }
@@ -85,35 +91,66 @@ fn fmha_ref_cpu(
     out
 }
 
-fn run_attention_fmha(causal: bool, seq_len: usize) -> Result<(), Error> {
+fn run_attention_fmha(causal: bool, seq_len: usize, heads_kv: usize) -> Result<(), Error> {
     let device = Context::new(0)?;
     let stream = device.new_stream()?;
 
-    let (batch, heads, heads_kv, head_dim) = (2usize, 8usize, 4usize, 32usize);
-    let (bm, bn) = (16, 32);
+    let (batch, heads) = (2, 8);
+    let equal_heads = heads == heads_kv;
+    let (bm, bn, head_dim) = if equal_heads {
+        (32, 16, 64)
+    } else {
+        (16, 32, 32)
+    };
     let input_pos = if causal { 5i32 } else { 0i32 };
     let qk_scale = 1.0 / f32::sqrt(head_dim as f32);
     let group = heads / heads_kv;
-    let q_shape = [batch * heads_kv, group, seq_len * head_dim];
+    // Adjacent blocks of the equal-head grid reuse K/V for one head.
+    let q_shape = if equal_heads {
+        [seq_len, batch * heads, head_dim]
+    } else {
+        [batch * heads_kv, group, seq_len * head_dim]
+    };
     let kv_shape = [batch * heads_kv, seq_len, head_dim];
-    let q: Arc<Tensor<f32>> = randn(0.0, 1.0, q_shape, Some(7)).sync_on(&stream)?.into();
-    let k: Arc<Tensor<f32>> = randn(0.0, 1.0, kv_shape, Some(11)).sync_on(&stream)?.into();
-    let v: Arc<Tensor<f32>> = randn(0.0, 1.0, kv_shape, Some(13)).sync_on(&stream)?.into();
-    let out: Partition<Tensor<f32>> =
-        zeros(&q_shape)
-            .sync_on(&stream)?
-            .partition([1, 1, bm * head_dim]);
-    let generics = vec![
-        bm.to_string(),
-        bn.to_string(),
-        head_dim.to_string(),
-        seq_len.to_string(),
-        (bm * head_dim).to_string(),
-        i32::from(causal).to_string(),
-    ];
-    let (out, ..) = fmha(out, q.clone(), k.clone(), v.clone(), qk_scale, input_pos)
-        .generics(generics)
-        .sync_on(&stream)?;
+    let q = randn(0.0f32, 1.0, q_shape, Some(7)).sync_on(&stream)?;
+    let k = randn(0.0f32, 1.0, kv_shape, Some(11)).sync_on(&stream)?;
+    let v = randn(0.0f32, 1.0, kv_shape, Some(13)).sync_on(&stream)?;
+    let out = zeros::<f32>(&q_shape).sync_on(&stream)?;
+    let mask = usize::from(causal);
+    let out = if equal_heads {
+        fmha_query_grid(
+            out.partition([bm, 1, head_dim]),
+            &q,
+            &k,
+            &v,
+            qk_scale,
+            input_pos,
+        )
+        .generics(
+            [bm, bn, head_dim, seq_len, mask]
+                .map(|n| n.to_string())
+                .to_vec(),
+        )
+        .sync_on(&stream)?
+        .0
+    } else {
+        let width = bm * head_dim;
+        fmha(
+            out.partition([1, 1, width]),
+            &q,
+            &k,
+            &v,
+            qk_scale,
+            input_pos,
+        )
+        .generics(
+            [bm, bn, head_dim, seq_len, width, mask]
+                .map(|n| n.to_string())
+                .to_vec(),
+        )
+        .sync_on(&stream)?
+        .0
+    };
     let out_host: Vec<f32> = out.unpartition().to_host_vec().sync_on(&stream)?;
     let q_host: Vec<f32> = q.to_host_vec().sync_on(&stream)?;
     let k_host: Vec<f32> = k.to_host_vec().sync_on(&stream)?;
@@ -129,7 +166,6 @@ fn run_attention_fmha(causal: bool, seq_len: usize) -> Result<(), Error> {
         head_dim,
         qk_scale,
         input_pos as usize,
-        group,
         causal,
     );
 
@@ -144,7 +180,7 @@ fn run_attention_fmha(causal: bool, seq_len: usize) -> Result<(), Error> {
     }
 
     println!(
-        "attention_fmha ({}) check passed: shape=[{}, {}, {}, {}]",
+        "attention ({}, {heads_kv} KV heads) passed: shape=[{}, {}, {}, {}]",
         if causal { "causal" } else { "non-causal" },
         batch,
         heads,
@@ -160,8 +196,10 @@ fn main() -> Result<(), Error> {
     }
 
     for seq_len in [64, 73] {
-        run_attention_fmha(false, seq_len)?;
-        run_attention_fmha(true, seq_len)?;
+        for heads_kv in [4, 8] {
+            run_attention_fmha(false, seq_len, heads_kv)?;
+            run_attention_fmha(true, seq_len, heads_kv)?;
+        }
     }
     Ok(())
 }

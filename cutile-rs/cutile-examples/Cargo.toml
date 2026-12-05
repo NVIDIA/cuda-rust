@@ -13,21 +13,15 @@ publish = false
 [features]
 # Enables the autotune example (cutile's experimental tuning API).
 experimental-tune = ["cutile/experimental-tune"]
-# CPU reference implementations (candle) used by a few examples to check
-# results. Off by default so the workspace build never depends on a
+# Optional Candle CPU reference helpers. Off by default so the build avoids a
 # third-party CPU math stack: candle's `gemm-f16` needs the `fullfp16`
 # target feature on aarch64 and fails to assemble on the generic target
-# (DGX Spark). Build those examples with
-# `RUSTFLAGS="-C target-cpu=native" cargo run --features reference-cpu ...`.
+# (DGX Spark). Enable the helpers there with `RUSTFLAGS="-C target-cpu=native"`.
 reference-cpu = ["dep:candle-core", "dep:candle-nn"]
 
 [[example]]
 name = "autotune"
 required-features = ["experimental-tune"]
-
-[[example]]
-name = "async_gemm"
-required-features = ["reference-cpu"]
 
 [dependencies]
 cutile-compiler = { workspace = true }

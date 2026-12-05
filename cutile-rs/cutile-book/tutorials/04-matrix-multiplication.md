@@ -434,7 +434,7 @@ let (z, _x, _y) = gemm(z, x, y)
     .sync_on(&stream)?;
 ```
 
-The [GEMM runner](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/gemm.rs) specializes the input dimensions and grid. The [async runner](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/async_gemm.rs) uses the same device function with dynamic M and N.
+The [GEMM runner](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/gemm.rs) specializes the input dimensions and grid. To keep M, N and the grid dynamic, use `-1` for those shape parameters and omit `.const_grid()`.
 
 ### Choosing Between the Approaches
 

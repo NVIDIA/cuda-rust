@@ -1,10 +1,6 @@
 # cutile-kernels
 
-Reusable cuTile Rust kernels.
-
-This crate contains Rust source kernels launched from the host. To find
-`.tilelib` packages whose device functions can be called from inside a kernel,
-see [Finding tile libraries](../cutile-book/guide/tile-libraries.md#finding-tile-libraries).
+Reusable GPU kernels written in cuTile Rust.
 
 ## Choose a kernel API
 
@@ -20,8 +16,14 @@ see [Finding tile libraries](../cutile-book/guide/tile-libraries.md#finding-tile
   belongs here. Check the entry's bounds, layout, aliasing and launch requirements.
 
 A safe kernel can use individual [Tile IR instructions](../cutile-book/reference/dsl-api.md#raw-tile-ir-versioned-surface).
-The previous workload modules and `experimental` imports still point to the same
-implementations.
+There are more kernels in `tileir/` because it takes additional work to express
+their bounds and aliasing through a safe launcher and verify that it preserves
+performance.
+
+[`src/`](src/) contains the crate root and compatibility re-exports.
+[`examples/`](examples/) demonstrates kernel variants, and [`tests/`](tests/)
+checks compilation and GPU results. See [`cutile-examples`](../cutile-examples/README.md)
+for runnable host programs.
 
 **Peak performance requires CUDA Toolkit (CTK) 13.5 and its Tile IR assembler.**
 This is a performance recommendation, not a new minimum for all kernels.
@@ -29,6 +31,10 @@ NVFP4 MoE requires block-scaled MMA support: Tile IR 13.3 or newer and SM100+
 (including SM120/121). Other kernels retain their existing target requirements.
 Select the 13.5 `tileiras` binary, for example via `CUTILE_TILEIRAS_PATH`;
 the kernels can use the existing supported bytecode formats.
+
+This crate contains Rust source kernels launched from the host. To find
+`.tilelib` packages whose device functions can be called from inside a kernel,
+see [Finding tile libraries](../cutile-book/guide/tile-libraries.md#finding-tile-libraries).
 
 ## Choosing a starting point
 
@@ -40,15 +46,12 @@ the kernels can use the existing supported bytecode formats.
 | Prefill and decode attention | [`attention`](tileir/attention.rs), [`tileir::attention_scheduled`](tileir/attention_scheduled.rs) | Causal masking, query groups, tensor layout, active KV length versus reserved capacity, and split/merge scratch |
 | GEMM and short causal attention | [`gemm`](tileir/gemm.rs), [`gemm_variants`](tileir/gemm_variants.rs), [`attention_f16`](tileir/attention_f16.rs) | Input/output precision, row alignment, masked tails, and tile working set; see the variant table below |
 | Matrix-vector and narrow GEMM with transposed weights | [FP16 GEMM with transposed weights](#fp16-gemm-with-transposed-weights) | Compare row dots, grouped MMA and split-K as the number of input rows changes |
-| Expert computation | [`moe_f16`](tileir/moe_f16.rs), [`nvfp4_moe`](tileir/nvfp4_moe.rs), [`moe`](tileir/moe.rs) | FP16 versus block-scaled FP4, routing layout, quantization, and all stages needed for the final weighted output |
+| Expert computation | [`moe_f16`](tileir/moe_f16.rs), [`moe`](tileir/moe.rs) | Routing layout, activation, and weighted output combination |
+| <a name="nvfp4-moe"></a>NVFP4 MoE | [`nvfp4_moe`](tileir/nvfp4_moe.rs) | Quantization, routed ReLU² experts, and weighted BF16 output. See the [pipeline stages](../cutile-book/tutorials/11-nvfp4-inference.md#reusable-moe-kernels) and [run guide](../cutile-examples/README.md#nvfp4-moe). |
 | Normalization and fused epilogues | [`norms`](tileir/norms.rs), [`tileir::norms_decode`](tileir/norms_decode.rs), [`fused_transformer`](tileir/fused_transformer.rs) | Single-token versus multi-row work, in-place/aliasing rules, and whether fusion eliminates an intermediate |
 | Embeddings, RoPE and KV movement | [`embeddings`](cutile/embeddings.rs), [`positional`](cutile/positional.rs), [`kv_cache`](cutile/kv_cache.rs), [unchecked RoPE](tileir/positional.rs), [sequence KV updates](tileir/kv_cache.rs), [`kvbm`](tileir/kvbm.rs) | Physical strides, position source, and cache/block layout; convenience variants have different calling contracts |
 | Pointwise operations and selection | [`pointwise`](cutile/pointwise.rs), [`argmax`](cutile/argmax.rs), [fused LM-head argmax](tileir/argmax.rs) | Vector versus matrix layout, output type, and any required reduction launch |
-| Fused QKV projection | [`qkv`](tileir/qkv.rs) | Head layout, quantization scales, slot bounds and schedule compatibility; use the host guide below |
-
-The B200 QKV and NVFP4 MoE launch profiles are in the
-[example run guide](../cutile-examples/README.md#b200-reference-profiles).
-Those runners import the device implementations listed above.
+| <a name="fused-qkv"></a>Fused QKV projection | [`qkv`](tileir/qkv.rs) | Q/K RMSNorm, FP8 Q stores, and paged K/V scatter. See the [run guide](../cutile-examples/fused_qkv.md) for layouts, validation, and tuning. |
 
 For FP16 causal attention, `flash_attn_causal_seq_f16` takes sequence-major queries
 and output `[sequence, heads, D]`. `flash_attn_causal_f16` takes head-major
@@ -123,7 +126,7 @@ option when the existing view already carries the required strides.
 These are experimental building blocks, not an automatic dispatch policy. Tile
 sizes, layout constraints and scratch requirements are documented beside the
 entries. Raw-pointer and gather entry points have explicit unsafe contracts.
-The FP16 MoE path is separate from the block-scaled NVFP4 pipeline below.
+The FP16 MoE path uses different input formats from [NVFP4 MoE](#nvfp4-moe).
 It requires Tile IR 13.4 or newer for explicit inbounds TMA loads; its host
 example and GPU regression skip only the MoE variants on older assemblers.
 
@@ -158,46 +161,6 @@ CUTILE_JIT_SANITIZE=memcheck compute-sanitizer --tool memcheck --error-exitcode 
 
 The sanitizer command requires the example binary built above and matching
 CUDA Toolkit tools. Sanitized execution is for correctness, not timing.
-
-## NVFP4 MoE
-
-`tileir::nvfp4_moe` exposes six kernels by Emmet Zhang et al.:
-
-| Entry | Role |
-| --- | --- |
-| `routing_group_pairwise_kernel` | Group up to 16 token/expert routes |
-| `routing_group_histogram_kernel` | Group larger batches using expert counts and offsets |
-| `nvfp4_quantize_kernel` | Quantize f16 activations to packed FP4 with FP8 block scales |
-| `grouped_fc1_kernel` | Grouped FC1, ReLU-squared, and requantization |
-| `grouped_fc2_kernel` | Grouped FC2 with BF16 output |
-| `finalize_kernel` | Combine routed expert outputs with routing weights |
-
-These are low-level, unchecked entry points. The
-[`nvfp4_moe` example](../cutile-examples/examples/nvfp4_moe.rs) demonstrates the
-buffer layouts, generic arguments, launch order, numerical checks, and CUDA graph
-capture using this library. From `cutile-rs/`, run:
-
-```sh
-cargo run --release -p cutile-examples --example nvfp4_moe
-```
-
-The example is a synthetic correctness and timing fixture; its timings are not
-a comparison against a production MoE library. See the
-[validation instructions](../cutile-examples/README.md#validation) and
-[known SM120 limitation](../cutile-examples/README.md#known-sm120-limitation)
-before using its results. Opt-in B200 launch profiles and the large synthetic fixture
-are documented in the [host example guide](../cutile-examples/README.md#b200-reference-profiles).
-
-## Fused QKV
-
-`tileir::qkv::fused_qkv` fuses FP16 QKV projection, FP32 per-head Q/K RMSNorm,
-FP8 conversion, Q storage, and paged K/V scatter. V is not normalized. The
-[runnable example and benchmark guide](../cutile-examples/fused_qkv.md) documents
-the unsafe buffer/slot contract, full-output correctness fixture, and opt-in
-CUDA graph timing sweep. Its opt-in `--profile b200` schedules are intended for
-evaluation with CUDA 13.5 tooling; compiler support for individual schedules can
-vary. Defaults retain the original schedule. Overlap is not guaranteed.
-The adapted TileGym traversal retains its MIT license in the kernel source.
 
 ## Validation
 

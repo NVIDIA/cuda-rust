@@ -10,7 +10,10 @@ The B200 [fused QKV](../cutile-kernels/tileir/qkv.rs) and
 [NVFP4 MoE](../cutile-kernels/tileir/nvfp4_moe.rs) runners import the
 device code from there, as does the varying-M GEMM example below.
 
-The [shared device kernels](../cutile-kernels/README.md) are used by the host runners here. `async_add` chains dependent launches, `async_mlp` schedules batches, and the CUDA graph examples capture and replay a sequence. For dense GEMM see [the synchronous runner](examples/gemm.rs), [the mixed-precision async runner](examples/async_gemm.rs), and [mapped output traversal](examples/persistent_gemm.rs).
+Most runners use an explicit stream. For async host execution, run
+`cargo run -p cutile-examples --example async_add`: it chains two launches and
+awaits the result. The [GEMM](examples/gemm.rs) and [MLP](examples/mlp.rs)
+runners show synchronous launches of reusable kernels.
 
 - Start with `cargo run -p cutile-examples --example hello_world` to verify the toolchain.
 - Run `cargo run -p cutile-examples --example saxpy` for a small kernel launch example.
@@ -19,7 +22,6 @@ The [shared device kernels](../cutile-kernels/README.md) are used by the host ru
 - Run `cargo run --release -p cutile-examples --example fused_qkv` for fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. Add `-- --bench` for the opt-in graph timing sweep; see the [QKV guide](fused_qkv.md) for layouts, validation scope and tuning options.
 - Run `cargo run -p cutile-examples --example pdl` for a CUDA 13.4 programmatic dependent launch example: a producer/consumer kernel pair with output checking and a stream-order vs PDL timing comparison (sm_90 or newer).
 - Use the [narrow and split-K GEMM example](#narrow-and-split-k-gemm) to choose an implementation as the number of input rows changes.
-- Run `cargo run -p cutile-examples --features reference-cpu --example async_gemm` for mixed-precision GEMM with an independent CPU reference.
 - Run `cargo run --release -p cutile-examples --example autotune --features experimental-tune` for RMSNorm tuning with CPU compilation overlapped with GPU evaluation. It checks correctness and prepared-binary reuse; `-- --workers 4` increases preparation concurrency and `-- --serial` disables overlap for comparison. See the [autotuning guide](../cutile-book/guide/autotuning.md) for deadlines and finalist-confirmation requirements.
 
 ## Narrow and split-K GEMM
@@ -69,6 +71,8 @@ Tool discovery, compilation, execution and validation errors still fail.
 The compiler's target rules also apply: SM90 requires Tile IR 13.3 and SM107
 requires 13.4. These checks live in `src/requirements.rs`; they are not Cargo
 features and do not change which APIs are compiled.
+
+## NVFP4 MoE
 
 `nvfp4_moe` measures the full pipeline's CUDA graph replay latency for batch
 sizes 1, 2, 4, 8, 16, 32, 64, 128, and 256. Each batch uses 20 samples of
@@ -181,7 +185,7 @@ CUTILE_TILEIRAS_PATH=/usr/local/cuda-13.3/bin/tileiras scripts/run_examples.sh
 
 Run those commands from `cutile-rs/`. The runner counts passes,
 skips and failures separately and shows error output for failures. It enables
-`reference-cpu,experimental-tune` by default so all examples can be built.
+`experimental-tune` by default so all examples can be built.
 On aarch64, the CPU-reference dependency may also need
 `RUSTFLAGS="-C target-cpu=native"`; see the comments in `Cargo.toml`.
 

@@ -5,69 +5,13 @@
 
 use cuda_async::device_context::global_policy;
 use cuda_async::device_operation::*;
-use cutile::api::dup;
-use cutile::tensor::{Partition, Tensor, ToHostVec, Unpartition};
+use cutile::api::{dup, DeviceOpReshape};
+use cutile::tensor::{Partition, Tensor, ToHostVec};
 use cutile::tile_kernel::{PartitionOp, TileKernel};
 use cutile::{api, error::Error};
+use cutile_kernels::cutile::linalg::kernels::small_mlp;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
-
-#[cutile::module]
-pub mod my_kernels {
-
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    pub fn gemm<const BM: i32, const BN: i32, const BK: i32, const K: i32>(
-        z: &mut Tensor<f32, { [BM, BN] }>,
-        x: &Tensor<f32, { [-1, K] }>,
-        y: &Tensor<f32, { [K, -1] }>,
-    ) {
-        let part_x = x.partition(shape![BM, BK]);
-        let part_y = y.partition(shape![BK, BN]);
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let mut tile_z = z.load();
-        for i in 0i32..(K / BK) {
-            let tile_x = part_x.load([pid.0, i]);
-            let tile_y = part_y.load([i, pid.1]);
-            tile_z = mma(tile_x, tile_y, tile_z);
-            // TODO (hme): Inject continue.
-            continue;
-        }
-        z.store(tile_z);
-    }
-
-    #[cutile::entry()]
-    pub fn matvec<const BM: i32, const BK: i32, const K: i32>(
-        z: &mut Tensor<f32, { [BM] }>,
-        x: &Tensor<f32, { [-1, K] }>,
-        y: &Tensor<f32, { [K] }>,
-    ) {
-        let part_x = x.partition(shape![BM, BK]);
-        let part_y = y.partition(shape![BK]);
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let mut tile_z = z.load().reshape(shape![BM, 1]);
-        for i in 0i32..(K / BK) {
-            let tile_x = part_x.load([pid.0, i]);
-            let tile_y = part_y.load([i]).reshape(shape![BK, 1]);
-            tile_z = mma(tile_x, tile_y, tile_z);
-            continue;
-        }
-        z.store(tile_z.reshape(shape![BM]));
-    }
-
-    #[cutile::entry()]
-    fn relu<const D: i32>(input_output: &mut Tensor<f32, { [D] }>) {
-        let zero_tile: Tile<f32, { [D] }> = constant(0.0f32, shape![D]);
-        let input = input_output.load();
-        input_output.store(max_tile(zero_tile, input));
-    }
-}
-
-// Simulate loading input data.
-fn load_data<const RANK: usize>(batch_size: [usize; RANK]) -> impl DeviceOp<Output = Tensor<f32>> {
-    api::randn(0.0, 1.0, batch_size, None)
-}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
 async fn main() -> Result<(), Error> {
@@ -87,18 +31,7 @@ async fn main() -> Result<(), Error> {
     };
 
     let dim = 16;
-    let block_dim = 4;
-    let fully_connected_layer = [
-        block_dim.to_string(),
-        block_dim.to_string(),
-        block_dim.to_string(),
-        dim.to_string(),
-    ];
-    let output_layer = [
-        block_dim.to_string(),
-        block_dim.to_string(),
-        dim.to_string(),
-    ];
+    let rows_per_block = 4;
     let w0 = api::randn(0.0f32, 1.0, [dim, dim], None); // impl DeviceOp
     let w1 = api::randn(0.0f32, 1.0, [dim], None); // impl DeviceOp
     let w: (Arc<Tensor<f32>>, Arc<Tensor<f32>>) = zip!(w0.map(Into::into), w1.map(Into::into))
@@ -123,18 +56,11 @@ async fn main() -> Result<(), Error> {
     for i in 0..num_devices {
         let w = &model_weights[i];
         let (w0, w1) = (w.0.clone(), w.1.clone());
-        let data = load_data([dim, dim]);
-        let out0 = api::zeros::<f32>(&[dim, dim]).partition([block_dim, block_dim]);
-        let fully_connected_layer = fully_connected_layer.to_vec();
-        let (out0, _, _) = my_kernels::gemm(out0, data, w0)
-            .generics(fully_connected_layer)
+        let data = api::arange::<f32>(dim * dim).reshape(&[dim, dim]);
+        let out = api::zeros::<f32>(&[dim]).partition([rows_per_block]);
+        let (out1, _, _, _) = small_mlp(out, data, w0, w1)
+            .generics(vec![rows_per_block.to_string(), dim.to_string()])
             .unzip();
-        let out1 = api::zeros::<f32>(&[dim]).partition([block_dim]);
-        let output_layer = output_layer.to_vec();
-        let (out1, _, _) = my_kernels::matvec(out1, out0.unpartition(), w1)
-            .generics(output_layer)
-            .unzip();
-        let (out1,) = my_kernels::relu(out1).unzip();
         futures.push(tokio::spawn(out1.schedule(&devices[i])?));
     }
 
@@ -144,8 +70,26 @@ async fn main() -> Result<(), Error> {
         let tensor = future.await.unwrap()?.unpartition();
         outputs.push(tensor);
     }
+    let w0 = model_weights[0].0.clone().to_host_vec().await?;
+    let w1 = model_weights[0].1.clone().to_host_vec().await?;
+    let expected: Vec<f64> = (0..dim)
+        .map(|i| {
+            let dot = (0..dim)
+                .map(|j| {
+                    let hidden: f64 = (0..dim)
+                        .map(|k| (i * dim + k) as f64 * f64::from(w0[k * dim + j]))
+                        .sum();
+                    hidden * f64::from(w1[j])
+                })
+                .sum::<f64>();
+            dot.max(0.0)
+        })
+        .collect();
     for output in outputs {
-        println!("{:?}", output.to_host_vec().await?);
+        for (got, &want) in output.to_host_vec().await?.into_iter().zip(&expected) {
+            assert!((f64::from(got) - want).abs() <= 0.01 + 1e-4 * want.abs());
+        }
     }
+    println!("All {num_devices} batches matched the reference");
     Ok(())
 }

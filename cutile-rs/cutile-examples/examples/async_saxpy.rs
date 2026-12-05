@@ -12,25 +12,7 @@ use cutile::DType;
 use std::fmt::Display;
 use std::ops::{Add, Mul};
 
-#[cutile::module]
-mod my_module {
-
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn saxpy<const S: [i32; 2], T: ElementType>(
-        y: &mut Tensor<T, S>,
-        a: T,
-        x: &Tensor<T, { [-1, -1] }>,
-    ) {
-        let tile_a = a.broadcast(y.shape());
-        let tile_x = x.load_like(y);
-        let tile_y = y.load();
-        y.store(tile_a * tile_x + tile_y);
-    }
-}
-
-use my_module::saxpy;
+use cutile_kernels::cutile::pointwise::vector_ops::saxpy;
 
 async fn execute<
     T: DType + cuda_core::DeviceCopy + Display + PartialEq + Mul<Output = T> + Add<Output = T>,
@@ -40,7 +22,7 @@ async fn execute<
     let a = <T as DType>::one() + <T as DType>::one();
     let x = arange(size).reshape(&[4, 8]);
     let y = arange(size).reshape(&[4, 8]);
-    let y_host: Vec<T> = saxpy(y.partition([2, 4]), value(a), x)
+    let y_host: Vec<T> = saxpy(y.partition([1, 8]), value(a), x)
         .first()
         .unpartition()
         .to_host_vec()

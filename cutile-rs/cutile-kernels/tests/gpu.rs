@@ -6,10 +6,12 @@
 use cutile::cuda_core::Stream;
 use cutile::half::f16;
 use cutile::prelude::*;
-use cutile_kernels::experimental::{
+use cutile_kernels::tileir::attention::{flash_attn_causal_f16, flash_attn_causal_seq_f16};
+use cutile_kernels::tileir::attention_scheduled::{
     fmha_prefill_gqa_lpt, fmha_prefill_gqa_lpt_split, fmha_prefill_gqa_lpt_split_strided,
-    fmha_prefill_gqa_lpt_strided, prefill_splitk_reduce_merge, rms_norm_persistent_f16,
+    fmha_prefill_gqa_lpt_strided, prefill_splitk_reduce_merge,
 };
+use cutile_kernels::tileir::norms_decode::rms_norm_persistent_f16;
 
 fn on_test_thread(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
@@ -25,6 +27,50 @@ fn upload(values: &[f16], shape: &[usize], stream: &Arc<Stream>) -> Tensor<f16> 
         .reshape(shape)
         .sync_on(stream)
         .unwrap()
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn query_grid_attention_masks_partial_rows_and_keys() {
+    use cutile_kernels::cutile::attention_f32::kernels::fmha_query_grid;
+
+    on_test_thread(|| {
+        const HEADS: usize = 2;
+        const Q_LEN: usize = 17;
+        const K_LEN: usize = 19;
+        const D: usize = 16;
+        const PREFIX: usize = 3;
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let query_shape = [Q_LEN, HEADS, D];
+        let kv_shape = [HEADS, K_LEN, D];
+        let q = api::zeros::<f32>(&query_shape).sync_on(&stream).unwrap();
+        let k = api::zeros::<f32>(&kv_shape).sync_on(&stream).unwrap();
+        // Equal logits make the answer the average of the visible values.
+        let values = (0..HEADS * K_LEN * D).map(|i| i as f32).collect();
+        let v = api::copy_host_vec_to_device(&Arc::new(values))
+            .reshape(&kv_shape)
+            .sync_on(&stream)
+            .unwrap();
+        let output = api::full(f32::NAN, &query_shape)
+            .sync_on(&stream)
+            .unwrap()
+            .partition([16, 1, D]);
+        let (output, ..) = fmha_query_grid(output, q, k, v, 1.0, PREFIX as i32)
+            .generics([16, 16, D, K_LEN, 1].map(|v| v.to_string()).to_vec())
+            .sync_on(&stream)
+            .unwrap();
+        let actual = output.unpartition().to_host_vec().sync_on(&stream).unwrap();
+        for (i, value) in actual.into_iter().enumerate() {
+            let row = i / (HEADS * D);
+            let head = (i / D) % HEADS;
+            let last_key = (row + PREFIX).min(K_LEN - 1);
+            let expected = (head * K_LEN * D + i % D) as f32 + (last_key * D) as f32 / 2.0;
+            assert!(
+                (value - expected).abs() < 1e-3,
+                "at {i}: {value} != {expected}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -110,6 +156,64 @@ fn prefill_matches_cpu_with_reserved_cache_strides_and_empty_splits() {
                             .map(|(key, w)| w * v_host[(kv_head * kv_len + key) * D + d].to_f32())
                             .sum::<f32>()
                             / sum;
+                    }
+                }
+            }
+            // Both FP16 fallbacks use this KV layout. Only the Q/output axes
+            // change. Exercise a partial query tile and a nonzero KV prefix.
+            let q_by_head: Vec<_> = (0..Q_HEADS)
+                .flat_map(|h| (0..Q_LEN).map(move |row| row * Q_HEADS + h))
+                .flat_map(|i| q_host[i * D..(i + 1) * D].iter().copied())
+                .collect();
+            let q_by_head = upload(&q_by_head, &[Q_HEADS, Q_LEN, D], &stream);
+            for sequence_major in [true, false] {
+                let shape = if sequence_major {
+                    [Q_LEN, Q_HEADS, D]
+                } else {
+                    [Q_HEADS, Q_LEN, D]
+                };
+                let mut output = api::full(f16::NAN, &shape).sync_on(&stream).unwrap();
+                let tiles = [BM, BN, D].map(|n| n.to_string()).to_vec();
+                // SAFETY: the query and output layouts match each entry, K/V
+                // contain kv_len active rows, and the output has exclusive storage.
+                unsafe {
+                    if sequence_major {
+                        flash_attn_causal_seq_f16(
+                            &q,
+                            &k,
+                            &v,
+                            (&mut output).partition([BM, 1, D]),
+                            scale,
+                            GROUP as i32,
+                            kv_len as i32,
+                            query_start as i32,
+                        )
+                        .generics(tiles)
+                        .sync_on(&stream)
+                        .unwrap();
+                    } else {
+                        flash_attn_causal_f16(
+                            &q_by_head,
+                            &k,
+                            &v,
+                            (&mut output).partition([1, BM, D]),
+                            scale,
+                            GROUP as i32,
+                            kv_len as i32,
+                            query_start as i32,
+                        )
+                        .generics(tiles)
+                        .sync_on(&stream)
+                        .unwrap();
+                    }
+                }
+                let actual = output.to_host_vec().sync_on(&stream).unwrap();
+                for (row_head, expected) in reference.as_chunks::<D>().0.iter().enumerate() {
+                    let head_row = (row_head % Q_HEADS) * Q_LEN + row_head / Q_HEADS;
+                    let offset = if sequence_major { row_head } else { head_row } * D;
+                    for (&got, &want) in actual[offset..offset + D].iter().zip(expected) {
+                        assert!((got.to_f32() - want).abs() < 0.002,
+                            "attention layout sequence_major={sequence_major}, row/head={row_head}: {got} vs {want}");
                     }
                 }
             }
@@ -395,6 +499,126 @@ fn persistent_rmsnorm_matches_cpu_across_grid_strides() {
                         "blocks={blocks}, row={row}, d={d}: {actual} != {expected}"
                     );
                 }
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn batch_matmul_includes_partial_k_panel() {
+    use cutile_kernels::cutile::linalg::kernels::batch_matmul;
+
+    on_test_thread(|| {
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let batch = 2;
+        for (m, n, k) in [
+            (17, 13, 19),
+            (16, 16, 19),
+            (17, 16, 16),
+            (16, 13, 16),
+            (5, 3, 1),
+        ] {
+            let mut a = vec![0f32; batch * m * k];
+            let mut b = vec![0f32; batch * k * n];
+            for i in 0..batch * m {
+                a[i * k + k - 1] = i as f32 - 7.0;
+            }
+            for g in 0..batch {
+                for j in 0..n {
+                    b[(g * k + k - 1) * n + j] = (g + j + 1) as f32;
+                }
+            }
+            let x = api::copy_host_vec_to_device(&Arc::new(a))
+                .reshape(&[batch, m, k])
+                .sync_on(&stream)
+                .unwrap();
+            let y = api::copy_host_vec_to_device(&Arc::new(b))
+                .reshape(&[batch, k, n])
+                .sync_on(&stream)
+                .unwrap();
+            let output = api::full(f32::NAN, &[batch, m, n])
+                .sync_on(&stream)
+                .unwrap();
+            let got = batch_matmul(output.partition([1, 16, 16]), &x, &y)
+                .generics(vec![
+                    "f32".into(),
+                    "16".into(),
+                    "16".into(),
+                    "16".into(),
+                    k.to_string(),
+                ])
+                .first()
+                .unpartition()
+                .to_host_vec()
+                .sync_on(&stream)
+                .unwrap();
+            for (i, row) in got.chunks_exact(n).enumerate() {
+                for (j, &value) in row.iter().enumerate() {
+                    assert_eq!(value, (i as f32 - 7.0) * (i / m + j + 1) as f32);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn row_reductions_exclude_padding() {
+    use cutile_kernels::cutile::rowwise::kernels::{rms_norm, softmax};
+
+    on_test_thread(|| {
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let (rows, n) = (5, 7);
+        let mut data: Vec<f32> = (0..rows * n)
+            .map(|i| -17.0 + (i % 11) as f32 * 0.25)
+            .collect();
+        // Exercise the max subtraction and normalization with extreme logits.
+        data[..n].copy_from_slice(&[-1000.0, 1000.0, 999.75, 500.0, 0.0, -1.0, 1000.0]);
+        let weights: Vec<f32> = (0..n).map(|i| 0.25 + i as f32).collect();
+        let x = api::copy_host_vec_to_device(&Arc::new(data.clone()))
+            .reshape(&[rows, n])
+            .sync_on(&stream)
+            .unwrap();
+        let w = api::copy_host_vec_to_device(&Arc::new(weights.clone()))
+            .sync_on(&stream)
+            .unwrap();
+        let out = || {
+            api::full(f32::NAN, &[rows, n])
+                .sync_on(&stream)
+                .unwrap()
+                .partition([2, 8])
+        };
+        let genargs = vec!["2".into(), "8".into(), n.to_string()];
+        let prob = softmax(out(), &x)
+            .generics(genargs.clone())
+            .first()
+            .unpartition()
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
+        let rms = rms_norm(out(), &x, &w, 1e-5)
+            .generics(genargs)
+            .first()
+            .unpartition()
+            .to_host_vec()
+            .sync_on(&stream)
+            .unwrap();
+        for (i, row) in data.chunks_exact(n).enumerate() {
+            let max = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+            let sum: f64 = row.iter().map(|&x| (f64::from(x) - max).exp()).sum();
+            let scale = (row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / n as f64 + 1e-5)
+                .sqrt()
+                .recip();
+            for (j, &x) in row.iter().enumerate() {
+                assert!(
+                    (f64::from(prob[i * n + j]) - (f64::from(x) - max).exp() / sum).abs() < 1e-6
+                );
+                assert!(
+                    (f64::from(rms[i * n + j]) - f64::from(x) * scale * f64::from(weights[j]))
+                        .abs()
+                        < 1e-5
+                );
             }
         }
     });

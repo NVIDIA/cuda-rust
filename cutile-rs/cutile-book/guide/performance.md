@@ -13,11 +13,12 @@ affect all three limits.
 ## Start from a comparable kernel
 
 Start with the same algorithm, tensor layouts, dtypes, accumulation precision,
-and output contract as the workload you need. The
-[reusable kernel catalog](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels)
-includes GEMM memory-access variants, causal FP16 attention and routed FP16 MoE,
-as well as fused QKV and block-scaled NVFP4 MoE. Its examples demonstrate launch
-contracts and correctness checks. Published implementations such as
+and output contract as the workload you need. Browse the
+[safe cuTile kernels](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels/cutile)
+for GEMM, FP32 attention and reductions, and the
+[raw Tile IR kernels](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels/tileir)
+for split-K GEMM, fused QKV and MoE. The host examples demonstrate their
+launch contracts and correctness checks. Published implementations such as
 [NVIDIA TileGym](https://github.com/NVIDIA/TileGym) are also useful algorithmic
 starting points. Check licenses before adapting source; use APIs from the docs
 matching your installed cuTile Rust version.
@@ -131,33 +132,14 @@ For block-scaled formats such as NVFP4 and MXFP8, `mmaf_scaled` consumes low-pre
 
 ## Bounds and Mapped Partitions
 
-The preferred safe performance path for persistent or mapped traversal is a mapped output partition. The output partition produces bounded, disjoint indices; input partitions are indexed with plain arrays, and the compiler infers the bounds from the loops and mapped components that produce each index:
-
-```rust
-fn gemm_persistent<
-    T: ElementType,
-    const BM: i32,
-    const BN: i32,
-    const BK: i32,
-    const MAP_SHAPE: [i32; 2],
->(
-    mut z: MappedPartitionMut<T, { [BM, BN] }, MAP_SHAPE>,
-    x: &Tensor<T, { [-1, -1] }>,
-    y: &Tensor<T, { [-1, -1] }>,
-) {
-    let part_x = x.partition(shape![BM, BK]);
-    let part_y = y.partition(shape![BK, BN]);
-
-    for out_idx in z.iter_indices() {
-        let (bid_m, bid_n) = out_idx.components();
-        let mut acc: Tile<T, { [BM, BN] }> = constant(T::ZERO, shape![BM, BN]);
-        for k_tile in 0i32..num_tiles(&part_x, 1) {
-            acc = mma(part_x.load([bid_m, k_tile]), part_y.load([k_tile, bid_n]), acc);
-        }
-        z.store(acc, out_idx);
-    }
-}
-```
+A mapped output partition gives each resident block a disjoint set of output
+tiles. In `gemm_persistent`, `out_idx.components()` supplies the row and column,
+and `num_tiles(&part_x, 1)` bounds the K loop. The launcher verifies the
+cross-tensor shape relationships before any GPU work. Each block accumulates
+the transposed product in registers and stores it in the original layout.
+Measure the output tile shape and the number of resident blocks together on
+your target GPU. See the [kernel](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/linalg.rs)
+and its [host launch](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/persistent_gemm.rs).
 
 `with_bounds(...)`, `Dim::new(...)`, and `coord(...)` are deprecated since 0.3.0; [Bounds-Check Placement](bounds-check-placement.md) describes where the remaining checks are placed.
 

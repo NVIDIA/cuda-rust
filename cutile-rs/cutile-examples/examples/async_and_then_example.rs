@@ -11,22 +11,8 @@ use cutile::api::arange;
 use cutile::api::DeviceOpReshape;
 use cutile::tensor::{IntoPartition, ToHostVec};
 use cutile::tile_kernel::{compile_from_context, CompileOptions};
-use my_module::__module_ast_self;
+use cutile_kernels::cutile::pointwise::vector_ops;
 use std::sync::Arc;
-
-#[cutile::module]
-mod my_module {
-
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn saxpy<const S: [i32; 2]>(y: &mut Tensor<f32, S>, a: f32, x: &Tensor<f32, { [-1, -1] }>) {
-        let tile_a: Tile<f32, S> = a.broadcast(y.shape());
-        let tile_x: Tile<f32, S> = x.load_like(y);
-        let tile_y: Tile<f32, S> = y.load();
-        y.store(tile_a * tile_x + tile_y);
-    }
-}
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 16)]
 async fn main() -> Result<(), DeviceError> {
@@ -39,7 +25,11 @@ async fn main() -> Result<(), DeviceError> {
     let strides = &[8, 1];
     let y_partition_shape = [2, 4];
     let y_partition_strides = strides;
-    let function_generics: Vec<String> = y_partition_shape.iter().map(|x| x.to_string()).collect();
+    let function_generics = vec![
+        y_partition_shape[0].to_string(),
+        y_partition_shape[1].to_string(),
+        "f32".into(),
+    ];
     let stride_args: Vec<(String, Vec<i32>)> = vec![
         ("y".to_string(), y_partition_strides.to_vec()),
         ("x".to_string(), strides.to_vec()),
@@ -50,8 +40,8 @@ async fn main() -> Result<(), DeviceError> {
         with_context(|ctx| {
             let func = compile_from_context(
                 ctx,
-                __module_ast_self,
-                "my_module",
+                vector_ops::__module_ast_self,
+                "vector_ops",
                 "saxpy",
                 "saxpy_entry",
                 function_generics,
@@ -60,7 +50,7 @@ async fn main() -> Result<(), DeviceError> {
                 vec![],
                 None,
                 CompileOptions::default(),
-                my_module::_SOURCE_HASH,
+                vector_ops::_SOURCE_HASH,
             );
             value(func)
         })
@@ -84,7 +74,7 @@ async fn main() -> Result<(), DeviceError> {
             let make_launch = || -> cuda_async::launch::AsyncKernelLaunch<'static> {
                 let mut launcher = AsyncKernelLaunchBuilder::new(function.clone());
                 launcher.push_arg(&y_part).push_arg(a).push_arg_arc(&x);
-                // SAFETY: the signature and partition geometry match SAXPY above.
+                // SAFETY: the signature and partition geometry match the shared SAXPY kernel.
                 // Argument storage retains both allocations until completion.
                 unsafe {
                     launcher.finalize_unchecked(LaunchConfig {

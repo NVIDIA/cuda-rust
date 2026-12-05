@@ -207,12 +207,10 @@ implemented by a tile library (`.tilelib`). See
 
 ### `cutile::core` internals
 
-`cutile::core` (defined in `_core.rs`) is itself a `#[cutile::module]`
-containing the built-in DSL operations. When you write `use cutile::core::*;`,
-the macro records it as a dependency and includes its AST. The JIT compiler
-then resolves calls to `constant`, `iota`, `mma`, `reduce_sum`, etc. from
-core's AST and inlines them into your entry point — exactly the same
-mechanism as user-defined inter-module calls.
+The JIT follows imports in both built-in and user-defined kernel modules.
+For example, `cutile::core::constant` resolves to the instruction in
+`cutile::tileir`, while `cutile::core::mma` is a helper whose body the JIT
+inlines into the kernel.
 
 ---
 
@@ -437,9 +435,15 @@ operation.
 
 ### Raw Tile IR versioned surface
 
-The raw intrinsics live in `cutile::core`; view constructors and their
-types also live in `cutile::tileir`. They are for callers that can uphold
-the documented unsafe invariants. Existing convenience APIs remain unchanged.
+Use `cutile::tileir` for direct instruction bindings. For example, a kernel can
+import `use cutile::tileir as ir;` alongside `use cutile::core::*;` and call
+`ir::mmaf(lhs, rhs, acc)`.
+`core` supplies tensor types, shape macros and the higher-level operations.
+Bindings previously available under `core` are re-exports of the same functions.
+The import path does not change bounds-check policy. Raw memory accesses require
+the caller to uphold their documented alignment, bounds and ordering contracts.
+For complete kernels using these instructions, see the
+[raw kernel collection](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels/tileir).
 
 For CUDA 13.5 peer and multicast memory access, see
 [Unsafe GPU communication](unsafe-comms.md), including the synchronization

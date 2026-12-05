@@ -8,40 +8,8 @@ use cutile::half::f16;
 use cutile::tensor::{Tensor, ToHostVec, Unpartition};
 use cutile::tile_kernel::{PartitionOp, TileKernel};
 use cutile::DType;
-// Kernel function accessed via my_module::gemm below (not imported to avoid shadowing local fn gemm)
+use cutile_kernels::cutile::linalg::kernels::gemm as gemm_kernel;
 use std::sync::Arc;
-
-#[cutile::module]
-mod my_module {
-
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn gemm<
-        E1: ElementType,
-        E2: ElementType,
-        const BM: i32,
-        const BN: i32,
-        const BK: i32,
-        const K: i32,
-    >(
-        z: &mut Tensor<E1, { [BM, BN] }>,
-        x: &Tensor<E2, { [-1, K] }>,
-        y: &Tensor<E2, { [K, -1] }>,
-    ) {
-        let part_x = x.partition(shape![BM, BK]);
-        let part_y = y.partition(shape![BK, BN]);
-        let pid = get_tile_block_id();
-        let mut tile_z = z.load();
-        for i in 0i32..(K / BK) {
-            let tile_x = part_x.load([pid.0, i]);
-            let tile_y = part_y.load([i, pid.1]);
-            tile_z = mma(tile_x, tile_y, tile_z);
-            continue;
-        }
-        z.store(tile_z);
-    }
-}
 
 fn gemm<T1: DType + cuda_core::DeviceCopy, T2: DType>(
     x: Arc<Tensor<T2>>,
@@ -52,17 +20,20 @@ fn gemm<T1: DType + cuda_core::DeviceCopy, T2: DType>(
         y.shape()[1] as usize,
         x.shape()[1] as usize,
     );
-    let (bm, bn, bk) = (16, 16, 8);
+    let (bm, bn, bk) = (16, 32, 16);
     let generics = [
         T1::DTYPE.as_str().to_string(),
         T2::DTYPE.as_str().to_string(),
         bm.to_string(),
         bn.to_string(),
         bk.to_string(),
+        "-1".into(),
+        "-1".into(),
         k.to_string(),
+        "0".into(),
     ];
     let z = api::zeros(&[m, n]).partition([bm, bn]); // impl DeviceOp
-    let (z, _x, _y) = my_module::gemm(z, x, y).generics(generics.to_vec()).unzip();
+    let (z, _x, _y) = gemm_kernel(z, x, y).generics(generics.to_vec()).unzip();
     z.unpartition()
 }
 
@@ -87,20 +58,26 @@ async fn main() -> Result<(), cuda_async::error::DeviceError> {
     let z_host: Vec<Out> = z.to_host_vec().await?;
     let x_host: Vec<In> = x.to_host_vec().await?;
     let y_host: Vec<In> = y.to_host_vec().await?;
-    let x_candle = to_candle_tensor(&x_host, &[m, k]);
-    let y_candle = to_candle_tensor(&y_host, &[k, n]);
-    let answer_host: Vec<f16> = x_candle
+    let x_candle = to_candle_tensor(&x_host, &[m, k])
+        .to_dtype(candle_core::DType::F32)
+        .unwrap();
+    let y_candle = to_candle_tensor(&y_host, &[k, n])
+        .to_dtype(candle_core::DType::F32)
+        .unwrap();
+    let reference = x_candle
         .matmul(&y_candle)
         .unwrap()
-        .reshape(((),))
+        .flatten_all()
         .unwrap()
-        .to_vec1()
+        .to_vec1::<f32>()
         .unwrap();
-    for i in 0..(m * n) {
-        println!(
-            "z_host[{i}] == answer_host[{i}]? {} == {}",
-            z_host[i], answer_host[i]
+    assert_eq!(z_host.len(), reference.len());
+    for (i, (&actual, &expected)) in z_host.iter().zip(&reference).enumerate() {
+        assert!(
+            (actual - expected).abs() <= 1e-4 + 1e-4 * expected.abs(),
+            "GEMM mismatch at {i}: got {actual}, expected {expected}"
         );
     }
+    println!("async_gemm: all {m} × {n} outputs matched the FP32 reference");
     Ok(())
 }

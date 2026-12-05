@@ -1,7 +1,7 @@
 # Fused QKV projection and FP8 epilogue
 
 The [`fused_qkv` example](examples/fused_qkv.rs) uses
-[`cutile-kernels::experimental::fused_qkv`](../cutile-kernels/src/experimental/qkv.rs)
+[`cutile_kernels::tileir::qkv::fused_qkv`](../cutile-kernels/tileir/qkv.rs)
 to compute FP16 `X[M,K] @ W[N,K].T` with FP32 accumulation, per-head Q/K RMSNorm,
 FP8 quantization, a contiguous Q output, and paged K/V cache stores in one kernel.
 V is quantized and stored without normalization. There is no FP16 intermediate

@@ -17,8 +17,9 @@ Where:
 The softmax produces **attention weights** — a probability distribution over positions in the sequence.
 
 This fused multihead attention (FMHA) kernel processes Q, K, and V in tiles
-using online softmax. The compiler handles shared-memory staging, Tensor Core
-mapping, register allocation, and memory coalescing. Elsewhere in the project,
+using online softmax. The compiler selects the instructions for each tile
+operation. The input precision and target GPU influence whether the two matrix
+products use Tensor Cores. Elsewhere in the project,
 FMHA is also called Flash Attention.
 
 ---
@@ -128,144 +129,34 @@ For each Q tile (row block of the output):
 <a id="the-code"></a>
 ## FMHA kernel
 
+The [shared FP32 kernel](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/attention_f32.rs)
+loads one Q tile and streams through K and V. At the right edge, it masks
+scores **before** taking the row maximum and sum. Zero-padding a key alone
+would give the padded position a nonzero softmax weight.
+
+The host views Q and output as `[batch * kv_heads, query_heads / kv_heads, seq_len * head_dim]`
+and K/V as `[batch * kv_heads, seq_len, head_dim]`. The block coordinates then
+select the KV head, the query within its group, and a block of query rows.
+These views preserve the contiguous head-major storage.
+
+For equal head counts, `fmha_query_grid` accepts Q and output as
+`[seq_len, batch * heads, head_dim]`, with output partitions `[bm, 1, head_dim]`.
+Adjacent blocks then read K/V for the same head. The two layouts share the
+online-softmax computation. When the caller already has head-major storage,
+a strided view with element strides `[head_dim, seq_len * head_dim, 1]`
+expresses the query-first grid without a data copy.
+
 ```rust
-use cuda_async::device_operation::DeviceOp;
-use cuda_core::Context;
-use std::sync::Arc;
-use cutile;
-use cutile::api::{randn, zeros};
-use cutile::error::Error;
-use cutile::tensor::{IntoPartition, Partition, Tensor, ToHostVec, Unpartition};
-use cutile::tile_kernel::{PartitionOp, TileKernel, ToHostVecOp};
+use cutile_kernels::cutile::attention_f32::kernels::fmha;
 
-#[cutile::module]
-mod fmha_module {
-    use cutile::core::*;
-
-    #[cutile::entry(print_ir=false)]
-    fn fmha<
-        const BM: i32,  // Q tile size (rows of output we compute)
-        const BN: i32,  // K,V tile size (how many K,V we process at once)
-        const D: i32,   // Head dimension
-    >(
-        out: &mut Tensor<f32, { [1, BM, D] }>,
-        q: &Tensor<f32, { [-1, -1, -1, -1] }>,   // (B, H, M, D)
-        k: &Tensor<f32, { [-1, -1, -1, -1] }>,   // (B, H, N, D)
-        v: &Tensor<f32, { [-1, -1, -1, -1] }>,   // (B, H, N, D)
-        qk_scale: f32,
-    ) {
-        let pid0 = program_id(0);
-        let h = q.shape()[1];
-        let batch_idx = pid0 / h;
-        let head_idx = pid0 % h;
-        let q_m_idx = program_id(1);
-
-        // Convert to exp2-friendly scale (exp2 is faster than exp on GPU)
-        let two: Tile<f32, { [] }> = constant(2.0f32, shape![]);
-        let log2: f32 = tile_to_scalar(log(two));
-        let qk_scale: f32 = qk_scale / log2;
-        let qk_scale: Tile<f32, { [BM, BN] }> = qk_scale.broadcast(shape![BM, BN]);
-
-        // Online softmax state
-        let mut m_i: Tile<f32, { [BM, 1] }> = constant(f32::NEG_INFINITY, shape![BM, 1]);
-        let mut l_i: Tile<f32, { [BM, 1] }> = constant(0.0f32, shape![BM, 1]);
-        let mut acc: Tile<f32, { [BM, D] }> = constant(0.0f32, shape![BM, D]);
-
-        // Load Q tile once and reuse for all K,V tiles
-        let q_part: Partition<f32, { [1, 1, BM, D] }> = q.partition(shape![1, 1, BM, D]);
-        let tq: Tile<f32, { [1, 1, BM, D] }> = q_part.load([batch_idx, head_idx, q_m_idx, 0i32]);
-        let tq: Tile<f32, { [BM, D] }> = tq.reshape(shape![BM, D]);
-
-        let n: i32 = k.shape()[2];
-        let num_tiles: i32 = ceil_div(n, BN);
-
-        let k_part = k.partition(shape![1, 1, BN, D]);
-        let v_part = v.partition(shape![1, 1, BN, D]);
-
-        // Stream through K,V tiles
-        for j in 0i32..num_tiles {
-            // Q @ K^T
-            let k_tile: Tile<f32, { [BN, D] }> = k_part
-                .load([batch_idx, head_idx, j, 0i32])
-                .reshape(shape![BN, D]);
-            let k_tile_trans: Tile<f32, { [D, BN] }> = k_tile.transpose();
-            let qk: Tile<f32, { [BM, BN] }> = constant(0.0f32, shape![BM, BN]);
-            let qk: Tile<f32, { [BM, BN] }> = mma(tq, k_tile_trans, qk);
-            let qk: Tile<f32, { [BM, BN] }> = qk * qk_scale;
-
-            // Update running max
-            let qk_max: Tile<f32, { [BM] }> = reduce_max(qk, 1);
-            let qk_max: Tile<f32, { [BM, 1] }> = qk_max.reshape(shape![BM, 1]);
-            let m_ij: Tile<f32, { [BM, 1] }> = max_tile(m_i, qk_max);
-            let qk = qk - m_ij.broadcast(shape![BM, BN]);
-
-            // Softmax numerator and correction factor
-            let p: Tile<f32, { [BM, BN] }> = exp2(qk, ftz::Disabled);
-            let l_ij: Tile<f32, { [BM] }> = reduce_sum(p, 1);
-            let l_ij: Tile<f32, { [BM, 1] }> = l_ij.reshape(shape![BM, 1]);
-            let alpha: Tile<f32, { [BM, 1] }> = exp2(m_i - m_ij, ftz::Disabled);
-
-            // Update running sum and rescale accumulator
-            l_i = l_i * alpha + l_ij;
-            let alpha: Tile<f32, { [BM, D] }> = alpha.broadcast(shape![BM, D]);
-            acc = acc * alpha;
-
-            // Accumulate P @ V
-            let v_tile: Tile<f32, { [1, 1, BN, D] }> = v_part.load([batch_idx, head_idx, j, 0i32]);
-            let v_tile: Tile<f32, { [BN, D] }> = v_tile.reshape(shape![BN, D]);
-            acc = mma(p, v_tile, acc);
-            m_i = m_ij;
-        }
-
-        // Final normalization
-        acc = true_div(acc, l_i.broadcast(shape![BM, D]));
-        let acc = acc.reshape(shape![1, BM, D]);
-        out.store(acc);
-    }
-}
-
-use fmha_module::fmha;
-
-fn main() -> Result<(), Error> {
-    let device = Context::new(0)?;
-    let stream = device.new_stream()?;
-
-    let (batch, heads, seq_len, head_dim) = (2, 4, 128, 64);
-    let (bm, bn) = (64, 32);
-
-    let seed = 42u64;
-    let q: Arc<Tensor<f32>> = randn(0., 1., [batch, heads, seq_len, head_dim], Some(seed))
-        .sync_on(&stream)?.into();
-    let k: Arc<Tensor<f32>> = randn(0., 1., [batch, heads, seq_len, head_dim], Some(seed + 1))
-        .sync_on(&stream)?.into();
-    let v: Arc<Tensor<f32>> = randn(0., 1., [batch, heads, seq_len, head_dim], Some(seed + 2))
-        .sync_on(&stream)?.into();
-
-    let out = zeros(&[batch * heads, seq_len, head_dim])
-        .sync_on(&stream)?
-        .partition([1, bm, head_dim]);
-
-    let qk_scale = 1.0 / f32::sqrt(head_dim as f32);
-    let generics = vec![bm.to_string(), bn.to_string(), head_dim.to_string()];
-
-    let (out, _, _, _, _) = fmha(out, q, k, v, qk_scale)
-        .generics(generics)
-        .sync_on(&stream)?;
-
-    let out_host: Vec<f32> = out.unpartition().to_host_vec().sync_on(&stream)?;
-    println!("Output length: {}", out_host.len());
-
-    Ok(())
-}
+let out = out.partition([1, 1, bm * head_dim]);
+let generics = [bm, bn, head_dim, seq_len, bm * head_dim, usize::from(causal)]
+    .map(|v| v.to_string())
+    .to_vec();
+let (out, _, _, _, _, _) = fmha(out, q, k, v, qk_scale, input_pos)
+    .generics(generics)
+    .sync_on(&stream)?;
 ```
-
-**Output:**
-
-```text
-Output length: 65536
-```
-
----
 
 ## Key Takeaways
 
@@ -285,18 +176,18 @@ This allows longer sequences to fit in GPU memory.
 (full-production-example)=
 ## Reference implementation
 
-A complete implementation with Multi-Query Attention (MQA) support and reference validation:
+The FP32 [kernel](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/attention_f32.rs)
+shares K/V across query heads and accepts a causal query offset. The host
+example checks every output against a CPU reference on full and partial
+tiles in both causal and noncausal mode. Run it from `cutile-rs/`.
 
 ```bash
-cargo run --example flash_attention
+cargo run --release -p cutile-examples --example flash_attention
 ```
 
-```text
-out shape = [128, 1024, 64]
-diff near zero? true: 5.96e-8
-diff near zero? true: 2.98e-8
-... (validates against reference for all batch×head combinations)
-```
+For FP16 inference, see the head-major and sequence-major entries in
+[cutile-kernels](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs/cutile-kernels#choosing-a-starting-point).
+Benchmark long sequences against a fused attention library at the required precision.
 
 ---
 
@@ -308,9 +199,9 @@ Calculate the memory usage for:
 
 How many times less memory does the fused kernel use?
 
-### Exercise 2: Add Causal Masking
+### Exercise 2: Trace the causal mask
 
-For autoregressive models (like GPT), we only attend to *previous* positions. Modify the kernel to skip computing attention scores where `key_position > query_position`.
+With `input_pos = 5`, which keys can the first query attend to? Compare the output with the same input at offsets 0 and 5 using the CPU reference in the example.
 
 ---
 

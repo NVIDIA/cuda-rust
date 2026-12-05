@@ -86,13 +86,19 @@ pub fn emit_shadow_dispatch(
 ) -> Result<TokenStream2, Error> {
     let spec = RankPolyOpSpec::parse(item, method_override, trait_name_override)?;
 
-    let trait_decl = spec.emit_trait();
+    let docs: Vec<_> = item
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("doc"))
+        .collect();
+    let trait_decl = spec.emit_trait(&docs);
     let impls = spec.emit_impls();
     let wrapper = spec.emit_wrapper();
 
     Ok(quote! {
         #trait_decl
         #(#impls)*
+        #(#docs)*
         #wrapper
     })
 }
@@ -442,7 +448,7 @@ impl RankPolyOpSpec {
         false
     }
 
-    fn emit_trait(&self) -> TokenStream2 {
+    fn emit_trait(&self, docs: &[&syn::Attribute]) -> TokenStream2 {
         let trait_ident = &self.trait_ident;
         let method_ident = &self.method_ident;
         let trait_params = &self.trait_level_params;
@@ -504,6 +510,7 @@ impl RankPolyOpSpec {
                 #where_clause
             {
                 #assoc_type
+                #(#docs)*
                 #unsafe_kw fn #method_ident(#(#method_inputs),*) -> #return_token;
             }
         }
@@ -2253,4 +2260,38 @@ fn filter_cuda_tile_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_safety_docs_reach_both_public_spellings() {
+        let op = syn::parse_quote! {
+            /// # Safety
+            /// Each active pointer must be readable.
+            pub unsafe fn fetch<E, const S: [i32; N]>(ptr: PointerTile<*const E, S>) -> Tile<E, S> {
+                unreachable!()
+            }
+        };
+        let generated = emit_shadow_dispatch(&op, None, None).unwrap();
+        let file: syn::File = syn::parse2(generated).unwrap();
+        let mut documented = Vec::new();
+        for item in &file.items {
+            match item {
+                syn::Item::Fn(f) if f.attrs == op.attrs => documented.push("function"),
+                syn::Item::Trait(t) => {
+                    for item in &t.items {
+                        if matches!(item, syn::TraitItem::Fn(m) if m.attrs == op.attrs) {
+                            documented.push("method");
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        documented.sort_unstable();
+        assert_eq!(documented, ["function", "method"]);
+    }
 }

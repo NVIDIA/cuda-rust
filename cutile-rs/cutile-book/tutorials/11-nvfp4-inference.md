@@ -411,6 +411,6 @@ implements the full routed expert pipeline.
 | `finalize_kernel` | Combine routed expert outputs with routing weights |
 
 The [run guide](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#nvfp4-moe)
-covers buffer layouts, B200 profiles, numerical validation, and CUDA graph timing.
+covers buffer layouts, B200 and DGX Spark profiles, numerical validation, and CUDA graph timing.
 Use CUDA 13.5's Tile IR assembler for performance evaluation. Execution requires
 Tile IR 13.3 or newer and a compatible Blackwell GPU.

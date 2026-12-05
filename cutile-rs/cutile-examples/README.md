@@ -132,6 +132,18 @@ MoE uses bounded persistent FC1/FC2 grids and per-batch tiles, occupancy,
 latency and finalization settings. It still processes every device-computed
 expert group; launch bounds do not assume four active experts.
 
+To evaluate the schedules selected for the stock CUDA 13.5 toolkit on B200
+or DGX Spark, pass `--profile ctk13.5` to either runner. For example:
+
+```sh
+cargo run --release -p cutile-examples --example nvfp4_moe -- --profile ctk13.5 --batch 16
+```
+
+For MoE, this selects 64 routed tokens per tile on B200 and 16 on DGX Spark.
+On DGX Spark, batches of 32 or more use a bounded FC1/FC2 grid and a higher
+weight-load latency hint.
+For [fused QKV](fused_qkv.md), the tile and grid also depend on the token count.
+
 `--shape large` selects H=6144, I=1536 and 192 allocated experts without a source
 edit. Both shapes retain the same synthetic generator, top-k=4 and four active
 experts. Label the shapes separately when reporting results. MoE prints every

@@ -10,7 +10,7 @@ rounding, bias, RoPE, residual, attention, or communication.
 Use a complete **public CUDA Toolkit 13.5** installation for evaluation.
 Compiler support for individual opt-in SM100 schedules can vary.
 Execution requires FP8 support (SM90+); the normal target/version rules still
-apply. The schedules were evaluated on B200; they are not universal optima. Source
+apply. The profiles cover B200 and DGX Spark. Source
 fusion does not establish overlap between GEMM and the epilogue. Its grouped-M
 traversal and TMA loading derive from TileGym; the kernel retains the MIT notice.
 
@@ -21,6 +21,9 @@ From `cutile-rs/`, after configuring your toolkit and `CUTILE_TILEIRAS_PATH`:
 ```sh
 # Small full-output correctness check, including direct and graph launches.
 cargo run --release -p cutile-examples --example fused_qkv
+
+# Choose a schedule by token count on B200 or DGX Spark with CUDA 13.5.
+cargo run --release --locked -p cutile-examples --example fused_qkv -- --bench --profile ctk13.5
 
 # Opt-in B200 profiles, with per-sample CUDA-event measurements.
 cargo run --release --locked -p cutile-examples --example fused_qkv -- --bench --profile b200
@@ -42,6 +45,13 @@ BM=128, BN=128 and occupancy=1. BK=128 through M=2048 and BK=64 for larger M.
 GROUP_M=1 at M=2048 and 8 otherwise. M=256 uses one CTA per output tile; other
 sizes use a persistent grid with one CTA per SM. M=128 uses two CTAs per cluster
 (with the grid rounded up to a complete cluster); other sizes use one.
+
+With `--profile ctk13.5`, DGX Spark (SM121) uses one CTA per tile. Smaller
+M uses 32-row tiles to expose more work in parallel, and M of 512 or more
+uses 128-row tiles to reuse the weights. On B200 (SM100), the profile uses
+64-row tiles and a persistent grid for M=512 and M≥2048. Both named profiles
+require the standard benchmark dimensions. The runner prints the selected
+tile, grid and cluster for each row count.
 
 The default profile retains BM=64, BN=128, BK=64, GROUP_M=8, occupancy=1 and
 one CTA per cluster on all architectures. `--profile b200` rejects other

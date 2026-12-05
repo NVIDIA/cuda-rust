@@ -6,7 +6,7 @@ This crate contains runnable examples for the user-facing API and kernel DSL.
 
 Run these commands from the `cutile-rs/` workspace, not the monorepo root.
 For inference kernels, start in [`cutile-kernels`](../cutile-kernels/README.md).
-The B200 [fused QKV](../cutile-kernels/tileir/qkv.rs) and
+The [fused QKV](../cutile-kernels/tileir/qkv.rs) and
 [NVFP4 MoE](../cutile-kernels/tileir/nvfp4_moe.rs) runners import the
 device code from there, as does the varying-M GEMM example below.
 
@@ -18,8 +18,8 @@ runners show synchronous launches of reusable kernels.
 - Start with `cargo run -p cutile-examples --example hello_world` to verify the toolchain.
 - Run `cargo run -p cutile-examples --example saxpy` for a small kernel launch example.
 - Run `cargo run -p cutile-examples --example nvfp4` or select `--example mxfp8` to learn how to load operands and their block scales for one linear operation. Both check their outputs on supported targets.
-- Run `cargo run --release -p cutile-examples --example nvfp4_moe` for an NVFP4 mixture of experts benchmark with device routing, activation quantization, fused FC1/ReLU-squared/requantization, FC2, and weighted finalization. It checks outputs and reports CUDA graph latency per batch size.
-- Run `cargo run --release -p cutile-examples --example fused_qkv` for fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. Add `-- --bench` for the opt-in graph timing sweep; see the [QKV guide](fused_qkv.md) for layouts, validation scope and tuning options.
+- On B200 or DGX Spark with CUDA 13.5, run `cargo run --release -p cutile-examples --example nvfp4_moe -- --profile ctk13.5`. It checks the full MoE pipeline, from quantization and routing through the weighted output, and reports warm CUDA graph latency per batch size.
+- Run `cargo run --release -p cutile-examples --example fused_qkv` to check fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. On B200 or DGX Spark with CUDA 13.5, add `-- --bench --profile ctk13.5` to measure the schedule for each token count. See the [QKV guide](fused_qkv.md) for layouts and tuning options.
 - Run `cargo run -p cutile-examples --example pdl` for a CUDA 13.4 programmatic dependent launch example: a producer/consumer kernel pair with output checking and a stream-order vs PDL timing comparison (sm_90 or newer).
 - Use the [narrow and split-K GEMM example](#narrow-and-split-k-gemm) to choose an implementation as the number of input rows changes.
 - Run `cargo run --release -p cutile-examples --example autotune --features experimental-tune` for RMSNorm tuning with CPU compilation overlapped with GPU evaluation. It checks correctness and prepared-binary reuse; `-- --workers 4` increases preparation concurrency and `-- --serial` disables overlap for comparison. See the [autotuning guide](../cutile-book/guide/autotuning.md) for deadlines and finalist-confirmation requirements.
@@ -141,7 +141,9 @@ or DGX Spark, pass `--profile ctk13.5` to either runner. For example:
 cargo run --release -p cutile-examples --example nvfp4_moe -- --profile ctk13.5 --batch 16
 ```
 
-For MoE, this selects 64 routed tokens per tile on B200 and 16 on DGX Spark.
+For MoE, this selects 64 routed tokens per tile on B200. The large expert
+fixture uses 128 tokens and two CTAs per cluster at batches 64, 128 and 256.
+DGX Spark uses 16 tokens per tile.
 On DGX Spark, batches of 32 or more use a bounded FC1/FC2 grid and a higher
 weight-load latency hint.
 For [fused QKV](fused_qkv.md), the tile and grid also depend on the token count.

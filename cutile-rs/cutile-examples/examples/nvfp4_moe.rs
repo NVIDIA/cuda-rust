@@ -209,11 +209,15 @@ impl Schedule {
             return baseline;
         }
         let stock = match (profile, capability) {
-            (Profile::Ctk135, (10, 0)) if batch <= 32 => Some((64, 1, 1, 1024)),
-            (Profile::Ctk135, (12, 1)) if batch >= 32 => Some((16, 2, 3, 512)),
+            (Profile::Ctk135, (10, 0)) if batch <= 32 => Some((64, 1, 1, 1024, 2)),
+            (Profile::Ctk135, (10, 0)) if shape == LARGE_SHAPE && batch >= 64 => {
+                Some((128, 1, 1, batch * 8, 6))
+            }
+            (Profile::Ctk135, (12, 1)) if batch >= 32 => Some((16, 2, 3, 512, 2)),
             _ => None,
         };
-        if let Some((tile_n, occupancy, weight_latency, finalize_tile)) = stock {
+        if let Some((tile_n, occupancy, weight_latency, finalize_tile, finalize_occupancy)) = stock
+        {
             let capacity = shape.max_num_groups(routed, tile_n);
             let workers = |width: usize| capacity.min((2 * sm_count / (width / TILE_M)).max(1));
             return Self {
@@ -225,7 +229,7 @@ impl Schedule {
                 fc1_latencies: [1, weight_latency],
                 fc2_latencies: [1, weight_latency, weight_latency],
                 finalize_tile: finalize_tile.min(shape.hidden),
-                finalize_occupancy: 2,
+                finalize_occupancy,
                 tuned: true,
             };
         }
@@ -276,6 +280,14 @@ impl Schedule {
         }
     }
 
+    fn ctas_per_cluster(self) -> i32 {
+        if matches!(self.tile_n, 32 | 128) {
+            2
+        } else {
+            1
+        }
+    }
+
     fn fc1_options(self) -> CompileOptions {
         if !self.tuned {
             return CompileOptions::default();
@@ -283,7 +295,7 @@ impl Schedule {
         CompileOptions::default()
             .occupancy(self.fc1_occupancy)
             .num_worker_warps_per_cta(8)
-            .num_cta_in_cga(if self.tile_n == 32 { 2 } else { 1 })
+            .num_cta_in_cga(self.ctas_per_cluster())
     }
 
     fn fc2_options(self) -> CompileOptions {
@@ -292,7 +304,7 @@ impl Schedule {
         }
         CompileOptions::default()
             .occupancy(self.fc2_occupancy)
-            .num_cta_in_cga(if self.tile_n == 32 { 2 } else { 1 })
+            .num_cta_in_cga(self.ctas_per_cluster())
     }
 
     fn finalize_options(self) -> CompileOptions {
@@ -929,7 +941,7 @@ mod tests {
                 assert!((1..=capacity).contains(&schedule.fc1_workers));
                 assert!((1..=capacity).contains(&schedule.fc2_workers));
                 assert!(shape.hidden.is_multiple_of(schedule.finalize_tile));
-                let cluster = if schedule.tile_n == 32 { 2 } else { 1 };
+                let cluster = schedule.ctas_per_cluster() as usize;
                 assert!((shape.intermediate / TILE_M).is_multiple_of(cluster));
                 assert!((shape.hidden / TILE_M).is_multiple_of(cluster));
             }
@@ -940,11 +952,19 @@ mod tests {
     fn ctk135_keeps_token_tiles_and_scratch_capacity_target_specific() {
         for shape in [SMALL_SHAPE, LARGE_SHAPE] {
             for batch in BATCH_SIZES {
-                for (capability, sm_count, tile_n) in [((10, 0), 148, 64), ((12, 1), 48, TILE_N)] {
+                let wide = shape == LARGE_SHAPE && batch >= 64;
+                let b200_tile = if wide { 128 } else { 64 };
+                for (capability, sm_count, tile_n) in
+                    [((10, 0), 148, b200_tile), ((12, 1), 48, TILE_N)]
+                {
                     let schedule =
                         Schedule::new(batch, sm_count, Profile::Ctk135, shape, capability);
                     let capacity = shape.max_num_groups(batch * TOP_K, tile_n);
                     assert_eq!(schedule.tile_n, tile_n);
+                    assert_eq!(
+                        schedule.ctas_per_cluster(),
+                        if capability == (10, 0) && wide { 2 } else { 1 }
+                    );
                     if capability == (12, 1) {
                         assert_eq!(schedule.tuned, batch >= 32);
                         if schedule.tuned {

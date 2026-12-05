@@ -89,20 +89,7 @@ show the layouts, launch grids, validation and measured choice for each M.
 The [narrow](tileir/gemm_narrow_nt.rs) and [split-K](tileir/gemm_split_k.rs)
 entries document the buffer, stride and divisibility requirements for raw launches.
 
-## Grout kernels
-
-The corpus includes the kernels from
-[Grout `23ae5a3`](https://github.com/elibol/grout/blob/23ae5a3e78dc39e242918824839ba8a35e4adce9/src/kernels.rs),
-organized into separate modules. The current cuTile API adaptations are retained,
-including guarded blocks in place of early returns in the LPT attention kernels.
-The refresh adds vector operations, single-token embedding/RoPE/cache updates,
-head-major attention, mixed-precision GEMM, split-K prefill and merge, and persistent
-RMSNorm. The GEMM and persistent RMSNorm variants are experimental;
-their presence does not imply they are Grout's default dispatch choices.
-
-Kernel implementations belong here; runnable host-side examples in
-[`cutile-examples`](../cutile-examples/README.md) import them instead of keeping
-separate kernel copies.
+## Prefill attention and KV-cache layouts
 
 `tileir::attention_scheduled::fmha_prefill_gqa_lpt_split` and `prefill_splitk_reduce_merge`
 form a two-launch causal attention pipeline. Use matching specialization and

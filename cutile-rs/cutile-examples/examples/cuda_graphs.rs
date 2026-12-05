@@ -257,8 +257,10 @@ fn main() -> Result<(), Error> {
 
     let test_input = api::ones::<f32>(&[cfg.d]).sync_on(&stream)?;
 
-    // Graph path.
-    model.forward(&test_input)?;
+    // Reuse the same projection buffers across two replays.
+    for _ in 0..2 {
+        model.forward(&test_input)?;
+    }
     let graph_output: Vec<f32> = model
         .output()
         .dup()
@@ -268,7 +270,10 @@ fn main() -> Result<(), Error> {
     // Eager path.
     let eager_output = eager_forward(&cfg, &weights, &test_input, &stream)?;
 
-    // With deterministic weights (ones), results should be identical.
+    assert!(graph_output
+        .iter()
+        .chain(&eager_output)
+        .all(|x| x.is_finite()));
     let max_diff = graph_output
         .iter()
         .zip(eager_output.iter())

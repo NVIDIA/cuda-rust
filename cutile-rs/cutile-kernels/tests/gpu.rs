@@ -70,6 +70,35 @@ fn mixed_precision_gemm_with_dynamic_output_dimensions() {
 
 #[test]
 #[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn matvec_overwrites_reused_projection_buffers() {
+    use cutile_kernels::cutile::linalg::kernels::matvec;
+
+    on_test_thread(|| {
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let weights = api::arange::<f32>(4 * 16)
+            .reshape(&[4, 16])
+            .sync_on(&stream)
+            .unwrap();
+        let x = api::ones::<f32>(&[1, 16]).sync_on(&stream).unwrap();
+        let mut out = api::full(f32::NAN, &[4]).sync_on(&stream).unwrap();
+        let graph = CudaGraph::scope(&stream, |scope| {
+            scope.record(
+                matvec((&mut out).partition([2]), &x, &weights)
+                    .generics(["2", "8", "16"].map(str::to_owned).to_vec()),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for _ in 0..2 {
+            graph.launch().sync_on(&stream).unwrap();
+            let values = out.dup().to_host_vec().sync_on(&stream).unwrap();
+            assert_eq!(values, [120.0, 376.0, 632.0, 888.0]);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
 fn saxpy_preserves_f64_precision() {
     use cutile_kernels::cutile::pointwise::vector_ops::saxpy;
 

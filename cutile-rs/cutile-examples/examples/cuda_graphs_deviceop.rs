@@ -328,16 +328,20 @@ fn main() -> Result<(), Error> {
 
     let test_input: Tensor<f32> = api::ones::<f32>(&[cfg.d]).sync_on(&stream)?;
 
-    // Graph path.
-    model.forward(&test_input)?;
+    // Reuse the same projection buffers across two replays.
+    for _ in 0..2 {
+        model.forward(&test_input)?;
+    }
     let graph_output: Vec<f32> = model.output().dup().to_host_vec().sync_on(model.stream())?;
 
     // Eager path (same kernels, no graph).
     let test_input_arc: Arc<Tensor<f32>> = test_input.into();
     let eager_output = eager_forward(&cfg, &weights, &test_input_arc, &stream)?;
 
-    // With deterministic weights (ones), graph and eager should produce
-    // identical results. Any diff indicates a pointer/memory bug.
+    assert!(graph_output
+        .iter()
+        .chain(&eager_output)
+        .all(|x| x.is_finite()));
     let max_diff = graph_output
         .iter()
         .zip(eager_output.iter())

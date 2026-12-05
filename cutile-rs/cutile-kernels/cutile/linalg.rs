@@ -154,7 +154,7 @@ pub mod kernels {
         }
     }
 
-    /// Accumulate a matrix-vector product into an existing FP32 vector.
+    /// Write `out = w @ x[0]`, overwriting the output on each launch.
     #[cutile::entry(deny_in_kernel_checks = true)]
     pub fn matvec<const BN: i32, const BK: i32, const K: i32>(
         out: &mut Tensor<f32, { [BN] }>,
@@ -187,8 +187,7 @@ pub mod kernels {
             acc = acc + tw * tx.broadcast(shape![BN, BK]);
         }
         let sum: Tile<f32, { [BN] }> = reduce_sum(acc, 1i32);
-        let result = out.load() + sum;
-        out.store(result);
+        out.store(sum);
     }
 
     /// Fused FP32 `ReLU((X @ W0) @ w1)` for a small square hidden layer.

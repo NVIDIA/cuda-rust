@@ -60,8 +60,9 @@ use cutile_kernels::cutile::rowwise::kernels::rms_norm;
 
 ### Model State
 
-Weights are shared across all forward calls. Buffers are pre-allocated once
-and reused every token — the graph replays into the same memory:
+Weights are shared across all forward calls. The graph reuses the same buffers
+for every token. Each projection overwrites its output so the previous token's
+values cannot enter the next matrix-vector product.
 
 ```rust
 struct LayerWeights {

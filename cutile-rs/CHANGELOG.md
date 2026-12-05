@@ -26,7 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   including split-K prefill. Existing contiguous entry signatures are unchanged.
 - Add experimental FP16 GEMM, causal attention and routed MoE variants with
   shared host examples, correctness coverage and optimization guidance.
-
+- Add `cutile_kernels::sort` with the tile-level `rank_by_key_probe` and
+  stable `sort_by_key` kernels for small keys (#1658): a one-hot `[N, K]`
+  prefix sum ranks each element within its key, and the sort composes that
+  with an exclusive scan of the per-key counts and a pointer-tile scatter.
+  A `rank_by_key_loop` variant computes the same ranks with one scan per
+  key value for larger `K`, with an opt-in A/B benchmark comparing the two.
 - Add opt-in B200 profiles to the fused QKV and NVFP4 MoE examples. Add public
   CTK 13.5 setup instructions, explicit large MoE fixture selection, focused
   correctness runs and raw timing samples; retain the original default profiles.
@@ -79,7 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
-
+- `scan_sum` and `scan` now emit the caller's `dim` and `identity`; both were
+  silently hardcoded to zero, so scans along any non-leading dimension of a
+  multi-dimensional tile computed the wrong axis. The closure `reduce` form
+  still reduces along dimension 0 only; the `reduce_*` intrinsics were
+  unaffected.
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.
 - Update the optional `cuda-tile-rs` bindings and `cuda-tile-translate` build

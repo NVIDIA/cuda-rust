@@ -194,6 +194,10 @@ run_gpu_step \
     gpu_test tile cutile warmup_suite
 
 run_gpu_step \
+    "cutile GPU launch-site cache tests" \
+    gpu_test tile cutile launch_site_suite
+
+run_gpu_step \
     "cutile GPU aggregate tests" \
     gpu_test tile cutile gpu
 

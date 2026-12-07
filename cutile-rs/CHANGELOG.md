@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### 0.5.1 release branch
+
+- The cuTile Rust and shared host crates move together to 0.5.1. Their manifests
+  and lockfiles now refer to the matching crate versions.
+
+### Changes on main since 0.5.0
+
+The following changes are on the development branch only as of
+[`31fdcbcd1`](https://github.com/NVIDIA/cuda-rust/compare/e706cab335828f6be1a6d5990e7a9c2ce08e1cb0...31fdcbcd16d4670375e10a9020dea36d8a176618).
+
+#### Bug fixes
+
+- The Tile IR bytecode reader rejects oversized section lengths and overflowing
+  variable-length integers. Malformed input could previously panic or decode
+  to a smaller value.
+- Multidimensional masked pointer loads broadcast scalar padding to the correct
+  shape. The fused QKV kernel keeps masked slot addresses in bounds on partial
+  row tiles.
+- Repeating a default tile library on a launch, or naming the same library
+  through an equivalent path, now reuses the cached kernel module and its
+  globals.
+- Registering the same device twice in `cuda-async` preserves the original
+  context and streams when the second registration fails.
+- On Windows MSVC, the generated bindings use the unsigned types expected by
+  the host crates for nine non-negative CUDA enums.
+- Generated cuTile modules suppress host-only Rust warnings that could fail
+  builds with strict lints.
+
+#### Kernels, APIs and tools
+
+- `cutile-kernels` adds reusable fused QKV and NVFP4 MoE kernels, persistent
+  RMSNorm, split-K attention prefill and merge, and FP16 GEMM, causal attention
+  and routed MoE variants. FP16-output GEMM keeps its operands in FP16 and
+  accumulates in FP32. Strided prefill accepts independent K and V head strides.
+- The fused QKV and NVFP4 MoE examples add opt-in B200 launch profiles. The
+  examples expose focused correctness runs, raw timing samples and a larger
+  MoE fixture.
+- The `experimental-tune` feature adds parallel CPU compilation and lets a
+  launch reuse an in-flight compilation. Tuning under a time budget can screen
+  candidates, confirm finalists against the incumbent and select candidates
+  with a Gaussian-process Bayesian optimizer.
+- Foreign tile-library calls accept global device pointers.
+  `subtensor_mut_ptr()` computes the current block's writable address using
+  64-bit offsets. Callers must ensure writes stay in bounds.
+  `TileKernel::add_tile_libraries` appends providers to a launch while
+  preserving its other compile options.
+- `cuda-core` exposes `Function::set_max_dynamic_shared_memory_bytes` so
+  callers can opt a loaded function into a larger dynamic shared-memory limit.
+- The optional `cuda-tile-rs` bindings and `cuda-tile-translate` build target
+  public Tile IR 13.5.
+- The Tile workspace moves to 0.6.0 on main for a **breaking API change**. It
+  removes the unsupported `cutile::tileir::load_view_tko_valid_check`. Callers
+  that previously passed `false` can use `cutile::core::load_view_raw` and
+  omit the final boolean argument.
+
+#### Documentation and tests
+
+- The book links to the tile-library catalog and the CUDA Oxide export example,
+  explains bytecode version selection and the separate SIMT preview gate, and
+  documents CUDA graph replay safety. The host multicast tests point to the
+  `nvls_all_reduce` example.
+- CI adds public CUDA Toolkit 13.5.0 alongside the baseline toolkits, builds
+  tile-library fixtures from source and moves the cuTile setup action to
+  `.github/actions/setup-cutile-rs`.
+- Concurrency tests use explicit synchronization, the buffer ownership test
+  waits for event retirement, and the module-global persistence test is
+  isolated from concurrent cache eviction.
+
 ## [0.5.0] - 2026-11-04
 
 CUDA 13.5 tile-library calls and GPU communication, a shared Tile/SIMT host

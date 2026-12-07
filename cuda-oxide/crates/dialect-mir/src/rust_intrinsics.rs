@@ -90,6 +90,13 @@ pub const CALLEE_FREM_FAST: &str = placeholder!("frem_fast");
 /// no device semantics and is dropped.
 pub const CALLEE_SELECT_UNPREDICTABLE: &str = placeholder!("select_unpredictable");
 
+/// Placeholder call used for `core::intrinsics::black_box`.
+///
+/// Backs `core::hint::black_box`, which inhibits compiler optimizations such as
+/// constant folding, dead-code elimination, and floating-point FMA contraction
+/// across its argument without emitting a hardware barrier instruction.
+pub const CALLEE_BLACK_BOX: &str = placeholder!("black_box");
+
 /// Return whether `callee` is one of the exact internal Rust-intrinsic
 /// placeholders understood by MIR lowering.
 ///
@@ -115,6 +122,7 @@ pub fn is_known_placeholder(callee: &str) -> bool {
                 | CALLEE_FLOAT_TO_INT_UNCHECKED
                 | CALLEE_CARRYING_MUL_ADD
                 | CALLEE_SELECT_UNPREDICTABLE
+                | CALLEE_BLACK_BOX
         )
 }
 
@@ -351,6 +359,7 @@ mod tests {
         CALLEE_FDIV_FAST,
         CALLEE_FREM_FAST,
         CALLEE_SELECT_UNPREDICTABLE,
+        CALLEE_BLACK_BOX,
         "__cuda_oxide_rust_intrinsic_unknown",
         "__nv_sinf",
     ];
@@ -442,6 +451,7 @@ mod tests {
             CALLEE_FLOAT_TO_INT_UNCHECKED,
             CALLEE_CARRYING_MUL_ADD,
             CALLEE_SELECT_UNPREDICTABLE,
+            CALLEE_BLACK_BOX,
             "__cuda_oxide_rust_intrinsic_unknown",
             "__nv_sinf",
             "user_crate::my_float_helper",

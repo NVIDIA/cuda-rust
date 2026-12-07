@@ -3051,6 +3051,37 @@ fn try_dispatch_intrinsic(
                 loc,
             )?))
         }
+        "core::intrinsics::black_box" | "std::intrinsics::black_box" => {
+            // `core::hint::black_box(x)` is an opaque identity optimization
+            // barrier. Emit a polymorphic placeholder call; mir-lower handles
+            // zero-sized types as a no-op, register-class scalars and pointers
+            // via register-tied empty side-effecting inline assembly, and
+            // aggregates via a stack-slot barrier.
+            if args.len() != 1 {
+                return input_err!(
+                    loc,
+                    TranslationErr::unsupported(
+                        "black_box intrinsic requires exactly one operand".to_string()
+                    )
+                );
+            }
+            let return_type = types::translate_destination_type(ctx, body, destination, &loc)?;
+            Ok(Some(helpers::emit_function_call(
+                ctx,
+                body,
+                dialect_mir::rust_intrinsics::CALLEE_BLACK_BOX,
+                args,
+                destination,
+                return_type,
+                None,
+                target,
+                block_ptr,
+                prev_op,
+                value_map,
+                block_map,
+                loc,
+            )?))
+        }
         "core::intrinsics::volatile_load" | "std::intrinsics::volatile_load" => {
             Ok(Some(intrinsics::memory::emit_volatile_load(
                 ctx,

@@ -266,6 +266,10 @@ pub fn convert(
         return convert_rust_select_unpredictable(ctx, rewriter, op);
     }
 
+    if callee_name == rust_intrinsics::CALLEE_BLACK_BOX {
+        return super::black_box::convert_rust_black_box(ctx, rewriter, op);
+    }
+
     let callee_ident: pliron::identifier::Identifier = {
         let resolved_name = resolve_device_extern_symbol(&callee_name);
 

@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-async"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "cuda-bindings",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-bindings"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bindgen 0.72.1",
  "libloading",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-core-derive"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -529,11 +529,11 @@ dependencies = [
 
 [[package]]
 name = "cuda-repr"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "cuda-tile-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bindgen 0.71.1",
  "cmake",
@@ -541,7 +541,7 @@ dependencies = [
 
 [[package]]
 name = "cutile"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-benchmarks"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "cuda-async",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-compiler"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-examples"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "candle-core",
  "candle-nn",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-ir"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "half",
  "indexmap",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-kernels"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "cutile",
  "cutile-compiler",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "cutile-macro"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "convert_case",
  "cutile-compiler",

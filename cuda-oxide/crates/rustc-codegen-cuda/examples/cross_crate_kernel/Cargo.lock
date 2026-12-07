@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-bindings"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bindgen",
  "libloading",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-core-derive"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "cuda-repr"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "cuda-target-spec"

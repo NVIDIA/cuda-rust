@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   to a smaller value.
 - Masked pointer loads broadcast scalar padding to the correct shape for
   multidimensional tiles.
+- Repeating a default tile library on a launch, or naming the same library
+  through an equivalent path, reuses the cached kernel module and its globals.
 - Registering the same device twice in `cuda-async` preserves the original
   context and streams when the second registration fails.
 - Generated cuTile modules suppress host-only Rust warnings that could fail
@@ -36,9 +38,6 @@ The following changes are on the development branch only as of
 
 - The fused QKV kernel keeps masked slot addresses in bounds on partial row
   tiles.
-- Repeating a default tile library on a launch, or naming the same library
-  through an equivalent path, now reuses the cached kernel module and its
-  globals.
 - On Windows MSVC, the generated bindings use the unsigned types expected by
   the host crates for nine non-negative CUDA enums.
 

@@ -22,8 +22,10 @@ use cutile_compiler::specialization::{DivHint, SpecializationBits};
 use cutile_compiler::tile_library::{default_tile_libraries_generation, TileLibrarySnapshot};
 use dashmap::DashMap;
 use once_cell::sync::OnceCell;
+use std::borrow::Cow;
 use std::fs;
 use std::future::IntoFuture;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -111,7 +113,7 @@ pub type ModuleAstFn = fn() -> Module;
 /// calls changes the cubin without changing this field. Within a process this is
 /// harmless, since a rebuild restarts it; it is why the on-disk cache keys on the
 /// serialized bytecode rather than on this struct.
-#[derive(Debug, Eq, PartialEq, Hash, Clone)]
+#[derive(Debug, Clone)]
 pub struct TileFunctionKey {
     bytecode_override: Option<std::ffi::OsString>,
     module_name: String,
@@ -121,6 +123,7 @@ pub struct TileFunctionKey {
     pub spec_args: Vec<(String, SpecializationBits)>,
     pub scalar_hints: Vec<(String, DivHint)>,
     pub grid: Option<(u32, u32, u32)>,
+    /// On resolved launches these options include both default and per-launch libraries.
     pub compile_options: CompileOptions,
     source_hash: String,
     device_id: usize,
@@ -245,6 +248,55 @@ impl TileFunctionKeyBuilder {
 }
 
 impl TileFunctionKey {
+    /// Equality and hashing use the digest of the resolved tile libraries.
+    /// Keep the original specs in the public options so callers can reuse them.
+    /// Keys without a digest still distinguish unresolved library requests.
+    fn cache_identity(&self) -> impl Eq + Hash + '_ {
+        // Destructure the whole key so a new field must be considered here.
+        let Self {
+            bytecode_override,
+            module_name,
+            function_name,
+            function_generics,
+            stride_args,
+            spec_args,
+            scalar_hints,
+            grid,
+            compile_options,
+            source_hash,
+            device_id,
+            gpu_name,
+            compiler_version,
+            tileiras_fingerprint,
+            tile_libraries_digest,
+        } = self;
+        let options = if tile_libraries_digest.is_some() {
+            Cow::Owned(CompileOptions {
+                tile_libraries: Vec::new(),
+                ..*compile_options
+            })
+        } else {
+            Cow::Borrowed(compile_options)
+        };
+        (
+            (
+                bytecode_override,
+                module_name,
+                function_name,
+                function_generics,
+            ),
+            (stride_args, spec_args, scalar_hints, grid, options),
+            (
+                source_hash,
+                device_id,
+                gpu_name,
+                compiler_version,
+                tileiras_fingerprint,
+                tile_libraries_digest,
+            ),
+        )
+    }
+
     /// The kernel's module name.
     pub fn module_name(&self) -> &str {
         &self.module_name
@@ -277,6 +329,20 @@ impl TileFunctionKey {
             tileiras_fingerprint: String::new(),
             tile_libraries_digest: None,
         }
+    }
+}
+
+impl PartialEq for TileFunctionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cache_identity() == other.cache_identity()
+    }
+}
+
+impl Eq for TileFunctionKey {}
+
+impl Hash for TileFunctionKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.cache_identity().hash(state);
     }
 }
 

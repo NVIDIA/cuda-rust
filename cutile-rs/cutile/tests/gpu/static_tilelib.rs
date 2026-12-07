@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+#[path = "../support/temp_dir.rs"]
+mod temp_dir;
+
 /// The built `test_lib.tilelib`, once [`test_tilelib_available`] built it.
 static TILELIB: OnceLock<PathBuf> = OnceLock::new();
 
@@ -633,6 +636,68 @@ fn a_kernel_without_foreign_calls_ignores_library_files() -> Result<(), Error> {
     Ok(())
 }
 
+/// Resolves the launch's in-memory key from library files without compiling the kernel.
+fn no_library_key(libraries: &[&Path]) -> cutile::tile_kernel::TileFunctionKey {
+    let options = libraries
+        .iter()
+        .fold(CompileOptions::new(), |options, path| {
+            options.tile_library(TileLibrarySpec::new(*path))
+        });
+    kernels::no_library_kernel(api::meta::<f32>(&[32]).partition([32]))
+        .compile_options(options)
+        .l1_cache_key()
+        .expect("L1 key")
+}
+
+/// Duplicates, equivalent paths and reordered libraries produce the same key.
+/// Adding or rebuilding a library changes it.
+#[test]
+fn one_set_of_tile_libraries_is_one_cache_key() -> Result<(), Error> {
+    let _lock = crate::common::cache_test_lock();
+    let scratch = temp_dir::TempDir::new("cutile_tilelib_key");
+    let dir = scratch.path();
+    let a = dir.join("a.tilelib");
+    let b = dir.join("b.tilelib");
+    std::fs::write(&a, b"library a").unwrap();
+    std::fs::write(&b, b"library b").unwrap();
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let alias = sub.join("..").join("a.tilelib");
+
+    let one = no_library_key(&[&a]);
+    assert_eq!(no_library_key(&[&a, &a]), one, "a duplicated library");
+    assert_eq!(
+        no_library_key(&[&alias]),
+        one,
+        "another path to the library"
+    );
+    assert_eq!(
+        no_library_key(&[&a, &b]),
+        no_library_key(&[&b, &a]),
+        "the libraries' order"
+    );
+    assert!(
+        one.compile_options
+            .tile_libraries
+            .contains(&TileLibrarySpec::new(&a)),
+        "the launch options remain available on the key"
+    );
+
+    let mut different_hint = one.clone();
+    different_hint.compile_options.occupancy = Some(2);
+    assert_ne!(different_hint, one, "a different compiler hint");
+    assert_ne!(
+        no_library_key(&[&dir.join("missing.tilelib")]),
+        no_library_key(&[]),
+        "an unresolved library"
+    );
+    assert_ne!(no_library_key(&[]), one, "no library");
+    assert_ne!(no_library_key(&[&a, &b]), one, "one more library");
+    std::fs::write(&a, b"library a, rebuilt").unwrap();
+    assert_ne!(no_library_key(&[&a]), one, "a rebuilt library");
+    Ok(())
+}
+
 /// Runs `launch` while another thread replaces `library` every millisecond
 /// with `contents(n)` for the `n`th write; the rename keeps each file whole.
 /// Returns its result and asserts that the library was replaced during it.
@@ -833,7 +898,14 @@ fn global_accesses_after_a_foreign_call_execute() -> Result<(), Error> {
     // The counter lives in the loaded module. Keep other tests from evicting
     // that module between launches.
     let _guard = crate::common::cache_test_lock();
+    let _restore = RestoreDefaultTileLibraries::save();
+    cutile::tile_kernel::set_default_tile_libraries([]);
     for launch in 0..2i32 {
+        if launch == 1 {
+            // The explicit library also becomes a default. Its module must
+            // still contain the counter incremented by the first launch.
+            cutile::tile_kernel::set_default_tile_libraries([tilelib()]);
+        }
         let x = api::copy_host_vec_to_device(&Arc::new(iota()))
             .sync()?
             .partition([32]);

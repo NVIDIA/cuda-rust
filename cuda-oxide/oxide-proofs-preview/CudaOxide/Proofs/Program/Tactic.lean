@@ -327,6 +327,185 @@ theorem mul_row_gap_comm_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
   simpa only [Nat.mul_comm width r₁, Nat.mul_comm width r₂] using
     (mul_row_gap_of_lt h : r₁ * width + width ≤ r₂ * width)
 
+/-- Crossed product form of `mul_row_gap_of_lt` for a right-side row stride. -/
+theorem mul_row_gap_cross_of_lt {r₁ r₂ width : Nat} (h : r₁ < r₂) :
+    r₁ * width + width ≤ width * r₂ := by
+  calc
+    r₁ * width + width ≤ r₂ * width := mul_row_gap_of_lt h
+    _ = width * r₂ := Nat.mul_comm r₂ width
+
+/-- Bound a row extent when the index stride does not exceed the logical width. -/
+theorem nat_mul_extent_of_factor_le {stride width height len : Nat}
+    (hstride : stride ≤ width) (hbound : width * height ≤ len) :
+    height * stride ≤ len := by
+  calc
+    height * stride ≤ height * width := Nat.mul_le_mul_left height hstride
+    _ = width * height := Nat.mul_comm height width
+    _ ≤ len := hbound
+
+/-- Commute the factors in a product bound. -/
+theorem nat_mul_bound_comm {a b len : Nat} (hbound : a * b ≤ len) :
+    b * a ≤ len := by
+  simpa [Nat.mul_comm] using hbound
+
+/-- Convert the padded-width contract into a bound for a ceil-half row stride. -/
+theorem nat_mul_half_extent_bound {width height len : Nat}
+    (hbound : (width + 1) * height ≤ 2 * len) :
+    height * ((width + 1) / 2) ≤ len := by
+  have hdiv : 2 * ((width + 1) / 2) ≤ width + 1 := by omega
+  have hscaled : 2 * (height * ((width + 1) / 2)) ≤ (width + 1) * height := by
+    calc
+      2 * (height * ((width + 1) / 2)) = height * (2 * ((width + 1) / 2)) := by ac_rfl
+      _ ≤ height * (width + 1) := Nat.mul_le_mul_left height hdiv
+      _ = (width + 1) * height := Nat.mul_comm height (width + 1)
+  omega
+
+theorem nat_mul_wrapped_half_extent_bound {width height len : Nat}
+    (hbound : (width + 1) * height ≤ 2 * len)
+    (hwidth : width + 1 < 2^64) :
+    height * (((width + 1) % 2^64) / 2) ≤ len := by
+  rw [Nat.mod_eq_of_lt hwidth]
+  exact nat_mul_half_extent_bound hbound
+
+/-- Bound a word-wrapped half-stride index under the padded-width contract. -/
+private theorem checkerboard_half_index_oob_bound
+    {row col width height len : Nat}
+    (hrow : row < height) (hcol : col < width)
+    (hlen : len < 2^64)
+    (hbound : (width + 1) * height ≤ 2 * len) :
+    ((row * ((width + 1) / 2) % 2^64 + col / 2) % 2^64) < len := by
+  let stride := (width + 1) / 2
+  have hExtent : height * stride ≤ len :=
+    nat_mul_half_extent_bound (by simpa [stride] using hbound)
+  have hcolHalf : col / 2 < stride := by
+    dsimp [stride]
+    omega
+  have hrowProduct : row * stride < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow (by omega : 0 < stride)
+    have hmul' : row * stride < height * stride := hmul
+    omega
+  have hindex : row * stride + col / 2 < len := by
+    have hstep : row + 1 ≤ height := by omega
+    have hrowGap : row * stride + stride ≤ height * stride := by
+      calc
+        row * stride + stride = (row + 1) * stride := by
+          rw [Nat.add_mul, Nat.one_mul]
+        _ = stride * (row + 1) := Nat.mul_comm _ _
+        _ ≤ stride * height := Nat.mul_le_mul_left stride hstep
+        _ = height * stride := Nat.mul_comm _ _
+    omega
+  rw [Nat.mod_eq_of_lt hrowProduct, Nat.mod_eq_of_lt (by omega : row * stride + col / 2 < 2^64)]
+  exact hindex
+
+/-- Bound a half-stride index from an explicit stride and row-extent bound. -/
+private theorem checkerboard_stride_index_oob_bound
+    {row col stride height len : Nat}
+    (hrow : row < height) (hcolHalf : col / 2 < stride)
+    (hlen : len < 2^64)
+    (hbound : height * stride ≤ len) :
+    ((row * stride % 2^64 + col / 2) % 2^64) < len := by
+  have hrowProduct : row * stride < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow (by omega : 0 < stride)
+    have hmul' : row * stride < height * stride := hmul
+    omega
+  have hindex : row * stride + col / 2 < len := by
+    have hstep : row + 1 ≤ height := by omega
+    have hrowGap : row * stride + stride ≤ height * stride := by
+      calc
+        row * stride + stride = (row + 1) * stride := by
+          rw [Nat.add_mul, Nat.one_mul]
+        _ = stride * (row + 1) := Nat.mul_comm _ _
+        _ ≤ stride * height := Nat.mul_le_mul_left stride hstep
+        _ = height * stride := Nat.mul_comm _ _
+    omega
+  rw [Nat.mod_eq_of_lt hrowProduct, Nat.mod_eq_of_lt (by omega : row * stride + col / 2 < 2^64)]
+  exact hindex
+
+/-- Bound a wrapped half-stride index using the ordinary width-times-height contract. -/
+private theorem checkerboard_half_index_oob_product
+    {row col width height len : Nat}
+    (hrow : row < height) (hcol : col < width)
+    (hlen : len < 2^64) (hwidth : width + 1 < 2^64)
+    (hbound : width * height ≤ len) :
+    ((row * (((width + 1) % 2^64) / 2) % 2^64 + col / 2) % 2^64) < len := by
+  rw [Nat.mod_eq_of_lt hwidth]
+  let stride := (width + 1) / 2
+  have hstride : stride ≤ width := by
+    dsimp [stride]
+    omega
+  have hExtent : height * stride ≤ len :=
+    nat_mul_extent_of_factor_le hstride hbound
+  have hcolHalf : col / 2 < stride := by
+    dsimp [stride]
+    omega
+  simpa [stride] using
+    (checkerboard_stride_index_oob_bound hrow hcolHalf hlen hExtent)
+
+/-- Include the zero-stride wrap case when `width + 1` is a word-sized overflow. -/
+private theorem checkerboard_half_index_oob_product_word
+    {row col width height len : Nat}
+    (hrow : row < height) (hcol : col < width)
+    (hlen : len < 2^64) (hbound : width * height ≤ len) :
+    ((row * (((width + 1) % 2^64) / 2) % 2^64 + (col % 2^64) / 2) % 2^64) < len := by
+  have hheight : 0 < height := by omega
+  have hwidthLe : width ≤ len := by
+    have hmul := Nat.mul_le_mul_left width hheight
+    simp only [Nat.mul_one] at hmul
+    omega
+  have hcolWord : col % 2^64 = col := Nat.mod_eq_of_lt (by omega)
+  rw [hcolWord]
+  have hwidthLt : width < 2^64 := by omega
+  by_cases hplus : width + 1 < 2^64
+  · exact checkerboard_half_index_oob_product hrow hcol hlen hplus hbound
+  · have hplusEq : width + 1 = 2^64 := by omega
+    have hcolHalf : col / 2 < len := by omega
+    have hcolHalfWord : col / 2 < 2^64 := by omega
+    have hwrapped : (width + 1) % 2^64 = 0 := by
+      calc
+        (width + 1) % 2^64 = (2^64) % 2^64 := by rw [hplusEq]
+        _ = 0 := Nat.mod_self _
+    rw [hwrapped]
+    simp only [Nat.zero_div, Nat.mul_zero, Nat.zero_mod, Nat.zero_add]
+    rw [Nat.mod_eq_of_lt hcolHalfWord]
+    exact hcolHalf
+
+/-- Preserve the word-wrapped ceil-half stride used by MIR indices. -/
+private theorem checkerboard_half_index_oob_word
+    {row col width height len : Nat}
+    (hrow : row < height) (hcol : col < width)
+    (hlen : len < 2^64)
+    (hwidth : width + 1 < 2^64)
+    (hbound : (width + 1) * height ≤ 2 * len) :
+    ((row * (((width + 1) % 2^64) / 2) % 2^64 + (col % 2^64) / 2) % 2^64) < len := by
+  have hcolWord : col % 2^64 = col := Nat.mod_eq_of_lt (by omega)
+  rw [Nat.mod_eq_of_lt hwidth, hcolWord]
+  exact checkerboard_half_index_oob_bound hrow hcol hlen hbound
+
+/-- Prove the wrapped ceil-half index from the equivalent explicit half-stride contract. -/
+private theorem checkerboard_half_index_oob_div2
+    {row col width height len half : Nat}
+    (hrow : row < height) (hcol : col < width)
+    (hlen : len < 2^64) (hlenSmall : len ≤ 2^63 - 1)
+    (hlower : width ≤ 2 * half) (hupper : 2 * half < width + 2)
+    (hbound : half * height ≤ len) :
+    ((row * (((width + 1) % 2^64) / 2) % 2^64 + (col % 2^64) / 2) % 2^64) < len := by
+  have hstride : (width + 1) / 2 = half := by omega
+  have hcolHalf : col / 2 < half := by omega
+  have hheight : 1 ≤ height := by omega
+  have hhalfLe : half ≤ len := by
+    calc
+      half = half * 1 := by omega
+      _ ≤ half * height := Nat.mul_le_mul_left half hheight
+      _ ≤ len := hbound
+  have hwidth : width + 1 < 2^64 := by omega
+  have hExtent : height * half ≤ len := by
+    calc
+      height * half = half * height := Nat.mul_comm _ _
+      _ ≤ len := hbound
+  have hcolWord : col % 2^64 = col := Nat.mod_eq_of_lt (by omega)
+  rw [Nat.mod_eq_of_lt hwidth, hcolWord, hstride]
+  exact checkerboard_stride_index_oob_bound hrow hcolHalf hlen hExtent
+
 /-- A row's largest half-index is below the next row's first half-index. -/
 theorem nat_mul_div_half_row_gap {r₁ r₂ width y : Nat}
     (hrow : r₁ < r₂) (hy : y < width) :
@@ -397,6 +576,177 @@ theorem row_major_index_injective {row₁ col₁ row₂ col₂ width : Nat}
       subst row₂
       have hcol : col₁ = col₂ := by omega
       exact ⟨rfl, hcol⟩
+
+/-- A word-wrapped row-major index is injective within a bounded rectangle. -/
+private theorem row_major_word_index_injective
+    {row₁ col₁ row₂ col₂ width height : Nat}
+    (hrow₁ : row₁ < height) (hrow₂ : row₂ < height)
+    (hcol₁ : col₁ < width) (hcol₂ : col₂ < width)
+    (hprod : width * height ≤ 2^63 - 1)
+    (hidx :
+      ((row₁ * width % 2^64 + col₁) % 2^64) =
+      ((row₂ * width % 2^64 + col₂) % 2^64)) :
+    row₁ = row₂ ∧ col₁ = col₂ := by
+  have hwidth : 0 < width := by omega
+  have hrowProduct₁ : row₁ * width < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow₁ hwidth
+    have hmul' : row₁ * width < width * height := by
+      simpa [Nat.mul_comm] using hmul
+    omega
+  have hrowProduct₂ : row₂ * width < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow₂ hwidth
+    have hmul' : row₂ * width < width * height := by
+      simpa [Nat.mul_comm] using hmul
+    omega
+  have hindex₁ : row₁ * width + col₁ < 2^64 := by
+    have hbound : row₁ * width + width ≤ width * height := by
+      have hstep : row₁ + 1 ≤ height := by omega
+      calc
+        row₁ * width + width = (row₁ + 1) * width := by
+          rw [Nat.add_mul, Nat.one_mul]
+        _ = width * (row₁ + 1) := Nat.mul_comm _ _
+        _ ≤ width * height := Nat.mul_le_mul_left width hstep
+    omega
+  have hindex₂ : row₂ * width + col₂ < 2^64 := by
+    have hbound : row₂ * width + width ≤ width * height := by
+      have hstep : row₂ + 1 ≤ height := by omega
+      calc
+        row₂ * width + width = (row₂ + 1) * width := by
+          rw [Nat.add_mul, Nat.one_mul]
+        _ = width * (row₂ + 1) := Nat.mul_comm _ _
+        _ ≤ width * height := Nat.mul_le_mul_left width hstep
+    omega
+  simp only [Nat.mod_eq_of_lt hrowProduct₁, Nat.mod_eq_of_lt hrowProduct₂,
+    Nat.mod_eq_of_lt hindex₁, Nat.mod_eq_of_lt hindex₂] at hidx
+  exact row_major_index_injective hcol₁ hcol₂ hidx
+
+/-- A half-column row-major index is injective on checkerboard cells. -/
+theorem checkerboard_half_index_injective {row₁ col₁ row₂ col₂ stride : Nat}
+    (hcol₁ : col₁ / 2 < stride) (hcol₂ : col₂ / 2 < stride)
+    (hpar : (row₁ + col₁) % 2 = (row₂ + col₂) % 2)
+    (hidx : row₁ * stride + col₁ / 2 = row₂ * stride + col₂ / 2) :
+    row₁ = row₂ ∧ col₁ = col₂ := by
+  have hinj := row_major_index_injective hcol₁ hcol₂ hidx
+  obtain ⟨hrow, hhalf⟩ := hinj
+  subst row₂
+  have hrem : col₁ % 2 = col₂ % 2 := by omega
+  constructor
+  · rfl
+  · omega
+
+/-- Bound a row-plus-column sum when its rectangular half-stride extent fits. -/
+private theorem checkerboard_half_sum_lt_word {row col stride height : Nat}
+    (hrow : row < height) (hcol : col < 2 * stride)
+    (hstride : 0 < stride) (hheight : 0 < height)
+    (hprod : height * stride ≤ 2^63 - 1) :
+    row + col < 2^64 := by
+  by_cases hheightOne : height = 1
+  · have hrowZero : row = 0 := by omega
+    have hstrideBound : stride ≤ 2^63 - 1 := by simpa [hheightOne] using hprod
+    omega
+  · have hheightTwo : 2 ≤ height := by omega
+    have hheightBound : height ≤ height * stride := by
+      have h := Nat.mul_le_mul_left height (by omega : 1 ≤ stride)
+      simpa using h
+    have hstrideDouble : 2 * stride ≤ height * stride :=
+      Nat.mul_le_mul_right stride hheightTwo
+    omega
+
+/-- Bound the wrapped row-major half-column index by its rectangular extent. -/
+private theorem checkerboard_half_index_lt_word {row col stride height : Nat}
+    (hrow : row < height) (hcol : col < 2 * stride)
+    (hprod : height * stride ≤ 2^63 - 1) :
+    row * stride + col / 2 < 2^64 := by
+  have hstep : row + 1 ≤ height := by omega
+  have hmul := Nat.mul_le_mul_right stride hstep
+  have hgap : row * stride + stride ≤ height * stride := by
+    simpa [Nat.add_mul, Nat.one_mul] using hmul
+  have hhalf : col / 2 < stride := by omega
+  omega
+
+/-- Positivity of a half-stride follows from a positive full width bounded by twice it. -/
+private theorem checkerboard_stride_pos_of_width {width stride : Nat}
+    (hwidth : 0 < width) (hbound : width ≤ 2 * stride) : 0 < stride := by omega
+
+/-- A product bound keeps the increment used by a ceil-half stride inside a machine word. -/
+private theorem checkerboard_width_succ_lt_word {width height : Nat}
+    (hheight : 0 < height) (hprod : width * height ≤ 2^63 - 1) :
+    width + 1 < 2^64 := by
+  have hwidth : width ≤ width * height := by
+    have h := Nat.mul_le_mul_left width (by omega : 1 ≤ height)
+    simpa using h
+  omega
+
+/-- Convert a wrapped ceil-half expression into its full-width bound. -/
+private theorem checkerboard_width_le_double_wrapped_half {width numerator : Nat}
+    (hplus : numerator = width + 1) (hnumerator : numerator < 2^64) :
+    width ≤ 2 * ((numerator % 2^64) / 2) := by
+  rw [Nat.mod_eq_of_lt hnumerator, hplus]
+  omega
+
+/-- Transport a strict upper bound across an equality. -/
+private theorem checkerboard_lt_of_eq_right {a b c : Nat}
+    (hab : a = b) (hbc : b < c) : a < c := by omega
+
+/-- Reducing a word-wrapped sum modulo two preserves its parity. -/
+private theorem checkerboard_word_mod_parity (n : Nat) :
+    (n % 2^64) % 2 = n % 2 := by omega
+
+/-- The generated parity formula may reverse the two summands. -/
+private theorem checkerboard_word_mod_parity_add_comm (a b : Nat) :
+    ((a + b) % 2^64) % 2 = (b + a) % 2 := by
+  calc
+    ((a + b) % 2^64) % 2 = (a + b) % 2 :=
+      checkerboard_word_mod_parity (a + b)
+    _ = (b + a) % 2 := by rw [Nat.add_comm]
+
+/-- Reversing the checkerboard summands also preserves the wrapped parity form. -/
+private theorem checkerboard_word_mod_parity_add_comm_wrapped (a b : Nat) :
+    ((a + b) % 2^64) % 2 = ((b + a) % 2^64) % 2 := by omega
+
+/-- Transport nonzeroness through an equality. -/
+private theorem checkerboard_ne_zero_of_eq {a b : Nat}
+    (hab : a = b) (hb : b ≠ 0) : a ≠ 0 := by omega
+
+private theorem checkerboard_ne_zero_of_zero_ne {a : Nat}
+    (ha : 0 ≠ a) : a ≠ 0 := by omega
+
+/-- Reorient a product bound for the checkerboard injectivity theorem. -/
+private theorem checkerboard_mul_comm_le {a b limit : Nat}
+    (hbound : a * b ≤ limit) : b * a ≤ limit := by
+  simpa [Nat.mul_comm] using hbound
+
+/-- A wrapped half-column index is injective within a bounded checkerboard extent. -/
+theorem checkerboard_half_word_index_injective {row₁ col₁ row₂ col₂ stride height : Nat}
+    (hrow₁ : row₁ < height) (hrow₂ : row₂ < height)
+    (hcol₁ : col₁ < 2 * stride) (hcol₂ : col₂ < 2 * stride)
+    (hstride : 0 < stride) (hheight : 0 < height)
+    (hprod : height * stride ≤ 2^63 - 1)
+    (hpar : ((row₁ + col₁) % 2^64) % 2 =
+      ((row₂ + col₂) % 2^64) % 2)
+    (hidx :
+      ((row₁ * stride % 2^64 + col₁ / 2) % 2^64) =
+      ((row₂ * stride % 2^64 + col₂ / 2) % 2^64)) :
+    row₁ = row₂ ∧ col₁ = col₂ := by
+  have hsum₁ := checkerboard_half_sum_lt_word hrow₁ hcol₁ hstride hheight hprod
+  have hsum₂ := checkerboard_half_sum_lt_word hrow₂ hcol₂ hstride hheight hprod
+  have hhalf₁ : col₁ / 2 < stride := by omega
+  have hhalf₂ : col₂ / 2 < stride := by omega
+  have hindex₁ := checkerboard_half_index_lt_word hrow₁ hcol₁ hprod
+  have hindex₂ := checkerboard_half_index_lt_word hrow₂ hcol₂ hprod
+  have hrowProduct₁ : row₁ * stride < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow₁ hstride
+    omega
+  have hrowProduct₂ : row₂ * stride < 2^64 := by
+    have hmul := Nat.mul_lt_mul_of_pos_right hrow₂ hstride
+    omega
+  have hpar' : (row₁ + col₁) % 2 = (row₂ + col₂) % 2 := by
+    rw [Nat.mod_eq_of_lt hsum₁, Nat.mod_eq_of_lt hsum₂] at hpar
+    exact hpar
+  have hidx' := hidx
+  simp only [Nat.mod_eq_of_lt hrowProduct₁, Nat.mod_eq_of_lt hrowProduct₂,
+    Nat.mod_eq_of_lt hindex₁, Nat.mod_eq_of_lt hindex₂] at hidx'
+  exact checkerboard_half_index_injective hhalf₁ hhalf₂ hpar' hidx'
 
 /-- A nonzero remainder modulo two is the odd parity class. -/
 theorem nat_mod_two_ne_zero_eq_one {n : Nat} (h : n % 2 ≠ 0) : n % 2 = 1 := by
@@ -511,6 +861,11 @@ elab "mir_checkerboard" : tactic => withMainContext do
     let stride := stripWordMod stride
     let width ← addOne stride
     some (x, y, width)
+  let decodeHalfIndex (e : Expr) : Option (Expr × Expr × Expr) := do
+    let (rowProduct, colDiv) ← binaryArgs (stripWordMod e) ``Nat.add
+    let col ← divByTwo colDiv
+    let (row, stride) ← binaryArgs (stripWordMod rowProduct) ``Nat.mul
+    some (row, col, stripWordMod stride)
   let prove (prop : Expr) : TacticM (Option Expr) := do
     let directProof ← withMainContext do
       let mut found : Option Expr := none
@@ -590,10 +945,91 @@ elab "mir_checkerboard" : tactic => withMainContext do
               let args := ty.getAppArgs
               if (← isDefEq args[2]! middle) && (← isDefEq args[3]! limit) then
                 result? := some (← mkAppM ``Nat.le_trans #[lowerProof, decl.toExpr])
+    if result?.isNone then
+      for decl in (← getLCtx) do
+        if result?.isNone then
+          let ty ← whnfR (← instantiateMVars decl.type)
+          if ty.isAppOfArity ``LE.le 4 then
+            let args := ty.getAppArgs
+            let boundProduct := args[2]!
+            let boundLimit := args[3]!
+            if let some (left, right) := binaryArgs boundProduct ``Nat.mul then
+              let boundWidth? ←
+                if (← isDefEq right height) then pure (some (left, false))
+                else if (← isDefEq left height) then pure (some (right, true))
+                else pure none
+              if let some (boundWidth, reversed) := boundWidth? then
+                let hwidth ← prove (← mkAppM ``LE.le #[width, boundWidth])
+                if let some hwidth := hwidth then
+                  let hmul ← mkAppM ``Nat.mul_le_mul_right #[height, hwidth]
+                  let hboundProduct ←
+                    if reversed then
+                      mkAppM ``nat_mul_bound_comm #[decl.toExpr]
+                    else
+                      pure decl.toExpr
+                  let hbound ← mkAppM ``Nat.le_trans #[hmul, hboundProduct]
+                  let hlimit ←
+                    if ← isDefEq boundLimit limit then
+                      pure (some (← mkAppM ``Nat.le_refl #[limit]))
+                    else
+                      prove (← mkAppM ``LE.le #[boundLimit, limit])
+                  if let some hlimit := hlimit then
+                    result? := some (← mkAppM ``Nat.le_trans #[hbound, hlimit])
     pure result?
+  let provePaddedHalfProductBound (width height stride : Expr) :
+      TacticM (Option Expr) := withMainContext do
+    let limit := toExpr (2^63 - 1)
+    for decl in (← getLCtx) do
+      let ty ← whnfR (← instantiateMVars decl.type)
+      if ty.isAppOfArity ``LE.le 4 then
+        let args := ty.getAppArgs
+        let lhs := args[2]!
+        let rhs := args[3]!
+        let lhsParts := binaryArgs lhs ``Nat.mul
+        if let some (paddedWidth, boundHeight) := lhsParts then
+          if let some boundWidth := addOne paddedWidth then
+            if (← isDefEq boundWidth width) && (← isDefEq boundHeight height) then
+              let rhsParts := binaryArgs rhs ``Nat.mul
+              if let some (two, len) := rhsParts then
+                if ← isDefEq two (toExpr (2 : Nat)) then
+                  let widthPlusOne ← mkAppM ``Nat.add #[width, toExpr (1 : Nat)]
+                  let hwidth ← prove (← mkAppM ``LT.lt
+                    #[widthPlusOne, toExpr (2^64)])
+                  let hlen ← prove (← mkAppM ``LE.le #[len, limit])
+                  if let (some hwidth, some hlen) := (hwidth, hlen) then
+                    let extent ← mkAppM ``nat_mul_wrapped_half_extent_bound
+                      #[decl.toExpr, hwidth]
+                    let target ← mkAppM ``LE.le
+                      #[← mkAppM ``Nat.mul #[height, stride], len]
+                    if ← isDefEq (← inferType extent) target then
+                      let extentComm ← mkAppM ``nat_mul_bound_comm #[extent]
+                      return some (← mkAppM ``Nat.le_trans #[extentComm, hlen])
+    pure none
   let parityValueProof (parity input : Expr) : TacticM (Option (Nat × Expr)) := withMainContext do
     let zero := toExpr (0 : Nat)
     let one := toExpr (1 : Nat)
+    let rawInput := stripWordMod input
+    let rawParity ← mkAppM ``Nat.mod #[rawInput, toExpr (2 : Nat)]
+    let wrapParity ← mkAppOptM ``checkerboard_word_mod_parity #[some rawInput]
+    let reversedParity? ←
+      if let some (a, b) := binaryArgs rawInput ``Nat.add then
+        let reversedInput ← mkAppM ``Nat.add #[b, a]
+        let reversedParity ← mkAppM ``Nat.mod #[reversedInput, toExpr (2 : Nat)]
+        let reversedWrap ← mkAppOptM ``checkerboard_word_mod_parity_add_comm
+          #[some a, some b]
+        pure (some (reversedParity, reversedWrap))
+      else
+        pure none
+    let reversedWordParity? ←
+      if let some (a, b) := binaryArgs rawInput ``Nat.add then
+        let reversedInput ← mkAppM ``Nat.add #[b, a]
+        let reversedWordSum ← mkAppM ``HMod.hMod #[reversedInput, toExpr (2^64)]
+        let reversedWordParity ← mkAppM ``HMod.hMod #[reversedWordSum, toExpr (2 : Nat)]
+        let reversedWrap ← mkAppOptM ``checkerboard_word_mod_parity_add_comm_wrapped
+          #[some a, some b]
+        pure (some (reversedWordParity, reversedWrap))
+      else
+        pure none
     let mut nonzero? : Option Expr := none
     for decl in (← getLCtx) do
       let ty ← whnfR (← instantiateMVars decl.type)
@@ -607,6 +1043,50 @@ elab "mir_checkerboard" : tactic => withMainContext do
           return some (0, ← mkAppM ``Eq.symm #[decl.toExpr])
         if (← isDefEq args[2]! parity) && (← isDefEq args[1]! one) then
           return some (1, ← mkAppM ``Eq.symm #[decl.toExpr])
+        if (← isDefEq args[1]! rawParity) && (← isDefEq args[2]! zero) then
+          let proof ← mkAppM ``Eq.trans #[wrapParity, decl.toExpr]
+          return some (0, proof)
+        if (← isDefEq args[2]! rawParity) && (← isDefEq args[1]! zero) then
+          let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+          let proof ← mkAppM ``Eq.trans #[wrapParity, rawProof]
+          return some (0, proof)
+        if (← isDefEq args[1]! rawParity) && (← isDefEq args[2]! one) then
+          let proof ← mkAppM ``Eq.trans #[wrapParity, decl.toExpr]
+          return some (1, proof)
+        if (← isDefEq args[2]! rawParity) && (← isDefEq args[1]! one) then
+          let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+          let proof ← mkAppM ``Eq.trans #[wrapParity, rawProof]
+          return some (1, proof)
+        if let some (reversedWordParity, reversedWrap) := reversedWordParity? then
+          if (← isDefEq args[1]! reversedWordParity) && (← isDefEq args[2]! zero) then
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, decl.toExpr]
+            return some (0, proof)
+          if (← isDefEq args[2]! reversedWordParity) && (← isDefEq args[1]! zero) then
+            let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, rawProof]
+            return some (0, proof)
+          if (← isDefEq args[1]! reversedWordParity) && (← isDefEq args[2]! one) then
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, decl.toExpr]
+            return some (1, proof)
+          if (← isDefEq args[2]! reversedWordParity) && (← isDefEq args[1]! one) then
+            let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, rawProof]
+            return some (1, proof)
+        if let some (reversedParity, reversedWrap) := reversedParity? then
+          if (← isDefEq args[1]! reversedParity) && (← isDefEq args[2]! zero) then
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, decl.toExpr]
+            return some (0, proof)
+          if (← isDefEq args[2]! reversedParity) && (← isDefEq args[1]! zero) then
+            let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, rawProof]
+            return some (0, proof)
+          if (← isDefEq args[1]! reversedParity) && (← isDefEq args[2]! one) then
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, decl.toExpr]
+            return some (1, proof)
+          if (← isDefEq args[2]! reversedParity) && (← isDefEq args[1]! one) then
+            let rawProof ← mkAppM ``Eq.symm #[decl.toExpr]
+            let proof ← mkAppM ``Eq.trans #[reversedWrap, rawProof]
+            return some (1, proof)
       if ty.isAppOfArity ``Not 1 then
         let negated := ty.getAppArgs[0]!
         if negated.isAppOfArity ``Eq 3 then
@@ -615,11 +1095,182 @@ elab "mir_checkerboard" : tactic => withMainContext do
             nonzero? := some decl.toExpr
           if (← isDefEq args[2]! parity) && (← isDefEq args[1]! zero) then
             nonzero? := some decl.toExpr
+          if let some (reversedParity, reversedWrap) := reversedWordParity? then
+            if (← isDefEq args[1]! reversedParity) && (← isDefEq args[2]! zero) then
+              nonzero? := some (← mkAppOptM ``checkerboard_ne_zero_of_eq
+                #[some parity, some reversedParity, some reversedWrap, some decl.toExpr])
+            if (← isDefEq args[2]! reversedParity) && (← isDefEq args[1]! zero) then
+              let negatedProof ← mkAppOptM ``checkerboard_ne_zero_of_zero_ne
+                #[some reversedParity, some decl.toExpr]
+              nonzero? := some (← mkAppOptM ``checkerboard_ne_zero_of_eq
+                #[some parity, some reversedParity, some reversedWrap, some negatedProof])
+    for (value, numeral) in #[(0, zero), (1, one)] do
+      let proposition ← mkAppM ``Eq #[parity, numeral]
+      if let some proof ← prove proposition then
+        return some (value, proof)
     if let some proof := nonzero? then
       let oddProof ← mkAppOptM ``nat_mod_two_ne_zero_eq_one #[some input, some proof]
       return some (1, oddProof)
     pure none
   let mut result? : Option (Expr × Expr) := none
+  let ltArgs (ty : Expr) : Option (Expr × Expr) :=
+    if ty.isAppOfArity ``LT.lt 4 then
+      let args := ty.getAppArgs
+      some (args[2]!, args[3]!)
+    else if ty.isAppOfArity ``Nat.lt 2 then
+      let args := ty.getAppArgs
+      some (args[0]!, args[1]!)
+    else
+      none
+  for decl in (← getLCtx) do
+    if result?.isNone && !decl.isImplementationDetail then
+      let ty ← instantiateMVars decl.type
+      if ty.isAppOfArity ``Eq 3 then
+        let args := ty.getAppArgs
+        if let (some (row₁, col₁, stride₁), some (row₂, col₂, stride₂)) :=
+            (decodeHalfIndex args[1]!, decodeHalfIndex args[2]!) then
+          if ← isDefEq stride₁ stride₂ then
+            let half₁ ← mkAppM ``Nat.div #[col₁, toExpr (2 : Nat)]
+            let half₂ ← mkAppM ``Nat.div #[col₂, toExpr (2 : Nat)]
+            let mut extent? : Option (Expr × Expr × Expr) := none
+            for boundDecl in (← getLCtx) do
+              if extent?.isNone then
+                let boundTy ← whnfR (← instantiateMVars boundDecl.type)
+                if let some (lhs, height) := ltArgs boundTy then
+                  if (← isDefEq lhs row₁) || (← isDefEq lhs row₂) then
+                    let hrow₁ ← prove (← mkAppM ``LT.lt #[row₁, height])
+                    let hrow₂ ← prove (← mkAppM ``LT.lt #[row₂, height])
+                    if let (some hrow₁, some hrow₂) := (hrow₁, hrow₂) then
+                      extent? := some (height, hrow₁, hrow₂)
+            if let some (height, hrow₁, hrow₂) := extent? then
+              let hheight ← prove (← mkAppM ``LT.lt #[toExpr (0 : Nat), height])
+              let doubleStride ← mkAppM ``Nat.mul #[toExpr (2 : Nat), stride₁]
+              let mut halfBounds? : Option (Expr × Expr × Expr × Expr) := none
+              let colNumerator₁ := (divByTwo col₁).getD col₁
+              let colNumerator₂ := (divByTwo col₂).getD col₂
+              for boundDecl in (← getLCtx) do
+                if halfBounds?.isNone then
+                  let boundTy ← whnfR (← instantiateMVars boundDecl.type)
+                  if let some (lhs, width) := ltArgs boundTy then
+                      if (← isDefEq (stripWordMod lhs) (stripWordMod colNumerator₁)) ||
+                          (← isDefEq (stripWordMod lhs) (stripWordMod colNumerator₂)) then
+                      let hcol₁Width ← prove (← mkAppM ``LT.lt #[col₁, width])
+                      let hcol₂Width ← prove (← mkAppM ``LT.lt #[col₂, width])
+                      let hwidthPos ← prove (← mkAppM ``LT.lt #[toExpr (0 : Nat), width])
+                      let mut hwidthDouble? ← prove (← mkAppM ``LE.le #[width, doubleStride])
+                      if hwidthDouble?.isNone then
+                        if let some (numerator, denominator) :=
+                            binaryArgs stride₁ ``Nat.div then
+                          if denominator.nat? == some 2 then
+                            let numerator := stripWordMod numerator
+                            if let some halfWidth := addOne numerator then
+                              let widthMatches ← isDefEq halfWidth width
+                              if widthMatches then
+                                let expectedPlus ← mkAppM ``Nat.add
+                                  #[width, toExpr (1 : Nat)]
+                                let hplus ←
+                                  if ← isDefEq numerator expectedPlus then
+                                    pure (some (← mkEqRefl numerator))
+                                  else
+                                    match binaryArgs numerator ``Nat.add with
+                                    | some (a, b) =>
+                                        if b.nat? == some 1 && (← isDefEq a width) then
+                                          pure (some (← mkEqRefl numerator))
+                                        else if a.nat? == some 1 && (← isDefEq b width) then
+                                          pure (some (← mkAppM ``Nat.add_comm #[a, b]))
+                                        else
+                                          prove (← mkAppM ``Eq #[numerator, expectedPlus])
+                                    | none =>
+                                        prove (← mkAppM ``Eq #[numerator, expectedPlus])
+                                let hnumBound ← prove
+                                  (← mkAppM ``LT.lt #[numerator, toExpr (2^64)])
+                                if let (some hplus, some hnumBound) := (hplus, hnumBound) then
+                                  hwidthDouble? ← try
+                                    pure (some (← mkAppOptM
+                                      ``checkerboard_width_le_double_wrapped_half
+                                      #[some width, some numerator, some hplus, some hnumBound]))
+                                  catch _ =>
+                                    pure none
+                                else if let (some hplus, some hheight) := (hplus, hheight) then
+                                  let hwidthProd ← proveProductBound width height
+                                  if let some hwidthProd := hwidthProd then
+                                    let hwidthSucc ← mkAppOptM
+                                      ``checkerboard_width_succ_lt_word
+                                      #[some width, some height, some hheight, some hwidthProd]
+                                    let hnumBound ← mkAppOptM ``checkerboard_lt_of_eq_right
+                                      #[some numerator, some expectedPlus, some (toExpr (2^64)),
+                                        some hplus, some hwidthSucc]
+                                    hwidthDouble? ← try
+                                      pure (some (← mkAppOptM
+                                        ``checkerboard_width_le_double_wrapped_half
+                                        #[some width, some numerator, some hplus, some hnumBound]))
+                                    catch _ =>
+                                      pure none
+                      if let (some hcol₁Width, some hcol₂Width, some hwidthDouble, some hwidthPos) :=
+                          (hcol₁Width, hcol₂Width, hwidthDouble?, hwidthPos) then
+                        let hcol₁ ← mkAppM ``Nat.lt_of_lt_of_le #[hcol₁Width, hwidthDouble]
+                        let hcol₂ ← mkAppM ``Nat.lt_of_lt_of_le #[hcol₂Width, hwidthDouble]
+                        let hstride ← mkAppOptM ``checkerboard_stride_pos_of_width
+                          #[some width, some stride₁, some hwidthPos, some hwidthDouble]
+                        halfBounds? := some (hcol₁, hcol₂, hstride, width)
+              let mut hprod? ← proveProductBound stride₁ height
+              if hprod?.isNone then
+                if let some (_, _, _, width) := halfBounds? then
+                  let hstrideWidth ← prove (← mkAppM ``LE.le #[stride₁, width])
+                  let hwidthProd ← proveProductBound width height
+                  if let (some hstrideWidth, some hwidthProd) := (hstrideWidth, hwidthProd) then
+                    let hmul ← mkAppM ``Nat.mul_le_mul_right #[height, hstrideWidth]
+                    hprod? ←
+                      try
+                        pure (some (← mkAppM ``Nat.le_trans #[hmul, hwidthProd]))
+                      catch _ =>
+                        pure none
+                  if hprod?.isNone then
+                    hprod? ← provePaddedHalfProductBound width height stride₁
+              if let (some (hcol₁, hcol₂, hstride, _), some hheight, some hprod) :=
+                  (halfBounds?, hheight, hprod?) then
+                let sum₁ ← mkAppM ``Nat.add #[row₁, col₁]
+                let sum₂ ← mkAppM ``Nat.add #[row₂, col₂]
+                let wordSum₁ ← mkAppM ``HMod.hMod #[sum₁, toExpr (2^64)]
+                let wordSum₂ ← mkAppM ``HMod.hMod #[sum₂, toExpr (2^64)]
+                let parityEq₁ ← mkAppM ``Eq
+                  #[← mkAppM ``HMod.hMod #[wordSum₁, toExpr (2 : Nat)], toExpr (0 : Nat)]
+                let parityEq₂ ← mkAppM ``Eq
+                  #[← mkAppM ``HMod.hMod #[wordSum₂, toExpr (2 : Nat)], toExpr (0 : Nat)]
+                let parity₁ := parityEq₁.getAppArgs[1]!
+                let parity₂ := parityEq₂.getAppArgs[1]!
+                let value₁ ← parityValueProof parity₁ wordSum₁
+                let value₂ ← parityValueProof parity₂ wordSum₂
+                if let (some (value₁, proof₁), some (value₂, proof₂)) :=
+                    (value₁, value₂) then
+                  if value₁ == value₂ then
+                    let hpar ← mkAppM ``Eq.trans #[proof₁, ← mkAppM ``Eq.symm #[proof₂]]
+                    let product₁ ← mkAppM ``Nat.mul #[row₁, stride₁]
+                    let product₂ ← mkAppM ``Nat.mul #[row₂, stride₁]
+                    let wordProduct₁ ← mkAppM ``HMod.hMod
+                      #[product₁, toExpr (2^64)]
+                    let wordProduct₂ ← mkAppM ``HMod.hMod
+                      #[product₂, toExpr (2^64)]
+                    let index₁ ← mkAppM ``HMod.hMod
+                      #[← mkAppM ``Nat.add #[wordProduct₁, half₁], toExpr (2^64)]
+                    let index₂ ← mkAppM ``HMod.hMod
+                      #[← mkAppM ``Nat.add #[wordProduct₂, half₂], toExpr (2^64)]
+                    let expectedIdx ← mkAppM ``Eq #[index₁, index₂]
+                    let indexMatches ← isDefEq (← inferType decl.toExpr) expectedIdx
+                    if indexMatches then
+                      let hprodForInjectivity ← mkAppOptM ``checkerboard_mul_comm_le
+                        #[some stride₁, some height, some (toExpr (2^63 - 1)), some hprod]
+                      let inj? ← try
+                        pure (some (← mkAppOptM ``checkerboard_half_word_index_injective
+                          #[some row₁, some col₁, some row₂, some col₂, some stride₁,
+                            some height, some hrow₁, some hrow₂, some hcol₁, some hcol₂,
+                              some hstride, some hheight, some hprodForInjectivity, some hpar, some decl.toExpr]))
+                      catch _ =>
+                        pure none
+                      if let some inj := inj? then
+                        let inj ← instantiateMVars inj
+                        if !inj.hasMVar then
+                          result? := some (← mkAppM ``And.left #[inj], ← mkAppM ``And.right #[inj])
   let addFact (name : Name) (proof : Expr) : TacticM Unit := do
     let goal ← getMainGoal
     let g ← goal.assert (← mkFreshUserName name) (← inferType proof) proof
@@ -1123,7 +1774,24 @@ elab "mir_mul_mono" : tactic => withMainContext do
               (← inferType pf) pf
             let (_, g'') ← g'.intro1P
             replaceMainGoal [g'']
-
+        if b1 == a2 then
+          if let some hStrict ← proveByOmegaCmp (← mkAppM ``LT.lt #[a1, b2]) then
+            let pf ← mkAppOptM ``mul_row_gap_cross_of_lt
+              #[some a1, some b2, some b1, some hStrict]
+            k := k + 1
+            let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulCrossGap_{k}")
+              (← inferType pf) pf
+            let (_, g'') ← g'.intro1P
+            replaceMainGoal [g'']
+        if a1 == b2 then
+          if let some hStrict ← proveByOmegaCmp (← mkAppM ``LT.lt #[b1, a2]) then
+            let pf ← mkAppOptM ``mul_row_gap_comm_of_lt
+              #[some b1, some a2, some a1, some hStrict]
+            k := k + 1
+            let g' ← (← getMainGoal).assert (Name.mkSimple s!"hmulCrossGap_{k}")
+              (← inferType pf) pf
+            let (_, g'') ← g'.intro1P
+            replaceMainGoal [g'']
 /-- Unpack `(row * 65536 + col) / 65536 = row + col / 65536` for 32-bit packed `TMEM` `(lane << 16) + col` addresses. -/
 theorem tmem_pack_div (a b : Nat) : (a * 65536 + b) / 65536 = a + b / 65536 := by
   omega
@@ -1263,8 +1931,437 @@ elab "mir_word_mod" : tactic => withMainContext do
   let m4 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_assoc
   try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$d1:ident, $d2:ident, $d3:ident, $d4:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident] at *)) catch _ => pure ()
 
+open Lean Elab Tactic Meta in
+/-- Add row-gap inequalities for 2D indices before the general nonlinear VC search. -/
+elab "mir_2d_row_gaps" : tactic => withMainContext do
+  let mulArgs? (e : Expr) : Option (Expr × Expr) :=
+    if e.isAppOfArity ``HMul.hMul 6 then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``Nat.mul 2 then
+      let args := e.getAppArgs
+      some (args[0]!, args[1]!)
+    else
+      none
+  let target ← instantiateMVars (← getMainTarget)
+  let targetProducts ← do
+    let products ← IO.mkRef (#[] : Array (Expr × Expr))
+    target.forEach fun sub => do
+      if let some pair := mulArgs? sub then
+        products.modify fun xs => if xs.contains pair then xs else xs.push pair
+    products.get
+  let boundedProducts ← do
+    let products ← IO.mkRef (#[] : Array (Expr × Expr))
+    for decl in (← getLCtx) do
+      let ty ← whnfR (← instantiateMVars decl.type)
+      if ty.isAppOfArity ``LE.le 4 then
+        if let some pair := mulArgs? ty.getAppArgs[2]! then
+          products.modify fun xs => if xs.contains pair then xs else xs.push pair
+    products.get
+  let boundFacts ← do
+    let facts ← IO.mkRef (#[] : Array (Expr × Expr × Expr × Expr))
+    for decl in (← getLCtx) do
+      let ty ← whnfR (← instantiateMVars decl.type)
+      if ty.isAppOfArity ``LE.le 4 then
+        let args := ty.getAppArgs
+        if let some (a, b) := mulArgs? args[2]! then
+          facts.modify fun xs => xs.push (a, b, args[3]!, decl.toExpr)
+    facts.get
+  let proveByOmega (prop : Expr) : TacticM (Option Expr) := do
+    let saved ← getGoals
+    try
+      let goal ← mkFreshExprMVar prop
+      setGoals [goal.mvarId!]
+      runSpeculativeTactic 1000 (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
+      let proof ← instantiateMVars goal
+      setGoals saved
+      if solved then pure (some proof) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
+  let addFact (baseName : Name) (proof : Expr) : TacticM Unit := do
+    let goal ← getMainGoal
+    let g ← goal.assert (← mkFreshUserName baseName) (← inferType proof) proof
+    let (_, g) ← g.intro1P
+    replaceMainGoal [g]
+  for (row, stride) in targetProducts do
+    for (a, b) in boundedProducts do
+      if stride == b then
+        if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[row, a]) then
+          addFact `h2dRowGap (← mkAppOptM ``mul_row_gap_of_lt
+            #[some row, some a, some stride, some hrow])
+      if stride == a then
+        if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[row, b]) then
+          addFact `h2dCrossRowGap (← mkAppOptM ``mul_row_gap_cross_of_lt
+            #[some row, some b, some stride, some hrow])
+      if row == a then
+        if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[stride, b]) then
+          addFact `h2dLeftRowGap (← mkAppOptM ``mul_row_gap_comm_of_lt
+            #[some stride, some b, some row, some hrow])
+      if row == b then
+        if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[stride, a]) then
+          addFact `h2dCrossLeftRowGap (← mkAppOptM ``mul_row_gap_comm_of_lt
+            #[some stride, some a, some row, some hrow])
+  let hasHalfDiv ← do
+    let found ← IO.mkRef false
+    target.forEach fun sub => do
+      if sub.isAppOfArity ``HDiv.hDiv 6 then
+        if sub.getAppArgs[5]!.nat? == some 2 then found.set true
+      else if sub.isAppOfArity ``Nat.div 2 then
+        if sub.getAppArgs[1]!.nat? == some 2 then found.set true
+    found.get
+  if hasHalfDiv then
+    let stripWordMod (e : Expr) : Expr :=
+      if e.isAppOfArity ``HMod.hMod 6 then
+        let args := e.getAppArgs
+        if args[5]!.nat? == some 18446744073709551616 then args[4]! else e
+      else if e.isAppOfArity ``Nat.mod 2 then
+        let args := e.getAppArgs
+        if args[1]!.nat? == some 18446744073709551616 then args[0]! else e
+      else e
+    let isAddOne (e : Expr) : Bool :=
+      let e := stripWordMod e
+      let args? :=
+        if e.isAppOfArity ``HAdd.hAdd 6 then
+          let args := e.getAppArgs
+          some (args[4]!, args[5]!)
+        else if e.isAppOfArity ``Nat.add 2 then
+          let args := e.getAppArgs
+          some (args[0]!, args[1]!)
+        else
+          none
+      match args? with
+      | some (_, rhs) => rhs.nat? == some 1
+      | none => false
+    let addOneBase? (e : Expr) : Option Expr :=
+      let e := stripWordMod e
+      let args? :=
+        if e.isAppOfArity ``HAdd.hAdd 6 then
+          let args := e.getAppArgs
+          some (args[4]!, args[5]!)
+        else if e.isAppOfArity ``Nat.add 2 then
+          let args := e.getAppArgs
+          some (args[0]!, args[1]!)
+        else
+          none
+      match args? with
+      | some (lhs, rhs) =>
+        if rhs.nat? == some 1 then some lhs
+        else if lhs.nat? == some 1 then some rhs
+        else none
+      | none => none
+    let halfWidth? (e : Expr) : Option Expr := do
+      let e := stripWordMod e
+      let numerator ←
+        if e.isAppOfArity ``HDiv.hDiv 6 then
+          let args := e.getAppArgs
+          if args[5]!.nat? == some 2 then some args[4]! else none
+        else if e.isAppOfArity ``Nat.div 2 then
+          let args := e.getAppArgs
+          if args[1]!.nat? == some 2 then some args[0]! else none
+        else
+          none
+      addOneBase? numerator
+    let targetLen? ← do
+      let target ← instantiateMVars (← getMainTarget)
+      if target.isAppOfArity ``LT.lt 4 then
+        pure (some target.getAppArgs[3]!)
+      else if target.isAppOfArity ``Nat.lt 2 then
+        pure (some target.getAppArgs[1]!)
+      else
+        pure none
+    for (row, width) in targetProducts do
+      if isAddOne width then
+        for (stride, height) in boundedProducts do
+          let twiceStride ← mkAppM ``HMul.hMul #[toExpr (2 : Nat), stride]
+          if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[row, height]) then
+            if let some hwidth ← proveByOmega (← mkAppM ``LE.le #[width, twiceStride]) then
+              addFact `h2dHalfRowGap (← mkAppOptM ``nat_mul_le_double_cross_gap
+                #[some row, some width, some stride, some height, some hrow, some hwidth])
+    if let some len := targetLen? then
+      for (row, stride) in targetProducts do
+        let halfWidth := halfWidth? stride
+        for (a, b, rhs, hbound) in boundFacts do
+          let mut candidate? : Option (Expr × Expr × Bool × Bool) := none
+          if ← isDefEq stride a then
+            candidate? := some (a, b, false, false)
+          else if ← isDefEq stride b then
+            candidate? := some (b, a, false, true)
+          else if let some width := halfWidth then
+            if ← isDefEq width a then
+              candidate? := some (a, b, false, false)
+            else if ← isDefEq width b then
+              candidate? := some (b, a, false, true)
+            else if let some base := addOneBase? a then
+              if ← isDefEq width base then
+                candidate? := some (width, b, true, false)
+            if candidate?.isNone then
+              if let some base := addOneBase? b then
+                if ← isDefEq width base then
+                  candidate? := some (width, a, true, true)
+          if candidate?.isNone then
+            if (← proveByOmega (← mkAppM ``Eq #[stride, a])).isSome then
+              candidate? := some (a, b, false, false)
+            else if (← proveByOmega (← mkAppM ``Eq #[stride, b])).isSome then
+              candidate? := some (b, a, false, true)
+          if let some (width, height, padded, reversed) := candidate? then
+            let boundRhsTarget ←
+              if padded then mkAppM ``Nat.mul #[toExpr (2 : Nat), len]
+              else pure len
+            if let some hrhs ← proveByOmega (← mkAppM ``LE.le #[rhs, boundRhsTarget]) then
+              let hboundAtTarget ← mkAppM ``Nat.le_trans #[hbound, hrhs]
+              let hboundTarget ←
+                if reversed then mkAppM ``nat_mul_bound_comm #[hboundAtTarget]
+                else pure hboundAtTarget
+              if let some hrow ← proveByOmega (← mkAppM ``LT.lt #[row, height]) then
+                let hExtent? ←
+                  if padded then
+                    pure (some (← mkAppM ``nat_mul_half_extent_bound #[hboundTarget]))
+                  else do
+                    if let some hstride ← proveByOmega (← mkAppM ``LE.le #[stride, width]) then
+                      pure (some (← mkAppM ``nat_mul_extent_of_factor_le #[hstride, hboundTarget]))
+                    else
+                      pure none
+                if let some hExtent := hExtent? then
+                  addFact `h2dIndexExtent hExtent
+                  addFact `h2dIndexRowGap (← mkAppOptM ``mul_row_gap_of_lt
+                    #[some row, some height, some stride, some hrow])
+
 /-- Classical double-negation elimination as an unconditional equality for `simp only` (`0` typeclass search). -/
 theorem prop_not_not (p : Prop) : (¬¬p) = p := propext Classical.not_not
+
+open Lean Elab Tactic Meta in
+/-- Discharge a wrapped ceil-half-stride bounds check from the padded-width contract. -/
+elab "mir_half_index_oob" : tactic => withMainContext do
+  let binaryArgs (e : Expr) (op : Name) : Option (Expr × Expr) :=
+    if e.isAppOfArity ``HAdd.hAdd 6 && op == ``Nat.add then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``HMul.hMul 6 && op == ``Nat.mul then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``HDiv.hDiv 6 && op == ``Nat.div then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``HMod.hMod 6 && op == ``Nat.mod then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity op 2 then
+      let args := e.getAppArgs
+      some (args[0]!, args[1]!)
+    else
+      none
+  let stripWordMod (e : Expr) : Expr :=
+    match binaryArgs e ``Nat.mod with
+    | some (n, m) => if m.nat? == some (2^64) then n else e
+    | none => e
+  let prove (prop : Expr) : TacticM (Option Expr) := do
+    let saved ← getGoals
+    try
+      let goal ← mkFreshExprMVar prop
+      setGoals [goal.mvarId!]
+      runSpeculativeTactic 2000 (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
+      let proof ← instantiateMVars goal
+      setGoals saved
+      if solved then pure (some proof) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
+  let findFact (prop : Expr) : TacticM (Option Expr) := do
+    for decl in (← getLCtx) do
+      let mut pending := #[decl.toExpr]
+      while !pending.isEmpty do
+        let proof := pending.back!
+        pending := pending.pop
+        let ty ← whnfR (← instantiateMVars (← inferType proof))
+        if ← isDefEq ty prop then
+          return some proof
+        if ty.isAppOfArity ``And 2 then
+          pending := pending.push (← mkAppM ``And.left #[proof])
+          pending := pending.push (← mkAppM ``And.right #[proof])
+    pure none
+  let target ← getMainTarget
+  let targetArgs ←
+    if target.isAppOfArity ``LT.lt 4 then pure target.getAppArgs
+    else if target.isAppOfArity ``Nat.lt 2 then pure target.getAppArgs
+    else return
+  let targetIndex := if target.isAppOfArity ``LT.lt 4 then targetArgs[2]! else targetArgs[0]!
+  let len := if target.isAppOfArity ``LT.lt 4 then targetArgs[3]! else targetArgs[1]!
+  if !(len.getAppFn.isConstOf ``CudaOxide.Mir.Program.InputEnv.sliceLen) then return
+  let some (rowProduct, colHalf) := binaryArgs (stripWordMod targetIndex) ``Nat.add |
+    return
+  let some (row, stride) := binaryArgs (stripWordMod rowProduct) ``Nat.mul |
+    return
+  let some (colWrapped, divisor) := binaryArgs colHalf ``Nat.div |
+    return
+  if divisor.nat? != some 2 then return
+  let col := stripWordMod colWrapped
+  let some (width, one) := binaryArgs (← match binaryArgs stride ``Nat.div with
+      | some (numerator, half) =>
+          if half.nat? == some 2 then pure (stripWordMod numerator) else return
+      | none => return) ``Nat.add | return
+  if one.nat? != some 1 then return
+  let height? : Option (Expr × Expr) ← do
+    let mut found : Option (Expr × Expr) := none
+    for decl in (← getLCtx) do
+      let mut pending := #[decl.toExpr]
+      while !pending.isEmpty && found.isNone do
+        let proof := pending.back!
+        pending := pending.pop
+        let ty ← whnfR (← instantiateMVars (← inferType proof))
+        if ty.isAppOfArity ``And 2 then
+          let left ← mkAppM ``And.left #[proof]
+          let right ← mkAppM ``And.right #[proof]
+          pending := pending.push left |>.push right
+        else
+          let boundArgs? ←
+            if ty.isAppOfArity ``LE.le 4 then
+              let args := ty.getAppArgs
+              pure (some (args[2]!, args[3]!))
+            else
+              pure (binaryArgs ty ``Nat.le)
+          if let some (boundLhs, boundRhs) := boundArgs? then
+            if let some (lhs, height) := binaryArgs boundLhs ``Nat.mul then
+              if let some (numerator, one) := binaryArgs lhs ``Nat.add then
+                if one.nat? == some 1 && (← isDefEq numerator width) then
+                  let targetRhs ← mkAppM ``Nat.mul #[toExpr (2 : Nat), len]
+                  let rhsBound ←
+                    if ← isDefEq boundRhs targetRhs then
+                      pure (some (← mkAppM ``Nat.le_refl #[boundRhs]))
+                    else
+                      match binaryArgs boundRhs ``Nat.mul, binaryArgs targetRhs ``Nat.mul with
+                      | some (boundFactor, boundLen), some (targetFactor, targetLen) =>
+                        if ← isDefEq boundFactor targetFactor then
+                          let lenEq ← findFact (← mkAppM ``Eq #[boundLen, targetLen])
+                          let lenEq ←
+                            if let some lenEq := lenEq then
+                              pure (some lenEq)
+                            else do
+                              let reverseEq ← findFact (← mkAppM ``Eq #[targetLen, boundLen])
+                              if let some reverseEq := reverseEq then
+                                pure (some (← mkAppM ``Eq.symm #[reverseEq]))
+                              else
+                                pure none
+                          if let some lenEq := lenEq then
+                            let lenLe ← mkAppM ``Nat.le_of_eq #[lenEq]
+                            pure (some (← mkAppM ``Nat.mul_le_mul_left #[boundFactor, lenLe]))
+                          else
+                            prove (← mkAppM ``LE.le #[boundRhs, targetRhs])
+                        else
+                          prove (← mkAppM ``LE.le #[boundRhs, targetRhs])
+                      | _, _ =>
+                        prove (← mkAppM ``LE.le #[boundRhs, targetRhs])
+                  if let some rhsBound := rhsBound then
+                    let hbound ← mkAppM ``Nat.le_trans #[proof, rhsBound]
+                    found := some (height, hbound)
+    pure found
+  if let some (height, hbound) := height? then
+    let hrow ← prove (← mkAppM ``LT.lt #[row, height])
+    let hcol ← prove (← mkAppM ``LT.lt #[col, width])
+    let hlen ← prove (← mkAppM ``LT.lt #[len, toExpr (2^64)])
+    let widthPlusOne ← mkAppM ``Nat.add #[width, toExpr (1 : Nat)]
+    let widthBound ← mkAppM ``LT.lt #[widthPlusOne, toExpr (2^64)]
+    let hwidth ← findFact widthBound
+    if let (some hrow, some hcol, some hlen, some hwidth) := (hrow, hcol, hlen, hwidth) then
+      let proof ← mkAppOptM ``checkerboard_half_index_oob_word
+        #[some row, some col, some width, some height, some len,
+          some hrow, some hcol, some hlen, some hwidth, some hbound]
+      (← getMainGoal).assign proof
+      replaceMainGoal []
+  if !(← getGoals).isEmpty then
+    let productHeight? : Option (Expr × Expr) ← do
+      let mut found : Option (Expr × Expr) := none
+      for decl in (← getLCtx) do
+        let mut pending := #[decl.toExpr]
+        while !pending.isEmpty && found.isNone do
+          let proof := pending.back!
+          pending := pending.pop
+          let ty ← whnfR (← instantiateMVars (← inferType proof))
+          if ty.isAppOfArity ``And 2 then
+            pending := pending.push (← mkAppM ``And.left #[proof])
+            pending := pending.push (← mkAppM ``And.right #[proof])
+          else if ty.isAppOfArity ``LE.le 4 then
+            let args := ty.getAppArgs
+            let lhs := args[2]!
+            let rhs := args[3]!
+            let rhsBound? ←
+              if ← isDefEq rhs len then
+                pure (some (← mkAppM ``Nat.le_refl #[len]))
+              else
+                let forward ← findFact (← mkAppM ``Eq #[rhs, len])
+                if let some equality := forward then
+                  pure (some (← mkAppM ``Nat.le_of_eq #[equality]))
+                else
+                  let reverse ← findFact (← mkAppM ``Eq #[len, rhs])
+                  if let some equality := reverse then
+                    let equality ← mkAppM ``Eq.symm #[equality]
+                    pure (some (← mkAppM ``Nat.le_of_eq #[equality]))
+                  else
+                    pure none
+            if let some rhsBound := rhsBound? then
+              if let some (factor₁, factor₂) := binaryArgs lhs ``Nat.mul then
+                if ← isDefEq factor₁ width then
+                  found := some (factor₂, ← mkAppM ``Nat.le_trans #[proof, rhsBound])
+                else if ← isDefEq factor₂ width then
+                  let hbound ← mkAppM ``Nat.le_trans #[proof, rhsBound]
+                  let commuted ← mkAppM ``nat_mul_bound_comm #[hbound]
+                  found := some (factor₁, commuted)
+      pure found
+    if let some (height, hbound) := productHeight? then
+      let hrow ← prove (← mkAppM ``LT.lt #[row, height])
+      let hcol ← prove (← mkAppM ``LT.lt #[col, width])
+      let hlen ← prove (← mkAppM ``LT.lt #[len, toExpr (2^64)])
+      if let (some hrow, some hcol, some hlen) := (hrow, hcol, hlen) then
+        let proof ← mkAppOptM ``checkerboard_half_index_oob_product_word
+          #[some row, some col, some width, some height, some len,
+            some hrow, some hcol, some hlen, some hbound]
+        (← getMainGoal).assign proof
+        replaceMainGoal []
+  if !(← getGoals).isEmpty then
+    let div2Bound? : Option (Expr × Expr × Expr × Expr × Expr) ← do
+      let mut found : Option (Expr × Expr × Expr × Expr × Expr) := none
+      for decl in (← getLCtx) do
+        let mut pending := #[decl.toExpr]
+        while !pending.isEmpty && found.isNone do
+          let proof := pending.back!
+          pending := pending.pop
+          let ty ← whnfR (← instantiateMVars (← inferType proof))
+          if ty.isAppOfArity ``And 2 then
+            pending := pending.push (← mkAppM ``And.left #[proof])
+            pending := pending.push (← mkAppM ``And.right #[proof])
+          else
+            let boundArgs? ←
+              if ty.isAppOfArity ``LE.le 4 then
+                let args := ty.getAppArgs
+                pure (some (args[2]!, args[3]!))
+              else
+                pure (binaryArgs ty ``Nat.le)
+            if let some (boundLhs, boundRhs) := boundArgs? then
+              if (← isDefEq boundRhs len) then
+                if let some (half, height) := binaryArgs boundLhs ``Nat.mul then
+                  let twiceHalf ← mkAppM ``Nat.mul #[toExpr (2 : Nat), half]
+                  let widthPlusTwo ← mkAppM ``Nat.add #[width, toExpr (2 : Nat)]
+                  let lowerProp ← mkAppM ``LE.le #[width, twiceHalf]
+                  let upperProp ← mkAppM ``LT.lt #[twiceHalf, widthPlusTwo]
+                  let lower ← prove lowerProp
+                  let upper ← prove upperProp
+                  if let (some lower, some upper) := (lower, upper) then
+                    found := some (half, height, proof, lower, upper)
+      pure found
+    if let some (half, height, hbound, hlower, hupper) := div2Bound? then
+      let hrow ← prove (← mkAppM ``LT.lt #[row, height])
+      let hcol ← prove (← mkAppM ``LT.lt #[col, width])
+      let hlen ← prove (← mkAppM ``LT.lt #[len, toExpr (2^64)])
+      let lenUpper ← mkAppM ``LE.le #[len, toExpr (2^63 - 1)]
+      let hlenSmall ← findFact lenUpper
+      if let (some hrow, some hcol, some hlen, some hlenSmall) := (hrow, hcol, hlen, hlenSmall) then
+        let proof ← mkAppOptM ``checkerboard_half_index_oob_div2
+          #[some row, some col, some width, some height, some len, some half,
+            some hrow, some hcol, some hlen, some hlenSmall, some hlower, some hupper, some hbound]
+        (← getMainGoal).assign proof
+        replaceMainGoal []
 
 open Lean Elab Tactic Meta in
 /-- Use row-major linear-index injectivity when a disjoint-write VC equates two block coordinates. -/
@@ -1272,14 +2369,13 @@ elab "mir_row_major" : tactic => do
   let saved ← saveState
   let attempt : TacticM Bool := do
     let shouldTry ← withMainContext do
-      let target ← instantiateMVars (← getMainTarget)
+      let target ← getMainTarget
       if !target.isAppOfArity ``Eq 3 then return false
-      let threadRefs ← IO.mkRef (#[] : Array FVarId)
-      target.forEach fun sub => do
-        if let .fvar id := sub then
-          if (← inferType sub).isConstOf ``CudaOxide.Mir.Program.ThreadCtx then
-            threadRefs.modify fun ids => if ids.contains id then ids else ids.push id
-      pure ((← threadRefs.get).size == 2)
+      let mut threadCount := 0
+      for decl in (← getLCtx) do
+        if (← inferType decl.toExpr).isConstOf ``CudaOxide.Mir.Program.ThreadCtx then
+          threadCount := threadCount + 1
+      pure (threadCount == 2)
     if !shouldTry then return false
     let binaryArgs (e : Expr) (op : Name) : Option (Expr × Expr) :=
       if e.isAppOfArity ``HAdd.hAdd 6 && op == ``Nat.add then
@@ -1304,43 +2400,88 @@ elab "mir_row_major" : tactic => do
     let decode (e : Expr) : Option (Expr × Expr × Expr) := do
       let (rowProduct, col) ← binaryArgs (stripWordMod e) ``Nat.add
       let (row, width) ← binaryArgs (stripWordMod rowProduct) ``Nat.mul
-      some (stripWordMod row, stripWordMod col, stripWordMod width)
+      some (row, col, stripWordMod width)
     let hasCandidate ← withMainContext do
       let mut found := false
       for decl in (← getLCtx) do
-        let ty ← whnfR (← instantiateMVars decl.type)
-        if ty.isAppOfArity ``Eq 3 then
+        if decl.type.isAppOfArity ``Eq 3 then
+          let ty ← whnfR (← instantiateMVars decl.type)
           let args := ty.getAppArgs
           if (decode args[1]!).isSome && (decode args[2]!).isSome then
             found := true
       pure found
     if !hasCandidate then return false
-    evalTactic (← `(tactic| (mir_mul_mono; mir_word_mod)))
     withMainContext do
-      let findLtProof (lhs rhs : Expr) : MetaM (Option Expr) := do
+      let findLtProof (lhs rhs : Expr) : TacticM (Option Expr) := do
         for decl in (← getLCtx) do
-          let ty ← whnfR (← instantiateMVars decl.type)
-          if ty.isAppOfArity ``LT.lt 4 then
+          if decl.type.isAppOfArity ``LT.lt 4 then
+            let ty ← whnfR (← instantiateMVars decl.type)
             let args := ty.getAppArgs
             if (← isDefEq args[2]! lhs) && (← isDefEq args[3]! rhs) then
               return some decl.toExpr
-        return none
-      let mut found? : Option (Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr) := none
+        pure none
+      let findProductBound (width height : Expr) : TacticM (Option Expr) := do
+        let product ← mkAppM ``Nat.mul #[width, height]
+        let limit := toExpr (2^63 - 1)
+        let mut intermediate? : Option (Expr × Expr) := none
+        let mut result? : Option Expr := none
+        for decl in (← getLCtx) do
+          if result?.isNone && decl.type.isAppOfArity ``LE.le 4 then
+            let ty ← whnfR (← instantiateMVars decl.type)
+            let args := ty.getAppArgs
+            let boundProof? ←
+              if ← isDefEq args[2]! product then
+                pure (some decl.toExpr)
+              else
+                match binaryArgs args[2]! ``Nat.mul with
+                | some (left, right) =>
+                  if (← isDefEq left height) && (← isDefEq right width) then
+                    pure (some (← mkAppM ``nat_mul_bound_comm #[decl.toExpr]))
+                  else
+                    pure none
+                | none =>
+                  pure none
+            if let some boundProof := boundProof? then
+              if ← isDefEq args[3]! limit then
+                result? := some boundProof
+              else
+                intermediate? := some (args[3]!, boundProof)
+        if result?.isNone then
+          if let some (middle, lowerProof) := intermediate? then
+            for decl in (← getLCtx) do
+              if result?.isNone && decl.type.isAppOfArity ``LE.le 4 then
+                let ty ← whnfR (← instantiateMVars decl.type)
+                let args := ty.getAppArgs
+                if (← isDefEq args[2]! middle) && (← isDefEq args[3]! limit) then
+                  result? := some (← mkAppM ``Nat.le_trans #[lowerProof, decl.toExpr])
+        pure result?
+      let mut found? :
+        Option (Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr × Expr) := none
       for decl in (← getLCtx) do
         if found?.isNone then
-          let ty ← whnfR (← instantiateMVars decl.type)
-          if ty.isAppOfArity ``Eq 3 then
+          if decl.type.isAppOfArity ``Eq 3 then
+            let ty ← whnfR (← instantiateMVars decl.type)
             let args := ty.getAppArgs
             if let (some (row₁, col₁, width₁), some (row₂, col₂, width₂)) :=
                 (decode args[1]!, decode args[2]!) then
               if ← isDefEq width₁ width₂ then
                 if let some hcol₁ ← findLtProof col₁ width₁ then
                   if let some hcol₂ ← findLtProof col₂ width₁ then
-                    found? := some (row₁, col₁, row₂, col₂, width₁, hcol₁, hcol₂, decl.toExpr)
-      if let some (row₁, col₁, row₂, col₂, width, hcol₁, hcol₂, hidx) := found? then
-        let inj ← mkAppOptM ``row_major_index_injective
-          #[some row₁, some col₁, some row₂, some col₂, some width,
-            some hcol₁, some hcol₂, some hidx]
+                    for rowBound in (← getLCtx) do
+                      if found?.isNone && rowBound.type.isAppOfArity ``LT.lt 4 then
+                        let boundTy ← whnfR (← instantiateMVars rowBound.type)
+                        let boundArgs := boundTy.getAppArgs
+                        if ← isDefEq boundArgs[2]! row₁ then
+                          let height := boundArgs[3]!
+                          if let some hrow₂ ← findLtProof row₂ height then
+                            if let some hprod ← findProductBound width₁ height then
+                              found? := some (row₁, col₁, row₂, col₂, width₁, height,
+                                hrow₂, hcol₁, hcol₂, hprod, decl.toExpr, rowBound.toExpr)
+      if let some (row₁, col₁, row₂, col₂, width, height, hrow₂, hcol₁,
+          hcol₂, hprod, hidx, hrow₁) := found? then
+        let inj ← mkAppOptM ``row_major_word_index_injective
+          #[some row₁, some col₁, some row₂, some col₂, some width, some height,
+            some hrow₁, some hrow₂, some hcol₁, some hcol₂, some hprod, some hidx]
         let hrow ← mkAppM ``And.left #[inj]
         let hcol ← mkAppM ``And.right #[inj]
         let goal ← getMainGoal
@@ -1349,7 +2490,7 @@ elab "mir_row_major" : tactic => do
         let g₂ ← g₁.assert (← mkFreshUserName `hrow_major_col) (← inferType hcol) hcol
         let (_, g₂) ← g₂.intro1P
         replaceMainGoal [g₂]
-        evalTactic (← `(tactic| (mir_word_mod; omega)))
+        evalTactic (← `(tactic| omega))
         return (← getGoals).isEmpty
       return false
   try
@@ -1380,7 +2521,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     evalTactic (← `(tactic| exact True.intro))
     return
   for d in (← withMainContext getLCtx) do
-    if !d.isImplementationDetail && (← withMainContext do instantiateMVars d.type).isConstOf ``False then
+    if !d.isImplementationDetail && d.type.isConstOf ``False then
       let pf ← withMainContext do mkAppOptM ``False.elim #[some rawTgt, some d.toExpr]
       (← getMainGoal).assign pf
       replaceMainGoal []
@@ -1401,6 +2542,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     replaceMainGoal [g']
     solveVcGoals (fuel - 1) iteFuel orderFuel
     return
+  try evalTactic (← `(tactic| dsimp only [List.foldr]))
+  catch _ => pure ()
+  if (← getGoals).isEmpty then return
   let mut gRen ← getMainGoal                              -- Step 3: Normalize hypothesis names so generated proofs never collide
   let mut rIdx := 0
   for d in (← gRen.getDecl).lctx do
@@ -1462,7 +2606,13 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
           else if m == some 18446744073709551616 then
             cnt.modify (· + 1)
             has64.set true
-      pure ((← has64.get) && (← cnt.get) ≥ 3)
+        else if !sub.hasLooseBVars && sub.isAppOfArity ``Nat.mod 2 then
+          let m := sub.getAppArgs[1]!.nat?
+          if m == some 4294967296 then cnt.modify (· + 1)
+          else if m == some 18446744073709551616 then
+            cnt.modify (· + 1)
+            has64.set true
+      pure ((← has64.get) && (← cnt.get) ≥ 1)
     let mut needsMod ← hasDeepWordMod tgtSimp
     if !needsMod then
       for decl in (← getLCtx) do
@@ -1470,10 +2620,24 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
           let dTy ← instantiateMVars decl.type
           if dTy.isAppOfArity ``Eq 3 then
             needsMod ← hasDeepWordMod dTy
+    if needsMod && (tgtSimp.isAppOfArity ``LT.lt 4 || tgtSimp.isAppOfArity ``Nat.lt 2) then
+      evalTactic (← `(tactic| mir_half_index_oob))
+      if (← getGoals).isEmpty then
+        return
+      evalTactic (← `(tactic| mir_2d_row_gaps))
+      evalTactic (← `(tactic| mir_word_mod))
+      evalTactic (← `(tactic| mir_2d_row_gaps))
+      if (← runToCompletion 10000 (← `(tactic| omega))) then
+        return
     let tryCheckerboard : TacticM Bool := do
       let saved ← saveState
       try
-        evalTactic (← `(tactic| (mir_checkerboard; mir_word_mod; mir_checkerboard)))
+        let contextSizeBefore ← withMainContext do pure (← getLCtx).decls.size
+        evalTactic (← `(tactic| mir_checkerboard))
+        let contextSizeAfter ← withMainContext do pure (← getLCtx).decls.size
+        evalTactic (← `(tactic| mir_word_mod))
+        if contextSizeBefore == contextSizeAfter then
+          evalTactic (← `(tactic| mir_checkerboard))
         if (← runToCompletion 100000 (← `(tactic| omega))) then
           pure true
         else
@@ -1482,7 +2646,10 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       catch _ =>
         restoreState saved
         pure false
-    if !needsMod then
+    if tgtSimp.isAppOfArity ``Eq 3 then
+      evalTactic (← `(tactic| mir_row_major))
+      if (← getGoals).isEmpty then return
+    if !needsMod && !tgtSimp.isAppOfArity ``Eq 3 then
       if (← runToCompletion 1000 (← `(tactic| omega))) then return -- Step 5: Fast-path linear `omega` before `And` splitting
     for d in (← getLCtx) do                               -- Step 6: Split any `P ∧ Q` hypothesis into separate facts
       if !d.isImplementationDetail then
@@ -1496,6 +2663,13 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
             remaining := remaining ++ (← getGoals).toArray
           setGoals remaining.toList
           return
+    if needsMod && (tgtSimp.isAppOfArity ``LT.lt 4 || tgtSimp.isAppOfArity ``Nat.lt 2) then
+      evalTactic (← `(tactic| mir_half_index_oob))
+      if (← getGoals).isEmpty then
+        return
+      evalTactic (← `(tactic| mir_2d_row_gaps))
+      if (← runToCompletion 10000 (← `(tactic| omega))) then
+        return
     let findInnerIte (root : Expr) : Option Expr :=
       let rec go (e : Expr) : Option Expr :=
         if e.isAppOfArity ``ite 5 then
@@ -1539,8 +2713,8 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       if let some condExpr := findInnerIte (← instantiateMVars (← getMainTarget)) then
         splitIteCond condExpr
         return
-    if needsMod && (← runToCompletion 100000 (← `(tactic| mir_row_major))) then return
-    if needsMod && (← tryCheckerboard) then return
+    if needsMod then
+      if (← tryCheckerboard) then return
     if false && needsMod && orderFuel > 0 then
       let candidate ← withMainContext do
         let mulRef ← IO.mkRef (#[] : Array (Expr × Expr))
@@ -1659,10 +2833,21 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       if let some condExpr := iteCondOpt then
         splitIteCond condExpr
         return
-    if needsMod && (← tryCheckerboard) then return
+    if needsMod then
+      if (← tryCheckerboard) then return
+    if needsMod && tgtSimp.isAppOfArity ``Eq 3 then
+      evalTactic (← `(tactic| mir_word_mod))
+      evalTactic (← `(tactic| mir_row_major))
+      if (← getGoals).isEmpty then return
     for d in (← getLCtx) do                               -- Step 10: Fallback `P ∨ Q` disjunction split
       if !d.isImplementationDetail then
-        let dTy ← whnfR (← instantiateMVars d.type)
+        let dTy ←
+          if d.type.isAppOfArity ``Or 2 then
+            instantiateMVars d.type
+          else if needsMod then
+            pure d.type
+          else
+            whnfR (← instantiateMVars d.type)
         if dTy.isAppOfArity ``Or 2 then
           let subs ← (← getMainGoal).cases d.fvarId
           let mut remaining := #[]
@@ -1672,12 +2857,19 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
             remaining := remaining ++ (← getGoals).toArray
           setGoals remaining.toList
           return
-    if (← runToCompletion 1000 (← `(tactic| (mir_mul_mono; omega)))) then return
-    if (← runToCompletion 1000 (← `(tactic| (mir_word_mod; omega)))) then return
+    if needsMod then
+      if (← runToCompletion 1000 (← `(tactic| (mir_word_mod; omega)))) then return
+    else
+      if (← runToCompletion 1000 (← `(tactic| (mir_mul_mono; omega)))) then return
+      if (← runToCompletion 1000 (← `(tactic| (mir_word_mod; omega)))) then return
     let combinedFallback ← `(tactic| (mir_mul_mono; mir_word_mod; mir_mul_mono; omega))
-    if (← runToCompletion 1000 combinedFallback) then
-      return
-    let _ ← runToCompletion 100000 combinedFallback
+    if !needsMod then
+      if (← runToCompletion 1000 combinedFallback) then
+        return
+    if needsMod then
+      let _ ← runToCompletion 10000 (← `(tactic| omega))
+    else
+      let _ ← runToCompletion 100000 combinedFallback
 
 open Lean Elab Tactic Meta
 /-- Invoke `solveVcGoals` with structural, `ite`, and one multiplication-order split. -/

@@ -58,6 +58,7 @@ mod common;
 mod debug;
 mod device_global;
 mod extern_shared;
+mod memset;
 mod shared;
 mod transfer;
 
@@ -67,6 +68,7 @@ pub(crate) use access::{
 pub(crate) use debug::{convert_dbg_value, convert_dbg_value_list};
 pub use device_global::convert_global_alloc_dc;
 pub use extern_shared::convert_extern_shared_dc;
+pub(crate) use memset::convert_memset;
 pub use shared::convert_shared_alloc_dc;
 pub(crate) use transfer::{convert_memcpy, convert_memmove};
 

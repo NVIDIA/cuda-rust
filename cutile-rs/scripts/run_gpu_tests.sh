@@ -198,6 +198,10 @@ run_gpu_step \
     gpu_test tile cutile launch_site_suite
 
 run_gpu_step \
+    "multidimensional pointer padding" \
+    gpu_test tile cutile pointer_padding --ignored
+
+run_gpu_step \
     "cutile GPU aggregate tests" \
     gpu_test tile cutile gpu
 

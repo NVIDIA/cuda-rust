@@ -15,5 +15,5 @@ cuda-device = { path = "../../../crates/cuda-device" }
 cuda-host = { path = "../../../crates/cuda-host" }
 cuda-core = { path = "../../../../cuda-core" }
 safetensors = "=0.7.0"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 sha2 = "=0.10.9"

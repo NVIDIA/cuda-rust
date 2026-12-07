@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - The cuTile Rust and shared host crates move together to 0.5.1. Their manifests
   and lockfiles now refer to the matching crate versions.
+- cuTile now requires `serde_json` 1.0.157 or later. This fixes a validation
+  bypass when deserializing raw JSON values and a stack overflow when parsing
+  untrusted JSON.
 
 ### Changes on main since 0.5.0
 

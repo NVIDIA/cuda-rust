@@ -684,6 +684,69 @@ private theorem checkerboard_width_le_double_wrapped_half {width numerator : Nat
   rw [Nat.mod_eq_of_lt hnumerator, hplus]
   omega
 
+/-- A guarded row-end index bounds every in-range column in the same row. -/
+theorem row_block_index_lt_of_end_bound {row width col len : Nat}
+    (hrow : row < 16) (hwidth : width < 2^32)
+    (hcol : col < width)
+    (hend : ((row * width % 2^64 + (width - 1)) % 2^64) < len) :
+    ((row * width % 2^64 + col) % 2^64) < len := by
+  have hrowLe : row ≤ 15 := by omega
+  have hwidthLe : width ≤ 2^32 - 1 := by omega
+  have hprod : row * width ≤ 15 * (2^32 - 1) :=
+    Nat.mul_le_mul hrowLe hwidthLe
+  have hsum : row * width + (width - 1) < 2^64 := by omega
+  have hprodLt : row * width < 2^64 := by omega
+  rw [Nat.mod_eq_of_lt hprodLt, Nat.mod_eq_of_lt hsum] at hend
+  have hcolLe : col ≤ width - 1 := by omega
+  have hidxLe : row * width + col ≤ row * width + (width - 1) :=
+    Nat.add_le_add_left hcolLe _
+  have hidxLt : row * width + col < len := Nat.lt_of_le_of_lt hidxLe hend
+  have hidxWord : row * width + col < 2^64 := by omega
+  rw [Nat.mod_eq_of_lt hprodLt, Nat.mod_eq_of_lt hidxWord]
+  exact hidxLt
+
+/-- A checked final row also bounds earlier rows with a fixed column offset. -/
+theorem row_offset_index_lt_of_end_bound {row maxRow width col len : Nat}
+    (hrow : row ≤ maxRow) (hmaxRow : maxRow < 2^32)
+    (hwidth : width < 2^32) (hcol : col < 16)
+    (hend : ((maxRow * width % 2^64 + col) % 2^64) < len) :
+    ((col + row * width % 2^64) % 2^64) < len := by
+  have hmaxLe : maxRow ≤ 2^32 - 1 := by omega
+  have hwidthLe : width ≤ 2^32 - 1 := by omega
+  have hprodBound : maxRow * width ≤ (2^32 - 1) * (2^32 - 1) :=
+    Nat.mul_le_mul hmaxLe hwidthLe
+  have hrowProdLe : row * width ≤ maxRow * width :=
+    Nat.mul_le_mul_right width hrow
+  have hprodLt : maxRow * width < 2^64 := by omega
+  have hrowProdLt : row * width < 2^64 := by omega
+  have hendIndexLt : maxRow * width + col < 2^64 := by omega
+  have hrowIndexLt : row * width + col < 2^64 := by omega
+  rw [Nat.mod_eq_of_lt hprodLt, Nat.mod_eq_of_lt hendIndexLt] at hend
+  have hindexLe : row * width + col ≤ maxRow * width + col :=
+    Nat.add_le_add_right hrowProdLe col
+  have hindexLt : row * width + col < len :=
+    Nat.lt_of_le_of_lt hindexLe hend
+  have htarget :
+      (col + row * width % 2^64) % 2^64 = row * width + col := by
+    rw [Nat.mod_eq_of_lt hrowProdLt, Nat.add_comm col (row * width)]
+    exact Nat.mod_eq_of_lt hrowIndexLt
+  rw [htarget]
+  exact hindexLt
+
+/-- Lift an unwrapped row-end bound to its equivalent wrapped word index. -/
+theorem row_offset_end_bound_of_plain {maxRow width col len : Nat}
+    (hmaxRow : maxRow < 2^32) (hwidth : width < 2^32) (hcol : col < 16)
+    (hend : maxRow * width + col < len) :
+    ((maxRow * width % 2^64 + col) % 2^64) < len := by
+  have hmaxLe : maxRow ≤ 2^32 - 1 := by omega
+  have hwidthLe : width ≤ 2^32 - 1 := by omega
+  have hprodBound : maxRow * width ≤ (2^32 - 1) * (2^32 - 1) :=
+    Nat.mul_le_mul hmaxLe hwidthLe
+  have hprodLt : maxRow * width < 2^64 := by omega
+  have hsumLt : maxRow * width + col < 2^64 := by omega
+  rw [Nat.mod_eq_of_lt hprodLt, Nat.mod_eq_of_lt hsumLt]
+  exact hend
+
 /-- Transport a strict upper bound across an equality. -/
 private theorem checkerboard_lt_of_eq_right {a b c : Nat}
     (hab : a = b) (hbc : b < c) : a < c := by omega
@@ -2364,6 +2427,135 @@ elab "mir_half_index_oob" : tactic => withMainContext do
         replaceMainGoal []
 
 open Lean Elab Tactic Meta in
+/-- Bound a wrapped element index by the checked final element of its row. -/
+elab "mir_row_end_oob" : tactic => withMainContext do
+  let binaryArgs (e : Expr) (op : Name) : Option (Expr × Expr) :=
+    if e.isAppOfArity ``HAdd.hAdd 6 && op == ``Nat.add then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``HMul.hMul 6 && op == ``Nat.mul then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity ``HMod.hMod 6 && op == ``Nat.mod then
+      let args := e.getAppArgs
+      some (args[4]!, args[5]!)
+    else if e.isAppOfArity op 2 then
+      let args := e.getAppArgs
+      some (args[0]!, args[1]!)
+    else
+      none
+  let stripWordMod (e : Expr) : Expr :=
+    match binaryArgs e ``Nat.mod with
+    | some (n, m) => if m.nat? == some (2^64) then n else e
+    | none => e
+  let target ← instantiateMVars (← getMainTarget)
+  let (index, len) ←
+    if target.isAppOfArity ``LT.lt 4 then
+      pure (target.getAppArgs[2]!, target.getAppArgs[3]!)
+    else if target.isAppOfArity ``Nat.lt 2 then
+      pure (target.getAppArgs[0]!, target.getAppArgs[1]!)
+    else
+      return
+  let some (left, right) := binaryArgs (stripWordMod index) ``Nat.add | return
+  let (rowProduct, col) ←
+    if let some _ := binaryArgs (stripWordMod left) ``Nat.mul then
+      pure (left, right)
+    else if let some _ := binaryArgs (stripWordMod right) ``Nat.mul then
+      pure (right, left)
+    else
+      return
+  let some (row, width) := binaryArgs (stripWordMod rowProduct) ``Nat.mul | return
+  let findFact (prop : Expr) : TacticM (Option Expr) := do
+    for decl in (← getLCtx) do
+      let ty ← whnfR (← instantiateMVars decl.type)
+      if ← isDefEq ty prop then
+        return some decl.toExpr
+    pure none
+  let proveByOmega (prop : Expr) : TacticM (Option Expr) := do
+    let saved ← getGoals
+    try
+      let goal ← mkFreshExprMVar prop
+      setGoals [goal.mvarId!]
+      runSpeculativeTactic 2000 (← `(tactic| omega))
+      let solved := (← getGoals).isEmpty
+      let proof ← instantiateMVars goal
+      setGoals saved
+      if solved then pure (some proof) else pure none
+    catch _ =>
+      setGoals saved
+      pure none
+  let rowBound ← findFact (← mkAppM ``LT.lt #[row, toExpr (16 : Nat)])
+  let widthBound ← findFact (← mkAppM ``LT.lt #[width, toExpr (2^32 : Nat)])
+  let colBound ← findFact (← mkAppM ``LT.lt #[col, width])
+  let product ← mkAppM ``Nat.mul #[row, width]
+  let wrappedProduct ← mkAppM ``Nat.mod #[product, toExpr (2^64 : Nat)]
+  let lastCol ← mkAppM ``Nat.sub #[width, toExpr (1 : Nat)]
+  let rowEnd ← mkAppM ``Nat.add #[wrappedProduct, lastCol]
+  let wrappedEnd ← mkAppM ``Nat.mod #[rowEnd, toExpr (2^64 : Nat)]
+  let endBound ← findFact (← mkAppM ``LT.lt #[wrappedEnd, len])
+  if let (some hrow, some hwidth, some hcol, some hend) :=
+      (rowBound, widthBound, colBound, endBound) then
+    let proof ← mkAppOptM ``row_block_index_lt_of_end_bound
+      #[some row, some width, some col, some len, some hrow, some hwidth, some hcol, some hend]
+    (← getMainGoal).assign proof
+    replaceMainGoal []
+  if !(← getGoals).isEmpty then
+    let hwidth ← findFact (← mkAppM ``LT.lt #[width, toExpr (2^32 : Nat)])
+    let hcol ← proveByOmega (← mkAppM ``LT.lt #[col, toExpr (16 : Nat)])
+    if let (some hwidth, some hcol) := (hwidth, hcol) then
+      for decl in (← getLCtx) do
+        let ty ← whnfR (← instantiateMVars decl.type)
+        let bound? ←
+          if ty.isAppOfArity ``LT.lt 4 then
+            let args := ty.getAppArgs
+            pure (some (args[2]!, args[3]!, decl.toExpr))
+          else if ty.isAppOfArity ``Nat.lt 2 then
+            let args := ty.getAppArgs
+            pure (some (args[0]!, args[1]!, decl.toExpr))
+          else
+            pure none
+        if let some (lhs, rhs, _proof) := bound? then
+          if ← isDefEq rhs len then
+            if let some (sumL, sumR) := binaryArgs (stripWordMod lhs) ``Nat.add then
+              for (endProduct, endCol) in #[(sumL, sumR), (sumR, sumL)] do
+                if ← isDefEq endCol col then
+                  if let some (maxRow, endWidth) :=
+                      binaryArgs (stripWordMod endProduct) ``Nat.mul then
+                    if ← isDefEq endWidth width then
+                      let hrow ← proveByOmega (← mkAppM ``LE.le #[row, maxRow])
+                      let hmaxRow ← proveByOmega
+                        (← mkAppM ``LT.lt #[maxRow, toExpr (2^32 : Nat)])
+                      if let (some hrow, some hmaxRow) := (hrow, hmaxRow) then
+                        let endProduct ← mkAppM ``Nat.mul #[maxRow, width]
+                        let endWrappedProduct ← mkAppM ``Nat.mod
+                          #[endProduct, toExpr (2^64 : Nat)]
+                        let endSum ← mkAppM ``Nat.add #[endProduct, col]
+                        let endWrappedSum ← mkAppM ``Nat.add #[endWrappedProduct, col]
+                        let endWrapped ← mkAppM ``Nat.mod
+                          #[endWrappedSum, toExpr (2^64 : Nat)]
+                        let wrappedBound ← findFact
+                          (← mkAppM ``LT.lt #[endWrapped, len])
+                        let hend ←
+                          if let some wrappedBound := wrappedBound then
+                            pure (some wrappedBound)
+                          else do
+                            let plainBound ← proveByOmega
+                              (← mkAppM ``LT.lt #[endSum, len])
+                            if let some plainBound := plainBound then
+                              pure (some (← mkAppOptM ``row_offset_end_bound_of_plain
+                                #[some maxRow, some width, some col, some len,
+                                  some hmaxRow, some hwidth, some hcol, some plainBound]))
+                            else
+                              pure none
+                        if let some hend := hend then
+                          let proof ← mkAppOptM ``row_offset_index_lt_of_end_bound
+                            #[some row, some maxRow, some width, some col, some len,
+                              some hrow, some hmaxRow, some hwidth, some hcol, some hend]
+                          (← getMainGoal).assign proof
+                          replaceMainGoal []
+                          return
+
+open Lean Elab Tactic Meta in
 /-- Use row-major linear-index injectivity when a disjoint-write VC equates two block coordinates. -/
 elab "mir_row_major" : tactic => do
   let saved ← saveState
@@ -2516,6 +2708,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     catch _ =>
       restoreState saved
       pure false
+  let getCurrentLCtx : TacticM LocalContext := do
+    let goal ← getMainGoal
+    return (← goal.getDecl).lctx
   let rawTgt ← withMainContext do instantiateMVars (← getMainTarget)
   if rawTgt.isConstOf ``True then
     evalTactic (← `(tactic| exact True.intro))
@@ -2615,12 +2810,15 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       pure ((← has64.get) && (← cnt.get) ≥ 1)
     let mut needsMod ← hasDeepWordMod tgtSimp
     if !needsMod then
-      for decl in (← getLCtx) do
+      for decl in (← getCurrentLCtx) do
         if !decl.isImplementationDetail && !needsMod then
           let dTy ← instantiateMVars decl.type
           if dTy.isAppOfArity ``Eq 3 then
             needsMod ← hasDeepWordMod dTy
     if needsMod && (tgtSimp.isAppOfArity ``LT.lt 4 || tgtSimp.isAppOfArity ``Nat.lt 2) then
+      evalTactic (← `(tactic| mir_row_end_oob))
+      if (← getGoals).isEmpty then
+        return
       evalTactic (← `(tactic| mir_half_index_oob))
       if (← getGoals).isEmpty then
         return
@@ -2632,11 +2830,11 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     let tryCheckerboard : TacticM Bool := do
       let saved ← saveState
       try
-        let contextSizeBefore ← withMainContext do pure (← getLCtx).decls.size
+        let contextSizeBefore ← getCurrentLCtx
         evalTactic (← `(tactic| mir_checkerboard))
-        let contextSizeAfter ← withMainContext do pure (← getLCtx).decls.size
+        let contextSizeAfter ← getCurrentLCtx
         evalTactic (← `(tactic| mir_word_mod))
-        if contextSizeBefore == contextSizeAfter then
+        if contextSizeBefore.decls.size == contextSizeAfter.decls.size then
           evalTactic (← `(tactic| mir_checkerboard))
         if (← runToCompletion 100000 (← `(tactic| omega))) then
           pure true
@@ -2646,12 +2844,12 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       catch _ =>
         restoreState saved
         pure false
-    if tgtSimp.isAppOfArity ``Eq 3 then
+    if !needsMod && tgtSimp.isAppOfArity ``Eq 3 then
       evalTactic (← `(tactic| mir_row_major))
       if (← getGoals).isEmpty then return
     if !needsMod && !tgtSimp.isAppOfArity ``Eq 3 then
       if (← runToCompletion 1000 (← `(tactic| omega))) then return -- Step 5: Fast-path linear `omega` before `And` splitting
-    for d in (← getLCtx) do                               -- Step 6: Split any `P ∧ Q` hypothesis into separate facts
+    for d in (← getCurrentLCtx) do                         -- Step 6: Split any `P ∧ Q` hypothesis into separate facts
       if !d.isImplementationDetail then
         let dTy ← whnfR (← instantiateMVars d.type)
         if dTy.isAppOfArity ``And 2 then
@@ -2664,6 +2862,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
           setGoals remaining.toList
           return
     if needsMod && (tgtSimp.isAppOfArity ``LT.lt 4 || tgtSimp.isAppOfArity ``Nat.lt 2) then
+      evalTactic (← `(tactic| mir_row_end_oob))
+      if (← getGoals).isEmpty then
+        return
       evalTactic (← `(tactic| mir_half_index_oob))
       if (← getGoals).isEmpty then
         return
@@ -2688,7 +2889,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       let (sPos, sNeg) ← (← getMainGoal).byCases condExpr hName
       let simpExcept (thmStx : TSyntax `Lean.Parser.Tactic.simpLemma) : TacticM Unit := do
         if (← getGoals).isEmpty then return
-        let decls ← withMainContext do pure (← getLCtx).decls.toList
+        let decls := (← getCurrentLCtx).decls.toList
         let mut locIds : Array Ident := #[]
         for dOpt in decls do
           if let some d := dOpt then
@@ -2736,7 +2937,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
               if !a.hasLooseBVars && !b.hasLooseBVars then
                 pushUniq a b
         collect (← instantiateMVars (← getMainTarget))
-        for decl in (← getLCtx) do
+        for decl in (← getCurrentLCtx) do
           if !decl.isImplementationDetail then
             collect (← instantiateMVars decl.type)
         let threadCtxRefs (root : Expr) : MetaM (Array FVarId) := do
@@ -2827,7 +3028,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       if (← tryPrunedMulOmega) then return
     if iteFuel > 0 then                                   -- Step 9: Case-split `ite` in hypotheses when needed
       let mut iteCondOpt : Option Expr := none
-      for decl in (← getLCtx) do
+      for decl in (← getCurrentLCtx) do
         if !decl.isImplementationDetail && iteCondOpt.isNone then
           iteCondOpt := findInnerIte (← instantiateMVars decl.type)
       if let some condExpr := iteCondOpt then
@@ -2836,10 +3037,23 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     if needsMod then
       if (← tryCheckerboard) then return
     if needsMod && tgtSimp.isAppOfArity ``Eq 3 then
+      let targetHasBitwiseOr ← withMainContext do
+        let found ← IO.mkRef false
+        let scan (root : Expr) := root.forEach fun sub => do
+          if sub.isAppOfArity ``HOr.hOr 6 then found.set true
+        scan (← instantiateMVars (← getMainTarget))
+        for decl in (← getLCtx) do
+          if !decl.isImplementationDetail then
+            scan (← instantiateMVars decl.type)
+        found.get
+      if targetHasBitwiseOr then
+        evalTactic (← `(tactic| mir_mul_mono))
       evalTactic (← `(tactic| mir_word_mod))
+      if targetHasBitwiseOr then
+        evalTactic (← `(tactic| mir_mul_mono))
       evalTactic (← `(tactic| mir_row_major))
       if (← getGoals).isEmpty then return
-    for d in (← getLCtx) do                               -- Step 10: Fallback `P ∨ Q` disjunction split
+    for d in (← getCurrentLCtx) do                         -- Step 10: Fallback `P ∨ Q` disjunction split
       if !d.isImplementationDetail then
         let dTy ←
           if d.type.isAppOfArity ``Or 2 then

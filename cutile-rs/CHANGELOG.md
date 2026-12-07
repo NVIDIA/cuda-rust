@@ -7,28 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### 0.5.1 release branch
-
-- The cuTile Rust and shared host crates move together to 0.5.1. Their manifests
-  and lockfiles now refer to the matching crate versions.
-- cuTile now requires `serde_json` 1.0.157 or later. This fixes a validation
-  bypass when deserializing raw JSON values and a stack overflow when parsing
-  untrusted JSON.
-- The Tile IR bytecode reader rejects oversized section lengths and overflowing
-  variable-length integers. Malformed input could previously panic or decode
-  to a smaller value.
-- Masked pointer loads broadcast scalar padding to the correct shape for
-  multidimensional tiles.
-- Repeating a default tile library on a launch, or naming the same library
-  through an equivalent path, reuses the cached kernel module and its globals.
-- Registering the same device twice in `cuda-async` preserves the original
-  context and streams when the second registration fails.
-- Generated cuTile modules suppress host-only Rust warnings that could fail
-  builds with strict lints.
-- Concurrency tests use explicit synchronization, the buffer ownership test
-  waits for event retirement, and the module-global persistence test is
-  isolated from concurrent cache eviction.
-
 ### Changes on main since 0.5.0
 
 The following changes are on the development branch only as of
@@ -77,6 +55,28 @@ The following changes are on the development branch only as of
 - CI adds public CUDA Toolkit 13.5.0 alongside the baseline toolkits, builds
   tile-library fixtures from source and moves the cuTile setup action to
   `.github/actions/setup-cutile-rs`.
+
+## [0.5.1] - 2026-12-07
+
+- The cuTile Rust and shared host crates move together to 0.5.1. Their manifests
+  and lockfiles now refer to the matching crate versions.
+- cuTile now requires `serde_json` 1.0.157 or later. This fixes a validation
+  bypass when deserializing raw JSON values and a stack overflow when parsing
+  untrusted JSON.
+- The Tile IR bytecode reader rejects oversized section lengths and overflowing
+  variable-length integers. Malformed input could previously panic or decode
+  to a smaller value.
+- Masked pointer loads broadcast scalar padding to the correct shape for
+  multidimensional tiles.
+- Repeating a default tile library on a launch, or naming the same library
+  through an equivalent path, reuses the cached kernel module and its globals.
+- Registering the same device twice in `cuda-async` preserves the original
+  context and streams when the second registration fails.
+- Generated cuTile modules suppress host-only Rust warnings that could fail
+  builds with strict lints.
+- Concurrency tests use explicit synchronization, the buffer ownership test
+  waits for event retirement, and the module-global persistence test is
+  isolated from concurrent cache eviction.
 
 ## [0.5.0] - 2026-11-04
 

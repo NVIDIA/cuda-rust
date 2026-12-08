@@ -448,7 +448,9 @@ jobs:
             "safe_warp_ring:sm_90a" \
             "safe_tcgen05_matmul:sm_100a" \
             "safe_cluster_clc:sm_100a" \
-            "safe_gemm_sol_final:sm_100a"
+            "safe_gemm_sol_final:sm_100a" \
+            "safe_2d_red_black:sm_90a" \
+            "safe_2d_runtime_stride:sm_90a"
           do
             ex="${spec%%:*}"
             arch="${spec##*:}"

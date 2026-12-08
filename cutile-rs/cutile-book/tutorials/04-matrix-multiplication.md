@@ -135,7 +135,8 @@ Each output element is the dot product of a row of ones with a column of ones, w
 
 ## The K-Loop
 
-The K-loop iterates over pairs of tiles from A and B, accumulating partial products into the output tile:
+The tutorial chooses K divisible by BK. Each loop iteration loads one K panel from
+A and B and accumulates its contribution into the output tile.
 
 ```rust
 for i in 0i32..(K / BK) {
@@ -197,7 +198,7 @@ As a rule, make tile sizes (`BM`, `BN`, `BK`) static — they are fixed for a gi
 
 ![Performance comparison between naive and tiled GEMM](../_static/images/gemm-performance-comparison.svg)
 
-With larger tiles (like 128×128), you can achieve even better ratios, approaching the GPU's theoretical peak.
+Larger tiles can reuse more data, but can also reduce the number of resident blocks. Benchmark the shape and precision you intend to run.
 
 ---
 
@@ -209,14 +210,14 @@ host-side output partition.
 Consider SAXPY's kernel signature:
 
 ```rust
-fn saxpy<const S: [i32; 2]>(
-    y: &mut Tensor<f32, S>,
-    a: f32,
-    x: &Tensor<f32, { [-1, -1] }>
+fn saxpy<const S: [i32; 2], T: ElementType>(
+    y: &mut Tensor<T, S>,
+    a: T,
+    x: &Tensor<T, { [-1, -1] }>
 )
 ```
 
-On the host side, `y` is a `Partition<Tensor<f32>>` created by calling `.partition([2, 2])`. The `partition_shape` of that `Partition` — `[2, 2]` — is used to infer `S`. Since `S` is the only const generic and it appears directly in the `&mut Tensor<f32, S>` parameter, cutile can infer everything it needs from the host-side types alone. No `.generics()` call required.
+On the host side, `y` is a `Partition<Tensor<f32>>` created by calling `.partition([1, 8])`. The `partition_shape` of that `Partition` — `[1, 8]` — is used to infer `S`. Since `S` is the only const generic and it appears directly in the `&mut Tensor<f32, S>` parameter, cutile can infer everything it needs from the host-side types alone. No `.generics()` call required.
 
 The inference rule is the same as Rust: const generics that appear in the shape of a `&mut Tensor` are read from the `Partition`'s `partition_shape`, and const generics that appear in the shape of a `&Tensor` are read from the tensor's `shape`. Type parameters like `E: ElementType` are inferred from the tensor's `dtype()`.
 
@@ -255,14 +256,15 @@ As a general rule: if every const generic appears somewhere in the kernel's `&Te
 (optimization-achieving-speed-of-light-performance)=
 ## GEMM optimization
 
-The GEMM kernel above is correct but does not reach the GPU's theoretical peak
-(speed-of-light, or SoL) throughput. The recommended safe path is mapped
-persistent GEMM: the output partition produces bounded, disjoint indices, and
-the compiler derives the input bounds from the loops that produce each index.
-This avoids `unsafe` and does not require making full tensor dimensions const
-generics.
+The following examples show how to express bounds on tiled loads and stores.
+Mapped persistent GEMM uses bounded, disjoint output indices. The compiler can
+derive input bounds from the same loop indices even when tensor dimensions are
+known only at launch. To choose a schedule for FP16 `A @ B.T` as the row count
+changes, run the [narrow and split-K benchmark](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#narrow-and-split-k-gemm).
+It validates the outputs and times the full operation, including the reduction
+for cross-block split-K.
 
-### Approach 1: Mapped Persistent GEMM (Safe, Recommended)
+### Approach 1: Mapped Persistent GEMM (Safe)
 
 Mapped output partitions expose an iterator over output tile indices. The
 indices are produced by the partition itself, so stores are bounded and
@@ -432,7 +434,7 @@ let (z, _x, _y) = gemm(z, x, y)
     .sync_on(&stream)?;
 ```
 
-See [`cutile-examples/examples/gemm_static.rs`](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/gemm_static.rs) for the legacy static example.
+The [GEMM runner](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/gemm.rs) specializes the input dimensions and grid. To keep M, N and the grid dynamic, use `-1` for those shape parameters and omit `.const_grid()`.
 
 ### Choosing Between the Approaches
 

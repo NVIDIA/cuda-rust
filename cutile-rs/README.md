@@ -211,7 +211,7 @@ explicit toolkit setup above and record the compiler selected in your environmen
 - cuTile IR: `cargo test --package cutile-ir`
 - cuTile Rust Compiler: `cargo test --package cutile-compiler`
 - cuTile Rust Library: `cargo test --package cutile`
-- Examples: run an individual example, for example `cargo run -p cutile-examples --example async_gemm`
+- Examples: run an individual example, for example `cargo run -p cutile-examples --example gemm`
 - Benchmarks: `cargo bench`
 - Everything: `./scripts/run_all.sh` (or pipe to a log file: `./scripts/run_all.sh 2>&1 | tee test_run.log`)
 

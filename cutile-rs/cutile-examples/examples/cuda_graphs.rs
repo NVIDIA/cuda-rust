@@ -22,80 +22,9 @@ use cutile::error::Error;
 use cutile::prelude::*;
 use std::time::Instant;
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Kernels
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[cutile::module]
-mod kernels {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    pub fn rms_norm<const D: i32, const BS: i32>(
-        out: &mut Tensor<f32, { [1, D] }>,
-        x: &Tensor<f32, { [-1, D] }>,
-        w: &Tensor<f32, { [D] }>,
-        eps: f32,
-    ) {
-        let shape: Shape<{ [1, BS] }> = shape![1, BS];
-        let tiles: i32 = D / BS;
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let row = pid.0;
-        let x_part: Partition<f32, { [1, BS] }> = x.partition(shape);
-        let mut rms: Tile<f32, { [1, BS] }> = constant(0.0, shape);
-        for j in 0i32..tiles {
-            let t: Tile<f32, { [1, BS] }> = x_part.load([row, j]);
-            rms = rms + t * t;
-        }
-        let s: Tile<f32, { [1] }> = reduce_sum(rms, 1i32);
-        let s: f32 = tile_to_scalar(s.reshape(shape![]));
-        let n: f32 = convert_scalar(D);
-        let inv: f32 = 1.0f32 / (s / n + eps);
-        let inv_tile: Tile<f32, { [] }> =
-            sqrt(scalar_to_tile(inv), rounding::NegativeInf, ftz::Disabled);
-        let inv: f32 = tile_to_scalar(inv_tile);
-        let scale: Tile<f32, { [1, BS] }> = inv.broadcast(shape);
-        let w_part: Partition<f32, { [BS] }> = w.partition(shape![BS]);
-        let mut out_part: PartitionMut<f32, { [1, BS] }> = out.partition_mut(shape);
-        for j in 0i32..tiles {
-            let t: Tile<f32, { [1, BS] }> = x_part.load([row, j]);
-            let tw: Tile<f32, { [1, BS] }> = w_part.load([j]).reshape(shape);
-            out_part.store(t * scale * tw, [0i32, j]);
-        }
-    }
-
-    #[cutile::entry()]
-    pub fn matvec<const BN: i32, const BK: i32, const K: i32>(
-        out: &mut Tensor<f32, { [BN] }>,
-        x: &Tensor<f32, { [-1, K] }>,
-        w: &Tensor<f32, { [-1, K] }>,
-    ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let x_part = x.partition(shape![1, BK]);
-        let w_part = w.partition(shape![BN, BK]);
-        let mut acc = out.load().reshape(shape![BN, 1]);
-        for k in 0i32..(K / BK) {
-            let tx = x_part.load([0i32, k]).reshape(shape![1, BK]);
-            let tw = w_part.load([pid.0, k]);
-            let txt: Tile<f32, { [BK, 1] }> = tx.transpose();
-            acc = mma(tw, txt, acc);
-        }
-        out.store(acc.reshape(shape![BN]));
-    }
-
-    #[cutile::entry()]
-    pub fn add<const B: i32>(
-        out: &mut Tensor<f32, { [B] }>,
-        a: &Tensor<f32, { [-1] }>,
-        b: &Tensor<f32, { [-1] }>,
-    ) {
-        let ta: Tile<f32, { [B] }> = a.load_like(out);
-        let tb: Tile<f32, { [B] }> = b.load_like(out);
-        out.store(ta + tb);
-    }
-}
-
-use crate::kernels::{add, matvec, rms_norm};
+use cutile_kernels::cutile::linalg::kernels::matvec;
+use cutile_kernels::cutile::pointwise::vector_ops::add;
+use cutile_kernels::cutile::rowwise::kernels::rms_norm;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Model
@@ -112,7 +41,7 @@ struct Config {
 
 impl Config {
     fn rms_generics(&self) -> Vec<String> {
-        vec![self.d.to_string(), self.block.to_string()]
+        vec!["1".into(), self.d.to_string(), self.d.to_string()]
     }
     fn mv_generics(&self) -> Vec<String> {
         vec![self.bn.to_string(), self.bk.to_string(), self.d.to_string()]
@@ -294,12 +223,17 @@ fn main() -> Result<(), Error> {
     let device = Context::new(0)?;
     let stream = device.new_stream()?;
 
+    let bk = if device.compute_capability()? == (10, 0) {
+        512
+    } else {
+        64
+    };
     let cfg = Config {
         d: 2048,
         n_layers: 22,
         block: 128,
-        bn: 16,
-        bk: 16,
+        bn: 2,
+        bk,
         eps: 1e-5,
     };
 
@@ -323,8 +257,10 @@ fn main() -> Result<(), Error> {
 
     let test_input = api::ones::<f32>(&[cfg.d]).sync_on(&stream)?;
 
-    // Graph path.
-    model.forward(&test_input)?;
+    // Reuse the same projection buffers across two replays.
+    for _ in 0..2 {
+        model.forward(&test_input)?;
+    }
     let graph_output: Vec<f32> = model
         .output()
         .dup()
@@ -334,7 +270,10 @@ fn main() -> Result<(), Error> {
     // Eager path.
     let eager_output = eager_forward(&cfg, &weights, &test_input, &stream)?;
 
-    // With deterministic weights (ones), results should be identical.
+    assert!(graph_output
+        .iter()
+        .chain(&eager_output)
+        .all(|x| x.is_finite()));
     let max_diff = graph_output
         .iter()
         .zip(eager_output.iter())

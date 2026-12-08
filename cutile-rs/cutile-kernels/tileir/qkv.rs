@@ -6,8 +6,8 @@
 //! The grouped-M traversal and TMA load pattern are adapted from TileGym's
 //! MIT-licensed `ops/cutile_rs/matmul_kernel/kernel.rs` (c343dd3).
 //! See the `fused_qkv` example for correctness checks and CUDA graph timing.
-//! Use the CUDA 13.5 Tile IR assembler for performance evaluation. This starting
-//! schedule has not been tuned on B200 and does not guarantee epilogue overlap.
+//! The example's `--profile ctk13.5` selects tile and grid sizes for B200 or
+//! DGX Spark. Use a GPU profiler to verify epilogue overlap for your workload.
 
 /*
  * MIT License

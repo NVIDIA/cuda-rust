@@ -23,6 +23,11 @@ pub const BASELINE: Requirements = Requirements {
     feature: Feature::Baseline,
 };
 
+/// Explicit in-bounds annotations on tile loads and stores require Tile IR 13.4.
+pub const INBOUNDS: Requirements = Requirements {
+    feature: Feature::Inbounds,
+};
+
 /// The NVFP4, NVFP4 MoE and MXFP8 examples use `mmaf_scaled`.
 pub const BLOCK_SCALED_MMA: Requirements = Requirements {
     feature: Feature::ScaledMma,
@@ -92,6 +97,8 @@ mod tests {
     #[test]
     fn version_and_architecture_are_both_required() {
         for (requirements, version, sm, supported) in [
+            (INBOUNDS, BytecodeVersion::V13_3, "sm_100", false),
+            (INBOUNDS, BytecodeVersion::V13_4, "sm_100", true),
             (BLOCK_SCALED_MMA, BytecodeVersion::V13_2, "sm_120", false),
             (BLOCK_SCALED_MMA, BytecodeVersion::V13_3, "sm_90", false),
             (BLOCK_SCALED_MMA, BytecodeVersion::V13_3, "sm_120", true),
@@ -177,6 +184,7 @@ mod tests {
             let requirement = match name {
                 "nvfp4" | "nvfp4_moe" | "mxfp8" => "BLOCK_SCALED_MMA",
                 "fused_qkv" => "FP8",
+                "gemm_split_k" => "INBOUNDS",
                 "pdl" => "PDL",
                 _ => "BASELINE",
             };

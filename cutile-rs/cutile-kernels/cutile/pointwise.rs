@@ -156,3 +156,38 @@ pub mod silu_mul_vec_f16_module {
 }
 
 pub use silu_mul_vec_f16_module::silu_mul_vec_f16;
+
+/// Elementwise FP32 vector addition and generic rank-two scaled addition.
+#[cutile::module]
+pub mod vector_ops {
+    use cutile::core::*;
+
+    #[cutile::entry(
+        deny_in_kernel_checks = true,
+        optimization_hints = (
+            sm_100 = (occupancy = 2,),
+            sm_121 = (occupancy = 2,),
+        ),
+    )]
+    pub fn add<const S: [i32; 1]>(
+        z: &mut Tensor<f32, S>,
+        x: &Tensor<f32, { [-1] }>,
+        y: &Tensor<f32, { [-1] }>,
+    ) {
+        let tile_x = x.load_like(z);
+        let tile_y = y.load_like(z);
+        z.store(tile_x + tile_y);
+    }
+
+    #[cutile::entry(deny_in_kernel_checks = true)]
+    pub fn saxpy<const S: [i32; 2], T: ElementType>(
+        y: &mut Tensor<T, S>,
+        a: T,
+        x: &Tensor<T, { [-1, -1] }>,
+    ) {
+        let tile_a = a.broadcast(y.shape());
+        let tile_x = x.load_like(y);
+        let tile_y = y.load();
+        y.store(tile_a * tile_x + tile_y);
+    }
+}

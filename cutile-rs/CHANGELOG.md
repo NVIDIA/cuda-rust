@@ -76,6 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Serialize `overflow::None` in explicit `addi`, `subi`, `muli`, `shli`, and
+  `trunci` calls instead of reporting a missing overflow attribute (#1370).
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.

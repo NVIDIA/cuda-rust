@@ -335,7 +335,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         return_type: Option<TileRustType>,
         span: &proc_macro2::Span,
     ) -> Result<TileRustValue, JITError> {
-        if lhs.ty.rust_ty != rhs.ty.rust_ty {
+        if !lhs.ty.is_same_type(&rhs.ty) {
             return self.jit_error_result(
                 span,
                 &format!(
@@ -643,16 +643,19 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         };
 
         // Value-fact transfer (interval + symbolic), gathered in `value_facts`.
-        // Interval facts require primitive operands; the symbolic term still
+        // Interval facts require scalar IR operands; Rust rank-zero Tiles
+        // retain those facts too. The symbolic term still
         // propagates when only one side has a range (e.g. an affine index).
         let facts = if lhs.bounds.is_some() && rhs.bounds.is_some() {
-            if !(lhs.kind == Kind::PrimitiveType && rhs.kind == Kind::PrimitiveType) {
+            let scalar_ir = |value| {
+                matches!(module.value_type(value),
+                Type::Tile(tile) if tile.shape.is_empty()
+                    && matches!(tile.element_type, TileElementType::Scalar(_)))
+            };
+            if !scalar_ir(lhs_value) || !scalar_ir(rhs_value) {
                 return self.jit_error_result(
                     span,
-                    &format!(
-                        "Expected PrimitiveType for binary op bounds, got lhs={:#?}, rhs={:#?}",
-                        lhs.kind, rhs.kind
-                    ),
+                    "expected rank-zero scalar operands for binary op bounds",
                 );
             }
             let result_domain = return_type

@@ -7,159 +7,159 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Security
+### Changes on main since 0.5.0
 
-- Update the optional CPU-reference examples to Candle 0.11.1 and a patched
-  `zip` dependency. Check optional Tile dependencies in the security CI lane.
+The following changes are on the development branch only as of
+[`31fdcbcd1`](https://github.com/NVIDIA/cuda-rust/compare/e706cab335828f6be1a6d5990e7a9c2ce08e1cb0...31fdcbcd16d4670375e10a9020dea36d8a176618).
 
-### Breaking changes
+#### Bug fixes
 
-The cuTile Rust crates move to 0.5.0 for these public API changes:
+- The fused QKV kernel keeps masked slot addresses in bounds on partial row
+  tiles.
+- On Windows MSVC, the generated bindings use the unsigned types expected by
+  the host crates for nine non-negative CUDA enums.
 
-- New `Opcode::PreviewCall` and `Attribute::PreviewConstArg` variants;
-  `TileirasOptions` gains `tilelibs` and is no longer `Copy`.
-- Functions resolve per module: use `CUDATileModules::resolve_function`;
-  `CUDATileModules::{functions, get_function_by_name, get_cuda_tile_op_attrs}`
-  and `NameResolver::{get_op_attrs, functions, find_all_definitions}` are
-  removed.
-- Changed signatures or fields: `ModuleItems`,
-  `apply_provided_generics_{fn,method}_call`, `compile_cuda_tile_op_call`,
-  `kernel_cache_slot`, `SiteResolution::new`, `TileKernel::jit_compile`.
+#### Kernels, APIs and tools
+
+- `cutile-kernels` adds reusable fused QKV and NVFP4 MoE kernels, persistent
+  RMSNorm, split-K attention prefill and merge, and FP16 GEMM, causal attention
+  and routed MoE variants. FP16-output GEMM keeps its operands in FP16 and
+  accumulates in FP32. Strided prefill accepts independent K and V head strides.
+- The fused QKV and NVFP4 MoE examples add opt-in B200 launch profiles. The
+  examples expose focused correctness runs, raw timing samples and a larger
+  MoE fixture.
+- The `experimental-tune` feature adds parallel CPU compilation and lets a
+  launch reuse an in-flight compilation. Tuning under a time budget can screen
+  candidates, confirm finalists against the incumbent and select candidates
+  with a Gaussian-process Bayesian optimizer.
+- Foreign tile-library calls accept global device pointers.
+  `subtensor_mut_ptr()` computes the current block's writable address using
+  64-bit offsets. Callers must ensure writes stay in bounds.
+  `TileKernel::add_tile_libraries` appends providers to a launch while
+  preserving its other compile options.
+- `cuda-core` exposes `Function::set_max_dynamic_shared_memory_bytes` so
+  callers can opt a loaded function into a larger dynamic shared-memory limit.
+- The optional `cuda-tile-rs` bindings and `cuda-tile-translate` build target
+  public Tile IR 13.5.
+- The Tile workspace moves to 0.6.0 on main for a **breaking API change**. It
+  removes the unsupported `cutile::tileir::load_view_tko_valid_check`. Callers
+  that previously passed `false` can use `cutile::core::load_view_raw` and
+  omit the final boolean argument.
+
+#### Documentation and tests
+
+- The book links to the tile-library catalog and the CUDA Oxide export example,
+  explains bytecode version selection and the separate SIMT preview gate, and
+  documents CUDA graph replay safety. The host multicast tests point to the
+  `nvls_all_reduce` example.
+- CI adds public CUDA Toolkit 13.5.0 alongside the baseline toolkits, builds
+  tile-library fixtures from source and moves the cuTile setup action to
+  `.github/actions/setup-cutile-rs`.
+
+## [0.5.1] - 2026-12-07
+
+- The cuTile Rust and shared host crates move together to 0.5.1. Their manifests
+  and lockfiles now refer to the matching crate versions.
+- cuTile now requires `serde_json` 1.0.157 or later. This fixes a validation
+  bypass when deserializing raw JSON values and a stack overflow when parsing
+  untrusted JSON.
+- The Tile IR bytecode reader rejects oversized section lengths and overflowing
+  variable-length integers. Malformed input could previously panic or decode
+  to a smaller value.
+- Integer addition, subtraction, multiplication, left shifts, and truncation
+  now serialize to Tile IR bytecode with `overflow::None`.
+- Constant folding preserves the type of rank-zero tiles (shape `[]`) when
+  arithmetic on those tiles spans helper calls.
+- Masked pointer loads broadcast scalar padding to the correct shape for
+  multidimensional tiles.
+- Repeating a default tile library on a launch, or naming the same library
+  through an equivalent path, reuses the cached kernel module and its globals.
+- Registering the same device twice in `cuda-async` preserves the original
+  context and streams when the second registration fails.
+- Generated cuTile modules suppress host-only Rust warnings that could fail
+  builds with strict lints.
+- Concurrency tests use explicit synchronization, the buffer ownership test
+  waits for event retirement, and the module-global persistence test is
+  isolated from concurrent cache eviction.
+
+## [0.5.0] - 2026-11-04
+
+CUDA 13.5 tile-library calls and GPU communication, a shared Tile/SIMT host
+runtime, and stronger memory-safety contracts.
 
 ### Added
 
-- CUDA 13.5 Tile IR bytecode, unicast/multicast pointer classification, multicast
-  load-reduce/reduce/store, atomic-view inbounds promises, TMA validity checking,
-  and safe condition likelihood hints for ordinary select and if using
-  `condition.likely::<true/false>()` for scalar branches and boolean tiles
-  used by select, via `cutile::core::Likely`. Hints are discarded when
-  emitting 13.5 bytecode and have no backend performance effect.
-  New raw memory operations are unsafe APIs in `cutile::tileir`.
-  Minimum CTA residency is configurable in entry
-  annotations or `CompileOptions`, including default architecture hints.
-- CPU/reference-reader and assembler coverage for the 13.5 surface, plus an
-  explicit two-GPU NVLink SHARP multicast execution test. Version and target
-  checks preserve older bytecode layouts and reject unsupported combinations.
-- An unsafe communication reference and runnable `unsafe_comms` example with
-  independent unicast and multicast modes. Two-GPU tests exercise system-scope
-  signaling, peer loads/stores/atomic adds, multicast operations, and repeated
-  buffer reuse with both launch orders.
-- Tile libraries (preview, CUDA 13.5): kernels call
-  `#[cutile::foreign] unsafe fn` declarations, linked with `.tilelib` libraries
-  chosen on the host; see the
-  [tile-library guide](cutile-book/guide/tile-libraries.md).
-- Foreign calls are ordered with every earlier and later load, store, atomic and
-  call through memory tokens.
-- Device functions take unit-struct tag values (`Lower`, `Axis::<1>`) and
-  dispatch on them through trait impls.
+- **Tile libraries (public preview, CUDA 13.5):** typed
+  `#[cutile::foreign] unsafe fn` declarations, JIT-resolved string arguments,
+  implicit output values, and host-configured linking. Memory ordering survives
+  branches, loops, and wrappers; cache keys include library contents and declared
+  provider dependencies/settings. See the [tile-library guide](https://github.com/NVIDIA/cuda-rust/blob/9dc26c50a8c90026bcd0dfa7dc4b36f189126946/cutile-rs/cutile-book/guide/tile-libraries.md).
+- **Unsafe communication:** unicast/multicast pointer classification, multicast
+  load-reduce/reduce/store, atomic-view inbounds promises, and TMA validity checks
+  in `cutile::tileir`. System-scope signaling and alias fences support explicit
+  synchronization. The [communication reference](https://github.com/NVIDIA/cuda-rust/blob/9dc26c50a8c90026bcd0dfa7dc4b36f189126946/cutile-rs/cutile-book/reference/unsafe-comms.md)
+  includes a runnable unicast/multicast example.
+- Minimum CTA residency controls and safe `condition.likely::<true/false>()`
+  methods for scalar booleans and boolean tiles. **Likelihood hints are discarded
+  in 13.5 bytecode and have no backend performance effect.**
+
+### Changed / migration from 0.4
+
+- Update Tile and shared host crates together to **0.5.0**. Replace
+  `cuda_core::simt` imports with crate-root imports and use the unified
+  `cuda_async` API. `Context` owns a context; `Device` identifies a GPU.
+  Foreign allocations must supply their actual context. Buffers and tensors
+  share storage through `Tensor::from_buffer`, `into_buffer`, and contiguous views.
+- Scalar kernel parameters require `DeviceCopy` alongside `DType`.
+  `KernelInputStored` / `KernelOutputStored` now require `unsafe impl` with
+  documented ABI, extent, lifetime, and access obligations; raw launch packets
+  require unsafe finalization. Safe buffer casts require `NoUninit` sources,
+  tensor reinterpretation requires `AnyBitPattern` targets, and atomic buffer
+  conversions use `DeviceRepr`. Arbitrary bytes cannot be reinterpreted as `bool`.
+- `CompileOptions::codegen` replaces the separate debug/optimization fields.
+  Replace `device_debug(true)` with `debug_info(DebugInfoLevel::Full)` and
+  `lineinfo(true)` with `debug_info(DebugInfoLevel::Line)`. The last setter wins;
+  full debugging uses optimization level zero. Runtime overrides are
+  `CUTILE_JIT_DEBUG`, `CUTILE_JIT_OPT_LEVEL`, and `CUTILE_JIT_SANITIZE`.
+- Compiler integrations use scoped `CUDATileModules::resolve_function` instead of
+  removed flat function lookups. `TileirasOptions` gains `tilelibs` and loses
+  `Copy`; `Opcode` and `Attribute` gain preview variants. Compiler structures and
+  call/cache interfaces also change, including `ModuleItems`, `SiteResolution`,
+  `TileKernel::jit_compile`, and `kernel_cache_slot`.
 
 ### Fixed
 
-- Preserve peer-pointer classification through reshape and broadcast; reject
-  IR shape/offset operations that silently drop the classification.
-- Tile IR 13.5 `select` and `if` are written without a hints field, as the
-  13.5 format defines them. A flags varint added for likelihood hints made
-  `tileiras` 13.5 reject every kernel with a runtime `if` or a `select`;
-  likelihood hints on them are no longer serialized.
-- Calls resolve in the calling module's scope, so a module path names that
-  module's function and modules can define functions with the same name.
+- Generic wrappers, nested trait calls, const-generic tags, inferred type
+  arguments, and module-scoped function/constant resolution. Unsupported module
+  references error instead of selecting unrelated same-named items.
+- Correct 13.5 `if`/`select` bytecode and preservation of peer-pointer attributes.
+  Added bytecode-reader, assembler, foreign-call ordering/preservation, and
+  two-GPU signaling/buffer-reuse regressions.
+- Allocation retention and access exclusion through asynchronous completion,
+  graph replay, and early drops; tensor uniqueness; aligned pinned buffers;
+  completed zero-initialization; sliced-view alignment; libclang 22 bindings;
+  and generated/inlined debug locations.
+- Optional CPU-reference dependencies updated to Candle 0.11.1 and patched ZIP,
+  with all-feature dependency checks.
 
-### Changed
+### Prerequisites and limits
 
-- Tile and SIMT share `cuda_async` operations, scheduling, futures and launch
-  marshalling; the separate `cuda_async::simt` namespace is removed. Raw launch
-  packets require unsafe finalization before scheduling. Generic scalar Tile
-  parameters require `DeviceCopy` alongside `DType`.
-- Dropping a host future returns without waiting for GPU work. Submissions
-  retain allocations and access leases independently through completion,
-  including graph replay and partial-error paths.
+Baseline support starts at emitted Tile IR 13.2 on supported targets; individual
+operations and GPUs impose additional requirements. New 13.5 operations need a
+compatible assembler. Tile libraries need matching toolkit-built libraries and
+13.5 preview support; their declarations/calls are unsafe. Pointer operands and
+shape/tuple constant parameters are not yet supported. `#[inout]` returns an
+updated value while preserving the caller's original immutable tile.
 
-### Fixed
+Unicast/multicast target `sm_100`, `sm_103`, and `sm_107`: unicast needs NVLink;
+multicast additionally needs NVLink SHARP-capable NVSwitch. Callers establish
+mappings and synchronization. TMA `valid_check=true` is `sm_107` only. See the
+[compatibility matrix](https://github.com/NVIDIA/cuda-rust/blob/9dc26c50a8c90026bcd0dfa7dc4b36f189126946/cutile-rs/cutile-book/reference/compatibility.md).
+Rust 1.89+ is required; the library builds on 1.89, and runtime validation used 1.98.0.
 
-- CUDA bindings resolve forward-declared struct definitions correctly with
-  libclang 22 instead of emitting an empty placeholder with the wrong layout.
-- Retiring tensor completion leases retain allocation access independently of
-  user-visible buffer views. Converting a uniquely owned tensor into a buffer
-  no longer reports a false alias while completion retirement is pending.
-- Safe `DeviceBuffer` element and chunk casts require `NoUninit` on the source,
-  preventing `MaybeUninit` elements or struct padding from becoming initialized
-  destination values. Boolean-to-byte casts remain supported.
-- Tensor uniqueness tracks user-visible aliases separately from completion
-  leases. Concurrent lease creation or release can no longer permit an aliased
-  mutable partition or spuriously reject unique storage.
-- Host-side `KernelInputStored` and `KernelOutputStored` require `unsafe impl`
-  with explicit type, ABI, extent, retention, and access obligations. Safe custom
-  bindings can no longer mislabel boolean storage as byte kernel arguments.
-- `PinnedHostBuffer` aligns its usable pointer for the element type and frees
-  the original CUDA allocation. Highly aligned host elements no longer produce
-  misaligned Rust slices; sizes exceeding Rust's slice limits are rejected.
-- `DeviceBuffer::zeroed` waits for initialization to finish before returning,
-  so another stream cannot read uninitialized element representations.
-- Atomic buffer conversions use `DeviceRepr` instead of `TransparentWrapper`,
-  preserving owned-buffer conversions without permitting invalid shared-reference
-  conversions between atomics and their scalar representations.
-- `Tensor::reinterpret` requires the target element type to implement
-  `bytemuck::AnyBitPattern`. Reinterpreting byte storage as `Tensor<bool>`
-  could expose values other than `0` and `1`, which is undefined behavior
-  when the tensor is read back, and is now a compile error. Numeric element
-  types, including `f16`, `bf16`, and the FP8 and packed FP4 storage types,
-  are unaffected (NVIDIA/cuda-rust#1506).
-- Generated kernel entry setup and assumptions now use the user function's
-  signature as their source location, preserving the inlined body's own
-  statement locations and helper scopes.
-- Generated constants without captured source spans use their containing
-  function definition, retaining exact user-expression locations and nested
-  cross-file inline caller chains.
-- Generated short-circuit and folded constants now use the original expression's
-  source location, preserving inlined helper scopes and call chains.
-- Const-generic array bindings retain their function or method signature as
-  their source origin, and generated reduction bodies retain the reduction
-  call's location and inline chain.
-- Failed host launch checks report their original accesses and inline callers,
-  retaining distinct origins when equivalent predicates share one comparison.
-
-### Changed
-
-- Advance the lockstep Tile and shared host crates to v0.5.0 for the breaking
-  safety-contract and host-runtime changes.
-- Tile and SIMT now share the `cuda-core` context, stream, event, module, launch
-  configuration, and allocation types. Replace `cuda_core::simt` imports with
-  crate-root imports; use `Context` for context ownership and `Device` for a
-  physical GPU identity. Foreign allocations must provide their actual context.
-- Typed buffers and tensors can share allocations without copying through
-  `Tensor::from_buffer`, `Tensor::into_buffer`, and contiguous borrowed buffer
-  views. Views share context identity, byte offsets, and access exclusion.
-  Completion leases retain allocations after early drops and forgotten launches;
-  buffer and stream cleanup no longer waits for GPU work on the dropping thread.
-- Tile numeric storage wrappers implement `DeviceCopy` alongside `DType`; the
-  traits remain independent and packed FP4 keeps its byte storage representation.
-- `CompileOptions` uses one `CodegenMode` for device debugging and optimization.
-  The last `debug_info(...)` or `opt_level(...)` setter wins; full debugging
-  always uses optimization level zero. Replace `device_debug(true)` with
-  `debug_info(DebugInfoLevel::Full)` and `lineinfo(true)` with
-  `debug_info(DebugInfoLevel::Line)`. The old public `opt_level`, `device_debug`,
-  and `lineinfo` fields are replaced by `codegen` (v0.5.0 API change).
-- `CUTILE_JIT_DEBUG=none|line|full`, `CUTILE_JIT_OPT_LEVEL=0|1|2|3`, and
-  `CUTILE_JIT_SANITIZE=none|memcheck` override kernel options at runtime, before
-  frontend compilation and assembler/cache selection. Overrides are read once
-  per process; invalid values or full debug combined with an explicit runtime
-  optimization level fail with a named JIT error.
-
-- cuTile Rust now lives in the [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust)
-  repository under `cutile-rs/`, next to cuda-oxide (SIMT) and the shared host
-  crates (`cuda-bindings`, `cuda-core`, `cuda-core-derive`, `cuda-async`) at the
-  repository root. The book moved to
-  [nvidia.github.io/cuda-rust/cutile](https://nvidia.github.io/cuda-rust/cutile/)
-  and release tags are namespaced `cutile-rs/vX.Y.Z`. Crate names and versions
-  are unchanged.
-
-### Fixed
-
-- `TensorView::view` keeps the slice offset when it recomputes the
-  specialization, so a view over a slice that starts off a 16-byte boundary
-  no longer advertises the allocation's alignment. Before, the JIT emitted
-  vectorized loads for such views and launches failed with CUDA error 716
-  (misaligned address).
+Source lives in [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) under
+`cutile-rs/`; the [book](https://nvidia.github.io/cuda-rust/cutile/) and release tags
+(`cutile-rs/vX.Y.Z`) use the unified repository. Crate names are unchanged.
 
 ## [0.4.0] - 2026-09-25
 

@@ -51,6 +51,7 @@ run_step \
 
 for test_target in \
     basics_and_inlining \
+    rank_zero_arithmetic \
     binary_math_ops \
     bitwise_and_bitcast_ops \
     compile_error_quality \
@@ -75,6 +76,7 @@ for test_target in \
     num_tiles_jit \
     optimization_hints \
     partition_index_schedules \
+    pointer_padding \
     reduce_scan_ops \
     registry_phase_a \
     span_source_location \

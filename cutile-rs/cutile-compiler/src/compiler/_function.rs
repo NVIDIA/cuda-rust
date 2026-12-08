@@ -13,11 +13,10 @@ use super::launch_checks::LaunchChecks;
 use crate::ast::{SourceLocation, SpanBase};
 use crate::bounds::Bounds;
 use crate::error::{JITError, SpannedJITError};
-use crate::generics::{GenericVars, TypeInstance};
+use crate::generics::GenericVars;
 use crate::kernel_entry_generator::generate_entry_point;
 use crate::kernel_naming::KernelNaming;
 use crate::syn_utils::*;
-use crate::types::get_cuda_tile_element_type_from_rust_primitive_str;
 use crate::types::get_sig_param_mutability;
 use cuda_async::device_context::Validator;
 
@@ -1419,22 +1418,17 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             );
         }
         let const_value = bounds.start;
-        let TypeInstance::ElementType(type_inst) = &tr_ty.type_instance else {
-            return self.jit_error_result(span, "expected a scalar element type");
+        // Rust scalars and rank-zero Tiles share a scalar Tile IR type.
+        // Emit the constant using that type and retain the Rust result type.
+        let Some(Type::Tile(tile)) = &tr_ty.tile_ir_ty else {
+            return self.jit_error_result(span, "expected a scalar or rank-zero Tile");
         };
-        let Some(const_ty_str) = get_cuda_tile_element_type_from_rust_primitive_str(
-            &type_inst.rust_element_instance_ty,
-            self.modules.primitives(),
-        ) else {
-            return self.jit_error_result(span, "failed to compile constant value");
+        let TileElementType::Scalar(scalar) = tile.element_type else {
+            return self.jit_error_result(span, "expected a scalar Tile element type");
         };
-
-        // Build tile-ir Constant op directly (replaces operation_parse).
-        let scalar = super::_type::scalar_from_name(&const_ty_str).ok_or_else(|| {
-            JITError::Generic(format!(
-                "unsupported scalar type for constant: {const_ty_str}"
-            ))
-        })?;
+        if !tile.shape.is_empty() {
+            return self.jit_error_result(span, "expected a rank-zero Tile");
+        }
         let result_ty = Type::Tile(TileType {
             shape: vec![],
             element_type: TileElementType::Scalar(scalar),

@@ -394,7 +394,7 @@ fn module_inner(
             pub mod #name {
                 #![allow(nonstandard_style)]
                 #![allow(dead_code)]
-                #![allow(unused_variables)]
+                #![allow(unused_variables, unreachable_code, unused_mut)]
                 // Kernel source is a Rust subset with its own idioms (`a = a + b`,
                 // explicit closures for reduce regions, trailing `return`); clippy's
                 // host-Rust style lints do not apply to it.
@@ -410,7 +410,9 @@ fn module_inner(
     } else {
         quote! {
             pub mod #name {
+                #![allow(nonstandard_style)]
                 #![allow(dead_code)]
+                #![allow(unused_variables, unreachable_code, unused_mut)]
                 // Kernel source is a Rust subset with its own idioms; see above.
                 #![allow(clippy::all)]
                 // Entry point dependencies.
@@ -1070,6 +1072,9 @@ pub fn kernel_launcher(
             fn compile_options(mut self, options: CompileOptions) -> Self {
                 self._compile_options = options;
                 self
+            }
+            fn get_compile_options(&self) -> &CompileOptions {
+                &self._compile_options
             }
         }
         impl #into_future_impl_type_params IntoFuture for #launcher_ident #struct_args {

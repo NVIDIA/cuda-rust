@@ -164,7 +164,7 @@ cutedsl_root = next((p for p in cutedsl_candidates if os.path.isdir(p)), None)
 
 cutedsl_symbols = set()
 if cutedsl_root is not None:
-    for sub in ("cute", "pipeline", "utils"):
+    for sub in ("cute", "memory", "pipeline", "utils"):
         for path in glob.glob(os.path.join(cutedsl_root, sub, "**", "*.py"), recursive=True):
             with open(path, encoding="utf-8") as f:
                 tree = ast.parse(f.read(), filename=path)
@@ -201,7 +201,7 @@ rust_idiom_allowlist = {
     "concat", "convert_tile", "bitcast_tile", "from_storage", "storage",
     "layout", "from_slice", "from_slice_as", "from_mut_slice",
     "from_disjoint_slice", "from_disjoint_slice_as", "from_raw_parts",
-    "from_shared_bytes", "store_at", "write_at", "update_at", "at_unchecked",
+    "from_shared_bytes", "store_at", "write_at", "write_disjoint", "write_disjoint_tile", "update_at", "at_unchecked",
     "get_unchecked", "ptr_at_unchecked", "ptr_at_2d_unchecked",
     "offset_unchecked", "subview", "subview_unchecked", "reborrow",
     "load_unchecked", "load_strided_unchecked", "load_f32x4",

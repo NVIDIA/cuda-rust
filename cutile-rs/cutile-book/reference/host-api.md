@@ -276,7 +276,8 @@ methods:
 |---|---|
 | `.grid((x, y, z))` | Set an explicit runtime launch grid instead of inferring it from partitioned tensor inputs. |
 | `.const_grid((x, y, z))` | Set a compile-time constant grid, enabling grid-dependent optimizations. |
-| `.compile_options(opts)` | Override occupancy, cluster/CTA, worker-warp, and divisibility hints for this compilation. |
+| `.compile_options(opts)` | Override occupancy, cluster/CTA, worker-warp, divisibility hints and tile libraries for this compilation. Replaces the launch's options, including libraries added before. |
+| `.add_tile_libraries(specs)` | Link tile libraries into this launch, keeping its other compile options. |
 | `.generics(values)` | Bind type and const generic arguments manually when they cannot be inferred. |
 
 The JIT compiler resolves `tileiras` in this order: `CUTILE_TILEIRAS_PATH`
@@ -820,6 +821,13 @@ All device pointers are baked in at capture time. To vary inputs, pre-allocate
 a buffer, pass it into the operation, and `memcpy` new data before each
 launch. See [Tutorial 10](../tutorials/10-cuda-graphs.md) for a
 complete walkthrough.
+
+Replay safety is enforced at runtime. The graph keeps the storage of every
+buffer it recorded alive for as long as it can replay, each launch re-leases
+those accesses on its own submission, and a replay that conflicts with an
+in-flight access on another stream is rejected before it is enqueued, as is
+any other conflicting operation. Dropping a buffer's handle after capture
+makes its data unreachable but frees nothing the graph still uses.
 
 ---
 

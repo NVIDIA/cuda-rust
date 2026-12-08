@@ -17,6 +17,7 @@ The workspace combines:
 - single-source compilation -- host and device code live in the same file, built with one `cargo oxide build`
 - a rustc codegen backend that compiles `#[kernel]` functions to CUDA PTX
 - device-side abstractions (type-safe indexing, shared memory, scoped atomics, barriers, TMA, warp/cluster ops)
+- compile-time Lean 4 kernel verification (`#[verify(...)]` and `oxide-proofs-preview/`, preview) for shared memory, barriers, and async `tcgen05` / `TMEM` lifecycles
 - compile-time kernel policies for separate tuned specializations without runtime policy arguments
 - a host-side runtime for memory management, pinned host transfers, and kernel launching (`cuda-core`, `cuda-async`)
 - a rust-native compilation pipeline using [Pliron](https://github.com/vaivaswatha/pliron), an MLIR-like IR framework in Rust (Rust → Rust MIR → Pliron IR → LLVM IR → PTX)
@@ -173,7 +174,7 @@ On first run, `cargo-oxide` will automatically fetch and build the codegen backe
 
 #### Nix (alternative)
 
-If you have Nix with flakes enabled, `nix develop` from `cuda-oxide/` gives you a reproducible shell with CUDA 13, LLVM 22, Clang, and the pinned Rust toolchain - no manual apt installs. The shellHook auto-discovers host NVIDIA drivers on NixOS and non-NixOS systems.
+If you have Nix with flakes enabled, `nix develop` from `cuda-oxide/` gives you a reproducible shell with CUDA 13, LLVM 22, Clang, Lean 4, and the pinned Rust toolchain - no manual apt installs. The shellHook auto-discovers host NVIDIA drivers on NixOS and non-NixOS systems.
 
 ```bash
 # From the repository root:
@@ -239,10 +240,20 @@ sudo apt install clang-21   # or libclang-common-21-dev
 `cargo oxide doctor` catches this up front; the symptom otherwise is a cryptic
 `'stddef.h' file not found` during the host build.
 
+#### Lean 4 (optional)
+
+Kernels annotated with `#[verify(...)]` (`safe_*` examples, preview) run compile-time proofs in Lean 4 (`leanprover/lean4:v4.33.1`). `nix develop` and `.devcontainer/` include it out of the box; for manual setup, install [Elan](https://github.com/leanprover/elan):
+
+```bash
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain leanprover/lean4:v4.33.1
+export PATH="$HOME/.elan/bin:$PATH"
+```
+
 #### Dev Container
 
 The repository includes a devcontainer setup in `.devcontainer/` for a
-reproducible CUDA, LLVM, Clang, and Rust environment. See the
+reproducible CUDA, LLVM, Clang, Lean 4, and Rust environment. See the
 [installation chapter](cuda-oxide-book/getting-started/installation.md#dev-container)
 for editor and CLI usage.
 
@@ -274,9 +285,12 @@ compiles a Rust kernel to PTX, launches it on the GPU, and prints
 |---------------------------|--------------------------------------------------------------------------|
 | `vecadd`                  | Vector addition -- canonical first example                               |
 | `gemm_sol_final`          | Blackwell GEMM SoL (`examples/`): 2-CTA, 7-stage TMA, 2-stage TMEM       |
+| `safe_gemm_sol_final`     | Lean 4 verified Blackwell GEMM SoL (`examples/`, preview): 0 `unsafe`    |
 | `nemotron3_moe`           | Nemotron-3 NVFP4 ReLU² MoE (`models/`): native SIMT + 5th-gen `tcgen05`  |
 | `nemotron3_moe_cute`      | Nemotron-3 NVFP4 ReLU² MoE (`cute-rs-preview/models/`): typed `cute-rs`  |
 | `sm100_qkv_epilogue_cute` | Fused QKV + RMSNorm + FP8 quant + paged KV scatter (`cute-rs-preview/`)  |
+| `sm107_bf16_gemm_cute`    | Rubin (`sm_107a`) & Blackwell two-CTA persistent BF16 GEMM + PDL         |
+| `sm107_mxfp8_gemm_cute`   | Rubin (`sm_107a`) persistent MXFP8 (`E4M3 + UE8M0`) GEMM + B-reuse + PDL |
 | `qwen3_8b_cute`           | End-to-end 36-layer `Qwen/Qwen3-8B` in BF16 and NVFP4 (`cute-rs-preview`)|
 | `qwen_decoder_cute`       | End-to-end `Qwen3-TTS 1.7B` neural audio codec & speech decoder          |
 | `host_closure`            | Generic kernels with closures passed from host                           |
@@ -344,6 +358,7 @@ cargo oxide run gemm_sol_final
 
 | Crate                     | Description                                                    |
 |---------------------------|----------------------------------------------------------------|
+| `lean-exporter`           | Preview `dialect-mir` exporter for `oxide-proofs-preview/`     |
 | `cargo-oxide`             | Cargo subcommand (`cargo oxide run`, etc.)                     |
 | `cuda-intrinsics-gen`     | Extractor and deterministic source generator for the intrinsics |
 | `cuda-artifact-finalizer` | Driver-independent NVVM IR, LTOIR, and PTX finalization         |
@@ -386,6 +401,8 @@ cargo oxide run gemm_sol_final
 **WIP:** 🚧 The **[cuda-oxide book](https://nvidia.github.io/cuda-rust/cuda-oxide/)** is the primary reference for the project. It covers SIMT kernel authoring in Rust, synchronous and asynchronous GPU programming, the compiler architecture, and more.
 
 To build and serve the book locally, see [cuda-oxide-book/README.md](cuda-oxide-book/README.md).
+
+The [Lean verification package](lean/README.md) contains the GPU access model, reusable proofs, and `#[verify(...)]` compiler workflow.
 
 ## Ecosystem
 

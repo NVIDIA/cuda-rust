@@ -45,14 +45,33 @@ pub(super) fn select(
     Ok(python)
 }
 
-/// The example's own `.venv`, then the shared `cute-rs-preview/.venv`.
+/// The example's own `.venv`, then a complete shared `cute-rs-preview/.venv`.
+/// Incomplete auto-installs (`.setup.lock` without a current `.requirements.sha256` stamp)
+/// return `None` so `setup_reference.py` finishes or updates the shared environment.
 fn prepared(directory: &Path) -> Option<PathBuf> {
-    [
-        directory.join(".venv/bin/python"),
-        directory.join("../../.venv/bin/python"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    let local = directory.join(".venv/bin/python");
+    if local.is_file() {
+        return Some(local);
+    }
+    let preview = directory.join("../..");
+    let venv = preview.join(".venv");
+    let shared = venv.join("bin/python");
+    if !shared.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(shared);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(shared)
 }
 
 #[cfg(test)]

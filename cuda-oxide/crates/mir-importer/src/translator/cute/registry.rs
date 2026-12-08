@@ -101,6 +101,8 @@ pub(crate) enum CuteFn {
     MmaPartitionB,
     /// Accumulate a tiled MXF4 product using paired data and scale operands.
     TiledGemm,
+    /// Reject direct calls to `Mxf4TiledMma::gemm`, which only lowers inside `Mxf4AccumulatorTile2x8::gemm`.
+    Mxf4TiledMmaGemmRejected,
     /// Issue one 16x8x64 NVFP4 (E2M1 + E4M3, SF_VEC = 16) Tensor-Core MMA atom.
     Nvfp4MmaAtom,
     /// Overlay the fixed output layout on shared storage.
@@ -109,6 +111,8 @@ pub(crate) enum CuteFn {
     EpilogueWarpSlice,
     /// Convert and scatter an accumulator fragment into shared FP16 output.
     EpilogueStoreFragment,
+    /// Reject direct calls to `Sm120EpilogueWarp128x128::store_atom`, which only lowers inside `store_tile`.
+    EpilogueStoreAtomRejected,
     /// Synchronize participating warps before output-buffer reuse.
     EpilogueSyncReusable,
     /// Publish shared output writes and synchronize before TMA stores.
@@ -219,6 +223,7 @@ pub(crate) const CUTE_FNS: &[CuteFnSpec] = &[
             SubstKind::Const,
             SubstKind::Const,
             SubstKind::Const,
+            SubstKind::Type,
         ],
     },
     CuteFnSpec {
@@ -235,12 +240,12 @@ pub(crate) const CUTE_FNS: &[CuteFnSpec] = &[
     CuteFnSpec {
         canonical: "cute_rs::nvgpu::tcgen05::__compiler::tma_load",
         func: CuteFn::Attention(sm100_attention::AttentionFn::TmaLoad),
-        schema: &[SubstKind::Type, SubstKind::Const],
+        schema: &[SubstKind::Type, SubstKind::Const, SubstKind::Type],
     },
     CuteFnSpec {
         canonical: "cute_rs::nvgpu::tcgen05::__compiler::tma_store",
         func: CuteFn::Attention(sm100_attention::AttentionFn::TmaStore),
-        schema: &[SubstKind::Type, SubstKind::Const],
+        schema: &[SubstKind::Type, SubstKind::Const, SubstKind::Type],
     },
     CuteFnSpec {
         canonical: "cute_rs::nvgpu::tcgen05::__compiler::sm100_tma_store",
@@ -357,6 +362,23 @@ pub(crate) const CUTE_FNS: &[CuteFnSpec] = &[
             SubstKind::Type,
             SubstKind::Const,
             SubstKind::Const,
+        ],
+    },
+    CuteFnSpec {
+        canonical: "cute_rs::nvgpu::tcgen05::__compiler::sm107_block_scaled_copy",
+        func: CuteFn::Sm100(sm100::Sm100Fn::Sm107BlockScaledCopy),
+        schema: &[SubstKind::Const],
+    },
+    CuteFnSpec {
+        canonical: "cute_rs::nvgpu::tcgen05::__compiler::sm107_block_scaled_gemm",
+        func: CuteFn::Sm100(sm100::Sm100Fn::Sm107BlockScaledGemm),
+        schema: &[
+            SubstKind::Type,
+            SubstKind::Type,
+            SubstKind::Const,
+            SubstKind::Const,
+            SubstKind::Const,
+            SubstKind::Type,
         ],
     },
     CuteFnSpec {

@@ -81,6 +81,9 @@ The following changes are on the development branch only as of
 - Concurrency tests use explicit synchronization, the buffer ownership test
   waits for event retirement, and the module-global persistence test is
   isolated from concurrent cache eviction.
+- Compile-fail tests for buffer casts and tensor reinterpretation now accept
+  AArch64-specific diagnostics. The autotuner test checks the winner against
+  paired GPU measurements on both the initial and resumed runs.
 
 ## [0.5.0] - 2026-11-04
 

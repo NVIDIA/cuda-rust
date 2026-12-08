@@ -11,6 +11,7 @@ fn macro_guards() {
     t.pass("tests/pass/const_generic_hygiene.rs");
     t.pass("tests/pass/unroll_literal_factor_lint_clean.rs");
     t.pass("tests/pass/cuda_module_inline_namespaces.rs");
+    t.pass("tests/pass/cuda_module_thin_raw_pointer.rs");
     t.compile_fail("tests/compile_fail/kernel_reserved_name.rs");
     t.compile_fail("tests/compile_fail/device_reserved_name.rs");
     t.compile_fail("tests/compile_fail/device_extern_reserved_name.rs");
@@ -20,6 +21,8 @@ fn macro_guards() {
     t.compile_fail("tests/compile_fail/kernel_legacy_lifetime_instantiation.rs");
     t.compile_fail("tests/compile_fail/kernel_impl_trait_parameter.rs");
     t.compile_fail("tests/compile_fail/cuda_module_impl_trait_parameter.rs");
+    t.compile_fail("tests/compile_fail/cuda_module_raw_slice_pointer.rs");
+    t.compile_fail("tests/compile_fail/cuda_module_raw_slice_pointer_alias.rs");
     t.compile_fail("tests/compile_fail/device_impl_trait_parameter.rs");
     t.compile_fail("tests/compile_fail/kernel_instantiation_on_non_generic.rs");
     t.compile_fail("tests/compile_fail/cuda_module_duplicate_nested_kernel.rs");

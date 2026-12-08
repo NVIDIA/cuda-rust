@@ -15,7 +15,8 @@ use crate::cuda_module::model::{
     cuda_module_uniform_scalar,
 };
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::spanned::Spanned;
 use syn::{GenericParam, Ident};
 
 pub(super) fn generate_cuda_module_kernel_signature(
@@ -1300,13 +1301,27 @@ fn cuda_module_owned_resources_ty(
     }
 }
 
+/// Emits a compile-time check for a raw-pointer scalar parameter, so a pointer
+/// to an unsized value cannot be marshalled as a single kernel argument.
+fn cuda_module_thin_pointer_check(param: &CudaModuleParam) -> TokenStream2 {
+    if !matches!(param.device_ty, syn::Type::Ptr(_)) {
+        return TokenStream2::new();
+    }
+    let name = &param.name;
+    quote_spanned! { param.device_ty.span() =>
+        ::cuda_host::__assert_thin_pointer(#name);
+    }
+}
+
 fn cuda_module_arg_marshalling(index: usize, param: &CudaModuleParam) -> TokenStream2 {
     let name = &param.name;
     let args = internal_ident("__cuda_oxide_args");
     let value_name = internal_ident(&format!("__cuda_oxide_arg_{index}"));
     match param.marshal {
         CudaModuleParamMarshal::Scalar => {
+            let thin_check = cuda_module_thin_pointer_check(param);
             quote! {
+                #thin_check
                 let mut #value_name = #name;
                 ::cuda_host::push_kernel_scalar(&mut #args, &mut #value_name);
             }
@@ -1360,7 +1375,9 @@ fn cuda_module_owned_async_arg_marshalling(param: &CudaModuleParam) -> TokenStre
     let launch = internal_ident("__cuda_oxide_launch");
     match param.marshal {
         CudaModuleParamMarshal::Scalar => {
+            let thin_check = cuda_module_thin_pointer_check(param);
             quote! {
+                #thin_check
                 ::cuda_host::push_async_kernel_scalar(&mut #launch, #name);
             }
         }
@@ -1387,7 +1404,9 @@ fn cuda_module_async_arg_marshalling(param: &CudaModuleParam) -> TokenStream2 {
     let launch = internal_ident("__cuda_oxide_launch");
     match param.marshal {
         CudaModuleParamMarshal::Scalar => {
+            let thin_check = cuda_module_thin_pointer_check(param);
             quote! {
+                #thin_check
                 ::cuda_host::push_async_kernel_scalar(&mut #launch, #name);
             }
         }

@@ -55,6 +55,9 @@ pub(super) struct AxisGoals<'v> {
     /// kernel runs (SC2), so it is evidence, not trust. `None` means the
     /// extent is genuinely runtime.
     pub(super) static_extent: Option<i32>,
+    /// Lower bound of a runtime extent, which can prove a valid access
+    /// without treating the nominal CTA slab as the exact extent.
+    min_extent: Option<i64>,
     /// The coordinate `i`, with whatever facts it carries: constant bounds,
     /// a symbolic term, and axis provenance.
     pub(super) index: &'v TileRustValue,
@@ -101,7 +104,11 @@ pub(super) fn brand_of(goals: &AxisGoals<'_>, bound_origin: &DimOrigin) -> Optio
 /// constant out-of-range subscript is rejected rather than checked.
 pub(super) fn fold_static(goals: &AxisGoals<'_>) -> Option<Result<(), StaticViolation>> {
     let bounds = goals.index.bounds?;
-    let extent = goals.static_extent?;
+    let Some(extent) = goals.static_extent else {
+        let min_extent = goals.min_extent?;
+        let min_tiles = (min_extent + goals.tile as i64 - 1) / goals.tile as i64;
+        return (bounds.start >= 0 && bounds.end < min_tiles).then_some(Ok(()));
+    };
     let num_tiles = (extent as i64 + goals.tile as i64 - 1) / goals.tile as i64;
     Some(if 0 <= bounds.start && bounds.end < num_tiles {
         Ok(())
@@ -140,11 +147,25 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             -1 => self.declared_view_extent(partition, dim_map, axis),
             extent => Some(extent),
         };
+        let min_extent = if static_extent.is_none() {
+            let dynamic_index = static_shape[..extent_axis]
+                .iter()
+                .filter(|&&dim| dim == -1)
+                .count();
+            partition
+                .get_type_meta_field("tensor_view.shape()")
+                .and_then(|shape| shape.fields.as_ref()?.get("dims")?.values.as_ref())
+                .and_then(|dims| dims.get(dynamic_index)?.bounds)
+                .map(|bounds| bounds.start)
+        } else {
+            None
+        };
         AxisGoals {
             axis,
             extent_axis,
             tile: static_tile[axis],
             static_extent,
+            min_extent,
             index,
         }
     }
@@ -186,7 +207,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             // discharge against evidence about a different quantity. The
             // source side is guarded where the provenance is minted.
             if origin.tile_dim == goals.tile
-                && self.root_framed_param(target).is_some()
+                && self.root_framed_param(partition).is_some()
                 && self.resolve_dim_le(
                     &origin.tensor,
                     origin.axis,
@@ -259,7 +280,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let Some(tensor) = partition.tensor_origin.as_ref() else {
             return false;
         };
-        let Some(&param) = self.param_index.get(tensor) else {
+        let Some(param) = partition.entry_parameter else {
             return false;
         };
         let tile = goals.tile as i64;
@@ -318,7 +339,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let Some(tensor) = partition.tensor_origin.as_ref() else {
             return false;
         };
-        let Some(&param) = self.param_index.get(tensor) else {
+        let Some(param) = partition.entry_parameter else {
             return false;
         };
         let predicate = Predicate::nonzero(Term::atom(self.extent_atom(param, goals.extent_axis)));

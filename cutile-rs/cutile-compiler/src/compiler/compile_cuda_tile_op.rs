@@ -2627,6 +2627,27 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
         let mut return_type = return_type.unwrap();
 
+        let partition_source = if op_attrs.parse_bool("cta_local").unwrap_or(false) {
+            let source = self
+                .compile_expression(
+                    module,
+                    block_id,
+                    &call_expr.args[0],
+                    generic_args,
+                    ctx,
+                    None,
+                )?
+                .ok_or_else(|| self.jit_error(&call_expr.span(), "expected a partition source"))?;
+            Some(self.compile_cta_local_partition_source(
+                module,
+                block_id,
+                source,
+                generic_args,
+                &call_expr.span(),
+            )?)
+        } else {
+            None
+        };
         let mut type_meta = None;
         if let Some(output_meta_data) = op_attrs.parse_string_arr("output_type_meta") {
             let mut meta = TypeMeta {
@@ -2634,6 +2655,23 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             };
             let param_names = get_sig_param_names(&fn_item.sig);
             for field_meta_expr_str in output_meta_data {
+                if let ("tensor_view.shape()", Some(source)) =
+                    (field_meta_expr_str.as_str(), &partition_source)
+                {
+                    let mut shape =
+                        source
+                            .get_type_meta_field("shape")
+                            .cloned()
+                            .ok_or_else(|| {
+                                self.jit_error(
+                                    &call_expr.span(),
+                                    "partition source is missing its shape",
+                                )
+                            })?;
+                    self.label_param_extents(&mut shape, source);
+                    meta.fields.insert(field_meta_expr_str, shape);
+                    continue;
+                }
                 let field_meta_expr_parts = field_meta_expr_str.split(".").collect::<Vec<&str>>();
                 let field_meta_expr_param = field_meta_expr_parts[0];
                 let mut succeeded = false;
@@ -2675,8 +2713,17 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         for i in 0..cuda_tile_op_params.len() {
             let call_expr_arg = &call_expr.args[i];
             let call_expr_arg_str = call_expr_arg.to_token_stream().to_string();
-            let op_arg =
-                self.compile_expression(module, block_id, call_expr_arg, generic_args, ctx, None)?;
+            let op_arg = match (i, &partition_source) {
+                (0, Some(source)) => Some(source.clone()),
+                _ => self.compile_expression(
+                    module,
+                    block_id,
+                    call_expr_arg,
+                    generic_args,
+                    ctx,
+                    None,
+                )?,
+            };
             if op_arg.is_none() {
                 return self
                     .jit_error_result(&call_expr.args[i].span(), "Failed to compile op arg");
@@ -3217,9 +3264,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     if op_name == "cuda_tile.make_partition_view" {
                         result.tensor_origin =
                             compiled_args.first().and_then(|arg| arg.tensor_origin.clone());
-                        result.is_mut_tensor_param = compiled_args
-                            .first()
-                            .is_some_and(|arg| arg.is_mut_tensor_param);
+                        result.entry_parameter =
+                            compiled_args.first().and_then(|arg| arg.entry_parameter);
                     }
                     Ok(Some(result))
                 }

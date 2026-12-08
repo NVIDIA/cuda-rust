@@ -848,30 +848,33 @@ pub mod core {
         pub unsafe fn set_token(&self, token: Token) {
             set_tensor_token(self, token)
         }
-        // TODO (hme): forward params/output_type_params like make_partition_view.
+        /// Build a read-only tiled view. For a slabbed kernel parameter, the
+        /// view covers the current CTA's elements and zero-pads partial tiles.
         pub fn partition<'a, const R: [i32; N]>(&'a self, tile: Shape<R>) -> Partition<'a, E, R> {
-            // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
-            let outer_tile: Shape<S> = Shape::<S> { dims: &[] };
             // SAFETY: the view starts from this tensor's current ordering token.
-            let mut p: Partition<E, R> = unsafe {
-                make_partition_view(self, tile, padding::Zero, dim_map::Identity, tensor_token)
+            let p: Partition<E, R> = unsafe {
+                make_cta_local_partition_view(
+                    self,
+                    tile,
+                    padding::Zero,
+                    dim_map::Identity,
+                    tensor_token,
+                )
             };
-            set_nested_partition_access_offset(&mut p, outer_tile);
             p
         }
+        /// Like [`Self::partition`], with tile axes mapped by `dim_map`.
         pub fn partition_permuted<'a, const R: [i32; N], const I: [i32; N]>(
             &'a self,
             tile: Shape<R>,
             dim_map: Array<I>,
         ) -> Partition<'a, E, R> {
-            // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
-            let outer_tile: Shape<S> = Shape::<S> { dims: &[] };
             // SAFETY: the view starts from this tensor's current ordering token.
-            let mut p: Partition<E, R> =
-                unsafe { make_partition_view(self, tile, padding::Zero, dim_map, tensor_token) };
-            set_nested_partition_access_offset(&mut p, outer_tile);
+            let p: Partition<E, R> = unsafe {
+                make_cta_local_partition_view(self, tile, padding::Zero, dim_map, tensor_token)
+            };
             p
         }
         /// Build a mutable tiled view of this tensor.
@@ -2165,17 +2168,26 @@ pub mod core {
         unreachable!()
     }
 
+    /// The high-level read partition limits slabbed parameters to the current CTA.
+    #[cuda_tile::op(name="cuda_tile.make_partition_view", since="V13_2",
+                    params=["tensor_view"],
+                    output_type_params=["tensor_view", "padding_value", "dim_map"],
+                    output_type_meta=["token", "tensor_view.shape()"], cta_local=true)]
     #[cuda_tile::variadic_op(N = 6)]
-    #[cuda_tile::compiler_op(name = "set_nested_partition_access_offset")]
-    fn set_nested_partition_access_offset<
+    unsafe fn make_cta_local_partition_view<
         'a,
         E: ElementType,
-        const OUTER_TILE: [i32; N],
-        const NESTED_TILE: [i32; N],
+        const TENSOR_SHAPE: [i32; N],
+        const TILE_SHAPE: [i32; N],
+        P: padding::Mode,
+        M: dim_map::Mode,
     >(
-        partition: &mut Partition<'a, E, NESTED_TILE>,
-        outer_tile: Shape<OUTER_TILE>,
-    ) {
+        tensor_view: &'a Tensor<E, TENSOR_SHAPE>,
+        tile: Shape<TILE_SHAPE>,
+        padding_value: P,
+        dim_map: M,
+        token: Token,
+    ) -> Partition<'a, E, TILE_SHAPE> {
         unreachable!()
     }
 

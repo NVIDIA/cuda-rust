@@ -897,7 +897,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             return None;
         }
         // ...and the numerator must be this axis's extent.
-        let param = *self.param_index.get(partition.tensor_origin.as_ref()?)?;
+        let param = partition.entry_parameter?;
         let tensor_axis = *dim_map.get(axis).filter(|&&d| d >= 0)? as usize;
         let expected = Term::atom(self.extent_atom(param, tensor_axis));
         if floor_div.numerator == expected {
@@ -1042,10 +1042,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         // unrelatable, forcing a host check even for a kernel that proved the
         // fact. (Same lever MLIR uses to simplify floordiv/ceildiv.)
         //
-        // FRAME (SC1): the extent atom resolves against the host's *root* shape
-        // array, and `label_param_extents` only labels immutable parameters, so
-        // a slabbed `&mut Tensor` never reaches here — its `floor_div` carries
-        // no term. Fail closed to the device assert below (SC4).
+        // A clipped CTA-local view has no launch-known extent. Its exact
+        // tile count is checked on the device below.
         if let Some(divisibility) =
             self.with_bounds_divisibility(partition, bound, &pv.dim_map, axis, tile_dim)
         {
@@ -1062,13 +1060,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         // inequalities `(c-1)·t < e ≤ c·t` — both over the extent atom, both
         // launch-known. The atom's frame comes from `extent_atom` (SC1): the
         // root extent for an immutable param, the slab extent for a `&mut`.
-        if let (Some(c), Some(&param)) = (
-            declared_const,
-            partition
-                .tensor_origin
-                .as_ref()
-                .and_then(|name| self.param_index.get(name)),
-        ) {
+        if let (Some(c), Some(param)) = (declared_const, partition.entry_parameter) {
             let tensor_axis = pv.dim_map.get(axis).copied().filter(|&d| d >= 0);
             if let (Some(tensor_axis), true, true) = (tensor_axis, c >= 1, tile_dim >= 1) {
                 use cuda_async::predicate::{Predicate, Term};
@@ -1124,28 +1116,11 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let i32_tr_type = self
             .compile_type(&syn::parse_quote!(i32), generic_vars, &HashMap::new())?
             .ok_or_else(|| self.jit_error(span, "failed to synthesize `i32` type"))?;
-        let actual_value = TileRustValue::new_primitive(actual, i32_tr_type.clone(), None);
-        let actual_value = if let Some((local_tiles, _)) = self.clamp_nested_partition_tile_count(
-            module,
-            block_id,
-            span,
-            partition,
-            axis,
-            actual_value.clone(),
-            tile_dim,
-            &pv.dim_map,
-            generic_vars,
-            ctx,
-        )? {
-            local_tiles
-        } else {
-            actual_value
-        };
         let eq = self.compile_binary_op_from_values(
             module,
             block_id,
-            TileRustValue::new_primitive(declared, i32_tr_type, None),
-            actual_value,
+            TileRustValue::new_primitive(declared, i32_tr_type.clone(), None),
+            TileRustValue::new_primitive(actual, i32_tr_type, None),
             &TileBinaryOp::Eq,
             generic_vars,
             ctx,

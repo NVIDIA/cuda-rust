@@ -341,31 +341,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         self.launch_checks.borrow().to_host_checks()
     }
 
-    /// The kernel-visible extent of `partition`'s axis `axis`, taken from the
-    /// *declared* parameter shape.
-    ///
-    /// The partition view type erases a `&mut Tensor` parameter's shape to `?`
-    /// — the host passes a slab, so the view is built from runtime shape
-    /// operands — which loses extents the signature states outright
-    /// (`&mut Tensor<f32, {[1, N]}>` lowers to `tensor_view<?x?xf32>`). The
-    /// validator still holds them, and the generated launcher rejects a
-    /// mismatch (`valid_shape == given_shape`) before the kernel runs, so this
-    /// is a *verified* assumption rather than a trusted one (SC2).
-    ///
-    /// This exists so that the binding check and the access check answer
-    /// "what is this axis's extent?" from the *same* source. They previously
-    /// disagreed — the binding read the declared shape and folded at compile
-    /// time, the access read the erased view type and fell back to a launch
-    /// check — which manufactured launch checks for extents the signature had
-    /// already pinned.
-    ///
-    /// FRAME (SC1): the declared shape may stand in for the view extent only
-    /// where the two coincide. That holds for `Partition` and `PartitionMut` —
-    /// an immutable `&Tensor` has view == root, and a `&mut Tensor`'s declared
-    /// shape *is* its per-CTA slab. It does **not** hold for a
-    /// `MappedPartition*`, whose declared shape is the *tile* shape, so callers
-    /// must be reachable only from plain partition paths. See
-    /// `.internal/tasks/in_progress/check_hoisting/BOUNDS_HOISTING_ANALYSIS.md` §SC1.
+    /// Use the launch-validated signature extent for a plain partition of
+    /// an entry tensor. Derived views carry their own extents in Tile IR and
+    /// clear the entry slot before reaching this fallback.
     pub(crate) fn declared_view_extent(
         &self,
         partition: &TileRustValue,
@@ -373,7 +351,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         axis: usize,
     ) -> Option<i32> {
         let tensor_axis = *dim_map.get(axis).filter(|&&d| d >= 0)? as usize;
-        let idx = *self.param_index.get(partition.tensor_origin.as_ref()?)?;
+        let idx = partition.entry_parameter?;
         let shape = match self.validator.params.get(idx)? {
             cuda_async::device_context::ValidParamType::Tensor(t) => &t.shape,
             _ => return None,
@@ -381,29 +359,11 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         shape.get(tensor_axis).copied().filter(|&e| e >= 0)
     }
 
-    /// Give `x.shape()`'s per-axis values their symbolic identity: axis `k` of
-    /// a tensor *parameter*'s shape is exactly `extent(param, k)`, so label it
-    /// with that atom.
-    ///
-    /// This is the bridge between the two fact systems. Facts carried on values
-    /// (bounds, provenance) and predicates over [`cuda_async::predicate::Atom`]s
-    /// have no shared vocabulary, so an extent read out of the signature was an
-    /// opaque scalar: an obligation mentioning it could not be seen as
-    /// launch-known and fell straight to a device check. One label makes every
-    /// such extent speakable in the predicate language, for every obligation —
-    /// nothing here is specific to any one check.
-    ///
-    /// FRAME (SC1): the atom picks the frame, via [`Self::extent_atom`] — the
-    /// one place that decision lives. `x.shape()` inside the kernel returns
-    /// whatever the kernel sees (the whole tensor for an immutable param, the
-    /// per-CTA slab for a `&mut`), and the chosen atom resolves on the host
-    /// against the array holding exactly that quantity.
+    /// Label the root shape operands carried by the entry ABI. Even for
+    /// a `&mut Tensor`, these operands describe the backing tensor. A
+    /// derived CTA-local view has device-computed extents and no entry slot.
     pub(crate) fn label_param_extents(&self, shape: &mut TileRustValue, tensor: &TileRustValue) {
-        let Some(param) = tensor
-            .tensor_origin
-            .as_ref()
-            .and_then(|name| self.param_index.get(name).copied())
-        else {
+        let Some(param) = tensor.entry_parameter else {
             return;
         };
         let Some(dims) = shape
@@ -417,7 +377,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         for (axis, dim) in dims.iter_mut().enumerate() {
             if dim.term.is_none() {
                 dim.term = Some(cuda_async::predicate::Term::atom(
-                    self.extent_atom(param, axis),
+                    cuda_async::predicate::Atom::Dim { param, axis },
                 ));
             }
         }
@@ -452,8 +412,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
     /// taken over that slab is not the count the fact divides. Rather than
     /// re-deriving mutability, this asks [`Self::extent_atom`] — the one place
     /// the frame decision lives — and accepts only the root answer.
-    pub(crate) fn root_framed_param(&self, tensor: &str) -> Option<usize> {
-        let param = *self.param_index.get(tensor)?;
+    pub(crate) fn root_framed_param(&self, value: &TileRustValue) -> Option<usize> {
+        let param = value.entry_parameter?;
         matches!(
             self.extent_atom(param, 0),
             cuda_async::predicate::Atom::Dim { .. }

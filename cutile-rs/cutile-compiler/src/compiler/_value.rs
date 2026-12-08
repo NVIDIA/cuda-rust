@@ -148,7 +148,8 @@ pub struct TileRustValue {
     pub(crate) enum_payload: Option<Box<syn::Expr>>,
     pub(crate) partition_origins: Option<Vec<Value>>,
     pub(crate) tensor_origin: Option<String>,
-    pub(crate) is_mut_tensor_param: bool,
+    /// Signature parameter whose launch metadata describes this view.
+    pub(crate) entry_parameter: Option<usize>,
     pub(crate) partition_axis_origin: Option<PartitionAxisOrigin>,
     pub(crate) dim_origin: Option<DimOrigin>,
     pub(crate) index_origin: Option<DimOrigin>,
@@ -181,7 +182,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -207,7 +208,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -237,7 +238,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -267,7 +268,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -293,7 +294,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -323,7 +324,7 @@ impl TileRustValue {
             enum_payload: payload.map(Box::new),
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -358,7 +359,7 @@ impl TileRustValue {
                 enum_payload: None,
                 partition_origins: None,
                 tensor_origin: None,
-                is_mut_tensor_param: false,
+                entry_parameter: None,
                 partition_axis_origin: None,
                 dim_origin: None,
                 index_origin: None,
@@ -385,7 +386,7 @@ impl TileRustValue {
             enum_payload: None,
             partition_origins: None,
             tensor_origin: None,
-            is_mut_tensor_param: false,
+            entry_parameter: None,
             partition_axis_origin: None,
             dim_origin: None,
             index_origin: None,
@@ -560,7 +561,7 @@ impl TileRustValue {
         // residual). A partition that is merely READ across a branch is not
         // in the reassigned set and keeps its facts.
         self.tensor_origin = None;
-        self.is_mut_tensor_param = false;
+        self.entry_parameter = None;
         self.bounded_axes = None;
         if let Some(values) = &mut self.values {
             for v in values.iter_mut() {

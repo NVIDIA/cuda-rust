@@ -980,8 +980,9 @@ elab "mir_checkerboard" : tactic => withMainContext do
       let pf ← instantiateMVars goal
       setGoals saved
       if solved then pure (some pf) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let proveProductBound (width height : Expr) : TacticM (Option Expr) := withMainContext do
     let product ← mkAppM ``Nat.mul #[width, height]
@@ -1252,7 +1253,8 @@ elab "mir_checkerboard" : tactic => withMainContext do
                                     pure (some (← mkAppOptM
                                       ``checkerboard_width_le_double_wrapped_half
                                       #[some width, some numerator, some hplus, some hnumBound]))
-                                  catch _ =>
+                                  catch e =>
+                                    rethrowIfAbort e
                                     pure none
                                 else if let (some hplus, some hheight) := (hplus, hheight) then
                                   let hwidthProd ← proveProductBound width height
@@ -1267,7 +1269,8 @@ elab "mir_checkerboard" : tactic => withMainContext do
                                       pure (some (← mkAppOptM
                                         ``checkerboard_width_le_double_wrapped_half
                                         #[some width, some numerator, some hplus, some hnumBound]))
-                                    catch _ =>
+                                    catch e =>
+                                      rethrowIfAbort e
                                       pure none
                       if let (some hcol₁Width, some hcol₂Width, some hwidthDouble, some hwidthPos) :=
                           (hcol₁Width, hcol₂Width, hwidthDouble?, hwidthPos) then
@@ -1286,7 +1289,8 @@ elab "mir_checkerboard" : tactic => withMainContext do
                     hprod? ←
                       try
                         pure (some (← mkAppM ``Nat.le_trans #[hmul, hwidthProd]))
-                      catch _ =>
+                      catch e =>
+                        rethrowIfAbort e
                         pure none
                   if hprod?.isNone then
                     hprod? ← provePaddedHalfProductBound width height stride₁
@@ -1328,7 +1332,8 @@ elab "mir_checkerboard" : tactic => withMainContext do
                           #[some row₁, some col₁, some row₂, some col₂, some stride₁,
                             some height, some hrow₁, some hrow₂, some hcol₁, some hcol₂,
                               some hstride, some hheight, some hprodForInjectivity, some hpar, some decl.toExpr]))
-                      catch _ =>
+                      catch e =>
+                        rethrowIfAbort e
                         pure none
                       if let some inj := inj? then
                         let inj ← instantiateMVars inj
@@ -1440,7 +1445,9 @@ elab "mir_checkerboard" : tactic => withMainContext do
                     some hy₁, some hy₂, some hpar, some hidx]
                   let direct ← instantiateMVars direct
                   if direct.hasMVar then pure none else pure (some direct)
-                catch _ => pure none
+                catch e =>
+                  rethrowIfAbort e
+                  pure none
                 let inj ←
                   if let some proof := direct? then
                     pure proof
@@ -2053,8 +2060,9 @@ elab "mir_2d_row_gaps" : tactic => withMainContext do
       let proof ← instantiateMVars goal
       setGoals saved
       if solved then pure (some proof) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let addFact (baseName : Name) (proof : Expr) : TacticM Unit := do
     let goal ← getMainGoal
@@ -2242,8 +2250,9 @@ elab "mir_half_index_oob" : tactic => withMainContext do
       let proof ← instantiateMVars goal
       setGoals saved
       if solved then pure (some proof) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let findFact (prop : Expr) : TacticM (Option Expr) := do
     for decl in (← getLCtx) do
@@ -2494,8 +2503,9 @@ elab "mir_row_end_oob" : tactic => withMainContext do
       let proof ← instantiateMVars goal
       setGoals saved
       if solved then pure (some proof) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let rowBound ← findFact (← mkAppM ``LT.lt #[row, toExpr (16 : Nat)])
   let widthBound ← findFact (← mkAppM ``LT.lt #[width, toExpr (2^32 : Nat)])
@@ -2700,8 +2710,9 @@ elab "mir_row_major" : tactic => do
       return false
   try
     if !(← attempt) then restoreState saved
-  catch _ =>
+  catch e =>
     restoreState saved
+    rethrowIfAbort e
 
 open Lean Elab Tactic Meta in
 /-- Recursively discharges structured VC goals (`∧`, `→`, `ite` splits via native `MVarId.byCases`,
@@ -2753,7 +2764,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
     solveVcGoals (fuel - 1) iteFuel orderFuel
     return
   try evalTactic (← `(tactic| dsimp only [List.foldr]))
-  catch _ => pure ()
+  catch e =>
+    rethrowIfAbort e
+    pure ()
   if (← getGoals).isEmpty then return
   let mut gRen ← getMainGoal                              -- Step 3: Normalize hypothesis names so generated proofs never collide
   let mut rIdx := 0
@@ -2856,8 +2869,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
         else
           restoreState saved
           pure false
-      catch _ =>
+      catch e =>
         restoreState saved
+        rethrowIfAbort e
         pure false
     if !needsMod && tgtSimp.isAppOfArity ``Eq 3 then
       evalTactic (← `(tactic| mir_row_major))

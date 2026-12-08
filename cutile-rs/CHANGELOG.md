@@ -66,6 +66,10 @@ The following changes are on the development branch only as of
 - The Tile IR bytecode reader rejects oversized section lengths and overflowing
   variable-length integers. Malformed input could previously panic or decode
   to a smaller value.
+- Integer addition, subtraction, multiplication, left shifts, and truncation
+  now serialize to Tile IR bytecode with `overflow::None`.
+- Constant folding preserves the type of rank-zero tiles (shape `[]`) when
+  arithmetic on those tiles spans helper calls.
 - Masked pointer loads broadcast scalar padding to the correct shape for
   multidimensional tiles.
 - Repeating a default tile library on a launch, or naming the same library

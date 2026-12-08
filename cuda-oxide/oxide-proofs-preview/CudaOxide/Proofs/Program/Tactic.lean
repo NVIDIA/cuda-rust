@@ -880,6 +880,13 @@ theorem checkerboard_word_index_injective {x₁ y₁ x₂ y₂ width height : Na
   exact checkerboard_index_injective_of_same_parity hy₁ hy₂ hpar' hidx'
 
 open Lean Elab Tactic Meta in
+/-- Re-raise deterministic `maxHeartbeats` and interrupt exceptions so speculative
+    `try ... catch` blocks never swallow step-limit timeouts. -/
+private def rethrowIfAbort (e : Lean.Exception) : TacticM Unit := do
+  if e.isMaxHeartbeat || e.isInterrupt then               -- Preserve deterministic step limits and Ctrl-C interrupts
+    throw e
+
+open Lean Elab Tactic Meta in
 /-- Recover the two coordinates from a checkerboard index equality. -/
 elab "mir_checkerboard" : tactic => withMainContext do
   let binaryArgs (e : Expr) (op : Name) : Option (Expr × Expr) :=
@@ -1501,13 +1508,6 @@ open Lean Elab Tactic Meta in
 private def runSpeculativeTactic (heartbeats : Nat) (tac : TSyntax `tactic) : TacticM Unit := do
   withOptions (fun opts => opts.set `maxHeartbeats heartbeats) do
     evalTactic tac
-
-open Lean Elab Tactic Meta in
-/-- Re-raise deterministic `maxHeartbeats` and interrupt exceptions so speculative
-    `try ... catch` blocks never swallow step-limit timeouts. -/
-private def rethrowIfAbort (e : Lean.Exception) : TacticM Unit := do
-  if e.isMaxHeartbeat || e.isInterrupt then               -- Preserve deterministic step limits and Ctrl-C interrupts
-    throw e
 
 open Lean Elab Tactic Meta in
 /-- Prune hypotheses that blow up speculative scratch `omega` probes (`ite` and `Or`;

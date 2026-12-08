@@ -17,7 +17,7 @@ use crate::generics::GenericVars;
 use crate::kernel_entry_generator::generate_entry_point;
 use crate::kernel_naming::KernelNaming;
 use crate::syn_utils::*;
-use crate::types::get_sig_param_mutability;
+use crate::types::{get_sig_param_mutability, get_type_mutability};
 use cuda_async::device_context::Validator;
 
 use super::_value::{BlockTerminator, CompilerContext, Mutability, TileRustValue};
@@ -67,7 +67,7 @@ pub struct CUDATileFunctionCompiler<'m> {
     /// `&mut Tensor` is slabbed and each work item sees one piece. Any atom
     /// naming an extent must respect it. See
     /// `.internal/tasks/in_progress/check_hoisting/BOUNDS_HOISTING_ANALYSIS.md` §SC1.
-    pub(crate) param_is_mutable: Vec<bool>,
+    pub(crate) param_is_mut_ref: Vec<bool>,
     /// Launch-time checks hoisted out of this kernel during compilation
     /// (`Resolution::Launch`). Interior-mutable because compile passes take
     /// `&self`; merged into the `Validator` in [`Self::get_validator`] and run
@@ -436,7 +436,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
     /// precisely so a root-frame fact can never entail a view-frame obligation
     /// by structural equality: the frame confusion is unrepresentable.
     pub(crate) fn extent_atom(&self, param: usize, axis: usize) -> cuda_async::predicate::Atom {
-        if self.param_is_mutable.get(param).copied().unwrap_or(true) {
+        if self.param_is_mut_ref.get(param).copied().unwrap_or(true) {
             cuda_async::predicate::Atom::ViewExtent { param, axis }
         } else {
             cuda_async::predicate::Atom::Dim { param, axis }
@@ -651,7 +651,15 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             })
             .collect();
 
-        let param_is_mutable = get_sig_param_mutability(&function.sig);
+        let param_is_mut_ref = function
+            .sig
+            .inputs
+            .iter()
+            .map(|arg| match arg {
+                syn::FnArg::Receiver(receiver) => receiver.mutability.is_some(),
+                syn::FnArg::Typed(fn_param) => get_type_mutability(&fn_param.ty),
+            })
+            .collect();
 
         // 12. Build struct directly.
         let assumptions = crate::passes::obligation::Assumptions::from_preconditions(
@@ -675,7 +683,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             const_grid,
             assumptions,
             param_index,
-            param_is_mutable,
+            param_is_mut_ref,
             launch_checks: RefCell::new(LaunchChecks::default()),
             gpu_name,
             target_capabilities: None,

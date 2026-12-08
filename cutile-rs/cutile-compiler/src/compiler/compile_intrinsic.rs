@@ -165,9 +165,12 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         span: &proc_macro2::Span,
         partition_value: &TileRustValue,
         outer_tile: &TileRustValue,
+        check_tail_bounds: bool,
         generic_vars: &GenericVars,
         ctx: &mut CompilerContext,
     ) -> Result<Option<TileRustValue>, JITError> {
+        use cuda_async::predicate::{Atom, Predicate, Term};
+
         let outer_shape = self.static_shape_from_value(outer_tile, generic_vars, span)?;
         let (nested_shape, _static_shape, dim_map) =
             self.partition_static_geometry(partition_value, span)?;
@@ -239,8 +242,69 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             }
             let outer_dim = outer_shape[root_axis];
             let nested_dim = nested_shape[i];
+            if outer_dim % nested_dim != 0 {
+                let pred = Predicate::le(
+                    &Term::atom(Atom::NumTileBlocks(root_axis)),
+                    &Term::constant(1),
+                )
+                .ok_or_else(|| {
+                    self.jit_error(
+                        span,
+                        "failed to form non-divisible nested partition grid check",
+                    )
+                })?;
+                if !self.lower_obligation(
+                    pred,
+                    format!(
+                        "nested partition axis {i} outer extent {outer_dim} is not divisible by tile {nested_dim}; requires num_tile_blocks({root_axis}) <= 1"
+                    ),
+                    span,
+                ) {
+                    return self.jit_error_result(
+                        span,
+                        &format!(
+                            "nested partition axis {i} outer extent {outer_dim} is not divisible by tile {nested_dim} and grid dim {root_axis} could not be checked at launch"
+                        ),
+                    );
+                }
+                offsets.push(self.compile_constant(module, block_id, generic_vars, 0)?);
+                continue;
+            }
+
             let pid = TileRustValue::new_primitive(pid_results[root_axis], i32_ty.clone(), None);
-            let ratio = ((outer_dim as i64 + nested_dim as i64 - 1) / nested_dim as i64) as i32;
+            let ratio = outer_dim / nested_dim;
+            if check_tail_bounds && ratio > 1 {
+                if let Some(&param) = partition_value
+                    .tensor_origin
+                    .as_ref()
+                    .and_then(|origin| self.param_index.get(origin))
+                {
+                    let lhs =
+                        Term::atom(Atom::NumTileBlocks(root_axis)).mul_const(outer_dim as i64);
+                    let rhs = Term::atom(Atom::Dim {
+                        param,
+                        axis: root_axis,
+                    })
+                    .add(&Term::constant(nested_dim as i64 - 1));
+                    if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                        if let Some(pred) = Predicate::le(&lhs, &rhs) {
+                            if !self.lower_obligation(
+                                pred,
+                                format!(
+                                    "num_tile_blocks({root_axis}) * {outer_dim} <= dim(param_{param}, {root_axis}) + {}",
+                                    nested_dim - 1
+                                ),
+                                span,
+                            ) {
+                                return self.jit_error_result(
+                                    span,
+                                    "failed to hoist nested partition tail-bounds check to launch",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let offset = if ratio == 1 {
                 pid
             } else {
@@ -1275,7 +1339,53 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         &format!("`num_tiles` axis {axis} has invalid tile dimension {tile_dim}"),
                     );
                 }
-                if parent_dim >= 0 {
+                if let Some(access_offset) =
+                    view.get_type_meta_field(NESTED_MUTABLE_ACCESS_OFFSET_META)
+                {
+                    if let (Some(offset_elem), Some(outer_dim)) = (
+                        access_offset.values.as_ref().and_then(|v| v.get(axis)),
+                        self.declared_view_extent(&view, &pv.dim_map, axis),
+                    ) {
+                        let slab_tiles = ((outer_dim as i64 + tile_dim - 1) / tile_dim) as i32;
+                        let zero = self.compile_constant(module, block_id, generic_vars, 0)?;
+                        let cap =
+                            self.compile_constant(module, block_id, generic_vars, slab_tiles)?;
+                        let remaining = self.compile_binary_op_from_values(
+                            module,
+                            block_id,
+                            tr_value,
+                            offset_elem.clone(),
+                            &TileBinaryOp::Sub,
+                            generic_vars,
+                            ctx,
+                            None,
+                            &call_expr.span(),
+                        )?;
+                        let non_neg = self.compile_binary_op_from_values(
+                            module,
+                            block_id,
+                            remaining,
+                            zero,
+                            &TileBinaryOp::Max,
+                            generic_vars,
+                            ctx,
+                            None,
+                            &call_expr.span(),
+                        )?;
+                        tr_value = self.compile_binary_op_from_values(
+                            module,
+                            block_id,
+                            non_neg,
+                            cap,
+                            &TileBinaryOp::Min,
+                            generic_vars,
+                            ctx,
+                            None,
+                            &call_expr.span(),
+                        )?;
+                        tr_value.bounds = Some(Bounds::new(0, slab_tiles as i64));
+                    }
+                } else if parent_dim >= 0 {
                     let num_tiles = (parent_dim + tile_dim - 1) / tile_dim;
                     tr_value.bounds = Some(Bounds::exact(num_tiles));
                 }
@@ -2472,15 +2582,16 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         ),
                     );
                 }
-                if compiler_op_name == "set_nested_partition_access_offset" {
-                    let is_mutable_param = partition_value
+                let check_tail_bounds = compiler_op_name == "set_nested_partition_access_offset";
+                if check_tail_bounds {
+                    let is_mut_ref_param = partition_value
                         .tensor_origin
                         .as_deref()
                         .and_then(|origin| self.param_index.get(origin))
-                        .and_then(|&idx| self.param_is_mutable.get(idx))
+                        .and_then(|&idx| self.param_is_mut_ref.get(idx))
                         .copied()
                         .unwrap_or(false);
-                    if !is_mutable_param {
+                    if !is_mut_ref_param {
                         return Ok(None);
                     }
                 }
@@ -2505,6 +2616,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     &call_expr.span(),
                     &partition_value,
                     &outer_tile,
+                    check_tail_bounds,
                     generic_vars,
                     ctx,
                 )?;

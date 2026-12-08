@@ -852,10 +852,12 @@ pub mod core {
         pub fn partition<'a, const R: [i32; N]>(&'a self, tile: Shape<R>) -> Partition<'a, E, R> {
             // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
+            let outer_tile: Shape<S> = Shape::<S> { dims: &[] };
             // SAFETY: the view starts from this tensor's current ordering token.
-            let p: Partition<E, R> = unsafe {
+            let mut p: Partition<E, R> = unsafe {
                 make_partition_view(self, tile, padding::Zero, dim_map::Identity, tensor_token)
             };
+            set_nested_partition_access_offset(&mut p, outer_tile);
             p
         }
         pub fn partition_permuted<'a, const R: [i32; N], const I: [i32; N]>(
@@ -865,9 +867,11 @@ pub mod core {
         ) -> Partition<'a, E, R> {
             // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
+            let outer_tile: Shape<S> = Shape::<S> { dims: &[] };
             // SAFETY: the view starts from this tensor's current ordering token.
-            let p: Partition<E, R> =
+            let mut p: Partition<E, R> =
                 unsafe { make_partition_view(self, tile, padding::Zero, dim_map, tensor_token) };
+            set_nested_partition_access_offset(&mut p, outer_tile);
             p
         }
         /// Build a mutable tiled view of this tensor.
@@ -2156,6 +2160,20 @@ pub mod core {
         const NESTED_TILE: [i32; N],
     >(
         partition: &mut PartitionMut<'a, E, NESTED_TILE>,
+        outer_tile: Shape<OUTER_TILE>,
+    ) {
+        unreachable!()
+    }
+
+    #[cuda_tile::variadic_op(N = 6)]
+    #[cuda_tile::compiler_op(name = "set_nested_partition_access_offset")]
+    fn set_nested_partition_access_offset<
+        'a,
+        E: ElementType,
+        const OUTER_TILE: [i32; N],
+        const NESTED_TILE: [i32; N],
+    >(
+        partition: &mut Partition<'a, E, NESTED_TILE>,
         outer_tile: Shape<OUTER_TILE>,
     ) {
         unreachable!()

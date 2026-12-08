@@ -158,26 +158,6 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
     }
 
-    fn partition_tile_shape(
-        &self,
-        value: &TileRustValue,
-        span: &proc_macro2::Span,
-    ) -> Result<Vec<i32>, JITError> {
-        let tile_shape = value.ty.params.iter().find_map(|param| match param {
-            TypeParam::Tile(tile) => match tile.type_instance.as_ref() {
-                Some(TypeInstance::StructuredType(instance)) => Some(instance.shape.clone()),
-                _ => None,
-            },
-            _ => None,
-        });
-        tile_shape.ok_or_else(|| {
-            self.jit_error(
-                span,
-                "nested mutable partition is missing tile-shape metadata",
-            )
-        })
-    }
-
     fn compile_nested_mutable_access_offset_metadata(
         &self,
         module: &mut Module,
@@ -189,7 +169,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         ctx: &mut CompilerContext,
     ) -> Result<Option<TileRustValue>, JITError> {
         let outer_shape = self.static_shape_from_value(outer_tile, generic_vars, span)?;
-        let nested_shape = self.partition_tile_shape(partition_value, span)?;
+        let (nested_shape, _static_shape, dim_map) =
+            self.partition_static_geometry(partition_value, span)?;
         if outer_shape.len() != nested_shape.len() {
             return self.jit_error_result(
                 span,
@@ -205,6 +186,15 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             return self.jit_error_result(
                 span,
                 "nested mutable partition access offsets are only supported up to rank 3",
+            );
+        }
+        if dim_map.len() != rank {
+            return self.jit_error_result(
+                span,
+                &format!(
+                    "nested partition dim_map rank mismatch: expected {rank}, got {}",
+                    dim_map.len()
+                ),
             );
         }
         for (i, nested_dim) in nested_shape.iter().enumerate() {
@@ -235,9 +225,21 @@ impl<'m> CUDATileFunctionCompiler<'m> {
 
         let mut offsets = Vec::with_capacity(rank);
         for i in 0..rank {
-            let outer_dim = outer_shape[i];
+            let root_axis = usize::try_from(dim_map[i]).map_err(|_| {
+                self.jit_error(
+                    span,
+                    &format!("invalid negative dim_map axis {} at index {i}", dim_map[i]),
+                )
+            })?;
+            if root_axis >= rank {
+                return self.jit_error_result(
+                    span,
+                    &format!("dim_map axis {root_axis} out of range for rank {rank}"),
+                );
+            }
+            let outer_dim = outer_shape[root_axis];
             let nested_dim = nested_shape[i];
-            let pid = TileRustValue::new_primitive(pid_results[i], i32_ty.clone(), None);
+            let pid = TileRustValue::new_primitive(pid_results[root_axis], i32_ty.clone(), None);
             let ratio = ((outer_dim as i64 + nested_dim as i64 - 1) / nested_dim as i64) as i32;
             let offset = if ratio == 1 {
                 pid
@@ -2411,12 +2413,12 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                 }
                 Ok(Some(return_value))
             }
-            "set_nested_mutable_partition_access_offset" => {
+            "set_nested_mutable_partition_access_offset" | "set_nested_partition_access_offset" => {
                 if call_expr.args.len() != 2 {
                     return self.jit_error_result(
                         &call_expr.span(),
                         &format!(
-                            "set_nested_mutable_partition_access_offset expects 2 arguments, got {}",
+                            "{compiler_op_name} expects 2 arguments, got {}",
                             call_expr.args.len()
                         ),
                     );
@@ -2430,7 +2432,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             return self.jit_error_result(
                                 &call_expr.args[0].span(),
                                 &format!(
-                                    "first argument to `set_nested_mutable_partition_access_offset` must be a mutable partition variable, got `{}`",
+                                    "first argument to `{compiler_op_name}` must be a mutable partition variable, got `{}`",
                                     call_expr.args[0].to_token_stream()
                                 ),
                             )
@@ -2440,7 +2442,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         return self.jit_error_result(
                             &call_expr.args[0].span(),
                             &format!(
-                                "first argument to `set_nested_mutable_partition_access_offset` must be a mutable partition variable, got `{}`",
+                                "first argument to `{compiler_op_name}` must be a mutable partition variable, got `{}`",
                                 call_expr.args[0].to_token_stream()
                             ),
                         )
@@ -2450,6 +2452,38 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     .to_token_stream()
                     .to_string();
 
+                let mut partition_value = ctx.vars.get(var_name.as_str()).cloned().ok_or_else(
+                    || {
+                        self.jit_error(
+                            &call_expr.args[0].span(),
+                            &format!(
+                                "first argument to `{compiler_op_name}` must be a known variable, got `{}`",
+                                call_expr.args[0].to_token_stream()
+                            ),
+                        )
+                    },
+                )?;
+                if partition_value.mutability != Mutability::Mutable {
+                    return self.jit_error_result(
+                        &call_expr.args[0].span(),
+                        &format!(
+                            "`{compiler_op_name}` requires a mutable variable, but got {:?}",
+                            partition_value.mutability
+                        ),
+                    );
+                }
+                if compiler_op_name == "set_nested_partition_access_offset" {
+                    let is_mutable_param = partition_value
+                        .tensor_origin
+                        .as_deref()
+                        .and_then(|origin| self.param_index.get(origin))
+                        .and_then(|&idx| self.param_is_mutable.get(idx))
+                        .copied()
+                        .unwrap_or(false);
+                    if !is_mutable_param {
+                        return Ok(None);
+                    }
+                }
                 let outer_tile = self
                     .compile_expression(
                         module,
@@ -2465,26 +2499,6 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             "failed to compile nested mutable outer tile shape",
                         )
                     })?;
-                let mut partition_value = ctx.vars.get(var_name.as_str()).cloned().ok_or_else(
-                    || {
-                        self.jit_error(
-                            &call_expr.args[0].span(),
-                            &format!(
-                                "first argument to `set_nested_mutable_partition_access_offset` must be a known variable, got `{}`",
-                                call_expr.args[0].to_token_stream()
-                            ),
-                        )
-                    },
-                )?;
-                if partition_value.mutability != Mutability::Mutable {
-                    return self.jit_error_result(
-                        &call_expr.args[0].span(),
-                        &format!(
-                            "`set_nested_mutable_partition_access_offset` requires a mutable variable, but got {:?}",
-                            partition_value.mutability
-                        ),
-                    );
-                }
                 let access_offset = self.compile_nested_mutable_access_offset_metadata(
                     module,
                     block_id,

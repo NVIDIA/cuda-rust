@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use cutile::api;
+use cutile::api::{self, DeviceOpReshape};
 use cutile::tensor::{IntoPartition, ToHostVec};
 use cutile::tile_kernel::{DeviceOp, TileKernel};
 
@@ -72,6 +72,20 @@ mod nested_partition_mut_module {
             let tile: Tile<f32, { [1, 1, BLOCK] }> = input_part.load([row, head, j]);
             out_part.store(tile, [0i32, 0i32, j]);
         }
+    }
+
+    #[cutile::entry()]
+    fn nested_partition_read_modify_write<const N: i32, const BLOCK: i32>(
+        data: &mut Tensor<f32, { [1, N] }>,
+    ) {
+        let read_part: Partition<f32, { [1, BLOCK] }> = data.partition(shape![1, BLOCK]);
+        let one: Tile<f32, { [1, BLOCK] }> = constant(1.0f32, const_shape![1, BLOCK]);
+        let lo: Tile<f32, { [1, BLOCK] }> = read_part.load([0i32, 0i32]);
+        let hi: Tile<f32, { [1, BLOCK] }> = read_part.load([0i32, 1i32]);
+        let mut write_part: PartitionMut<f32, { [1, BLOCK] }> =
+            data.partition_mut(shape![1, BLOCK]);
+        write_part.store(hi + one, [0i32, 0i32]);
+        write_part.store(lo - one, [0i32, 1i32]);
     }
 }
 
@@ -215,6 +229,45 @@ fn nested_partition_mut_allows_nested_tile_overhang() {
             ROWS,
             N,
             "nested partition_mut overhang",
+        );
+    });
+}
+
+#[test]
+fn nested_partition_read_on_mut_tensor_uses_cta_local_indices() {
+    common::with_test_stack(|| {
+        const ROWS: usize = 4;
+        const N: usize = 8;
+        const BLOCK: usize = 4;
+
+        let input: Vec<f32> = (0..(ROWS * N)).map(|x| x as f32).collect();
+        let data = api::copy_host_vec_to_device(&Arc::new(input.clone()))
+            .reshape(&[ROWS, N])
+            .sync()
+            .expect("data alloc");
+        let (result,) =
+            nested_partition_mut_module::nested_partition_read_modify_write(data.partition([1, N]))
+                .generics(vec![N.to_string(), BLOCK.to_string()])
+                .sync()
+                .expect("nested read-modify-write");
+        let actual: Vec<f32> = result
+            .unpartition()
+            .to_host_vec()
+            .sync()
+            .expect("nested to_host");
+        let mut expected = vec![0.0f32; ROWS * N];
+        for row in 0..ROWS {
+            for j in 0..BLOCK {
+                expected[row * N + j] = input[row * N + BLOCK + j] + 1.0;
+                expected[row * N + BLOCK + j] = input[row * N + j] - 1.0;
+            }
+        }
+        assert_matrix_eq(
+            &actual,
+            &expected,
+            ROWS,
+            N,
+            "nested partition read on &mut Tensor",
         );
     });
 }

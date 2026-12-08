@@ -5,18 +5,55 @@ This crate contains runnable examples for the user-facing API and kernel DSL.
 ## Running examples
 
 Run these commands from the `cutile-rs/` workspace, not the monorepo root.
-Reusable kernel implementations live in [`cutile-kernels`](../cutile-kernels/README.md);
-the QKV and MoE examples import those implementations and supply host-side
-validation and timing code.
+For inference kernels, start in [`cutile-kernels`](../cutile-kernels/README.md).
+The [fused QKV](../cutile-kernels/tileir/qkv.rs) and
+[NVFP4 MoE](../cutile-kernels/tileir/nvfp4_moe.rs) runners import the
+device code from there, as does the varying-M GEMM example below.
+
+Most runners use an explicit stream. For async host execution, run
+`cargo run -p cutile-examples --example async_add`: it chains two launches and
+awaits the result. The [GEMM](examples/gemm.rs) and [MLP](examples/mlp.rs)
+runners show synchronous launches of reusable kernels.
 
 - Start with `cargo run -p cutile-examples --example hello_world` to verify the toolchain.
 - Run `cargo run -p cutile-examples --example saxpy` for a small kernel launch example.
-- Run `cargo run -p cutile-examples --example nvfp4` for a CUDA 13.3 NVFP4 linear-tile example with output checking on native NVFP4 targets.
-- Run `cargo run --release -p cutile-examples --example nvfp4_moe` for an NVFP4 mixture of experts benchmark with device routing, activation quantization, fused FC1/ReLU-squared/requantization, FC2, and weighted finalization. It checks outputs and reports CUDA graph latency per batch size.
-- Run `cargo run --release -p cutile-examples --example fused_qkv` for fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. Add `-- --bench` for the opt-in graph timing sweep; see the [QKV guide](fused_qkv.md) for layouts, validation scope and tuning options.
+- Run `cargo run -p cutile-examples --example nvfp4` or select `--example mxfp8` to learn how to load operands and their block scales for one linear operation. Both check their outputs on supported targets.
+- On B200 or DGX Spark with CUDA 13.5, run `cargo run --release -p cutile-examples --example nvfp4_moe -- --profile ctk13.5`. It checks the full MoE pipeline, from quantization and routing through the weighted output, and reports warm CUDA graph latency per batch size.
+- Run `cargo run --release -p cutile-examples --example fused_qkv` to check fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. On B200 or DGX Spark with CUDA 13.5, add `-- --bench --profile ctk13.5` to measure the schedule for each token count. See the [QKV guide](fused_qkv.md) for layouts and tuning options.
 - Run `cargo run -p cutile-examples --example pdl` for a CUDA 13.4 programmatic dependent launch example: a producer/consumer kernel pair with output checking and a stream-order vs PDL timing comparison (sm_90 or newer).
-- Run `cargo run -p cutile-examples --example async_gemm` for a larger async example.
+- Use the [narrow and split-K GEMM example](#narrow-and-split-k-gemm) to choose an implementation as the number of input rows changes.
 - Run `cargo run --release -p cutile-examples --example autotune --features experimental-tune` for RMSNorm tuning with CPU compilation overlapped with GPU evaluation. It checks correctness and prepared-binary reuse; `-- --workers 4` increases preparation concurrency and `-- --serial` disables overlap for comparison. See the [autotuning guide](../cutile-book/guide/autotuning.md) for deadlines and finalist-confirmation requirements.
+
+## Narrow and split-K GEMM
+
+From `cutile-rs/`, run the example on your target GPU with Tile IR 13.4 or newer.
+
+```sh
+cargo run --release -p cutile-examples --example gemm_split_k -- 1 17 289 952 8828
+```
+
+The arguments are the row counts M for contiguous FP16 `A[M,2048] @ B[128,2048].T`.
+The first table holds the 32×16×128 MMA tile, grid order and load hints fixed and
+shows 1, 2, 4 and 8 K partitions. With one partition, the producer writes C.
+With multiple partitions, each timed GEMM includes the FP32 partials and the launch
+that sums them and writes FP16.
+
+The second table screens [candidate schedules](examples/gemm_split_k/schedule.rs)
+for row dots, full-K MMA, in-block grouped MMA, cross-block split-K, resident
+weights and full-width tiles. It remeasures each family's finalist and all four
+controls in alternating order on the same stream and buffers. Times are warm CUDA
+graph device times per complete GEMM. The winner and its interquartile range
+are specific to your GPU and inputs. A dash marks a family outside the sweep
+for that shape. The default tries row dots through M=128. Add `--all-dots` to
+try them at larger M wherever the launch grid is valid. Edit the candidate list
+to explore other tile sizes, K groups, grid orders, cluster sizes and load hints.
+
+Add `--check-only` after `--` to run eager and graph correctness checks without
+timing. Every candidate is checked against an FP32 reference rounded to FP16,
+including every output of the last partial tile and an output guard row. See the
+[kernel contracts and imports](../cutile-kernels/README.md#fp16-gemm-with-transposed-weights).
+`scripts/run_examples.sh` uses correctness mode for split-K GEMM and NVFP4 MoE.
+Run the examples directly to collect timings.
 
 ## Toolkit and GPU requirements
 
@@ -30,11 +67,14 @@ Tool discovery, compilation, execution and validation errors still fail.
 | All except those listed below | Tile IR 13.2 and a supported SM80+ target |
 | `nvfp4`, `nvfp4_moe`, `mxfp8` | Tile IR 13.3 and SM100+ (including SM120/121) |
 | `fused_qkv` | FP8-capable SM90+; SM90 requires Tile IR 13.3, while SM100/120 support 13.2 |
+| `gemm_split_k` | Tile IR 13.4+ for explicit in-bounds tile loads and stores |
 | `pdl` | Tile IR 13.4 and SM90+; the driver must support the extended launch API |
 
 The compiler's target rules also apply: SM90 requires Tile IR 13.3 and SM107
 requires 13.4. These checks live in `src/requirements.rs`; they are not Cargo
 features and do not change which APIs are compiled.
+
+## NVFP4 MoE
 
 `nvfp4_moe` measures the full pipeline's CUDA graph replay latency for batch
 sizes 1, 2, 4, 8, 16, 32, 64, 128, and 256. Each batch uses 20 samples of
@@ -42,7 +82,7 @@ sizes 1, 2, 4, 8, 16, 32, 64, 128, and 256. Each batch uses 20 samples of
 and output validation are outside the timed region. The original default
 fixture remains H=I=1024, eight allocated experts, four active experts, top-k=4.
 Direct launches and graph replay are checked against a deterministic reference.
-The example imports [shared kernels](../cutile-kernels/src/experimental/nvfp4_moe.rs).
+The example imports [shared kernels](../cutile-kernels/tileir/nvfp4_moe.rs).
 
 ### B200 reference profiles
 
@@ -93,6 +133,20 @@ original schedules; it is never selected based on a compiler filename.
 MoE uses bounded persistent FC1/FC2 grids and per-batch tiles, occupancy,
 latency and finalization settings. It still processes every device-computed
 expert group; launch bounds do not assume four active experts.
+
+To evaluate the schedules selected for the stock CUDA 13.5 toolkit on B200
+or DGX Spark, pass `--profile ctk13.5` to either runner. For example:
+
+```sh
+cargo run --release -p cutile-examples --example nvfp4_moe -- --profile ctk13.5 --batch 16
+```
+
+For MoE, this selects 64 routed tokens per tile on B200. The large expert
+fixture uses 128 tokens and two CTAs per cluster at batches 64, 128 and 256.
+DGX Spark uses 16 tokens per tile.
+On DGX Spark, batches of 32 or more use a bounded FC1/FC2 grid and a higher
+weight-load latency hint.
+For [fused QKV](fused_qkv.md), the tile and grid also depend on the token count.
 
 `--shape large` selects H=6144, I=1536 and 192 allocated experts without a source
 edit. Both shapes retain the same synthetic generator, top-k=4 and four active
@@ -147,7 +201,7 @@ CUTILE_TILEIRAS_PATH=/usr/local/cuda-13.3/bin/tileiras scripts/run_examples.sh
 
 Run those commands from `cutile-rs/`. The runner counts passes,
 skips and failures separately and shows error output for failures. It enables
-`reference-cpu,experimental-tune` by default so all examples can be built.
+`experimental-tune` by default so all examples can be built.
 On aarch64, the CPU-reference dependency may also need
 `RUSTFLAGS="-C target-cpu=native"`; see the comments in `Cargo.toml`.
 

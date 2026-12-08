@@ -10,54 +10,8 @@
  */
 
 use cutile::prelude::*;
-use persistent_gemm_kernels::gemm_persistent as gemm_kernel;
+use cutile_kernels::cutile::linalg::kernels::gemm_persistent as gemm_kernel;
 use std::sync::Arc;
-
-#[cutile::module]
-mod persistent_gemm_kernels {
-    use cutile::core::*;
-
-    /// No annotations and no declared contract: the compiler derives every
-    /// safety fact from how the kernel walks its inputs — the mapped
-    /// components range over `z`'s axes, `k_tile` over `x`'s k axis — and
-    /// verifies the cross-tensor ties as launch checks (for example
-    /// `ceil(dim(x, 1)/BK) <= ceil(dim(y, 0)/BK)`) before any GPU work.
-    /// `deny_in_kernel_checks` makes any check that would remain in the
-    /// kernel a compile error, so the body is assert-free by construction.
-    #[cutile::entry(
-        optimization_hints = (
-            sm_120 = (num_cta_in_cga = 2,),
-            sm_100 = (num_cta_in_cga = 2,),
-        ),
-        deny_in_kernel_checks = true,
-    )]
-    fn gemm_persistent<
-        T: ElementType,
-        const BM: i32,
-        const BN: i32,
-        const BK: i32,
-        const MAP_SHAPE: [i32; 2],
-    >(
-        mut z: MappedPartitionMut<T, { [BM, BN] }, MAP_SHAPE>,
-        x: &Tensor<T, { [-1, -1] }>,
-        y: &Tensor<T, { [-1, -1] }>,
-    ) {
-        let part_x = x.partition(shape![BM, BK]);
-        let part_y = y.partition(shape![BK, BN]);
-
-        for out_idx in z.iter_indices() {
-            let (bid_m, bid_n) = out_idx.components();
-
-            let mut tile_z: Tile<T, { [BM, BN] }> = constant(T::ZERO, shape![BM, BN]);
-            for k_tile in 0i32..num_tiles(&part_x, 1) {
-                let tile_x = part_x.load([bid_m, k_tile]);
-                let tile_y = part_y.load([k_tile, bid_n]);
-                tile_z = mma(tile_x, tile_y, tile_z);
-            }
-            z.store(tile_z, out_idx);
-        }
-    }
-}
 
 fn main() {
     if !cutile_examples::requirements::BASELINE
@@ -82,7 +36,8 @@ fn run() -> Result<(), Error> {
     const K: usize = 32;
     const MAP_M: i32 = 4;
     const MAP_N: i32 = 1;
-    let num_tile_blocks = 4;
+    // Eight resident blocks iterate over sixteen output tiles.
+    let num_tile_blocks = 8;
 
     let generics = vec![
         "f32".into(),

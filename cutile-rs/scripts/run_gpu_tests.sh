@@ -195,6 +195,10 @@ run_gpu_step \
     gpu_test tile cutile warmup_suite
 
 run_gpu_step \
+    "cutile GPU launch-site cache tests" \
+    gpu_test tile cutile launch_site_suite
+
+run_gpu_step \
     "reusable split-prefill and persistent RMSNorm kernels" \
     gpu_test tile cutile-kernels gpu --ignored --serial
 

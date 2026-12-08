@@ -398,11 +398,19 @@ For the operation-level reference behind this pattern, see
 
 ## Reusable MoE kernels
 
-For an end-to-end NVFP4 mixture of experts pipeline, see the
-[`cutile-kernels` catalog](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/README.md#nvfp4-moe)
-and the
-[`nvfp4_moe` example](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md).
-The example imports the shared kernels and supplies device routing, allocation,
-numerical validation, and CUDA graph timing. Use CUDA 13.5's Tile IR assembler
-for peak performance; the minimum execution requirements remain Tile IR 13.3
-and a compatible Blackwell GPU.
+The [NVFP4 MoE module](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/tileir/nvfp4_moe.rs)
+implements the full routed expert pipeline.
+
+| Entry | Role |
+| --- | --- |
+| `routing_group_pairwise_kernel` | Group up to 16 token/expert routes |
+| `routing_group_histogram_kernel` | Group larger batches using expert counts and offsets |
+| `nvfp4_quantize_kernel` | Quantize f16 activations to packed FP4 with FP8 block scales |
+| `grouped_fc1_kernel` | Grouped FC1, ReLU-squared, and requantization |
+| `grouped_fc2_kernel` | Grouped FC2 with BF16 output |
+| `finalize_kernel` | Combine routed expert outputs with routing weights |
+
+The [run guide](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#nvfp4-moe)
+covers buffer layouts, B200 and DGX Spark profiles, numerical validation, and CUDA graph timing.
+Use CUDA 13.5's Tile IR assembler for performance evaluation. Execution requires
+Tile IR 13.3 or newer and a compatible Blackwell GPU.

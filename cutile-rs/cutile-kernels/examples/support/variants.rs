@@ -6,7 +6,7 @@
 use cutile::cuda_core::Stream;
 use cutile::half::f16;
 use cutile::prelude::*;
-use cutile_kernels::experimental::{attention_f16, gemm_variants, moe_f16};
+use cutile_kernels::tileir::{attention_f16, gemm_variants, moe_f16};
 
 pub type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -90,7 +90,7 @@ pub fn gemm() -> Result {
             // SAFETY: K is divisible by BK, row strides are TMA aligned,
             // and the output is disjoint. Partial M/N tiles are masked.
             let result = unsafe {
-                cutile_kernels::experimental::gemm_f16(
+                cutile_kernels::tileir::gemm::gemm_f16(
                     out.partition([32, 32]),
                     a.clone(),
                     b.clone(),

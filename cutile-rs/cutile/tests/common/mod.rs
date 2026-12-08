@@ -44,6 +44,10 @@ pub fn supports_tile_ir(features: &[cutile_ir::requirements::Feature]) -> bool {
 /// cache" must hold this lock for the whole measured window so no other test's
 /// concurrent compile can move the counter between snapshots. All cache-state
 /// tests (in `warmup.rs` and `warmup_bench.rs`) share this single lock.
+///
+/// Tests whose assertions depend on module-level state persisting across
+/// launches take it too: a cache clear or a default-tile-library change would
+/// otherwise reload the module and reset that state.
 #[allow(dead_code)]
 pub fn cache_test_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();

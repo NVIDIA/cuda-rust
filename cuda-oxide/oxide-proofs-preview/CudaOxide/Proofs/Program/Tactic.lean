@@ -1496,6 +1496,36 @@ private def runSpeculativeTactic (heartbeats : Nat) (tac : TSyntax `tactic) : Ta
     evalTactic tac
 
 open Lean Elab Tactic Meta in
+/-- Re-raise deterministic `maxHeartbeats` and interrupt exceptions so speculative
+    `try ... catch` blocks never swallow step-limit timeouts. -/
+private def rethrowIfAbort (e : Lean.Exception) : TacticM Unit := do
+  if e.isMaxHeartbeat || e.isInterrupt then               -- Preserve deterministic step limits and Ctrl-C interrupts
+    throw e
+
+open Lean Elab Tactic Meta in
+/-- Prune hypotheses that blow up speculative scratch `omega` probes (`ite` and `Or`;
+    all `Eq`/`Not` on the fast pass when `dropEq` is `true`, and `/`- or `%`-bearing
+    `Eq`/`Not` hypotheses on the comparison fallback when `dropEq` is `false`). -/
+private def pruneScratchOmegaGoal (mvid : MVarId) (dropEq : Bool) : MetaM MVarId := do
+  let mut dropIds : Array FVarId := #[]
+  for decl in (← mvid.getDecl).lctx do
+    if !decl.isImplementationDetail then
+      let dTy ← instantiateMVars decl.type
+      let isEqOrNot := dTy.isAppOfArity ``Eq 3 || dTy.isAppOfArity ``Not 1
+      let mut heavy := dTy.isAppOfArity ``Or 2 || (dropEq && isEqOrNot)
+      if !heavy then
+        let r ← IO.mkRef false
+        dTy.forEach fun sub => do
+          if sub.isAppOfArity ``ite 5 then r.set true     -- Drop branchy `if/then/else` terms
+          if isEqOrNot && (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``Nat.mod 2
+              || sub.isAppOfArity ``HDiv.hDiv 6 || sub.isAppOfArity ``Nat.div 2) then
+            r.set true                                    -- Never feed `%`/`/` equalities into scratch `omega`
+        heavy ← r.get
+      if heavy then
+        dropIds := dropIds.push decl.fvarId
+  if dropIds.isEmpty then pure mvid else mvid.tryClearMany dropIds
+
+open Lean Elab Tactic Meta in
 /-- Injects `Nat.mul_le_mul_right` / `Nat.mul_le_mul_left` monotonicity facts, 32x32->64
     non-overflow bounds (`mul_lt_u64_of_u32`), `Nat.and_le_left`/`right` bounds on residual
     `&&&` terms, and disjoint `a ||| b = a + b` identities (`or_eq_add_of_mod_two_pow`) for `omega`. -/
@@ -1555,30 +1585,19 @@ elab "mir_mul_mono" : tactic => withMainContext do
   let orTerms  ← orRef.get
   let xorTerms ← xorRef.get
   let proveByOmega (prop : Expr) : TacticM (Option Expr) := do -- Helper: speculatively try proving `prop` with `omega`
+    Lean.Core.checkSystem "mir_mul_mono"
     let saved ← getGoals
     try
       let sg ← mkFreshExprMVar prop
-      let mut mvid := sg.mvarId!
-      let mut dropIds : Array FVarId := #[]
-      for decl in (← mvid.getDecl).lctx do
-        if !decl.isImplementationDetail then
-          let dTy ← instantiateMVars decl.type
-          let mut heavy := dTy.isAppOfArity ``Eq 3 || dTy.isAppOfArity ``Or 2
-          if !heavy then
-            let r ← IO.mkRef false
-            dTy.forEach fun sub => do
-              if sub.isAppOfArity ``ite 5 then r.set true
-            heavy ← r.get
-          if heavy then
-            dropIds := dropIds.push decl.fvarId
-      mvid ← mvid.tryClearMany dropIds
+      let mvid ← pruneScratchOmegaGoal sg.mvarId! true
       setGoals [mvid]
       runSpeculativeTactic 1000 (← `(tactic| omega))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let proveByOmegaCmp (prop : Expr) : TacticM (Option Expr) := do
     match ← proveByOmega prop with
@@ -1587,13 +1606,15 @@ elab "mir_mul_mono" : tactic => withMainContext do
         let saved ← getGoals
         try
           let sg ← mkFreshExprMVar prop
-          setGoals [sg.mvarId!]
+          let mvid ← pruneScratchOmegaGoal sg.mvarId! false
+          setGoals [mvid]
           runSpeculativeTactic 1000 (← `(tactic| omega))
           let solved := (← getGoals).isEmpty
           setGoals saved
           if solved then pure (some (← instantiateMVars sg)) else pure none
-        catch _ =>
+        catch e =>
           setGoals saved
+          rethrowIfAbort e
           pure none
   let proveEq (lhs rhs : Expr) : TacticM (Option Expr) := do
     if lhs == rhs then
@@ -1613,16 +1634,19 @@ elab "mir_mul_mono" : tactic => withMainContext do
     replaceMainGoal [g2']
   let zeroNat := toExpr (0 : Nat)
   let proveReduced (pr : Expr) : TacticM (Option Expr) := do
+    Lean.Core.checkSystem "mir_mul_mono"
     let saved ← getGoals
     try
       let sg ← mkFreshExprMVar pr
-      setGoals [sg.mvarId!]
+      let mvid ← pruneScratchOmegaGoal sg.mvarId! false
+      setGoals [mvid]
       runSpeculativeTactic 1000 (← `(tactic| (simp only [Nat.reducePow]; omega)))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   for i in [:orTerms.size] do                             -- Pass 2 (`a ||| b`): add `a ||| b = a + b` when bits are disjoint
     let (a, b) := orTerms[i]!
@@ -1891,30 +1915,19 @@ open Lean Elab Tactic Meta in
 /-- Rewrite innermost `% 2^32` / `% 2^64` subterms to identity when `a < 2^w` holds linearly. -/
 elab "mir_word_mod" : tactic => withMainContext do
   let proveByOmega (prop : Expr) : TacticM (Option Expr) := do
+    Lean.Core.checkSystem "mir_word_mod"
     let saved ← getGoals
     try
       let sg ← mkFreshExprMVar prop
-      let mut mvid := sg.mvarId!
-      let mut dropIds : Array FVarId := #[]
-      for decl in (← mvid.getDecl).lctx do
-        if !decl.isImplementationDetail then
-          let dTy ← instantiateMVars decl.type
-          let mut heavy := dTy.isAppOfArity ``Eq 3 || dTy.isAppOfArity ``Or 2
-          if !heavy then
-            let r ← IO.mkRef false
-            dTy.forEach fun sub => do
-              if sub.isAppOfArity ``ite 5 then r.set true
-            heavy ← r.get
-          if heavy then
-            dropIds := dropIds.push decl.fvarId
-      mvid ← mvid.tryClearMany dropIds
+      let mvid ← pruneScratchOmegaGoal sg.mvarId! true
       setGoals [mvid]
       runSpeculativeTactic 1000 (← `(tactic| omega))
       let solved := (← getGoals).isEmpty
       setGoals saved
       if solved then pure (some (← instantiateMVars sg)) else pure none
-    catch _ =>
+    catch e =>
       setGoals saved
+      rethrowIfAbort e
       pure none
   let mut k := 0
   for _ in [:12] do
@@ -1964,7 +1977,7 @@ elab "mir_word_mod" : tactic => withMainContext do
     if layerIds.isEmpty then
       break
     else
-      try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*])) catch _ => pure ()
+      try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*])) catch e => rethrowIfAbort e
       let decls ← withMainContext do pure (← getLCtx).decls.toList
       let mut locIds : Array Ident := #[]
       for dOpt in decls do
@@ -1975,7 +1988,7 @@ elab "mir_word_mod" : tactic => withMainContext do
             if !hasIte dTy then
               locIds := locIds.push (mkIdent d.userName)
       if !locIds.isEmpty then
-        try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*] at $locIds*)) catch _ => pure ()
+        try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$layerIds,*] at $locIds*)) catch e => rethrowIfAbort e
       let mut gClr ← getMainGoal
       let mut hmodIds : Array FVarId := #[]
       for decl in (← gClr.getDecl).lctx do
@@ -1992,7 +2005,7 @@ elab "mir_word_mod" : tactic => withMainContext do
   let m2 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_comm
   let m3 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_zero
   let m4 := mkIdent ``CudaOxide.Proofs.Program.tmem_pack_mod_assoc
-  try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$d1:ident, $d2:ident, $d3:ident, $d4:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident] at *)) catch _ => pure ()
+  try evalTactic (← `(tactic| simp (config := { failIfUnchanged := false }) only [$d1:ident, $d2:ident, $d3:ident, $d4:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident] at *)) catch e => rethrowIfAbort e
 
 open Lean Elab Tactic Meta in
 /-- Add row-gap inequalities for 2D indices before the general nonlinear VC search. -/
@@ -2694,6 +2707,7 @@ open Lean Elab Tactic Meta in
 /-- Recursively discharges structured VC goals (`∧`, `→`, `ite` splits via native `MVarId.byCases`,
     and `omega` / `mir_mul_mono`) with bounded `iteFuel` (`≤ 16`) and zero `delab` fragility. -/
 partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
+  Lean.Core.checkSystem "solveVcGoals"                    -- Enforce deterministic `maxHeartbeats` and interrupt checks
   if fuel == 0 then return
   if (← getGoals).isEmpty then return
   let runToCompletion (heartbeats : Nat) (tac : TSyntax `tactic) : TacticM Bool := do
@@ -2705,8 +2719,9 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
       else
         restoreState saved
         pure false
-    catch _ =>
+    catch e =>
       restoreState saved
+      rethrowIfAbort e
       pure false
   let getCurrentLCtx : TacticM LocalContext := do
     let goal ← getMainGoal
@@ -2759,7 +2774,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
                evalCmpOp_eq_true, evalCmpOp_eq_false, evalCmpProp,
                CudaOxide.Mir.Program.evalBinOp, CudaOxide.Mir.Program.wordMod, Option.getD,
                ↓reduceIte, eq_self, ne_eq, Nat.not_lt_zero,
-               Nat.zero_add, Nat.add_zero, Nat.zero_mul, Nat.mul_zero,
+               Nat.zero_add, Nat.add_zero, Nat.zero_mul, Nat.mul_zero, Nat.one_mul, Nat.mul_one,
                Nat.reduceAdd, Nat.reduceLT, Nat.lt_irrefl,
                Nat.max_def, Nat.reduceLeDiff, Nat.reduceMod, Nat.reducePow,
                pow2_8, pow2_16, pow2_32, pow2_64,
@@ -2784,7 +2799,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
                Bool.not_false, Bool.not_true, Bool.not_eq_false, Bool.not_eq_true,
                decide_false, decide_true, decide_eq_true_eq, decide_eq_true_iff,
                decide_eq_false_iff_not, beq_iff_eq, bne_iff_ne] at *))
-  catch _ => pure ()
+  catch e => rethrowIfAbort e
   if (← getGoals).isEmpty then return
   withMainContext do
     let tgtSimp ← instantiateMVars (← getMainTarget)
@@ -2900,7 +2915,7 @@ partial def solveVcGoals (fuel iteFuel orderFuel : Nat) : TacticM Unit := do
             evalTactic (← `(tactic| simp only [$thmStx, ↓reduceIte, eq_self, Nat.not_lt_zero, and_false, false_and, or_false, false_or, and_true, true_and, or_true, true_or]))
           else
             evalTactic (← `(tactic| simp only [$thmStx, ↓reduceIte, eq_self, Nat.not_lt_zero, and_false, false_and, or_false, false_or, and_true, true_and, or_true, true_or] at $locIds* ⊢))
-        catch _ => pure ()
+        catch e => rethrowIfAbort e
       setGoals [sPos.mvarId]
       simpExcept (← `(Lean.Parser.Tactic.simpLemma| eq_true $hIte:ident))
       solveVcGoals (fuel - 1) (iteFuel - 1) orderFuel

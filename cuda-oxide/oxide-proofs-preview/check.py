@@ -32,6 +32,7 @@ REJECTED = (
     ("tests/program/RejectedCrossWarpSyncMaskRace.lean", "cross-warp shared-memory race across sync_mask alone"),
     ("tests/program/Rejected2DNon32RowSyncMaskRace.lean", "2D non-multiple-of-32 row cross-warp sync_mask race"),
     ("tests/program/Rejected2DRuntimeStrideSwappedBounds.lean", "2D runtime-stride write collision under swapped coordinate bounds"),
+    ("tests/program/Rejected2DParitySwappedBounds.lean", "2D parity-guarded half-stride write collision under swapped coordinate bounds"),
 )
 # Refused by the CTA state machine: `decide` evaluates `checkUniformBarriersWith` to `false`.
 REJECTED_BARRIERS = (

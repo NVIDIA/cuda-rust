@@ -1124,11 +1124,28 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         let i32_tr_type = self
             .compile_type(&syn::parse_quote!(i32), generic_vars, &HashMap::new())?
             .ok_or_else(|| self.jit_error(span, "failed to synthesize `i32` type"))?;
+        let actual_value = TileRustValue::new_primitive(actual, i32_tr_type.clone(), None);
+        let actual_value = if let Some((local_tiles, _)) = self.clamp_nested_partition_tile_count(
+            module,
+            block_id,
+            span,
+            partition,
+            axis,
+            actual_value.clone(),
+            tile_dim,
+            &pv.dim_map,
+            generic_vars,
+            ctx,
+        )? {
+            local_tiles
+        } else {
+            actual_value
+        };
         let eq = self.compile_binary_op_from_values(
             module,
             block_id,
-            TileRustValue::new_primitive(declared, i32_tr_type.clone(), None),
-            TileRustValue::new_primitive(actual, i32_tr_type, None),
+            TileRustValue::new_primitive(declared, i32_tr_type, None),
+            actual_value,
             &TileBinaryOp::Eq,
             generic_vars,
             ctx,

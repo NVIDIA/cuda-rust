@@ -3217,6 +3217,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     if op_name == "cuda_tile.make_partition_view" {
                         result.tensor_origin =
                             compiled_args.first().and_then(|arg| arg.tensor_origin.clone());
+                        result.is_mut_tensor_param = compiled_args
+                            .first()
+                            .is_some_and(|arg| arg.is_mut_tensor_param);
                     }
                     Ok(Some(result))
                 }

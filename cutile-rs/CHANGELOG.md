@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.
+- Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON
+  validation and stack overflow on untrusted input.
 
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.

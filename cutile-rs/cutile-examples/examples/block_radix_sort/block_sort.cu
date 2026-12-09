@@ -5,17 +5,24 @@
 
 #include <cub/block/block_radix_sort.cuh>
 
-using BlockSort = cub::BlockRadixSort<int, 128, 1>;
-// Keep the scratch request in implementation.mlir large enough for this CUB specialization.
-static_assert(sizeof(BlockSort::TempStorage) <= 4640);
-static_assert(alignof(BlockSort::TempStorage) <= 16);
+template <int N, int ScratchBytes>
+__device__ void sort_block(int* fragment, unsigned scratch_addr) {
+    using BlockSort = cub::BlockRadixSort<int, N, 1>;
+    using TempStorage = typename BlockSort::TempStorage;
+    static_assert(sizeof(TempStorage) <= ScratchBytes);
+    static_assert(alignof(TempStorage) <= 16);
 
-extern "C" __device__ void cub_sort_128(int* fragment, unsigned scratch_addr) {
     // The tile-library ABI passes the CTA scratch address in shared address space.
-    auto* scratch = static_cast<BlockSort::TempStorage*>(__cvta_shared_to_generic(scratch_addr));
+    auto* scratch = static_cast<TempStorage*>(__cvta_shared_to_generic(scratch_addr));
     int keys[1] = {*fragment};
     BlockSort(*scratch).Sort(keys);
     // All threads finish reading CUB's temporary storage before the caller reuses it.
     __syncthreads();
     *fragment = keys[0];
 }
+
+#define BLOCK_SORT(N, BYTES)                                                    \
+    extern "C" __device__ void cub_sort_##N(int* fragment, unsigned scratch) {  \
+        sort_block<N, BYTES>(fragment, scratch);                                \
+    }
+#include "block_sort_sizes.inc"

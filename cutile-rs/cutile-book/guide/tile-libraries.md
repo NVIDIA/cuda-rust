@@ -220,16 +220,26 @@ each call reaches the one it names.
 
 The [block radix sort example](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/block_radix_sort.rs)
 calls `cub::BlockRadixSort` inside a cuTile Rust kernel. Each block sorts its
-own tile of 128 signed keys. CUB updates its `#[inout]` operand in place.
-The Rust call returns the sorted tile for the kernel to store.
+own tile of `N` signed keys, one per thread. The same const generic sets the
+input and output shape.
 
 ```rust
-let sorted = unsafe { block_radix_sort_i32(keys.load()) };
-keys.store(sorted);
+#[cutile::foreign]
+pub unsafe fn block_radix_sort_i32<const N: i32>(
+    #[inout] keys: Tile<i32, { [N] }>,
+) -> Tile<i32, { [N] }>;
+
+// Inside an entry taking keys: &mut Tensor<i32, { [N] }>
+keys.store(unsafe { block_radix_sort_i32::<N>(keys.load()) });
 ```
 
-The host links a static tile library and requests four worker warps so all
-128 threads participate in the CUB collective. The CUDA 13.5 preview
+The host chooses `n` at launch time. A tensor partitioned with
+`.partition([n])` binds the entry's `N`, and
+`.num_worker_warps_per_cta((n / 32) as i32)` requests the matching worker
+warps. The same static tile library supplies CUB specializations for 32,
+64, 128, 256, 512, and 1024 keys per block.
+
+The CUDA 13.5 preview
 officially supports NVIDIA-provided tile libraries. This example builds its
 own experimental provider from the toolkit's CUB headers. See the
 [run instructions](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#block-radix-sort)

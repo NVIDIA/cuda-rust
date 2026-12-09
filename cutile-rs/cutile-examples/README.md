@@ -63,13 +63,15 @@ Install the matching [`cuda-tile-translate`](../cuda-tile-rs/README.md#install-c
 on `PATH` or set `CUTILE_TILE_TRANSLATE` to its executable.
 
 ```sh
-cargo run -p cutile-examples --example block_radix_sort
+cargo run -p cutile-examples --example block_radix_sort -- 128 256
 ```
 
 The [Rust caller](examples/block_radix_sort.rs) builds the
 [example tile library](examples/block_radix_sort/) for the selected GPU.
-Each block calls `cub::BlockRadixSort` on 128 signed 32-bit keys. The host
-pads the last tile with `i32::MAX` and checks each tile against a CPU sort.
+Each argument selects the number of signed 32-bit keys per block for one
+launch. Supported sizes are 32, 64, 128, 256, 512, and 1024. The default
+runs 128 and 256. The host pads the last tile with `i32::MAX` and checks
+each tile against a CPU sort, including the partial final tile.
 For a single ordering across the entire buffer, CUB provides the separate
 `DeviceRadixSort` API. The example builds a custom provider as a demonstration
 of the [CUDA 13.5 SIMT interoperability preview](https://docs.nvidia.com/cuda/tile-ir/latest/sections/prog_model.html#simt-interoperability).

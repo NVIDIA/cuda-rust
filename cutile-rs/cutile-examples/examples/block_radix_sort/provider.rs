@@ -9,9 +9,21 @@ use cutile::tile_kernel::TileLibrarySpec;
 use cutile_compiler::cuda_tile_runtime_utils::ToolkitCapabilities;
 use std::env;
 use std::error::Error;
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::Command;
+
+// (keys per block, shared scratch bytes). block_sort.cu checks each allocation
+// against the installed CUB specialization at compile time.
+pub const SPECIALIZATIONS: &[(usize, usize)] = &[
+    (32, 1184),
+    (64, 2336),
+    (128, 4640),
+    (256, 9280),
+    (512, 18528),
+    (1024, 37056),
+];
 
 fn run(command: &mut Command) -> io::Result<()> {
     let tool = command.get_program().to_string_lossy().into_owned();
@@ -33,10 +45,28 @@ pub fn build(dir: &Path) -> Result<Option<TileLibrarySpec>, Box<dyn Error>> {
         .as_deref()
         .unwrap_or("cuda-tile-translate".as_ref());
 
-    for name in ["interface", "implementation"] {
+    // The Tile IR fragment map and the exported CUB function must agree on N.
+    let mut catalog = String::from("cuda_tile.module @cub_sort {\n");
+    let mut exports = String::new();
+    for &(size, bytes) in SPECIALIZATIONS {
+        catalog.push_str(
+            &include_str!("implementation.mlir.in")
+                .replace("{N}", &size.to_string())
+                .replace("{BYTES}", &bytes.to_string()),
+        );
+        exports.push_str(&format!("BLOCK_SORT({size}, {bytes})\n"));
+    }
+    catalog.push_str("}\n");
+    fs::write(dir.join("implementation.mlir"), catalog)?;
+    fs::write(dir.join("block_sort_sizes.inc"), exports)?;
+
+    for (name, input) in [
+        ("interface", sources.join("interface.mlir")),
+        ("implementation", dir.join("implementation.mlir")),
+    ] {
         let mut command = Command::new(translate);
         command
-            .arg(sources.join(format!("{name}.mlir")))
+            .arg(input)
             .args([
                 "--mlir-to-cudatilebc",
                 "--preview=simt",
@@ -57,6 +87,8 @@ pub fn build(dir: &Path) -> Result<Option<TileLibrarySpec>, Box<dyn Error>> {
     run(Command::new(caps.tileiras.with_file_name("nvcc"))
         .args(["-std=c++17", "-O3", "-rdc=true", "-fatbin", "-gencode"])
         .arg(format!("arch=compute_{sm},code=lto_{sm}"))
+        .arg("-I")
+        .arg(dir)
         .arg(sources.join("block_sort.cu"))
         .arg("-o")
         .arg(&fatbin))?;

@@ -1406,6 +1406,29 @@ pub mod tileir {
         unreachable!()
     }
 
+    /// The high-level read partition limits slabbed parameters to the current CTA.
+    #[cuda_tile::op(name="cuda_tile.make_partition_view", since="V13_2",
+                    params=["tensor_view"],
+                    output_type_params=["tensor_view", "padding_value", "dim_map"],
+                    output_type_meta=["token", "tensor_view.shape()"], cta_local=true)]
+    #[cuda_tile::variadic_op(N = 6)]
+    pub(crate) unsafe fn make_cta_local_partition_view<
+        'a,
+        E: ElementType,
+        const TENSOR_SHAPE: [i32; N],
+        const TILE_SHAPE: [i32; N],
+        P: padding::Mode,
+        M: dim_map::Mode,
+    >(
+        tensor_view: &'a Tensor<E, TENSOR_SHAPE>,
+        tile: Shape<TILE_SHAPE>,
+        padding_value: P,
+        dim_map: M,
+        token: Token,
+    ) -> Partition<'a, E, TILE_SHAPE> {
+        unreachable!()
+    }
+
     /// Build a mutable partition view. Prefer `tensor.partition_mut(tile)`.
     ///
     /// Pass `padding::None` to omit the Tile IR `padding_value` type parameter,

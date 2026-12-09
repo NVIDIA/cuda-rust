@@ -23,9 +23,8 @@ Use the provider's installation instructions to obtain a `.tilelib` and its
 dependencies for your toolkit. Its interface determines the function names,
 constant arguments, shapes, types, and architectures you can use. Then declare
 the functions as below and pass the installed paths to
-[`TileLibrarySpec`](#configuring-tile-libraries). The provider list describes
-Tile IR support; cuTile Rust's [current operand limitations](#limitations)
-also apply, including the lack of pointer operands in foreign calls.
+[`TileLibrarySpec`](#configuring-tile-libraries). cuTile Rust's
+[operand and result types](#limitations) also apply.
 
 The `solver.tilelib`, `fft_path`, and provider-library paths in this chapter
 are illustrative configuration examples. They are not bundled downloads or
@@ -216,6 +215,25 @@ the call's result, and the caller's tile is unchanged, as with any value.
 
 Two modules can each declare a foreign function with the same Rust name;
 each call reaches the one it names.
+
+### Sorting a tile with CUB
+
+The [block radix sort example](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/block_radix_sort.rs)
+calls `cub::BlockRadixSort` inside a cuTile Rust kernel. Each block sorts its
+own tile of 128 signed keys. CUB updates its `#[inout]` operand in place.
+The Rust call returns the sorted tile for the kernel to store.
+
+```rust
+let sorted = unsafe { block_radix_sort_i32(keys.load()) };
+keys.store(sorted);
+```
+
+The host links a static tile library and requests four worker warps so all
+128 threads participate in the CUB collective. The CUDA 13.5 preview
+officially supports NVIDIA-provided tile libraries. This example builds its
+own experimental provider from the toolkit's CUB headers. See the
+[run instructions](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#block-radix-sort)
+and [NVIDIA's preview support policy](https://docs.nvidia.com/cuda/tile-ir/latest/sections/prog_model.html#simt-interoperability).
 
 ## Pointer operands
 

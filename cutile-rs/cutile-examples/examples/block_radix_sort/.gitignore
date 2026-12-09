@@ -1,0 +1,3 @@
+# Keep the provider sources tracked alongside the CUB implementation.
+!interface.mlir
+!implementation.mlir

@@ -41,3 +41,4 @@ cutile = { workspace = true }
 cutile-kernels = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+tempfile = "3"

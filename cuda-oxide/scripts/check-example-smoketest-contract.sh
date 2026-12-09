@@ -271,6 +271,47 @@ exit 0
                      f"{gb10_result.returncode}, {gb10_result.stdout!r}, {gb10_result.stderr!r}")
     print("OK: GB10 (sm_121) blackwell-mma runtime and compile-only smoketest omit forced --arch=sm_120a.")
 
+    # When nvcc / nvcc.exe is present, tilelib examples must not silently pass
+    # on `skipping: nvcc not found` (NVBug 7216741); genuine skips when no nvcc
+    # is installed remain accepted.
+    tilelib_functions = []
+    for name in ("tilelib_library_written", "grep_failure_markers", "verdict_tilelib"):
+        match = re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.M | re.S)
+        if match is None:
+            sys.exit(f"parse self-test failed: could not isolate {name}")
+        tilelib_functions.append(match.group())
+    tilelib_harness = root / "verdict_tilelib.sh"
+    tilelib_harness.write_text("set -uo pipefail\n" + "\n".join(tilelib_functions) + '''
+NVCC_BIN="$1"
+LTOIR_ARCH="sm_89"
+verdict_tilelib tilelib_relu "$2" "$3"
+''')
+    tilelib_log = root / "tilelib_relu.log"
+    descriptions_ok = "Tile library descriptions written to tilelib_relu.tilelib.mlir\n"
+    tilelib_cases = [
+        ("nvcc skip rejected when nvcc exists", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "skipping: nvcc not found\n", 1),
+        ("nvcc skip accepted when nvcc absent", "", 0,
+         descriptions_ok + "skipping: nvcc not found\n", 0),
+        ("gpu mismatch skip accepted with nvcc present", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "skipping: the device code targets sm_120, this GPU is sm_89\n", 0),
+        ("verified host ABI run", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "SUCCESS: 5/5 tile exports verified through the native ABI\n", 0),
+        ("missing descriptions marker", "/cuda/bin/nvcc.exe", 0,
+         "SUCCESS: 5/5 tile exports verified through the native ABI\n", 1),
+    ]
+    for name, nvcc_bin, status, output, expected in tilelib_cases:
+        tilelib_log.write_text(output)
+        tilelib_res = subprocess.run(
+            ["bash", str(tilelib_harness), nvcc_bin, str(tilelib_log), str(status)],
+            cwd=root, capture_output=True, text=True,
+        )
+        marker = "PASS (" if expected == 0 else "FAIL ("
+        if tilelib_res.returncode != expected or not tilelib_res.stdout.startswith(marker):
+            sys.exit(f"tilelib verdict failed for {name}: "
+                     f"{tilelib_res.returncode}, {tilelib_res.stdout!r}, {tilelib_res.stderr!r}")
+    print(f"OK: {len(tilelib_cases)} tilelib verdict cases (NVBug 7216741).")
+
 # Exercise the actual CLI/preflight without building or launching an example.
 # The Rust parser owns aliases and normalization; this checks that the shell
 # trusts its token, honors explicit mode, and refuses a failed/malformed reply.

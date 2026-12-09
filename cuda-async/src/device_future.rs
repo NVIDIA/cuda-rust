@@ -98,6 +98,37 @@ pub(crate) enum StreamHealth {
     Faulted(DriverError),
 }
 
+struct CaptureModeGuard {
+    prev: cuda_bindings::CUstreamCaptureMode,
+}
+
+impl Drop for CaptureModeGuard {
+    fn drop(&mut self) {
+        let mut mode = self.prev;
+        // SAFETY: `mode` is a valid mode returned by `cuThreadExchangeStreamCaptureMode`.
+        let _ = unsafe { cuda_bindings::cuThreadExchangeStreamCaptureMode(&mut mode) };
+    }
+}
+
+fn with_relaxed_capture_mode<T>(
+    f: impl FnOnce() -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
+    use cuda_core::IntoResult;
+    let mut mode = cuda_bindings::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED;
+    // SAFETY: `mode` is a valid in/out pointer.
+    unsafe { cuda_bindings::cuThreadExchangeStreamCaptureMode(&mut mode) }.result()?;
+    let _guard = CaptureModeGuard { prev: mode };
+    f()
+}
+
+struct CompletionEvent(cuda_core::Event);
+
+impl std::fmt::Debug for CompletionEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CompletionEvent(..)")
+    }
+}
+
 /// Probes `stream` without blocking and without disturbing a capture.
 ///
 /// Requires the stream's context to be current, or at least a context of
@@ -117,8 +148,10 @@ pub(crate) fn probe_stream(stream: &Stream) -> StreamHealth {
     if status != cuda_bindings::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE {
         return StreamHealth::Capturing;
     }
-    // SAFETY: see above; not capturing, so a query is permitted.
-    match stream.query() {
+    // `stream` itself is not capturing; query under `RELAXED` capture mode so
+    // an unrelated stream capturing in `GLOBAL` mode neither faults this probe
+    // nor gets invalidated.
+    match with_relaxed_capture_mode(|| stream.query()) {
         Ok(true) => StreamHealth::Idle,
         Ok(false) => StreamHealth::Busy,
         Err(e) => StreamHealth::Faulted(e),
@@ -144,6 +177,7 @@ pub struct DeviceFuture<T: Send, DO: DeviceOp<Output = T>> {
     pub(crate) error: Option<DeviceError>,
     pub(crate) state: DeviceFutureState,
     pub(crate) callback_state: Option<Arc<StreamCallbackState>>,
+    completion_event: Option<CompletionEvent>,
 }
 
 impl<T: Send, DO: DeviceOp<Output = T>> DeviceFuture<T, DO> {
@@ -165,6 +199,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> DeviceFuture<T, DO> {
             error: None,
             state: DeviceFutureState::Idle,
             callback_state: None,
+            completion_event: None,
         }
     }
 
@@ -181,6 +216,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> DeviceFuture<T, DO> {
             callback_state: None,
             result: None,
             error: Some(error),
+            completion_event: None,
         }
     }
 
@@ -251,14 +287,30 @@ impl<T: Send, DO: DeviceOp<Output = T>> DeviceFuture<T, DO> {
         Ok(())
     }
 
-    fn take_completed_result(&mut self) -> T {
+    fn complete_from_stream_query(&mut self) -> T {
+        self.completion_event = None;
         if let Some(ctx) = &self.execution_context {
-            // Called only after the stream or its completion marker finished.
+            // Called only after `cuStreamQuery() == CUDA_SUCCESS` or a
+            // synchronized completion event established CUDA visibility.
             unsafe { ctx.complete() };
         }
         self.result
             .take()
             .expect("Expected future result to be Some.")
+    }
+
+    fn complete_from_signal(&mut self) -> Result<T, DeviceError> {
+        if let Some(CompletionEvent(event)) = self.completion_event.take() {
+            // Reactor `cuStreamWriteValue32` and `cuLaunchHostFunc` signal host
+            // completion without establishing the driver synchronization point
+            // required before cross-stream `cuMemFreeAsync` (CUDA Driver API).
+            // Synchronize the event recorded right before the signal under
+            // `RELAXED` capture mode so an unrelated `GLOBAL` capture is not
+            // disturbed; on error, do NOT call `ctx.complete()` so submission
+            // owners and leases remain retained.
+            with_relaxed_capture_mode(|| event.synchronize())?;
+        }
+        Ok(self.complete_from_stream_query())
     }
 
     /// Release the host output immediately; its GPU owners belong to the
@@ -283,6 +335,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> Default for DeviceFuture<T, DO> {
             error: None,
             state: DeviceFutureState::Idle,
             callback_state: None,
+            completion_event: None,
         }
     }
 }
@@ -371,7 +424,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> Future for DeviceFuture<T, DO> {
                 match spin_outcome {
                     Ok(true) => {
                         self.state = DeviceFutureState::Complete;
-                        return Poll::Ready(Ok(self.take_completed_result()));
+                        return Poll::Ready(Ok(self.complete_from_stream_query()));
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -381,8 +434,22 @@ impl<T: Send, DO: DeviceOp<Output = T>> Future for DeviceFuture<T, DO> {
                         return Poll::Ready(Err(DeviceError::Driver(e)));
                     }
                 }
+                // Record a completion event *before* registering the reactor /
+                // host-function notification so that when the signal arrives
+                // this event is already complete in stream order and can be
+                // synchronized to establish cross-stream driver visibility.
+                if let Some(ctx) = self.execution_context.as_ref() {
+                    match ctx.get_cuda_stream().record_event(None) {
+                        Ok(event) => self.completion_event = Some(CompletionEvent(event)),
+                        Err(e) => {
+                            self.state = DeviceFutureState::Complete;
+                            return Poll::Ready(Err(DeviceError::Driver(e)));
+                        }
+                    }
+                }
                 // Add the callback. We only want to do this once.
                 if let Err(e) = unsafe { self.register_callback(waker_state.clone()) } {
+                    self.completion_event = None;
                     self.state = DeviceFutureState::Complete;
                     return Poll::Ready(Err(e));
                 }
@@ -399,7 +466,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> Future for DeviceFuture<T, DO> {
                     // If the future was polled by some mechanism other than the waker,
                     // then the old waker still may fire, but the future will not be polled
                     // again if we return Poll::Ready.
-                    return Poll::Ready(Ok(self.take_completed_result()));
+                    return Poll::Ready(self.complete_from_signal());
                 }
                 // Not complete. This is a spurious wake, or the reactor woke
                 // us because the stream faulted (its flag write can never
@@ -425,7 +492,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> Future for DeviceFuture<T, DO> {
                     }
                     StreamHealth::Idle => {
                         self.state = DeviceFutureState::Complete;
-                        return Poll::Ready(Ok(self.take_completed_result()));
+                        return Poll::Ready(Ok(self.complete_from_stream_query()));
                     }
                     StreamHealth::Busy | StreamHealth::Capturing => {}
                 }
@@ -436,7 +503,7 @@ impl<T: Send, DO: DeviceOp<Output = T>> Future for DeviceFuture<T, DO> {
                 // the newly registered waker will never be called.
                 if waker_state.complete.load(Ordering::Acquire) {
                     self.state = DeviceFutureState::Complete;
-                    Poll::Ready(Ok(self.take_completed_result()))
+                    Poll::Ready(self.complete_from_signal())
                 } else {
                     Poll::Pending
                 }
@@ -475,6 +542,7 @@ mod release_tests {
             error: None,
             state,
             callback_state: None,
+            completion_event: None,
         }
     }
 

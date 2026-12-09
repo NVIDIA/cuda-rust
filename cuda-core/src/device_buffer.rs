@@ -308,24 +308,11 @@ impl<T> DeviceBuffer<T> {
     ///
     /// Panics if `len * size_of::<T>()` overflows `usize`.
     pub unsafe fn from_raw_parts(ptr: CUdeviceptr, len: usize, ctx: Arc<Context>) -> Self {
-        // SAFETY: `from_raw_parts` has the same raw-allocation safety contract,
-        // with no stream-ordered deallocation metadata attached.
-        unsafe { Self::from_raw_parts_with_dealloc_stream(ptr, len, ctx, None) }
-    }
-
-    unsafe fn from_raw_parts_with_dealloc_stream(
-        ptr: CUdeviceptr,
-        len: usize,
-        ctx: Arc<Context>,
-        dealloc_stream: Option<Arc<Stream>>,
-    ) -> Self {
         let num_bytes =
             allocation_size::<T>(len).expect("DeviceBuffer::from_raw_parts byte size overflow");
-        let storage = if let Some(stream) = &dealloc_stream {
-            unsafe { crate::RawDeviceBuffer::from_raw_parts_async(ptr, num_bytes, stream.clone()) }
-        } else {
-            unsafe { crate::RawDeviceBuffer::from_raw_parts(ptr, num_bytes, ctx.clone()) }
-        };
+        // SAFETY: caller transfers unique ownership of a synchronous `cuMemAlloc`
+        // pointer of `num_bytes` bytes belonging to `ctx`.
+        let storage = unsafe { crate::RawDeviceBuffer::from_raw_parts(ptr, num_bytes, ctx) };
         Self {
             storage,
             shared_access_writes: true,
@@ -911,14 +898,24 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// Unlike [`Self::zeroed`], no `cuMemsetD8` is enqueued. The contents of
     /// the returned buffer are undefined until the caller writes them.
     ///
-    /// The buffer co-owns `stream` (via the `Arc`) so its implicit `Drop` can
-    /// retire the stream-ordered allocation after tracked accesses complete.
-    /// Unsafe callers must establish allocation and use ordering.
+    /// The buffer co-owns `stream` (via the `Arc`) and records an internal
+    /// allocation ordering event on `stream` so its implicit `Drop` can retire
+    /// the stream-ordered allocation on the context's private retirement stream
+    /// after tracked accesses complete, without interfering with later CUDA
+    /// graph capture on `stream`. Unsafe callers must establish allocation and
+    /// use ordering.
+    ///
+    /// Returns [`CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`](cuda_bindings::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED)
+    /// if `stream` is currently capturing (or has an invalidated capture),
+    /// because RAII-managed pool retirement does not own graph-scoped
+    /// allocations.
     ///
     /// # Safety
     ///
-    /// Reading from the returned buffer before any kernel or memcpy has
-    /// written it is undefined behavior.
+    /// - Reading from the returned buffer before any kernel or memcpy has
+    ///   written it is undefined behavior.
+    /// - `stream` must not concurrently begin or end an external raw CUDA
+    ///   stream capture on another thread while this call is executing.
     pub unsafe fn uninitialized_async(
         stream: &Arc<Stream>,
         len: usize,
@@ -930,12 +927,59 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         }
 
         ctx.bind_to_thread()?;
-        let ptr = unsafe { crate::memory::malloc_async(stream.cu_stream(), num_bytes)? };
-        let mut buffer = unsafe {
-            Self::from_raw_parts_with_dealloc_stream(ptr, len, ctx, Some(stream.clone()))
+        let capture_status = crate::completion::query_stream_capture_status(stream)?;
+        if capture_status != cuda_bindings::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE
+        {
+            return Err(DriverError(
+                cuda_bindings::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+            ));
+        }
+
+        // Acquire the ordering event *before* allocating device memory so an
+        // event-creation failure never leaves an allocated pointer to unwind.
+        let alloc_event = ctx.retire.acquire_event()?;
+        let ptr = match unsafe { crate::memory::malloc_async(stream.cu_stream(), num_bytes) } {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                ctx.retire.release_event(&ctx, alloc_event);
+                return Err(err);
+            }
         };
-        buffer.shared_access_writes = false;
-        Ok(buffer)
+
+        // SAFETY: `alloc_event` belongs to `ctx` (currently bound) and `stream`
+        // was verified non-capturing on the same context.
+        if let Err(err) =
+            unsafe { crate::cudarc_shim::event::record(alloc_event, stream.cu_stream()) }
+        {
+            ctx.retire.discard_event(&ctx, alloc_event);
+            // Fail closed: without a recorded ordering event, re-querying
+            // capture status and calling `free_async(ptr, stream)` would be a
+            // check-then-act TOCTOU against concurrent capture, and freeing on
+            // another stream would be unordered. Retain `ctx` and `stream` so
+            // the live allocation's context/stream cannot tear down out from
+            // under it, and surface `err` directly.
+            std::mem::forget((ctx, stream.clone()));
+            return Err(err);
+        }
+
+        // SAFETY: `ptr` was just allocated with `num_bytes` bytes on `stream`
+        // and `alloc_event` was recorded immediately after it on `stream`.
+        let storage = unsafe {
+            crate::RawDeviceBuffer::from_raw_parts_async_with_event(
+                ptr,
+                num_bytes,
+                stream.clone(),
+                alloc_event,
+            )
+        };
+        Ok(Self {
+            storage,
+            shared_access_writes: false,
+            ptr,
+            len,
+            num_bytes,
+            _marker: PhantomData,
+        })
     }
 
     /// Copies `other` into `self` device-to-device, enqueued on `stream`.

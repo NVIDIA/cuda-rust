@@ -498,11 +498,41 @@ fi
 PTXAS_BIN=""
 for ptxas_candidate in "${CUDA_OXIDE_PTXAS:-}" \
                        "$(command -v ptxas 2>/dev/null)" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/ptxas}" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/ptxas.exe}" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/x64/ptxas.exe}" \
                        "${CUDA_HOME:+${CUDA_HOME}/bin/ptxas}" \
+                       "${CUDA_HOME:+${CUDA_HOME}/bin/ptxas.exe}" \
+                       "${CUDA_HOME:+${CUDA_HOME}/bin/x64/ptxas.exe}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/ptxas}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/ptxas.exe}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/x64/ptxas.exe}" \
                        /usr/local/cuda/bin/ptxas \
                        /usr/local/cuda-*/bin/ptxas; do
-    if [[ -n "${ptxas_candidate}" && -x "${ptxas_candidate}" ]]; then
+    if [[ -n "${ptxas_candidate}" && -f "${ptxas_candidate}" && -x "${ptxas_candidate}" ]]; then
         PTXAS_BIN="${ptxas_candidate}"
+        break
+    fi
+done
+
+# Resolve nvcc (`nvcc.exe` on Windows) across PATH and toolkit roots so
+# verdict_tilelib rejects a false `skipping: nvcc not found` exit when an
+# installed compiler is actually available (NVBug 7216741).
+NVCC_BIN=""
+for nvcc_candidate in "$(command -v nvcc 2>/dev/null)" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/nvcc}" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/nvcc.exe}" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/x64/nvcc.exe}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/nvcc}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/nvcc.exe}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/x64/nvcc.exe}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/nvcc}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/nvcc.exe}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/x64/nvcc.exe}" \
+                      /usr/local/cuda/bin/nvcc \
+                      /opt/cuda/bin/nvcc; do
+    if [[ -n "${nvcc_candidate}" && -f "${nvcc_candidate}" && -x "${nvcc_candidate}" ]]; then
+        NVCC_BIN="${nvcc_candidate}"
         break
     fi
 done
@@ -975,6 +1005,11 @@ verdict_tilelib() {
         return 1
     fi
     if [[ ${ec} -ne 0 ]]; then echo "FAIL (tilelib, exit=${ec})"; return 1; fi
+    if grep -qE '^[[:space:]]*skipping:[[:space:]]*nvcc not found' "${log}" \
+        && [[ -n "${NVCC_BIN:-}" ]]; then
+        echo "FAIL (tilelib, reported nvcc not found although ${NVCC_BIN} is available)"
+        return 1
+    fi
     # The host program opts out without nvcc or a matching GPU; the
     # descriptions still had to be written.
     if grep -qE '^[[:space:]]*skipping:' "${log}"; then

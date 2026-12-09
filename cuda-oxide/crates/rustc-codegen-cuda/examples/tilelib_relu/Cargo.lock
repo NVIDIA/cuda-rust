@@ -568,6 +568,7 @@ dependencies = [
  "cuda-artifact-finalizer",
  "cuda-core",
  "cuda-device",
+ "cuda-toolkit-discovery",
  "oxide-tile-export",
 ]
 

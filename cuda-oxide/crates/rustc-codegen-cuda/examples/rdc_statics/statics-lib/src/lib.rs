@@ -40,8 +40,8 @@ pub static mut RDC_STATICS_NAMED: u32 = 0;
 /// `#[device]`: this crate owns the one definition. Not inlined, so a call
 /// from another crate really crosses the crate boundary.
 ///
-/// All threads of a launch share the counter. Callers must make every
-/// thread write the same value, or launch one thread.
+/// All threads of a launch share the counter, and it is not atomic.
+/// At most one thread of a launch may call this function.
 #[device]
 #[inline(never)]
 pub fn counter_set(value: u32) {
@@ -56,7 +56,7 @@ pub fn counter_set(value: u32) {
 /// Plain function: each crate that calls it compiles a private copy.
 #[inline(never)]
 pub fn counter_get() -> u32 {
-    // SAFETY: readers run after writers that all wrote the same value.
+    // SAFETY: the one thread that writes is the only thread that reads.
     unsafe { LIB_COUNTER }
 }
 
@@ -73,7 +73,7 @@ pub fn named_set(value: u32) {
 /// Reads the user-named global. Plain function, as [`counter_get`].
 #[inline(never)]
 pub fn named_get() -> u32 {
-    // SAFETY: readers run after writers that all wrote the same value.
+    // SAFETY: the one thread that writes is the only thread that reads.
     unsafe { RDC_STATICS_NAMED }
 }
 

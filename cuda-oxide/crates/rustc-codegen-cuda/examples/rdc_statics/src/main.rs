@@ -35,8 +35,13 @@ use statics_lib::{
 pub mod kernels {
     use super::*;
 
-    /// Every thread writes `seed` to the library's device global, then
-    /// stores what it reads back. Expected output: `seed` everywhere.
+    /// A thread that has an output element writes `seed` to the library's
+    /// device global, then stores what it reads back. Expected output:
+    /// `seed`.
+    ///
+    /// The global is not atomic, so two threads must not write it in one
+    /// launch, also not the same value. The host passes an output of one
+    /// element: only thread 0 gets an element, and only it writes.
     #[kernel]
     pub fn global_roundtrip(seed: u32, mut out: DisjointSlice<u32>) {
         let idx = thread::index_1d();
@@ -47,7 +52,8 @@ pub mod kernels {
     }
 
     /// Same round trip as `global_roundtrip`, through the library's
-    /// user-named (`#[no_mangle]`) device global.
+    /// user-named (`#[no_mangle]`) device global. Same rule: the host
+    /// passes an output of one element, so one thread writes.
     #[kernel]
     pub fn named_roundtrip(seed: u32, mut out: DisjointSlice<u32>) {
         let idx = thread::index_1d();
@@ -74,9 +80,14 @@ pub mod kernels {
     }
 }
 
-/// Output elements per launch. One block: the shared array is per block,
-/// and every thread of the block must take part in the round trip.
+/// Output elements of the shared-array launch. One block: the shared
+/// array is per block, and every thread of the block must take part in the
+/// round trip.
 const N: usize = 256;
+
+/// Output elements of a device-global launch. One element, so that one
+/// thread writes the global; see `kernels::global_roundtrip`.
+const GLOBAL_N: usize = 1;
 
 /// Counts the elements of `got` that differ from `expected` and prints one
 /// PASS or FAIL line for the check `name`. Returns `true` on PASS.
@@ -100,20 +111,23 @@ fn main() {
     let stream = ctx.default_stream();
     let module = kernels::load(&ctx).expect("load kernels");
     let config = LaunchConfig::for_num_elems(N as u32);
+    let global_config = LaunchConfig::for_num_elems(GLOBAL_N as u32);
     let mut ok = true;
 
     let seed = 0x5EED_0042u32;
-    let mut out = DeviceBuffer::<u32>::zeroed(&stream, N).expect("allocate output");
-    // SAFETY: the launch shape and the buffer match the kernel.
-    unsafe { module.global_roundtrip(stream.as_ref(), config, seed, &mut out) }
+    let mut out = DeviceBuffer::<u32>::zeroed(&stream, GLOBAL_N).expect("allocate output");
+    // SAFETY: the launch shape and the buffer match the kernel. The output
+    // has one element, so one thread writes the device global.
+    unsafe { module.global_roundtrip(stream.as_ref(), global_config, seed, &mut out) }
         .expect("launch global_roundtrip");
     let got = out.to_host_vec(&stream).expect("read output");
     ok &= check("device global", &got, seed);
 
     let named_seed = 0x0A11_CE5Eu32;
-    let mut out = DeviceBuffer::<u32>::zeroed(&stream, N).expect("allocate output");
-    // SAFETY: the launch shape and the buffer match the kernel.
-    unsafe { module.named_roundtrip(stream.as_ref(), config, named_seed, &mut out) }
+    let mut out = DeviceBuffer::<u32>::zeroed(&stream, GLOBAL_N).expect("allocate output");
+    // SAFETY: the launch shape and the buffer match the kernel. The output
+    // has one element, so one thread writes the device global.
+    unsafe { module.named_roundtrip(stream.as_ref(), global_config, named_seed, &mut out) }
         .expect("launch named_roundtrip");
     let got = out.to_host_vec(&stream).expect("read output");
     ok &= check("user-named device global", &got, named_seed);

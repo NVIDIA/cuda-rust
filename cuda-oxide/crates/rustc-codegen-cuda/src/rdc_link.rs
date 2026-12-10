@@ -17,9 +17,15 @@
 //!                    ├─► llvm-link ─► opt ─► llc ─► one PTX module
 //! crate B: B.opt.ll ─┘                                   │
 //!                                                        ▼
-//!                      extra `.oxart` object with the bundle
-//!                      `RDC_LINKED_IMAGE_BUNDLE` (PTX payload)
+//!                      extra `.oxart` object with a linked image
+//!                      bundle (PTX payload) that names A and B
+//! crate C: calls no other crate and no crate calls it: not linked,
+//!          its own bundle is complete
 //! ```
+//!
+//! Only crates that a device call connects are joined. Each such group
+//! gets its own image, so crates with nothing in common stay separate
+//! modules, as in whole-program mode.
 //!
 //! `opt` sees the whole program there, so it inlines across crates as in
 //! whole-program mode. The stages before LLVM (MIR import, transforms,
@@ -39,16 +45,21 @@
 //!
 //! No link runs when no crate calls a device function of another crate:
 //! each crate's own bundle is then complete, as in whole-program mode.
+//!
+//! The image of an NVVM IR build also holds PTX of the same link when the
+//! target is a standard pre-Blackwell one, such as `sm_80`. The cubin runs
+//! only on GPUs of its target's generation; the PTX is for a newer GPU.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use cuda_artifact_finalizer::rdc_image::{is_rdc_linked_image_name, rdc_linked_image_name};
 use cuda_artifact_finalizer::{
     CudaArch, DebugPolicy, FinalizationOptions, Finalizer, FinalizerOutput, NamedInput,
 };
 use oxide_artifacts::{
-    ArtifactBundleSpec, ArtifactDebugPolicy, ArtifactEntryKind, ArtifactEntrySpec,
-    ArtifactPayloadKind, ArtifactPayloadSpec, OwnedArtifactBundle,
+    ArtifactBundleSpec, ArtifactCompileOptions, ArtifactDebugPolicy, ArtifactEntryKind,
+    ArtifactEntrySpec, ArtifactPayloadKind, ArtifactPayloadSpec, OwnedArtifactBundle,
 };
 use rustc_codegen_ssa::{CompiledModules, CrateInfo};
 
@@ -87,6 +98,9 @@ pub(crate) fn host_is_supported(host_target: &str) -> bool {
 pub(crate) struct IrModule {
     /// Crate name, for file names and messages.
     crate_name: String,
+    /// Name of the crate's own artifact bundle, which the linked image
+    /// replaces. It is the Cargo package name when Cargo runs the build.
+    bundle: String,
     /// Path of `llvm-link`; `None` if the crate's build found none.
     llvm_link: Option<String>,
     /// Path of `opt`; `None` if the crate was built without `opt`.
@@ -110,12 +124,14 @@ pub(crate) struct IrModule {
 /// Build the object that carries one crate's IR container.
 ///
 /// `recipe` is the link recipe that the PTX path wrote (it names the LLVM
-/// IR file), `target` the crate's device target and `kernels` its kernel
-/// entry names. `None` when the recipe names no readable IR file.
+/// IR file), `bundle` the name of the crate's artifact bundle, `target`
+/// the crate's device target and `kernels` its kernel entry names. `None`
+/// when the recipe names no readable IR file.
 ///
 /// ```text
 /// section .oxir (SHF_EXCLUDE):
 ///   crate<TAB>name
+///   bundle<TAB>name
 ///   target<TAB>sm_90a
 ///   kernel<TAB>name                (one line for each kernel)
 ///   recipe lines (tools, opt-arg, llc-arg, public), without the `ir` line
@@ -129,6 +145,7 @@ pub(crate) struct IrModule {
 pub(crate) fn ir_container_object(
     host_target: &str,
     crate_name: &str,
+    bundle: &str,
     target: &str,
     kernels: &[&str],
     recipe: &str,
@@ -147,7 +164,7 @@ pub(crate) fn ir_container_object(
     let Ok(ir) = std::fs::read_to_string(ir_path) else {
         return Ok(None);
     };
-    let mut container = format!("crate\t{crate_name}\ntarget\t{target}\n");
+    let mut container = format!("crate\t{crate_name}\nbundle\t{bundle}\ntarget\t{target}\n");
     for kernel in kernels {
         container.push_str(&format!("kernel\t{kernel}\n"));
     }
@@ -189,8 +206,10 @@ fn parse_ir_container(text: &str) -> Option<IrModule> {
             .collect()
     };
     let one = |key: &str| values(key).into_iter().next();
+    let crate_name = one("crate")?;
     Some(IrModule {
-        crate_name: one("crate")?,
+        bundle: one("bundle").unwrap_or_else(|| crate_name.clone()),
+        crate_name,
         llvm_link: one("llvm-link"),
         opt: one("opt"),
         llc: one("llc")?,
@@ -278,10 +297,30 @@ fn ir_function_name<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
     (!name.starts_with("llvm.")).then_some(name)
 }
 
-/// True if one of the LLVM IR texts in `modules` declares a function that
-/// another one of them defines. Only then does a link of all modules
-/// resolve more than each module can alone.
-fn modules_call_each_other(modules: &[&str]) -> bool {
+/// The groups of modules that the link must join, as indices into
+/// `modules` (LLVM IR texts). Two modules are in one group when one of
+/// them declares a function that the other defines, directly or through
+/// more modules.
+///
+/// ```text
+/// app: declare @helper     lib: define @helper     other: (no such call)
+///        └──────────── one group: [app, lib] ──┘     no group: stays alone
+/// ```
+///
+/// A module that is in no group is complete alone, and no link touches
+/// it. So two crates with nothing in common can each have a kernel with
+/// the same name, and each stays its own module with its own device
+/// globals, as in whole-program mode. Groups come in the order of their
+/// first module, and each has two or more modules.
+fn link_components(modules: &[&str]) -> Vec<Vec<usize>> {
+    /// The representative of the group of `index`.
+    fn root(group: &mut [usize], mut index: usize) -> usize {
+        while group[index] != index {
+            group[index] = group[group[index]];
+            index = group[index];
+        }
+        index
+    }
     let definitions: Vec<BTreeSet<&str>> = modules
         .iter()
         .map(|ir| {
@@ -290,67 +329,174 @@ fn modules_call_each_other(modules: &[&str]) -> bool {
                 .collect()
         })
         .collect();
-    modules.iter().enumerate().any(|(index, ir)| {
-        ir.lines()
+    let mut group: Vec<usize> = (0..modules.len()).collect();
+    for (index, ir) in modules.iter().enumerate() {
+        for name in ir
+            .lines()
             .filter_map(|line| ir_function_name(line, "declare "))
-            .any(|name| {
-                definitions
-                    .iter()
-                    .enumerate()
-                    .any(|(other, defined)| other != index && defined.contains(name))
-            })
-    })
+        {
+            for (other, defined) in definitions.iter().enumerate() {
+                if other != index && defined.contains(name) {
+                    let (a, b) = (root(&mut group, index), root(&mut group, other));
+                    group[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut components: Vec<Vec<usize>> = vec![Vec::new(); modules.len()];
+    for index in 0..modules.len() {
+        let representative = root(&mut group, index);
+        components[representative].push(index);
+    }
+    components.retain(|component| component.len() > 1);
+    components
 }
 
-/// Link the device code of every crate of the final image to one device
-/// image and return it as the blob of the bundle
-/// `reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE`.
+/// The first kernel name that two of the linked crates both have, as an
+/// error message; `None` if all names differ. `crates` gives each crate's
+/// name with its kernel names.
+///
+/// A kernel's device symbol is its function name. One device image can
+/// have each name only once, so two crates that are linked to one image
+/// cannot both have a kernel `run`. Crates that no device call connects
+/// are not linked and are free of this rule.
+fn duplicate_kernel<'a>(
+    crates: impl IntoIterator<Item = (&'a str, impl IntoIterator<Item = &'a str>)>,
+) -> Option<String> {
+    let mut owner: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (crate_name, kernels) in crates {
+        for kernel in kernels {
+            match owner.insert(kernel, crate_name) {
+                Some(first) if first != crate_name => {
+                    return Some(format!(
+                        "crates `{first}` and `{crate_name}` both have a kernel with the name \
+                         `{kernel}`, and a device call connects them, so they are linked to one \
+                         device image; give one of the kernels another name"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Work folder of the link of group `index`: `work_dir` for the first
+/// group, so that a program with one group has its files where tools
+/// expect them, and `work_dir/group-<index>` for each more group.
+fn group_work_dir(work_dir: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        work_dir.to_path_buf()
+    } else {
+        work_dir.join(format!("group-{index}"))
+    }
+}
+
+/// Path of the readable PTX file of group `index`: `linked_ptx` for the
+/// first group, and for each more group the same name with the index
+/// before the extension (`app.linked.ptx`, `app.linked.1.ptx`).
+fn linked_ptx_path(linked_ptx: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        linked_ptx.to_path_buf()
+    } else {
+        linked_ptx.with_extension(format!("{index}.ptx"))
+    }
+}
+
+/// The compile options for the linked image of `members`: those of the
+/// members' own PTX bundles in `bundles`, which must all agree.
+///
+/// The host library reads the options when it assembles the PTX with
+/// `ptxas` (floating-point contraction, debug information). The image
+/// takes the place of the members' bundles, so it must ask for the same.
+fn member_compile_options(
+    members: &[&IrModule],
+    bundles: &[OwnedArtifactBundle],
+) -> Result<ArtifactCompileOptions, String> {
+    let mut found: Option<(&str, ArtifactCompileOptions)> = None;
+    for bundle in bundles {
+        if is_rdc_linked_image_name(&bundle.name)
+            || bundle.payload(ArtifactPayloadKind::Ptx).is_none()
+            || !members.iter().any(|member| member.bundle == bundle.name)
+        {
+            continue;
+        }
+        match found {
+            Some((first, options)) if options != bundle.compile_options => {
+                return Err(format!(
+                    "crates `{first}` and `{}` were compiled with different device settings: \
+                     compile options of the PTX bundle; build them with the same options",
+                    bundle.name
+                ));
+            }
+            Some(_) => {}
+            None => found = Some((&bundle.name, bundle.compile_options)),
+        }
+    }
+    Ok(found.map_or_else(ArtifactCompileOptions::new, |(_, options)| options))
+}
+
+/// Link the device code of the final image and return the blob of each
+/// linked image bundle (see `cuda_artifact_finalizer::rdc_image`), one for
+/// each group of crates that a device call connects.
 ///
 /// ```text
 /// crates with IR containers (PTX output)   -> LLVM link, PTX image
 /// crates with NVVM IR bundles              -> LTOIR link, cubin image
 /// ```
 ///
-/// `Ok(None)` when no link is needed: fewer than two crates have device
-/// code, or no crate calls a device function of another crate. `work_dir`
+/// Empty when no link is needed: fewer than two crates have device code,
+/// or no crate calls a device function of another crate. `work_dir`
 /// receives the intermediate files of the LLVM link.
 ///
 /// `linked_ptx` is where the PTX of the LLVM link is also written as a
 /// readable file: a crate's own `<crate>.ptx` has open calls, and this file
-/// is the code that runs. The file is removed when this link makes no PTX,
-/// so that an old one does not stay behind.
+/// is the code that runs. A second group gets `<name>.linked.1.ptx`, and so
+/// on. Files of groups that this link does not make are removed, so that
+/// an old one does not stay behind.
 pub(crate) fn link_device_image(
     compiled_modules: &CompiledModules,
     crate_info: &CrateInfo,
     work_dir: &Path,
     linked_ptx: &Path,
-) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     let modules = collect_ir_modules(compiled_modules, crate_info);
+    let bundles = collect_bundles(compiled_modules, crate_info);
     let texts: Vec<&str> = modules.iter().map(|module| module.ir.as_str()).collect();
-    if !modules_call_each_other(&texts) {
-        let _ = std::fs::remove_file(linked_ptx);
-        return link_nvvm_image(compiled_modules, crate_info);
-    }
-    let ptx = link_device_ir(&modules, work_dir)?;
-    let _ = std::fs::write(linked_ptx, &ptx);
+    let components = link_components(&texts);
 
-    let kernels: BTreeSet<&str> = modules
-        .iter()
-        .flat_map(|module| module.kernels.iter().map(String::as_str))
-        .collect();
-    let mut spec = ArtifactBundleSpec::new(
-        reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE,
-        &modules[0].target,
-    )
-    .with_payload(ArtifactPayloadSpec::new(
-        ArtifactPayloadKind::Ptx,
-        "rdc-linked-image",
-        &ptx,
-    ));
-    for kernel in kernels {
-        spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+    let mut blobs = Vec::new();
+    for (index, component) in components.iter().enumerate() {
+        let members: Vec<&IrModule> = component.iter().map(|&member| &modules[member]).collect();
+        let ptx = link_device_ir(&members, &group_work_dir(work_dir, index))?;
+        let _ = std::fs::write(linked_ptx_path(linked_ptx, index), &ptx);
+
+        let kernels: BTreeSet<&str> = members
+            .iter()
+            .flat_map(|module| module.kernels.iter().map(String::as_str))
+            .collect();
+        let name = rdc_linked_image_name(members.iter().map(|module| module.bundle.as_str()));
+        let mut spec = ArtifactBundleSpec::new(&name, &members[0].target)
+            .with_compile_options(member_compile_options(&members, &bundles)?)
+            .with_payload(ArtifactPayloadSpec::new(
+                ArtifactPayloadKind::Ptx,
+                "rdc-linked-image",
+                &ptx,
+            ));
+        for kernel in kernels {
+            spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+        }
+        blobs.push(oxide_artifacts::build_artifact_blob(&spec)?);
     }
-    Ok(Some(oxide_artifacts::build_artifact_blob(&spec)?))
+    // Remove the readable files of groups that this link did not make.
+    for index in components.len().. {
+        let stale = linked_ptx_path(linked_ptx, index);
+        if std::fs::remove_file(&stale).is_err() && index > 0 {
+            break;
+        }
+    }
+    blobs.extend(link_nvvm_images(&bundles)?);
+    Ok(blobs)
 }
 
 /// Read the artifact bundles of the final image: this crate's own artifact
@@ -398,94 +544,142 @@ fn nvvm_ir_of(bundle: &OwnedArtifactBundle) -> Option<&str> {
         .map(|text| text.trim_end_matches('\0'))
 }
 
+/// The kernel entry names that `bundle` records, in the order of its
+/// entry table. Device functions in the table are left out.
+fn kernels_of(bundle: &OwnedArtifactBundle) -> Vec<&str> {
+    bundle
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
+        .map(|entry| entry.symbol.as_str())
+        .collect()
+}
+
 /// The LTOIR form of the device link, for crates built with NVVM IR output.
 ///
-/// Compiles the NVVM IR of each crate's bundle to LTOIR with libNVVM and
-/// links the results with nvJitLink (`-lto`) to one cubin for the bundles'
-/// target. nvJitLink inlines across the modules, as `opt` does in the LLVM
-/// form. Returns the image bundle blob, or `Ok(None)` when no NVVM IR
-/// bundle declares a function that another one defines.
+/// For each group of bundles in `bundles` that a device call connects (see
+/// [`link_components`]): compiles the NVVM IR of each bundle to LTOIR with
+/// libNVVM and links the results with nvJitLink (`-lto`) to one cubin for
+/// the bundles' target. nvJitLink inlines across the modules, as `opt`
+/// does in the LLVM form. Returns the blob of each image bundle; empty
+/// when no NVVM IR bundle declares a function that another one defines.
 ///
-/// All bundles must have one target and one set of compile options; a
-/// mixed set is an error.
-fn link_nvvm_image(
-    compiled_modules: &CompiledModules,
-    crate_info: &CrateInfo,
-) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
-    let bundles = collect_bundles(compiled_modules, crate_info);
+/// For a standard pre-Blackwell target, such as `sm_80`, the image also
+/// gets PTX of the same link. A cubin runs only on GPUs of its target's
+/// generation, and the host library loads the PTX on a newer GPU. A
+/// crate's own NVVM IR bundle has this fallback too; without the PTX, a
+/// linked program would lose it.
+///
+/// The bundles of one group must have one target and one set of compile
+/// options; a mixed group is an error.
+fn link_nvvm_images(
+    bundles: &[OwnedArtifactBundle],
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     let sources: Vec<(&OwnedArtifactBundle, &str)> = bundles
         .iter()
+        .filter(|bundle| !is_rdc_linked_image_name(&bundle.name))
         .filter_map(|bundle| nvvm_ir_of(bundle).map(|ir| (bundle, ir)))
         .collect();
     let texts: Vec<&str> = sources.iter().map(|(_, ir)| *ir).collect();
-    if !modules_call_each_other(&texts) {
-        return Ok(None);
+    let components = link_components(&texts);
+    if components.is_empty() {
+        return Ok(Vec::new());
     }
-    let first = sources[0].0;
-    if sources.iter().any(|(bundle, _)| {
-        bundle.target != first.target || bundle.compile_options != first.compile_options
-    }) {
-        return Err("the crates were compiled with different device settings".into());
-    }
-    let arch: CudaArch = first.target.parse()?;
-    let debug = match first.compile_options.debug_policy() {
-        ArtifactDebugPolicy::None => DebugPolicy::None,
-        ArtifactDebugPolicy::LineTables => DebugPolicy::LineTables,
-        ArtifactDebugPolicy::Full => DebugPolicy::Full,
-    };
-    let options = FinalizationOptions::new(arch)
-        .with_fma_contraction(first.compile_options.fma_contraction_enabled())
-        .with_debug_policy(debug);
-    let kernels: BTreeSet<&str> = sources
-        .iter()
-        .flat_map(|(bundle, _)| &bundle.entries)
-        .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
-        .map(|entry| entry.symbol.as_str())
-        .collect();
-    let expected: Vec<&str> = kernels.iter().copied().collect();
-
     // With `CUDA_OXIDE_VERBOSE`, say where the time of this link goes.
     let verbose = std::env::var_os("CUDA_OXIDE_VERBOSE").is_some();
     let start = std::time::Instant::now();
     let finalizer = Finalizer::discover()?;
     let discovered = start.elapsed();
-    let mut modules = Vec::new();
-    for (bundle, ir) in &sources {
-        let ltoir =
-            finalizer
-                .compiler()
-                .compile_nvvm_ir_to_ltoir(&bundle.name, ir.as_bytes(), &options)?;
-        modules.push((format!("{}.ltoir", bundle.name), ltoir));
-    }
-    let inputs: Vec<NamedInput<'_>> = modules
-        .iter()
-        .map(|(name, ltoir)| NamedInput::new(name, ltoir))
-        .collect();
-    let compiled = start.elapsed();
-    let cubin = finalizer.link_ltoir(&inputs, &options, FinalizerOutput::Cubin, &expected)?;
-    if verbose {
-        eprintln!(
-            "[rustc_codegen_cuda] RDC LTOIR link: find tools {:.2}s, NVVM IR to LTOIR {:.2}s, nvJitLink {:.2}s",
-            discovered.as_secs_f64(),
-            (compiled - discovered).as_secs_f64(),
-            (start.elapsed() - compiled).as_secs_f64()
-        );
-    }
 
-    let mut spec = ArtifactBundleSpec::new(
-        reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE,
-        &first.target,
-    )
-    .with_compile_options(first.compile_options)
-    .with_payload(ArtifactPayloadSpec::new(
-        ArtifactPayloadKind::Cubin,
-        "rdc-linked-image",
-        &cubin,
-    ));
-    for kernel in expected {
-        spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+    let mut blobs = Vec::new();
+    for component in &components {
+        let members: Vec<(&OwnedArtifactBundle, &str)> =
+            component.iter().map(|&member| sources[member]).collect();
+        let first = members[0].0;
+        if members.iter().any(|(bundle, _)| {
+            bundle.target != first.target || bundle.compile_options != first.compile_options
+        }) {
+            return Err("the crates were compiled with different device settings".into());
+        }
+        if let Some(duplicate) = duplicate_kernel(
+            members
+                .iter()
+                .map(|(bundle, _)| (bundle.name.as_str(), kernels_of(bundle))),
+        ) {
+            return Err(duplicate.into());
+        }
+        let arch: CudaArch = first.target.parse()?;
+        let debug = match first.compile_options.debug_policy() {
+            ArtifactDebugPolicy::None => DebugPolicy::None,
+            ArtifactDebugPolicy::LineTables => DebugPolicy::LineTables,
+            ArtifactDebugPolicy::Full => DebugPolicy::Full,
+        };
+        // Only a standard pre-Blackwell target can run as PTX on a newer
+        // GPU; the host library has the same rule for a crate's own bundle.
+        let with_ptx = arch.suffix().is_none() && arch.uses_legacy_llvm();
+        let options = FinalizationOptions::new(arch)
+            .with_fma_contraction(first.compile_options.fma_contraction_enabled())
+            .with_debug_policy(debug);
+        let kernels: BTreeSet<&str> = members
+            .iter()
+            .flat_map(|(bundle, _)| kernels_of(bundle))
+            .collect();
+        let expected: Vec<&str> = kernels.iter().copied().collect();
+
+        let compile_start = start.elapsed();
+        let mut modules = Vec::new();
+        for (bundle, ir) in &members {
+            let ltoir = finalizer.compiler().compile_nvvm_ir_to_ltoir(
+                &bundle.name,
+                ir.as_bytes(),
+                &options,
+            )?;
+            modules.push((format!("{}.ltoir", bundle.name), ltoir));
+        }
+        let inputs: Vec<NamedInput<'_>> = modules
+            .iter()
+            .map(|(name, ltoir)| NamedInput::new(name, ltoir))
+            .collect();
+        let compiled = start.elapsed();
+        let cubin = finalizer.link_ltoir(&inputs, &options, FinalizerOutput::Cubin, &expected)?;
+        let ptx = with_ptx
+            .then(|| finalizer.link_ltoir(&inputs, &options, FinalizerOutput::Ptx, &expected))
+            .transpose()?;
+        if verbose {
+            eprintln!(
+                "[rustc_codegen_cuda] RDC LTOIR link: find tools {:.2}s, NVVM IR to LTOIR {:.2}s, nvJitLink {:.2}s{}",
+                discovered.as_secs_f64(),
+                (compiled - compile_start).as_secs_f64(),
+                (start.elapsed() - compiled).as_secs_f64(),
+                if ptx.is_some() {
+                    " (cubin and PTX)"
+                } else {
+                    ""
+                }
+            );
+        }
+
+        let name = rdc_linked_image_name(members.iter().map(|(bundle, _)| bundle.name.as_str()));
+        let mut spec = ArtifactBundleSpec::new(&name, &first.target)
+            .with_compile_options(first.compile_options)
+            .with_payload(ArtifactPayloadSpec::new(
+                ArtifactPayloadKind::Cubin,
+                "rdc-linked-image",
+                &cubin,
+            ));
+        if let Some(ptx) = ptx.as_deref() {
+            spec = spec.with_payload(ArtifactPayloadSpec::new(
+                ArtifactPayloadKind::Ptx,
+                "rdc-linked-image-ptx",
+                ptx,
+            ));
+        }
+        for kernel in expected {
+            spec = spec.with_entry(ArtifactEntrySpec::new(kernel, ArtifactEntryKind::Kernel));
+        }
+        blobs.push(oxide_artifacts::build_artifact_blob(&spec)?);
     }
-    Ok(Some(oxide_artifacts::build_artifact_blob(&spec)?))
+    Ok(blobs)
 }
 
 /// The first difference between the device settings of `modules`, as an
@@ -499,7 +693,7 @@ fn link_nvvm_image(
 /// settings, for example another `--arch`, would get the first crate's
 /// settings silently. The `opt` arguments themselves may differ between
 /// crates of one build; see [`link_opt_args`].
-fn settings_mismatch(modules: &[IrModule]) -> Option<String> {
+fn settings_mismatch(modules: &[&IrModule]) -> Option<String> {
     let first = modules.first()?;
     modules.iter().find_map(|module| {
         let setting = if module.target != first.target {
@@ -531,7 +725,7 @@ fn settings_mismatch(modules: &[IrModule]) -> Option<String> {
 /// internalize pass (else of the first module) and adds each argument
 /// that only another module has. A second pipeline argument (`-O2` or
 /// `-passes=`) is not added.
-fn link_opt_args(modules: &[IrModule]) -> Vec<String> {
+fn link_opt_args(modules: &[&IrModule]) -> Vec<String> {
     let is_pipeline = |arg: &String| arg == "-O2" || arg.starts_with("-passes=");
     let base = modules
         .iter()
@@ -563,14 +757,24 @@ fn link_opt_args(modules: &[IrModule]) -> Vec<String> {
 ///
 /// The tools and arguments are those of the first module's recipe. Every
 /// module must agree with it (see [`settings_mismatch`]); a mixed set is
-/// an error. The result must define every kernel of every module.
+/// an error, and so are two modules with a kernel of the same name (see
+/// [`duplicate_kernel`]). The result must define every kernel of every
+/// module.
 fn link_device_ir(
-    modules: &[IrModule],
+    modules: &[&IrModule],
     work_dir: &Path,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let first = modules.first().ok_or("no LLVM IR to link")?;
     if let Some(mismatch) = settings_mismatch(modules) {
         return Err(mismatch.into());
+    }
+    if let Some(duplicate) = duplicate_kernel(modules.iter().map(|module| {
+        (
+            module.crate_name.as_str(),
+            module.kernels.iter().map(String::as_str),
+        )
+    })) {
+        return Err(duplicate.into());
     }
     let llvm_link = first
         .llvm_link
@@ -663,12 +867,28 @@ fn link_device_ir(
     )?;
     let ptx = std::fs::read_to_string(&ptx_path)?;
     for kernel in modules.iter().flat_map(|module| &module.kernels) {
-        let header = format!(".entry {kernel}(");
-        if !ptx.lines().any(|line| line.ends_with(&header)) {
+        if !ptx_has_entry(&ptx, kernel) {
             return Err(format!("the linked PTX has no entry `{kernel}`").into());
         }
     }
     Ok(ptx.into_bytes())
+}
+
+/// True if the PTX text `ptx` has a kernel entry with the name `kernel`.
+///
+/// ```text
+/// .visible .entry scale(        a kernel with parameters: they follow on the next lines
+/// .visible .entry noargs()      a kernel without parameters: all on one line
+/// ```
+///
+/// The name must be the whole text between `.entry ` and the `(`, so that
+/// `scale` does not match the entry `scale_all`.
+fn ptx_has_entry(ptx: &str, kernel: &str) -> bool {
+    ptx.lines().any(|line| {
+        line.split_once(".entry ")
+            .and_then(|(_, rest)| rest.split_once('('))
+            .is_some_and(|(name, _)| name.trim() == kernel)
+    })
 }
 
 /// LLVM IR text `ir` with the functions in `drop` removed from the
@@ -725,21 +945,78 @@ pub(crate) fn output_dir(ptx_output_dir: Option<&Path>) -> PathBuf {
 mod tests {
     use super::*;
 
-    /// A link is needed only when one module declares a function that
-    /// another module defines. LLVM intrinsics and functions that no module
-    /// defines do not count.
+    /// Modules are joined only when one declares a function that another
+    /// defines. LLVM intrinsics and functions that no module defines do
+    /// not count, and a module with no such call stays out of every group.
     #[test]
-    fn modules_need_the_link_only_for_functions_another_module_defines() {
+    fn only_modules_that_call_each_other_form_a_group() {
         let app = "declare i32 @helper(i32)\n\
                    declare float @llvm.fabs.f32(float)\n\
                    define ptx_kernel void @kernel(ptr %out) {\n";
         let lib = "define i32 @helper(i32 %x) {\n";
         let other = "declare i32 @missing(i32)\ndefine void @local() {\n";
-        assert!(modules_call_each_other(&[app, lib]));
-        assert!(modules_call_each_other(&[lib, app]));
-        assert!(!modules_call_each_other(&[app]));
-        assert!(!modules_call_each_other(&[app, other]));
-        assert!(!modules_call_each_other(&[lib, other]));
+        assert_eq!(link_components(&[app, lib]), [[0, 1]]);
+        assert_eq!(link_components(&[lib, app]), [[0, 1]]);
+        assert!(link_components(&[app]).is_empty());
+        assert!(link_components(&[app, other]).is_empty());
+        assert_eq!(link_components(&[other, app, lib]), [[1, 2]]);
+    }
+
+    /// Two pairs of crates give two groups, and a chain of calls gives one
+    /// group that has every crate of the chain.
+    #[test]
+    fn groups_follow_the_calls_also_through_more_modules() {
+        let app_a = "declare i32 @helper_a(i32)\ndefine ptx_kernel void @run() {\n";
+        let lib_a = "define i32 @helper_a(i32 %x) {\n";
+        let app_b = "declare i32 @helper_b(i32)\ndefine ptx_kernel void @run() {\n";
+        let lib_b = "define i32 @helper_b(i32 %x) {\n";
+        assert_eq!(
+            link_components(&[app_a, app_b, lib_a, lib_b]),
+            [[0, 2], [1, 3]]
+        );
+        let middle = "declare i32 @helper_b(i32)\ndefine i32 @helper_a(i32 %x) {\n";
+        assert_eq!(link_components(&[app_a, lib_b, middle]), [[0, 1, 2]]);
+    }
+
+    /// Two linked crates with a kernel of the same name give an error that
+    /// names both crates and the kernel. One crate can list a name twice.
+    #[test]
+    fn a_kernel_name_in_two_linked_crates_is_an_error() {
+        let message = duplicate_kernel([("app_a", vec!["run", "scale"]), ("app_b", vec!["run"])])
+            .expect("duplicate must be found");
+        assert!(message.contains("`app_a`") && message.contains("`app_b`"));
+        assert!(message.contains("`run`"));
+        assert!(duplicate_kernel([("app_a", vec!["run"]), ("app_b", vec!["scale"])]).is_none());
+        assert!(duplicate_kernel([("app_a", vec!["run", "run"])]).is_none());
+    }
+
+    /// The first group keeps the plain file names; each more group gets
+    /// its index in the name.
+    #[test]
+    fn more_groups_get_their_index_in_file_names() {
+        let linked = Path::new("/out/app.linked.ptx");
+        assert_eq!(linked_ptx_path(linked, 0), linked);
+        assert_eq!(
+            linked_ptx_path(linked, 1),
+            Path::new("/out/app.linked.1.ptx")
+        );
+        let work = Path::new("/out/work");
+        assert_eq!(group_work_dir(work, 0), work);
+        assert_eq!(group_work_dir(work, 2), Path::new("/out/work/group-2"));
+    }
+
+    /// The entry check finds a kernel with parameters and one without, and
+    /// it does not take a longer name for the kernel.
+    #[test]
+    fn ptx_entries_are_found_with_and_without_parameters() {
+        let ptx = ".visible .entry scale(\n\t.param .u64 scale_param_0\n)\n{\n}\n\
+                   .visible .entry noargs()\n{\n}\n\
+                   .visible .entry scale_all(\n)\n";
+        assert!(ptx_has_entry(ptx, "scale"));
+        assert!(ptx_has_entry(ptx, "noargs"));
+        assert!(ptx_has_entry(ptx, "scale_all"));
+        assert!(!ptx_has_entry(ptx, "scale_al"));
+        assert!(!ptx_has_entry(ptx, "missing"));
     }
 
     /// Functions that the final image makes private leave `@llvm.used`;
@@ -774,7 +1051,8 @@ mod tests {
     }
 
     /// An IR container survives the trip through its object file: the
-    /// recipe fields, the target, the kernels and the IR text come back,
+    /// recipe fields, the bundle name, the target, the kernels and the IR
+    /// text come back,
     /// and the `ir` path line of the recipe is not stored.
     #[test]
     fn ir_container_round_trips_through_its_object() {
@@ -792,6 +1070,7 @@ mod tests {
         let object = ir_container_object(
             "x86_64-unknown-linux-gnu",
             "lib",
+            "math-lib",
             "sm_90a",
             &["kernel"],
             &recipe,
@@ -800,6 +1079,7 @@ mod tests {
         .expect("the recipe names a readable IR file");
         let module = ir_module_of_object(&object).expect("the object holds a container");
         assert_eq!(module.crate_name, "lib");
+        assert_eq!(module.bundle, "math-lib");
         assert_eq!(module.target, "sm_90a");
         assert_eq!(module.kernels, ["kernel"]);
         assert_eq!(module.llvm_link.as_deref(), Some("/tools/llvm-link"));
@@ -820,6 +1100,7 @@ mod tests {
     fn mixed_device_settings_are_reported() {
         let module = |crate_name: &str, target: &str, opt_args: &[&str]| IrModule {
             crate_name: crate_name.to_string(),
+            bundle: crate_name.to_string(),
             llvm_link: None,
             opt: Some("opt".to_string()),
             llc: "llc".to_string(),
@@ -832,17 +1113,15 @@ mod tests {
         };
         let app = module("app", "sm_89", &["-O2"]);
         assert_eq!(
-            settings_mismatch(&[app, module("lib", "sm_89", &["-O2"])]),
+            settings_mismatch(&[&app, &module("lib", "sm_89", &["-O2"])]),
             None
         );
 
-        let app = module("app", "sm_89", &["-O2"]);
-        let message = settings_mismatch(&[app, module("lib", "sm_90", &["-O2"])]).unwrap();
+        let message = settings_mismatch(&[&app, &module("lib", "sm_90", &["-O2"])]).unwrap();
         assert!(message.contains("`app` and `lib`"), "{message}");
         assert!(message.contains("target (sm_89 and sm_90)"), "{message}");
 
-        let app = module("app", "sm_89", &["-O2"]);
-        let message = settings_mismatch(&[app, module("lib", "sm_89", &[])]).unwrap();
+        let message = settings_mismatch(&[&app, &module("lib", "sm_89", &[])]).unwrap();
         assert!(message.contains("optimization on and off"), "{message}");
 
         // Different `opt` arguments are no mismatch. The link takes the
@@ -853,7 +1132,7 @@ mod tests {
             "sm_89",
             &["-passes=internalize,default<O2>", "-mcpu=sm_89"],
         );
-        let modules = [lib, app];
+        let modules = [&lib, &app];
         assert_eq!(settings_mismatch(&modules), None);
         assert_eq!(
             link_opt_args(&modules),

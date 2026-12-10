@@ -1057,18 +1057,21 @@ impl CodegenBackend for CudaCodegenBackend {
         let host_target = sess.target.llvm_target.as_ref();
         if self.config.rdc_for(host_target) && links_final_image(&crate_info) {
             match self.write_rdc_linked_image(host_target, &compiled_modules, &crate_info) {
-                Ok(Some(object)) => compiled_modules.modules.push(CompiledModule {
-                    name: "oxide_artifact_rdc_linked".to_string(),
-                    kind: ModuleKind::Regular,
-                    object: Some(object),
-                    dwarf_object: None,
-                    bytecode: None,
-                    assembly: None,
-                    llvm_ir: None,
-                    global_asm_object: None,
-                    links_from_incr_cache: Vec::new(),
-                }),
-                Ok(None) => {}
+                Ok(objects) => {
+                    for (index, object) in objects.into_iter().enumerate() {
+                        compiled_modules.modules.push(CompiledModule {
+                            name: format!("oxide_artifact_rdc_linked_{index}"),
+                            kind: ModuleKind::Regular,
+                            object: Some(object),
+                            dwarf_object: None,
+                            bytecode: None,
+                            assembly: None,
+                            llvm_ir: None,
+                            global_asm_object: None,
+                            links_from_incr_cache: Vec::new(),
+                        });
+                    }
+                }
                 Err(error) => sess.dcx().fatal(format!(
                     "[rustc_codegen_cuda] The device link of the program failed: {error}"
                 )),
@@ -1093,15 +1096,15 @@ fn links_final_image(crate_info: &CrateInfo) -> bool {
 }
 
 impl CudaCodegenBackend {
-    /// Run the RDC device link for the final image and write the object
-    /// that embeds the result. `None` when no link is needed; see
+    /// Run the RDC device link for the final image and write one object
+    /// for each linked image bundle. Empty when no link is needed; see
     /// [`rdc_link::link_device_image`].
     fn write_rdc_linked_image(
         &self,
         host_target: &str,
         compiled_modules: &CompiledModules,
         crate_info: &CrateInfo,
-    ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
         let crate_name = crate_info.local_crate_name.to_string();
         let output_dir = rdc_link::output_dir(self.config.ptx_output_dir.as_deref());
         let work_dir = output_dir
@@ -1109,15 +1112,13 @@ impl CudaCodegenBackend {
             .join(format!("rdc-link-{}", sanitize_path_component(&crate_name)));
         // The code that runs, as a readable file next to `<crate>.ptx`.
         let linked_ptx = output_dir.join(format!("{crate_name}.linked.ptx"));
-        let Some(blob) =
-            rdc_link::link_device_image(compiled_modules, crate_info, &work_dir, &linked_ptx)?
-        else {
-            return Ok(None);
-        };
-        if self.config.verbose {
+        let blobs =
+            rdc_link::link_device_image(compiled_modules, crate_info, &work_dir, &linked_ptx)?;
+        if self.config.verbose && !blobs.is_empty() {
             eprintln!(
-                "[rustc_codegen_cuda] RDC device link: {} byte image bundle, work files in {}{}",
-                blob.len(),
+                "[rustc_codegen_cuda] RDC device link: {} image bundle(s), {} bytes, work files in {}{}",
+                blobs.len(),
+                blobs.iter().map(Vec::len).sum::<usize>(),
                 work_dir.display(),
                 if linked_ptx.exists() {
                     format!(", linked PTX in {}", linked_ptx.display())
@@ -1126,22 +1127,31 @@ impl CudaCodegenBackend {
                 }
             );
         }
-        // The anchor only has to be unique in the image; nothing refers to
-        // it, because the final link takes this object directly.
-        let anchor = format!(
-            "{}linked_image_{}",
-            reserved_oxide_symbols::ARTIFACT_ANCHOR_PREFIX,
-            sanitize_path_component(&crate_name)
-        );
-        let object = oxide_artifacts::build_host_object_for_target_with_fallbacks(
-            &blob,
-            host_target,
-            &anchor,
-            None,
-            &[],
-        )?;
-        write_artifact_object(&output_dir, &crate_name, host_target, &object, "rdc-linked")
-            .map(Some)
+        let mut objects = Vec::new();
+        for (index, blob) in blobs.iter().enumerate() {
+            // The anchor only has to be unique in the image; nothing refers
+            // to it, because the final link takes this object directly.
+            let anchor = format!(
+                "{}linked_image_{}_{index}",
+                reserved_oxide_symbols::ARTIFACT_ANCHOR_PREFIX,
+                sanitize_path_component(&crate_name)
+            );
+            let object = oxide_artifacts::build_host_object_for_target_with_fallbacks(
+                blob,
+                host_target,
+                &anchor,
+                None,
+                &[],
+            )?;
+            objects.push(write_artifact_object(
+                &output_dir,
+                &crate_name,
+                host_target,
+                &object,
+                "rdc-linked",
+            )?);
+        }
+        Ok(objects)
     }
 }
 
@@ -1168,8 +1178,17 @@ fn write_ir_container_object(
         .filter(|function| function.is_kernel)
         .map(|function| function.export_name.as_str())
         .collect();
-    let Some(object) =
-        rdc_link::ir_container_object(host_target, output_name, target, &kernels, &recipe)?
+    // The same name as the crate's artifact bundle gets; see
+    // `write_device_artifact_object`.
+    let bundle = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
+    let Some(object) = rdc_link::ir_container_object(
+        host_target,
+        output_name,
+        &bundle,
+        target,
+        &kernels,
+        &recipe,
+    )?
     else {
         return Ok(None);
     };

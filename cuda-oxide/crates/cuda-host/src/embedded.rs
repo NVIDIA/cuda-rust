@@ -6,6 +6,7 @@
 //! Host-side loading for embedded device artifact bundles.
 
 use crate::ltoir;
+use cuda_artifact_finalizer::rdc_image::{is_rdc_linked_image_name, rdc_linked_image_members};
 pub use cuda_core::embedded::{
     ArtifactCompileOptions, ArtifactPayloadKind, EmbeddedModule, OwnedArtifactBundle,
     artifact_bundles_from_binary_path, artifact_bundles_from_current_exe,
@@ -72,7 +73,7 @@ pub fn load_embedded_module(
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, bundle_to_load(bundle, &bundles))
+    load_bundle(ctx, linked_image_for(bundle, &bundles))
 }
 
 /// Load a named artifact bundle from the binary containing `anchor`.
@@ -99,59 +100,53 @@ pub fn load_embedded_module_from_anchor(
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, bundle_to_load(bundle, &bundles))
+    load_bundle(ctx, linked_image_for(bundle, &bundles))
 }
 
-/// Name of the bundle that holds the device image of a whole program (RDC
-/// mode). The codegen backend writes it at the final host link. Must be the
-/// same text as `reserved_oxide_symbols::RDC_LINKED_IMAGE_BUNDLE`.
-const RDC_LINKED_IMAGE_BUNDLE: &str = "cuda_oxide_rdc_linked_image_246e25db";
+/// True if `bundle` is a linked device image and not a crate's own bundle.
+fn is_rdc_linked_image(bundle: &OwnedArtifactBundle) -> bool {
+    is_rdc_linked_image_name(&bundle.name)
+}
 
-/// The bundle to load when a module asks for `bundle`.
-///
-/// In RDC mode a crate's own PTX can call `#[device]` functions that the
-/// PTX of another crate defines, so it cannot load alone. The final host
-/// link then joins the device code of all crates and embeds the result as
-/// one more bundle, [`RDC_LINKED_IMAGE_BUNDLE`]:
+/// The bundle to use for `bundle`: the linked image that replaces it, or
+/// `bundle` itself.
 ///
 /// ```text
-/// bundle "kernels"  (PTX, calls helper)  ─┐
-/// bundle "helpers"  (PTX, defines helper) ├─► image bundle (PTX, complete)
-///                                         ┘      ▲ loaded for "kernels"
+/// bundle "app"       (PTX, calls helper)   ─┐
+/// bundle "math-lib"  (PTX, defines helper)  ├─► image ":app:math-lib" (complete)
+///                                           ┘      ▲ used for "app"
+/// bundle "other"     (PTX, calls no other crate)   ▲ used for "other": itself
 /// ```
 ///
-/// The image is PTX for a PTX build and a cubin for an NVVM IR build (the
-/// build linked the crates' LTOIR with nvJitLink). It is used when `bundle`
-/// is PTX or NVVM IR and the image has every kernel entry of `bundle`. In
-/// every other case `bundle` itself is loaded, as in whole-program mode.
-///
-/// A cubin image runs only on the GPU architecture that the build
-/// targeted; the driver refuses it on another one.
-fn bundle_to_load<'a>(
+/// The image is used when it names `bundle` as a member, `bundle` is PTX
+/// or NVVM IR, and the image has every kernel entry of `bundle`. In every
+/// other case `bundle` itself is the answer, as in whole-program mode. A
+/// bundle that is not a member of an image never gets one, also when a
+/// kernel of another crate has the same name.
+fn linked_image_for<'a>(
     bundle: &'a OwnedArtifactBundle,
-    all: &'a [OwnedArtifactBundle],
+    bundles: &'a [OwnedArtifactBundle],
 ) -> &'a OwnedArtifactBundle {
     if bundle.payload(ArtifactPayloadKind::Ptx).is_none()
         && bundle.payload(ArtifactPayloadKind::NvvmIr).is_none()
     {
         return bundle;
     }
-    all.iter()
+    let kernels = |bundle: &'a OwnedArtifactBundle| {
+        bundle
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
+            .map(|entry| entry.symbol.as_str())
+    };
+    bundles
+        .iter()
         .find(|image| {
-            image.name == RDC_LINKED_IMAGE_BUNDLE
-                && kernel_symbols(bundle)
-                    .all(|wanted| kernel_symbols(image).any(|symbol| symbol == wanted))
+            rdc_linked_image_members(&image.name)
+                .is_some_and(|mut members| members.any(|member| member == bundle.name))
+                && kernels(bundle).all(|wanted| kernels(image).any(|symbol| symbol == wanted))
         })
         .unwrap_or(bundle)
-}
-
-/// The kernel entry names that `bundle` records.
-fn kernel_symbols(bundle: &OwnedArtifactBundle) -> impl Iterator<Item = &str> {
-    bundle
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
-        .map(|entry| entry.symbol.as_str())
 }
 
 fn artifact_bundles_containing(
@@ -187,27 +182,22 @@ fn artifact_bundles_containing(
 /// Bundles with non-PTX payloads (NVVM IR, LTOIR, cubin) are skipped; use
 /// `load_embedded_module` for those.
 ///
-/// RDC mode: when the build linked the device code of all crates, the
-/// binary holds that image as one more bundle. It already is every crate's
-/// code in one module, joined by a real link, so it is loaded alone. A text
-/// merge of it with the per-crate bundles would define each kernel twice.
-/// The image of an NVVM IR build is a cubin; it is loaded as it is, which
-/// also gives a module with generic kernels a way to load in such a build.
+/// RDC mode: when the build linked the device code of crates that call
+/// each other, the binary holds each such group as one more bundle, a
+/// linked image. An image takes the place of its member bundles in the
+/// merge; see `without_linked_members`. The image of an NVVM IR build
+/// holds a cubin; the first such image is loaded as it is, which also
+/// gives a module with generic kernels a way to load in such a build.
 pub fn load_all_ptx_bundles_merged(
     ctx: &Arc<CudaContext>,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_from_current_exe()?;
-    let image = bundles
-        .iter()
-        .find(|bundle| bundle.name == RDC_LINKED_IMAGE_BUNDLE);
-    if let Some(cubin) = image.and_then(|image| image.payload(ArtifactPayloadKind::Cubin)) {
-        return Ok(ctx.load_module_from_image(cubin)?);
+    if let Some(image) = bundles.iter().find(|bundle| {
+        is_rdc_linked_image(bundle) && bundle.payload(ArtifactPayloadKind::Cubin).is_some()
+    }) {
+        return load_bundle(ctx, image);
     }
-    let linked_image = image.filter(|image| image.payload(ArtifactPayloadKind::Ptx).is_some());
-    let merged = match linked_image {
-        Some(image) => merge_ptx_bundles(std::iter::once(image))?,
-        None => merge_ptx_bundles(&bundles)?,
-    };
+    let merged = merge_ptx_bundles(without_linked_members(&bundles))?;
 
     let module = ctx.load_module_from_image(merged.as_bytes())?;
     // Retain the merged module's `.entry` names (a few dozen bytes per
@@ -217,6 +207,28 @@ pub fn load_all_ptx_bundles_merged(
     // opaque "named symbol not found". See `crate::entry_registry`.
     crate::entry_registry::register_merged_module_entries(&module, &merged);
     Ok(module)
+}
+
+/// The bundles of `bundles` that a merged module is made of: each linked
+/// image, and each bundle that is not a member of a linked image.
+///
+/// ```text
+/// "app", "math-lib", image ":app:math-lib", "other"   ->   image, "other"
+/// ```
+///
+/// A linked image already is its members' code in one module. A text
+/// merge of it with a member would define each kernel twice.
+fn without_linked_members(
+    bundles: &[OwnedArtifactBundle],
+) -> impl Iterator<Item = &OwnedArtifactBundle> {
+    let members: std::collections::HashSet<&str> = bundles
+        .iter()
+        .filter_map(|bundle| rdc_linked_image_members(&bundle.name))
+        .flatten()
+        .collect();
+    bundles
+        .iter()
+        .filter(move |bundle| !members.contains(bundle.name.as_str()))
 }
 
 /// Merge the PTX payloads of `bundles`, in iteration order, into one PTX
@@ -723,11 +735,23 @@ fn load_bundle(
     ctx: &Arc<CudaContext>,
     bundle: &OwnedArtifactBundle,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
+    // A linked image of an NVVM IR build can hold a cubin for its own
+    // target and PTX for a newer GPU. The cubin runs only on its target,
+    // so the route decides, as for an NVVM IR payload below.
+    let ptx = bundle.payload(ArtifactPayloadKind::Ptx);
     if let Some(cubin) = bundle.payload(ArtifactPayloadKind::Cubin) {
-        return Ok(ctx.load_module_from_image(cubin)?);
+        if ptx.is_some() {
+            let emitted = target_arch_for_bundle(bundle)?;
+            let execution = ltoir::execution_arch_for_context(ctx)?;
+            if ltoir::execution_route(&emitted, &execution)? == ltoir::ExecutionRoute::Cubin {
+                return Ok(ctx.load_module_from_image(cubin)?);
+            }
+        } else {
+            return Ok(ctx.load_module_from_image(cubin)?);
+        }
     }
 
-    if let Some(ptx) = bundle.payload(ArtifactPayloadKind::Ptx) {
+    if let Some(ptx) = ptx {
         return Ok(ctx.load_module_from_image(ptx)?);
     }
 
@@ -875,6 +899,43 @@ mod tests {
             }],
             entries: Vec::new(),
         }
+    }
+
+    /// A PTX bundle with the kernel entries `kernels`.
+    fn ptx_bundle_with_kernels(name: &str, kernels: &[&str]) -> OwnedArtifactBundle {
+        let mut bundle = ptx_bundle(name, ".version 8.5\n");
+        bundle.entries = kernels
+            .iter()
+            .map(|kernel| oxide_artifacts::OwnedArtifactEntry {
+                symbol: kernel.to_string(),
+                kind: ArtifactEntryKind::Kernel,
+                metadata: None,
+            })
+            .collect();
+        bundle
+    }
+
+    /// A member of a linked image resolves to the image. A crate that is
+    /// not a member keeps its own bundle, also when its kernel has the
+    /// name of a kernel in the image.
+    #[test]
+    fn linked_image_is_used_only_for_its_members() {
+        use cuda_artifact_finalizer::rdc_image::rdc_linked_image_name;
+        let image_name = rdc_linked_image_name(["app", "math-lib"]);
+        let bundles = [
+            ptx_bundle_with_kernels("app", &["run"]),
+            ptx_bundle_with_kernels("math-lib", &[]),
+            ptx_bundle_with_kernels("other", &["run"]),
+            ptx_bundle_with_kernels(&image_name, &["run"]),
+        ];
+
+        assert_eq!(linked_image_for(&bundles[0], &bundles).name, image_name);
+        assert_eq!(linked_image_for(&bundles[1], &bundles).name, image_name);
+        assert_eq!(linked_image_for(&bundles[2], &bundles).name, "other");
+        let merged: Vec<&str> = without_linked_members(&bundles)
+            .map(|bundle| bundle.name.as_str())
+            .collect();
+        assert_eq!(merged, ["other", image_name.as_str()]);
     }
 
     /// The merge is order-explicit: exactly one header set (the first PTX

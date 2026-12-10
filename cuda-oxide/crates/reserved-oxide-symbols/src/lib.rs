@@ -89,13 +89,6 @@ pub const DEVICE_CODEGEN_CRATE_ENV: &str = "CUDA_OXIDE_DEVICE_CODEGEN_CRATE";
 /// (whole-program mode).
 pub const RDC_ENV: &str = "CUDA_OXIDE_RDC";
 
-/// Name of the artifact bundle that holds the device image of a whole
-/// program (RDC mode): one PTX module or one cubin with the kernels of
-/// every crate. The
-/// final host link writes it, and the host library loads it in place of a
-/// crate's own bundle.
-pub const RDC_LINKED_IMAGE_BUNDLE: &str = "cuda_oxide_rdc_linked_image_246e25db";
-
 /// Reserved root that prefixes every cuda-oxide internal symbol.
 ///
 /// User code must not define functions whose name starts with this.

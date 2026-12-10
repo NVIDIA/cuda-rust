@@ -50,8 +50,16 @@ const LBO_BYTES: u32 = 16;
 const SWIZZLE_128B: u8 = 2;
 
 /// Warp index (`4`) dedicated to the asynchronous TMA producer and CLC work-stealing loop.
-/// Runs ahead of `MMA_WARP` across the shared-memory TMA ring and 8-slot `TILE_INFO` mailbox.
+/// Runs ahead of `MMA_WARP` across the shared-memory TMA ring and 16-slot `TILE_INFO` mailbox.
 const TMA_WARP: u32 = 4;
+
+/// Number of slots (`16`) in the power-of-two `TILE_INFO` / `TILE_READY` descriptor ring.
+/// Exceeds the `7` SMEM + `2` TMEM + `1` pre-wait (`10`-tile) maximum producer lead at `K = 64`.
+const TILE_MAILBOX_SLOTS: usize = 16;
+
+/// Total `u32` capacity (`16 x 4 = 64` words = `256` bytes) of the 16-slot `TILE_INFO` mailbox.
+/// Stores `(tile_m, packed_col, has_work, pad)` per slot with power-of-two `t_slot * 4` indexing.
+const TILE_INFO_WORDS: usize = TILE_MAILBOX_SLOTS * 4;
 
 /// Warp index (`5`) dedicated to issuing `tcgen05.mma` instructions on the leader CTA.
 /// Consumes `SMEM_BUF` stages produced by `TMA_WARP` and commits accumulator stages to `Warps 0..3`.
@@ -221,7 +229,8 @@ mod kernels {
             CLC_RESPONSE,
             TMA_BAR,
             MMA_BAR,
-            TILE_READY
+            TILE_READY,
+            CLC_BAR
         ),
         no_data_race(SMEM_BUF, SMEM_EPI, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
         uniform_barriers,
@@ -249,9 +258,9 @@ mod kernels {
         /// Broadcast to all warps after the initial `cluster_sync()`.
         static mut TMEM_ADDR: SharedArray<u32, 1, 4> = SharedArray::UNINIT;
 
-        /// Eight-slot (`8 x 4` `u32`, `> 6` TMA stages) tile mailbox passing `(tile_m, packed_col, has_work, pad)`
-        /// from `TMA_WARP` to `MMA_WARP` and `Warps 0..3` without wrapping at `K = 64` (`k_iters == 1`).
-        static mut TILE_INFO: SharedArray<u32, 32, 4> = SharedArray::UNINIT;
+        /// Sixteen-slot (`16 x 4` `u32`, `> 6` SMEM + `2` TMEM + `1` pre-wait stages) tile mailbox passing
+        /// `(tile_m, packed_col, has_work, pad)` from `TMA_WARP` to `MMA_WARP` and `Warps 0..3` without wrapping at `K = 64`.
+        static mut TILE_INFO: SharedArray<u32, TILE_INFO_WORDS, 4> = SharedArray::UNINIT;
 
         /// Per-stage `mbarrier` array (`6` active stages) signaled when 2-CTA TMA loads complete.
         /// Waited on by `MMA_WARP` before issuing `tcgen05.mma` for that stage.
@@ -277,17 +286,17 @@ mod kernels {
         /// Signaled by `lane_id == 0` of each epilogue warp right after the final `64`-col `tcgen05.ld`.
         static mut ACCUM_EMPTY1: Barrier = Barrier::UNINIT;
 
-        /// Eight-slot `mbarrier` array synchronizing the 8-slot `TILE_INFO` descriptor mailbox.
+        /// Sixteen-slot `mbarrier` array synchronizing the 16-slot `TILE_INFO` descriptor mailbox.
         /// Signaled by `TMA_WARP` once `TILE_INFO[t_slot * 4 .. +3]` is written.
-        static mut TILE_READY: SharedArray<Barrier, 8, 8> = SharedArray::UNINIT;
+        static mut TILE_READY: SharedArray<Barrier, TILE_MAILBOX_SLOTS, 8> = SharedArray::UNINIT;
 
-        /// 16-byte (`2 x u64`) response buffer written by `clusterlaunchcontrol.try_cancel`.
-        /// Read by `TMA_WARP` after `CLC_BAR` completes to decode the next stolen CTA ID.
-        static mut CLC_RESPONSE: SharedArray<u64, 2, 16> = SharedArray::UNINIT;
+        /// Sixteen-slot (`16 x 2` `u64` = `256`B) response ring written by `clusterlaunchcontrol.try_cancel`.
+        /// Prevents leader CTA 0 from overwriting peer CTA 1's unread `CLC_RESPONSE` slot across tiles.
+        static mut CLC_RESPONSE: SharedArray<u64, 32, 16> = SharedArray::UNINIT;
 
-        /// Hardware barrier tracking completion of the 16-byte multicast CLC `try_cancel` response.
-        /// Waited on by `TMA_WARP` before querying `clc_query_is_canceled`.
-        static mut CLC_BAR: Barrier = Barrier::UNINIT;
+        /// Sixteen-slot `mbarrier` ring tracking 16-byte multicast CLC `try_cancel` completions per slot.
+        /// Indexed by `clc_iter & 15` with parity `(clc_iter >> 4) & 1` for zero-stall cluster overlap.
+        static mut CLC_BAR: SharedArray<Barrier, TILE_MAILBOX_SLOTS, 8> = SharedArray::UNINIT;
 
         let _ = lc;
         let swizzle_g: u32 = if tiles_m == 16 { 2 } else { 8 };
@@ -311,11 +320,11 @@ mod kernels {
             mbarrier_init(&raw mut ACCUM_EMPTY0, 8);
             mbarrier_init(&raw mut ACCUM_EMPTY1, 8);
             let mut ts = 0usize;
-            while ts < 8 {
+            while ts < TILE_MAILBOX_SLOTS {
                 mbarrier_init(&raw mut TILE_READY[ts], 1);
+                mbarrier_init(&raw mut CLC_BAR[ts], 1);
                 ts += 1;
             }
-            mbarrier_init(&raw mut CLC_BAR, 1);
             fence_proxy_async_shared_cta();
         }
         cluster::cluster_sync();
@@ -362,13 +371,13 @@ mod kernels {
                 };
                 let total_work = if can_convert { work_total } else { wide_total };
                 let head_tiles = tiles_m * head_cols;
-                let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
                     (&raw mut TMA_BAR[0]).expose_provenance() & (PEER_BIT_MASK as usize),
                 );
 
                 loop {
-                    let clc_parity = clc_iter & 1;
+                    let clc_slot = (clc_iter & 15) as usize;
+                    let clc_parity = (clc_iter >> 4) & 1;
                     if raw_tile_idx < total_work {
                         let (tile_m, col_bf16_base, tile_kind) = if raw_tile_idx < head_tiles {
                             let group_tiles = swizzle_g * tiles_m;
@@ -407,7 +416,7 @@ mod kernels {
                         };
 
                         let packed_col = (col_bf16_base >> 5) | (tile_kind << 30);
-                        let t_slot = tile_seq & 7;
+                        let t_slot = tile_seq & 15;
                         TILE_INFO[t_slot * 4] = tile_m;
                         TILE_INFO[t_slot * 4 + 1] = packed_col;
                         TILE_INFO[t_slot * 4 + 2] = 1;
@@ -471,11 +480,11 @@ mod kernels {
                                 );
                             }
                             if k_idx == clc_prefetch_k {
-                                let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR, 1, 16);
+                                let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR[clc_slot], 1, 16);
                                 if elect_one_cta {
                                     clc_try_cancel_multicast(
-                                        resp_ptr.cast::<u8>(),
-                                        &raw mut CLC_BAR,
+                                        (&raw mut CLC_RESPONSE[clc_slot * 2]).cast::<u8>(),
+                                        &raw mut CLC_BAR[clc_slot],
                                     );
                                 }
                             }
@@ -488,20 +497,26 @@ mod kernels {
                             k_idx += 1;
                         }
                     } else {
-                        let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR, 1, 16);
+                        let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR[clc_slot], 1, 16);
                         if elect_one_cta {
-                            clc_try_cancel_multicast(resp_ptr.cast::<u8>(), &raw mut CLC_BAR);
+                            clc_try_cancel_multicast(
+                                (&raw mut CLC_RESPONSE[clc_slot * 2]).cast::<u8>(),
+                                &raw mut CLC_BAR[clc_slot],
+                            );
                         }
                     }
 
-                    while !mbarrier_try_wait_parity_cluster(&raw const CLC_BAR, clc_parity) {}
+                    while !mbarrier_try_wait_parity_cluster(
+                        &raw const CLC_BAR[clc_slot],
+                        clc_parity,
+                    ) {}
                     clc_iter += 1;
 
-                    let resp_lo = CLC_RESPONSE[0];
-                    let resp_hi = CLC_RESPONSE[1];
+                    let resp_lo = CLC_RESPONSE[clc_slot * 2];
+                    let resp_hi = CLC_RESPONSE[clc_slot * 2 + 1];
                     let is_canceled = clc_query_is_canceled(resp_lo, resp_hi);
                     if is_canceled == 0 {
-                        let t_slot = tile_seq & 7;
+                        let t_slot = tile_seq & 15;
                         TILE_INFO[t_slot * 4 + 2] = 0;
                         let _ = mbarrier_arrive(&raw const TILE_READY[t_slot]);
                         break;
@@ -527,8 +542,8 @@ mod kernels {
                     build_smem_descriptor(smem_b_base0, LBO_BYTES, SBO_BYTES, SWIZZLE_128B);
 
                 loop {
-                    let t_slot = (tile_iter & 7) as usize;
-                    let t_parity = (tile_iter >> 3) & 1;
+                    let t_slot = (tile_iter & 15) as usize;
+                    let t_parity = (tile_iter >> 4) & 1;
                     while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                     let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -627,8 +642,8 @@ mod kernels {
             let t_row = warp_id * 32;
 
             loop {
-                let t_slot = (epi_tile_iter & 7) as usize;
-                let t_parity = (epi_tile_iter >> 3) & 1;
+                let t_slot = (epi_tile_iter & 15) as usize;
+                let t_parity = (epi_tile_iter >> 4) & 1;
                 while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                 let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -775,7 +790,8 @@ mod kernels {
             CLC_RESPONSE,
             TMA_BAR,
             MMA_BAR,
-            TILE_READY
+            TILE_READY,
+            CLC_BAR
         ),
         no_data_race(SMEM_BUF, SMEM_EPI, TMEM_ADDR, TILE_INFO, CLC_RESPONSE),
         uniform_barriers,
@@ -802,9 +818,9 @@ mod kernels {
         /// Broadcast to all warps after the initial `cluster_sync()`.
         static mut TMEM_ADDR: SharedArray<u32, 1, 4> = SharedArray::UNINIT;
 
-        /// Eight-slot (`8 x 4` `u32`, `> 7` TMA stages) tile mailbox passing `(tile_m, packed_col, has_work, pad)`
-        /// from `TMA_WARP` to `MMA_WARP` and `Warps 0..3` without wrapping at `K = 64` (`k_iters == 1`).
-        static mut TILE_INFO: SharedArray<u32, 32, 4> = SharedArray::UNINIT;
+        /// Sixteen-slot (`16 x 4` `u32`, `> 7` SMEM + `2` TMEM + `1` pre-wait stages) tile mailbox passing
+        /// `(tile_m, packed_col, has_work, pad)` from `TMA_WARP` to `MMA_WARP` and `Warps 0..3` without wrapping at `K = 64`.
+        static mut TILE_INFO: SharedArray<u32, TILE_INFO_WORDS, 4> = SharedArray::UNINIT;
 
         /// Per-stage `mbarrier` array (`7` active stages) signaled when 2-CTA TMA loads complete.
         /// Waited on by `MMA_WARP` before issuing `tcgen05.mma` for that stage.
@@ -830,17 +846,17 @@ mod kernels {
         /// Signaled by `lane_id == 0` of each epilogue warp after draining `TMEM_1`.
         static mut ACCUM_EMPTY1: Barrier = Barrier::UNINIT;
 
-        /// Eight-slot `mbarrier` array synchronizing the 8-slot `TILE_INFO` descriptor mailbox.
+        /// Sixteen-slot `mbarrier` array synchronizing the 16-slot `TILE_INFO` descriptor mailbox.
         /// Signaled by `TMA_WARP` once `TILE_INFO[t_slot * 4 .. +3]` is written.
-        static mut TILE_READY: SharedArray<Barrier, 8, 8> = SharedArray::UNINIT;
+        static mut TILE_READY: SharedArray<Barrier, TILE_MAILBOX_SLOTS, 8> = SharedArray::UNINIT;
 
-        /// 16-byte (`2 x u64`) response buffer written by `clusterlaunchcontrol.try_cancel`.
-        /// Read by `TMA_WARP` after `CLC_BAR` completes to decode the next stolen CTA ID.
-        static mut CLC_RESPONSE: SharedArray<u64, 2, 16> = SharedArray::UNINIT;
+        /// Sixteen-slot (`16 x 2` `u64` = `256`B) response ring written by `clusterlaunchcontrol.try_cancel`.
+        /// Prevents leader CTA 0 from overwriting peer CTA 1's unread `CLC_RESPONSE` slot across tiles.
+        static mut CLC_RESPONSE: SharedArray<u64, 32, 16> = SharedArray::UNINIT;
 
-        /// Hardware barrier tracking completion of the 16-byte multicast CLC `try_cancel` response.
-        /// Waited on by `TMA_WARP` before querying `clc_query_is_canceled`.
-        static mut CLC_BAR: Barrier = Barrier::UNINIT;
+        /// Sixteen-slot `mbarrier` ring tracking 16-byte multicast CLC `try_cancel` completions per slot.
+        /// Indexed by `clc_iter & 15` with parity `(clc_iter >> 4) & 1` for zero-stall cluster overlap.
+        static mut CLC_BAR: SharedArray<Barrier, TILE_MAILBOX_SLOTS, 8> = SharedArray::UNINIT;
 
         let _ = lc;
         let num_stages: usize = NUM_SMEM_STAGES;
@@ -866,11 +882,11 @@ mod kernels {
             mbarrier_init(&raw mut ACCUM_EMPTY0, 8);
             mbarrier_init(&raw mut ACCUM_EMPTY1, 8);
             let mut ts = 0usize;
-            while ts < 8 {
+            while ts < TILE_MAILBOX_SLOTS {
                 mbarrier_init(&raw mut TILE_READY[ts], 1);
+                mbarrier_init(&raw mut CLC_BAR[ts], 1);
                 ts += 1;
             }
-            mbarrier_init(&raw mut CLC_BAR, 1);
             fence_proxy_async_shared_cta();
         }
         cluster::cluster_sync();
@@ -908,13 +924,13 @@ mod kernels {
                     (wide_tiles_n, wide_total, wide_total)
                 };
                 let head_tiles = tiles_m * head_cols;
-                let resp_ptr = &raw mut CLC_RESPONSE[0];
                 let aliased_tma_bar0 = core::ptr::with_exposed_provenance_mut::<Barrier>(
                     (&raw mut TMA_BAR[0]).expose_provenance() & (PEER_BIT_MASK as usize),
                 );
 
                 loop {
-                    let clc_parity = clc_iter & 1;
+                    let clc_slot = (clc_iter & 15) as usize;
+                    let clc_parity = (clc_iter >> 4) & 1;
                     if raw_tile_idx < total_work {
                         let (tile_m, col_bf16_base, tile_kind) = if raw_tile_idx < head_tiles {
                             let group_tiles = swizzle_g * tiles_m;
@@ -947,7 +963,7 @@ mod kernels {
                         };
 
                         let packed_col = (col_bf16_base >> 5) | (tile_kind << 30);
-                        let t_slot = tile_seq & 7;
+                        let t_slot = tile_seq & 15;
                         TILE_INFO[t_slot * 4] = tile_m;
                         TILE_INFO[t_slot * 4 + 1] = packed_col;
                         TILE_INFO[t_slot * 4 + 2] = 1;
@@ -996,11 +1012,11 @@ mod kernels {
                                 self_mask,
                             );
                             if k_idx == clc_prefetch_k {
-                                let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR, 1, 16);
+                                let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR[clc_slot], 1, 16);
                                 if elect_one_cta {
                                     clc_try_cancel_multicast(
-                                        resp_ptr.cast::<u8>(),
-                                        &raw mut CLC_BAR,
+                                        (&raw mut CLC_RESPONSE[clc_slot * 2]).cast::<u8>(),
+                                        &raw mut CLC_BAR[clc_slot],
                                     );
                                 }
                             }
@@ -1013,20 +1029,26 @@ mod kernels {
                             k_idx += 1;
                         }
                     } else {
-                        let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR, 1, 16);
+                        let _ = mbarrier_arrive_expect_tx(&raw const CLC_BAR[clc_slot], 1, 16);
                         if elect_one_cta {
-                            clc_try_cancel_multicast(resp_ptr.cast::<u8>(), &raw mut CLC_BAR);
+                            clc_try_cancel_multicast(
+                                (&raw mut CLC_RESPONSE[clc_slot * 2]).cast::<u8>(),
+                                &raw mut CLC_BAR[clc_slot],
+                            );
                         }
                     }
 
-                    while !mbarrier_try_wait_parity_cluster(&raw const CLC_BAR, clc_parity) {}
+                    while !mbarrier_try_wait_parity_cluster(
+                        &raw const CLC_BAR[clc_slot],
+                        clc_parity,
+                    ) {}
                     clc_iter += 1;
 
-                    let resp_lo = CLC_RESPONSE[0];
-                    let resp_hi = CLC_RESPONSE[1];
+                    let resp_lo = CLC_RESPONSE[clc_slot * 2];
+                    let resp_hi = CLC_RESPONSE[clc_slot * 2 + 1];
                     let is_canceled = clc_query_is_canceled(resp_lo, resp_hi);
                     if is_canceled == 0 {
-                        let t_slot = tile_seq & 7;
+                        let t_slot = tile_seq & 15;
                         TILE_INFO[t_slot * 4 + 2] = 0;
                         let _ = mbarrier_arrive(&raw const TILE_READY[t_slot]);
                         break;
@@ -1052,8 +1074,8 @@ mod kernels {
                     build_smem_descriptor(smem_b_base0, LBO_BYTES, SBO_BYTES, SWIZZLE_128B);
 
                 loop {
-                    let t_slot = (tile_iter & 7) as usize;
-                    let t_parity = (tile_iter >> 3) & 1;
+                    let t_slot = (tile_iter & 15) as usize;
+                    let t_parity = (tile_iter >> 4) & 1;
                     while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                     let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -1154,8 +1176,8 @@ mod kernels {
             let epi_lane_slot = (epi_warp_base + lane_row_in_16 * 2 + lane_pkt_in_16) as usize;
 
             loop {
-                let t_slot = (epi_tile_iter & 7) as usize;
-                let t_parity = (epi_tile_iter >> 3) & 1;
+                let t_slot = (epi_tile_iter & 15) as usize;
+                let t_parity = (epi_tile_iter >> 4) & 1;
                 while !mbarrier_try_wait_parity(&raw const TILE_READY[t_slot], t_parity) {}
 
                 let has_work = TILE_INFO[t_slot * 4 + 2];
@@ -1610,6 +1632,7 @@ mod kernels {
             let l_base = (tid as usize) * EPI_ROW_PKTS;
             let swz_mask = (lane_id % 8) as usize;
             let t_row = warp_id * 32;
+            let mut epi_stage: usize = 0;
 
             let mut raw_tile_idx = cta_id;
             while raw_tile_idx < total_work {
@@ -1679,7 +1702,7 @@ mod kernels {
                             }
                         }
 
-                        let stage_off = ((chunk % 2) as usize) * EPI_STAGE_PKTS;
+                        let stage_off = (epi_stage & 1) * EPI_STAGE_PKTS;
                         if lane_id == 0 {
                             cp_async_bulk_wait_group_read(1);
                         }
@@ -1722,11 +1745,7 @@ mod kernels {
                             );
                             cp_async_bulk_commit_group();
                         }
-                    } else {
-                        if lane_id == 0 {
-                            cp_async_bulk_wait_group_read(0);
-                        }
-                        warp::sync_mask(u32::MAX);
+                        epi_stage = epi_stage.wrapping_add(1) & 1;
                     }
                     chunk += 1;
                 }

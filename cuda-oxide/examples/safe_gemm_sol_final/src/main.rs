@@ -5,7 +5,7 @@
 
 //! Lean 4 formally verified Blackwell (`sm_100a`) speed-of-light FP16/BF16 GEMM (`C = A x B^T`):
 //! 2-CTA cluster (`#[cluster_launch(2, 1, 1)]`), 7-stage `224 KiB` multicast TMA ring,
-//! overlapped `CLC` work-stealing, 4-slot `TILE_INFO` mailbox, and 2-stage `512`-column
+//! overlapped `CLC` work-stealing, 16-slot `TILE_INFO` mailbox, and 2-stage `512`-column
 //! `TMEM` ping-pong (`tcgen05.mma.cta_group::2`).
 
 use std::collections::HashMap;

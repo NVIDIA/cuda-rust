@@ -30,10 +30,10 @@
 <line class="arr" x1="340" y1="292" x2="340" y2="316" marker-end="url(#arrow-g1)"/>
 
 <rect class="k-teal" x="60" y="320" width="560" height="82" rx="8" stroke-width="0.75"/>
-<text class="th tx-teal" x="340" y="342" text-anchor="middle" dominant-baseline="central">Warps 0..3: Register-Direct Vectorized Epilogue</text>
-<text class="ts tx-teal" x="340" y="363" text-anchor="middle" dominant-baseline="central">tcgen05.ld.16x256b.x8 → releases TMEM stage immediately for next tile's MMA</text>
-<text class="ts tx-teal" x="340" y="382" text-anchor="middle" dominant-baseline="central">cvt.rn.bf16x2.f32 → 128-bit vectorized global stores (U32x4 / STG.E.128)</text>
+<text class="th tx-teal" x="340" y="342" text-anchor="middle" dominant-baseline="central">Warps 0..3: SMEM_EPI Staging &amp; 2D TMA S2G Epilogue</text>
+<text class="ts tx-teal" x="340" y="363" text-anchor="middle" dominant-baseline="central">tcgen05.ld → early ACCUM_EMPTY release → cvt.rn.bf16x2.f32 into SMEM_EPI</text>
+<text class="ts tx-teal" x="340" y="382" text-anchor="middle" dominant-baseline="central">cp.async.bulk.tensor.2d S2G + Programmatic Dependent Launch (PDL)</text>
 
 <rect class="k-purple" x="60" y="416" width="560" height="36" rx="6" stroke-width="0.75"/>
-<text class="th tx-purple" x="340" y="434" text-anchor="middle" dominant-baseline="central">Sustains up to 2.121 PFLOP/s on NVIDIA B200 (102.7% of cuBLASLt top-8)</text>
+<text class="th tx-purple" x="340" y="434" text-anchor="middle" dominant-baseline="central">Sustains up to 2.120 PFLOP/s on NVIDIA B200 (102.7% of cuBLASLt top-8)</text>
 </svg>

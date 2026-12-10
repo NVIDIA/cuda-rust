@@ -699,28 +699,31 @@ $ cargo oxide run safe_cluster_clc
 
 ### Example 9: Speed-of-Light Blackwell GEMM
 
-The final example puts every piece together in a full production FP16/BF16 matrix multiply for NVIDIA B200 (6 warps per block across a 2-block cluster):
-- **Warp 4 (Producer + Work-Stealing)**: Streams A and B tiles into a 7-stage, 224 KiB shared-memory ring using 2-CTA multicast TMA, overlaps hardware work-stealing for the next tile, and posts tile coordinates to a 4-slot mailbox.
+`safe_gemm_sol_final` puts every piece together in a size-specialized production FP16/BF16 matrix multiply suite for NVIDIA B200 (`gemm_sol_short_k_m128n256` for `K <= 512`, `gemm_sol_clc_multicast_4_stage_pipeline` for `4096^3`, and `gemm_sol_clc_multicast_4_stage_pipeline_large` for `8192^3` / `16384^3`, 6 warps per block):
+- **Warp 4 (Producer + Work-Stealing)**: Waits on Programmatic Dependent Launch, streams A and B tiles into a 6- or 7-stage (`192–224 KiB`) shared-memory ring using 2-CTA multicast TMA, overlaps hardware work-stealing for the next tile, and posts tile coordinates to a 16-slot `TILE_INFO` mailbox.
 - **Warp 5 (2-CTA Tensor Cores)**: Issues cooperative 2-CTA Tensor Core instructions into two alternating 256-column halves of a 512-column Tensor Memory buffer.
-- **Warps 0..3 (Epilogue)**: Unload Tensor Memory into registers, release the Tensor Memory stage early so the next tile can start, shuffle BF16 pairs across lanes, and write 128-bit stores to global memory.
+- **Warps 0..3 (TMA `S2G` Epilogue)**: Unload Tensor Memory into registers, release the Tensor Memory stage early so the next tile can start, stage packed BF16 tiles into `SMEM_EPI`, and issue asynchronous 2D TMA `S2G` stores (`cp.async.bulk.tensor.2d.global.shared::cta`).
 
 ```{figure} images/verified-blackwell-sol.svg
 :alt: Verified 2-CTA Blackwell GEMM pipeline in safe_gemm_sol_final
 :align: center
 :width: 100%
 
-Lean 4 verifies all seven shared-memory and barrier arrays, partner CTA ranks, work-stealing responses, and 512-column Tensor Memory stages at compile time, erasing all 27 bounds checks with zero register spills.
+Lean 4 verifies all shared-memory and barrier arrays, partner CTA ranks, 16-slot work-stealing responses, TMA S2G FIFO staging, Programmatic Dependent Launch ordering, and 512-column Tensor Memory stages at compile time, erasing 95 bounds checks across the three kernels (`23 + 36 + 36`) with zero register spills.
 ```
 
-All 224 KiB of shared memory, all 11 hardware barriers, cross-block DSMEM signaling, hardware work-stealing, and all 512 columns of Tensor Memory run without `unsafe` (leaving only one 4-line `unsafe` block at the very end for the 128-bit vectorized global output store on dynamically stolen tile coordinates).
+All shared memory, hardware barriers, cross-block DSMEM signaling, hardware work-stealing, 2D TMA `G2S` / `S2G` transfers, Programmatic Dependent Launch synchronization, and all 512 columns of Tensor Memory compile with **zero `unsafe` blocks inside kernel source**.
 
-Measured back-to-back on an NVIDIA B200 GPU, the Lean-verified kernel runs just as fast as the hand-tuned unsafe baseline:
+Measured back-to-back on an NVIDIA B200 GPU, the Lean-verified suite matches the hand-tuned `--unchecked-indexing` baseline:
 
-| Problem Size | Unsafe Baseline            | Lean-Verified Safe         | Safe vs. Unsafe |
-|:-------------|:---------------------------|:---------------------------|:----------------|
-| 4096^3       | 1,855.5 TFLOPS (74.1 us)   | 1,858.4 TFLOPS (74.0 us)   | 100.15%         |
-| 8192^3       | 2,081.4 TFLOPS (528.3 us)  | 2,082.3 TFLOPS (528.0 us)  | 100.04%         |
-| 16384^3      | 2,118.1 TFLOPS (4.15 ms)   | 2,118.4 TFLOPS (4.15 ms)   | 100.01%         |
+| Problem Size        | Unsafe Baseline            | Lean-Verified Safe         | Safe vs. Unsafe |
+|:--------------------|:---------------------------|:---------------------------|:----------------|
+| 4096 x 4096 x 64    | 284.9 TFLOPS (7.54 us)     | 266.6 TFLOPS (8.05 us)     | 93.6%           |
+| 4096 x 4096 x 128   | 508.8 TFLOPS (8.44 us)     | 498.8 TFLOPS (8.61 us)     | 98.0%           |
+| 4096 x 4096 x 192   | 679.8 TFLOPS (9.48 us)     | 679.4 TFLOPS (9.48 us)     | 99.94%          |
+| 4096^3              | 1,855.8 TFLOPS (74.1 us)   | 1,849.0 TFLOPS (74.3 us)   | 99.63%          |
+| 8192^3              | 2,070.0 TFLOPS (531.2 us)  | 2,074.2 TFLOPS (530.1 us)  | 100.20%         |
+| 16384^3             | 2,119.3 TFLOPS (4.15 ms)   | 2,120.0 TFLOPS (4.15 ms)   | 100.03%         |
 
 Build and benchmark on B200 with:
 

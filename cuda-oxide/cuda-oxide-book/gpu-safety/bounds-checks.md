@@ -115,7 +115,7 @@ Read views cover contiguous rows, columns, and fixed 2D tiles, while GPU kernels
 Adding `#[verify(no_oob_idx(...))]` (preview) proves those index expressions in Lean 4 at compile time and **deletes every proven `mir.assert` check before PTX lowering** with zero `unsafe`:
 
 - On 2D tiled SGEMM (`safe_gemm_views`), Lean 4 erases all 6 global and shared-memory bounds checks (`~9,390 GFLOPS` on RTX 5090).
-- On 2-CTA Blackwell GEMM (`safe_gemm_sol_final`), Lean 4 erases all 27 shared-memory and barrier-array checks (`2,118 TFLOPS` on B200, `100%+` of `--unchecked-indexing`).
+- On 2-CTA Blackwell GEMM (`safe_gemm_sol_final`), Lean 4 erases all 36 per-kernel (`95` total across 3 specialized entries) shared-memory and barrier-array checks (`2,120 TFLOPS` on B200, `100%+` of `--unchecked-indexing`).
 
 See [Provably Safe Kernels (preview)](verified-kernels.md) for walkthroughs.
 

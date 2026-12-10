@@ -764,6 +764,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             4096,
             4096,
         )?;
+        for (m_edge, n_edge, use_large_edge) in [
+            (8192usize, 4096usize, true),
+            (2048, 2048, false),
+            (12288, 12288, true),
+        ] {
+            run_short_k_correctness_test(
+                &stream,
+                &module,
+                if use_large_edge {
+                    kernels::LoadedModule::gemm_sol_clc_multicast_4_stage_pipeline_large
+                } else {
+                    kernels::LoadedModule::gemm_sol_clc_multicast_4_stage_pipeline
+                },
+                if use_large_edge {
+                    "gemm_sol_clc_multicast_4_stage_pipeline_large"
+                } else {
+                    "gemm_sol_clc_multicast_4_stage_pipeline"
+                },
+                if use_large_edge {
+                    "M512xN256"
+                } else {
+                    "M256xN256"
+                },
+                m_edge,
+                n_edge,
+                64,
+                128,
+                0,
+            )?;
+        }
     }
 
     if matches!(mode, RunMode::Bench | RunMode::Both) {
@@ -1017,8 +1047,8 @@ fn run_correctness_test_clc_multicast_4_stage_pipeline(
     Ok(())
 }
 
-/// Validate `launch_kernel` at `4096 x 4096 x k` for short `K` multiples of `64`
-/// (`K = 64, 128, 192, 256, 512`) using 6-bit orthogonal Walsh codes.
+/// Validate `launch_kernel` at `m x n x k` for short `K` multiples of `64`
+/// (`K = 64, 128, 192, 256, 512` and edge-wave shapes) using 6-bit orthogonal Walsh codes.
 #[expect(
     clippy::too_many_arguments,
     reason = "validation runner takes the stream, module, launcher, labels, and M/N/K dimensions"
@@ -1036,8 +1066,13 @@ fn run_short_k_correctness_test(
     fixed_clusters: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     assert!(
-        m == 4096 && n == 4096 && k >= 64 && k.is_multiple_of(64),
-        "6-bit short-K Walsh validator expects 4096x4096xk with k >= 64 and k % 64 == 0"
+        m >= 256
+            && m.is_multiple_of(256)
+            && n >= 256
+            && n.is_multiple_of(256)
+            && k >= 64
+            && k.is_multiple_of(64),
+        "6-bit short-K Walsh validator expects M, N >= 256 (% 256 == 0) and K >= 64 (% 64 == 0)"
     );
     let k_code = |kk: usize| -> u32 { ((kk as u32).wrapping_mul(37).wrapping_add(11)) & 0x3F };
     let r_code = |r: usize| -> u32 { ((r as u32).wrapping_mul(29).wrapping_add(19)) & 0x3F };
@@ -1084,7 +1119,12 @@ fn run_short_k_correctness_test(
         shared_mem_bytes: 0,
     };
     let dev_output = DeviceBuffer::<u32>::zeroed(stream, m * n / 2)?;
-    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, 64, 32)?;
+    let (c_box_n, c_box_m) = if kernel_name.ends_with("_large") {
+        (16, 16)
+    } else {
+        (64, 32)
+    };
+    let c_tma = encode_tma_2d_bf16_out(&dev_output, n as u64, m as u64, c_box_n, c_box_m)?;
 
     // SAFETY: `a_tma`, `b_tma`, `b_tma_tail`, and `c_tma` match `m x n x k` on `stream`.
     unsafe {
@@ -1116,7 +1156,8 @@ fn run_short_k_correctness_test(
         }
     }
     println!(
-        "PASSED: {kernel_name} ({output_tile}) {m}x{n}x{k} (all 16,777,216 BF16 elements exact!)"
+        "PASSED: {kernel_name} ({output_tile}) {m}x{n}x{k} (all {} BF16 elements exact!)",
+        m * n
     );
     Ok(())
 }

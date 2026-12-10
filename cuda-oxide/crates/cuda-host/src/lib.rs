@@ -126,6 +126,8 @@ pub use kernel_family::{
     KernelSelectionError, KernelSelectionResult, KernelSelector, KernelVariant,
     NoKernelSelectionCache, SelectedVariant, SelectionMode, SelectionSource,
 };
+#[doc(hidden)]
+pub use launch::__assert_thin_pointer;
 pub use launch::{
     CudaKernel, CudaKernelArgument, CudaKernelArgumentKind, CudaKernelScalarKind,
     CudaKernelSignature, GenericCudaKernel, HasLength, KernelScalar, ReadOnly, RowWidth,

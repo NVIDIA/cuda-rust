@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::common::{anyhow_to_pliron, byte_offset_gep};
+use super::common::{anyhow_to_pliron, byte_offset_gep, proven_pointer_align};
 use crate::convert::enum_payload_storage::enum_payload_storage_type;
 use crate::convert::types::{
     StructLayoutInfo, build_enum_slot_map, build_struct_slot_map, convert_type,
@@ -145,11 +145,11 @@ pub(crate) fn convert_field_addr(
     // held by a differently typed field of another variant, a byte offset into
     // the enum. Both give the address of the same storage, which is what makes
     // a write through the returned pointer land in the enum rather than a copy.
-    let enum_name = mir_ptr_pointee
+    let enum_info = mir_ptr_pointee
         .deref(ctx)
         .downcast_ref::<MirEnumType>()
-        .map(|enum_ty| enum_ty.name().to_string());
-    if let Some(enum_name) = enum_name {
+        .map(|enum_ty| (enum_ty.name().to_string(), enum_ty.abi_align()));
+    if let Some((enum_name, enum_abi_align)) = enum_info {
         let map = build_enum_slot_map(ctx, mir_ptr_pointee).map_err(anyhow_to_pliron)?;
         let Some(slot_entry) = map.field_slots.get(field_index).copied() else {
             return pliron::input_err_noloc!(
@@ -220,6 +220,13 @@ pub(crate) fn convert_field_addr(
             }
         };
         rewriter.insert_operation(ctx, gep.get_operation());
+        let base_align = proven_pointer_align(ctx, ptr_operand, enum_abi_align);
+        stamp_field_address_alignment(
+            ctx,
+            gep.get_operation(),
+            base_align,
+            Some(map.field_offsets[field_index]),
+        );
         rewriter.replace_operation(ctx, op, gep.get_operation());
         return Ok(());
     }
@@ -2062,5 +2069,70 @@ mod tests {
             geps[1].indices(&ctx).as_slice(),
             [GepIndex::Constant(0), GepIndex::Constant(1)]
         ));
+    }
+
+    #[test]
+    fn packed_enum_field_addr_stamps_proven_alignment() {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+
+        let enum_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "PackedEnum2".into(),
+            u8_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::unit("None".into()),
+                EnumVariant::new_with_layout("Some".into(), vec![u64_ty], vec![2], vec![8]),
+            ],
+            0,
+            10,
+            2,
+        )
+        .into();
+
+        let enum_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, enum_ty, true).into();
+        let u64_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u64_ty, true).into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![enum_ptr_ty], vec![u64_ty]);
+        let enum_ptr = block.deref(&ctx).get_argument(0);
+
+        let payload_addr =
+            MirFieldAddrOp::build(&mut ctx, enum_ptr, u64_ptr_ty, 0).expect("enum payload addr");
+        payload_addr.insert_at_back(block, &ctx);
+        let payload_ptr = payload_addr.deref(&ctx).get_result(0);
+
+        let load = Operation::new(
+            &mut ctx,
+            mir::MirLoadOp::get_concrete_op_info(),
+            vec![u64_ty],
+            vec![payload_ptr],
+            vec![],
+            0,
+        );
+        load.insert_at_back(block, &ctx);
+        let loaded = load.deref(&ctx).get_result(0);
+        append_mir_return(&mut ctx, block, vec![loaded]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("field_addr + load on packed enum must lower");
+
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(geps.len(), 1);
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, geps[0].get_operation()),
+            Some(2),
+            "enum payload GEP at offset 2 of a 2-aligned packed enum must carry align 2"
+        );
+
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert_eq!(loads.len(), 1);
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+            Some(2),
+            "load through packed enum payload GEP must clamp to align 2, not natural align 8"
+        );
     }
 }

@@ -156,9 +156,9 @@ fn main() {
             .chunks_mut(n)
             .for_each(|block| block.sort_unstable());
         assert_eq!(output.to_host_vec(&stream).unwrap(), expected);
-        println!("passed: {n} signed keys per block, including a partial final block");
     }
     if let Some(path) = std::env::args().nth(1) {
         compare::run(&ctx, &module, &path);
     }
+    println!("PASS: block radix sort for 128 and 256 keys per block");
 }

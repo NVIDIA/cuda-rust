@@ -341,6 +341,7 @@ pub mod core {
     pub use super::signedness;
     pub use super::tma;
     pub use super::Latency;
+    use crate::_tileir::tileir::make_cta_local_partition_view;
     pub use half::{bf16, f16};
     // Keep the original free functions and their rank-polymorphic method traits in scope.
     #[doc(inline)]
@@ -848,26 +849,33 @@ pub mod core {
         pub unsafe fn set_token(&self, token: Token) {
             set_tensor_token(self, token)
         }
-        // TODO (hme): forward params/output_type_params like make_partition_view.
+        /// Build a read-only tiled view. For a slabbed kernel parameter, the
+        /// view covers the current CTA's elements and zero-pads partial tiles.
         pub fn partition<'a, const R: [i32; N]>(&'a self, tile: Shape<R>) -> Partition<'a, E, R> {
-            // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
             // SAFETY: the view starts from this tensor's current ordering token.
             let p: Partition<E, R> = unsafe {
-                make_partition_view(self, tile, padding::Zero, dim_map::Identity, tensor_token)
+                make_cta_local_partition_view(
+                    self,
+                    tile,
+                    padding::Zero,
+                    dim_map::Identity,
+                    tensor_token,
+                )
             };
             p
         }
+        /// Like [`Self::partition`], with tile axes mapped by `dim_map`.
         pub fn partition_permuted<'a, const R: [i32; N], const I: [i32; N]>(
             &'a self,
             tile: Shape<R>,
             dim_map: Array<I>,
         ) -> Partition<'a, E, R> {
-            // TODO (hme): Bounds checks.
             let tensor_token: Token = get_tensor_token(self);
             // SAFETY: the view starts from this tensor's current ordering token.
-            let p: Partition<E, R> =
-                unsafe { make_partition_view(self, tile, padding::Zero, dim_map, tensor_token) };
+            let p: Partition<E, R> = unsafe {
+                make_cta_local_partition_view(self, tile, padding::Zero, dim_map, tensor_token)
+            };
             p
         }
         /// Build a mutable tiled view of this tensor.

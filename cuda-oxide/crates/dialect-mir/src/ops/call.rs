@@ -400,6 +400,22 @@ fn verify_known_placeholder(
         return Ok(());
     }
 
+    if callee_name == rust_intrinsics::CALLEE_BLACK_BOX {
+        if op.get_num_operands() != 1 || op.get_num_results() != 1 {
+            return verify_err!(
+                op.loc(),
+                "black_box placeholder requires one operand and one result"
+            );
+        }
+        if op.get_operand(0).get_type(ctx) != op.get_result(0).get_type(ctx) {
+            return verify_err!(
+                op.loc(),
+                "black_box placeholder operand and result must have exactly the same type"
+            );
+        }
+        return Ok(());
+    }
+
     // Every other currently supported placeholder is a numeric intrinsic.
     // Detailed width/arity constraints remain in the lowering that owns each
     // operation, but none may carry a pointer-kind claim (including one nested
@@ -905,6 +921,96 @@ mod tests {
         assert!(
             nested_mismatch.verify(&ctx).is_err(),
             "exact equality must recurse through aggregate pointer carriers"
+        );
+    }
+
+    #[test]
+    fn black_box_placeholder_requires_exact_same_type_and_rejects_pointer_laundering() {
+        let mut ctx = Context::new();
+        crate::register(&mut ctx);
+
+        let module = ModuleOp::new(&mut ctx, "black_box_placeholder".try_into().unwrap());
+        let module_block = module_top_block(&mut ctx, &module);
+        let pointee: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let raw_mut: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, pointee, true, MirPointerKind::RawMut)
+                .into();
+        let unique_ref: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, pointee, true, MirPointerKind::UniqueRef)
+                .into();
+        let unit_ty: TypeHandle = MirTupleType::get(&mut ctx, vec![]).into();
+        let (_, caller_entry) = append_function(
+            &mut ctx,
+            module_block,
+            "caller",
+            vec![pointee, raw_mut, unit_ty],
+            vec![],
+        );
+        let scalar = caller_entry.deref(&ctx).get_argument(0);
+        let raw = caller_entry.deref(&ctx).get_argument(1);
+        let unit = caller_entry.deref(&ctx).get_argument(2);
+
+        let exact_scalar = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![scalar],
+            vec![pointee],
+        );
+        assert!(exact_scalar.verify(&ctx).is_ok());
+
+        let exact_ptr = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![raw],
+            vec![raw_mut],
+        );
+        assert!(exact_ptr.verify(&ctx).is_ok());
+
+        let exact_unit = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![unit],
+            vec![unit_ty],
+        );
+        assert!(exact_unit.verify(&ctx).is_ok());
+
+        let laundered = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![raw],
+            vec![unique_ref],
+        );
+        assert!(
+            laundered.verify(&ctx).is_err(),
+            "black_box must not launder RawMut into UniqueRef"
+        );
+
+        let wrong_arity = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![scalar, scalar],
+            vec![pointee],
+        );
+        assert!(
+            wrong_arity.verify(&ctx).is_err(),
+            "black_box must reject extra operands"
+        );
+
+        let missing_result = append_call(
+            &mut ctx,
+            caller_entry,
+            rust_intrinsics::CALLEE_BLACK_BOX,
+            vec![scalar],
+            vec![],
+        );
+        assert!(
+            missing_result.verify(&ctx).is_err(),
+            "black_box must require one result"
         );
     }
 

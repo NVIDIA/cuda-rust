@@ -61,12 +61,13 @@ pub(super) fn touch_project_sources(
 }
 
 /// True if this run builds in RDC mode: a Linux host, and `CUDA_OXIDE_RDC`
-/// (process environment or `.cargo/cuda-oxide.toml`) is not `0`. The backend
+/// (process environment or `.cargo/cuda-oxide.toml`) is `1`. The backend
 /// applies the same rule; see `CudaCodegenConfig::rdc_for`.
 fn rdc_mode_selected(ctx: &Context) -> bool {
     cfg!(target_os = "linux")
-        && inherited_or_configured_env(ctx, reserved_oxide_symbols::RDC_ENV)
-            .is_none_or(|value| value.trim() != "0")
+        && reserved_oxide_symbols::rdc_requested(
+            inherited_or_configured_env(ctx, reserved_oxide_symbols::RDC_ENV).as_deref(),
+        )
 }
 
 pub(super) fn touch_source_file(path: &Path) {

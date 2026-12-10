@@ -402,9 +402,10 @@ pub struct CudaCodegenConfig {
     /// Host code still goes through the wrapped LLVM backend for every crate.
     pub device_codegen_crates: Option<BTreeSet<String>>,
     /// RDC mode: each crate emits its own device code once, and the final
-    /// host link joins the LLVM IR of all crates (see `rdc_link`). True
-    /// unless `CUDA_OXIDE_RDC=0` selects whole-program mode. Read it through
-    /// `rdc_for`, which also knows the host and the output kind.
+    /// host link joins the crates that call each other (see `rdc_link`).
+    /// True only when `CUDA_OXIDE_RDC=1` asks for it; whole-program mode
+    /// is the default. Read it through `rdc_for`, which also knows the
+    /// host and the output kind.
     pub rdc: bool,
 }
 
@@ -443,8 +444,11 @@ impl CudaCodegenConfig {
                     .ok()
                     .as_deref(),
             ),
-            rdc: std::env::var(reserved_oxide_symbols::RDC_ENV)
-                .map_or(true, |value| value.trim() != "0"),
+            rdc: reserved_oxide_symbols::rdc_requested(
+                std::env::var(reserved_oxide_symbols::RDC_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
         }
     }
 
@@ -775,6 +779,7 @@ impl CodegenBackend for CudaCodegenBackend {
                     mono_partitions.codegen_units,
                     self.config.verbose,
                     crate_rdc,
+                    self.config.device_codegen_crates.as_ref(),
                 );
 
                 materialize::validate_collection(
@@ -946,6 +951,7 @@ impl CodegenBackend for CudaCodegenBackend {
                         // the rlib, for the link at the final host link.
                         if crate_rdc {
                             match write_ir_container_object(
+                                tcx,
                                 &device_config.output_dir,
                                 &device_config.output_name,
                                 host_target,
@@ -1160,6 +1166,7 @@ impl CudaCodegenBackend {
 /// recipe is an intermediate file and is removed here. `None` when there is
 /// no recipe; see [`rdc_link::ir_container_object`].
 fn write_ir_container_object(
+    tcx: TyCtxt<'_>,
     output_dir: &Path,
     output_name: &str,
     host_target: &str,
@@ -1181,12 +1188,26 @@ fn write_ir_container_object(
     // The same name as the crate's artifact bundle gets; see
     // `write_device_artifact_object`.
     let bundle = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
+    // The crates whose functions this crate's device code holds, each
+    // with its identity. The link refuses two versions of one crate.
+    let uses: BTreeSet<(String, String)> = functions
+        .iter()
+        .map(|function| {
+            let krate = function.instance.def_id().krate;
+            (
+                tcx.crate_name(krate).to_string(),
+                format!("{:016x}", tcx.stable_crate_id(krate).as_u64()),
+            )
+        })
+        .collect();
+    let uses: Vec<(String, String)> = uses.into_iter().collect();
     let Some(object) = rdc_link::ir_container_object(
         host_target,
         output_name,
         &bundle,
         target,
         &kernels,
+        &uses,
         &recipe,
     )?
     else {

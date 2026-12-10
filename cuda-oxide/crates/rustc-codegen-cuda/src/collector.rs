@@ -140,7 +140,7 @@ use rustc_middle::ty::{
     TypingEnv,
 };
 use rustc_span::Span;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Blocks reachable under the values CUDA Oxide emits for device-only runtime
 /// checks.
@@ -1232,8 +1232,9 @@ pub fn collect_device_functions<'tcx>(
     cgus: &[CodegenUnit<'tcx>],
     verbose: bool,
     rdc: bool,
+    device_owners: Option<&BTreeSet<String>>,
 ) -> CollectionResult<'tcx> {
-    let mut collector = DeviceCollector::new(tcx, verbose, rdc);
+    let mut collector = DeviceCollector::new(tcx, verbose, rdc, device_owners.cloned());
     let tile_exports = collect_tile_exports(tcx, cgus, verbose);
     let mut requires_ptx_bundle_merge = cgus.iter().any(|cgu| {
         cgu.items().iter().any(|(item, _data)| match item {
@@ -1453,10 +1454,20 @@ struct DeviceCollector<'tcx> {
     /// RDC mode: a non-generic `#[device]` function of another crate is
     /// declared, not compiled again; see `is_owned_by_upstream`.
     rdc: bool,
+    /// The crates that emit device code, when `--device-codegen-crate`
+    /// selects them (names with `_`, as rustc has them). `None` when every
+    /// crate with device code emits it. A crate outside this set emits no
+    /// body that another crate could link to.
+    device_owners: Option<BTreeSet<String>>,
 }
 
 impl<'tcx> DeviceCollector<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, verbose: bool, rdc: bool) -> Self {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        verbose: bool,
+        rdc: bool,
+        device_owners: Option<BTreeSet<String>>,
+    ) -> Self {
         Self {
             tcx,
             seen: HashSet::new(),
@@ -1469,6 +1480,7 @@ impl<'tcx> DeviceCollector<'tcx> {
             warned_dynamic_shared_array: false,
             verbose,
             rdc,
+            device_owners,
         }
     }
 
@@ -1484,6 +1496,11 @@ impl<'tcx> DeviceCollector<'tcx> {
     /// the body of the other crate, so it gives the same answer in every
     /// crate, and the owning crate roots the function without knowing its
     /// callers.
+    ///
+    /// The other crate must really emit it. With `--device-codegen-crate`
+    /// a crate that is not selected emits no device code, so a call to its
+    /// `#[device]` function would stay open in the program. This crate
+    /// then compiles a private copy, as in whole-program mode.
     fn is_owned_by_upstream(&self, instance: Instance<'tcx>) -> bool {
         let def_id = instance.def_id();
         self.rdc
@@ -1494,6 +1511,10 @@ impl<'tcx> DeviceCollector<'tcx> {
                 .tcx
                 .generics_of(def_id)
                 .requires_monomorphization(self.tcx)
+            && self
+                .device_owners
+                .as_ref()
+                .is_none_or(|owners| owners.contains(self.tcx.crate_name(def_id.krate).as_str()))
     }
 
     /// The linkage of `instance` in RDC mode; `None` for the one ordinary
@@ -1503,6 +1524,7 @@ impl<'tcx> DeviceCollector<'tcx> {
     /// kernel                                       -> None (one crate has it)
     /// non-generic #[device] fn of this crate       -> None (this crate owns it)
     /// non-generic #[device] fn of another crate    -> Declaration
+    ///   (of a crate that emits no device code      -> Weak, a private copy)
     /// every other function: a private copy         -> Weak
     ///   (generic instance, plain function, closure, drop glue: each crate
     ///    that uses it emits the same definition under the same name)
@@ -1520,7 +1542,8 @@ impl<'tcx> DeviceCollector<'tcx> {
             return Some(MirFuncLinkage::Declaration);
         }
         let def_id = instance.def_id();
-        let owned_here = matches!(instance.def, InstanceKind::Item(_))
+        let owned_here = def_id.is_local()
+            && matches!(instance.def, InstanceKind::Item(_))
             && is_device_function(self.tcx, def_id)
             && !self
                 .tcx

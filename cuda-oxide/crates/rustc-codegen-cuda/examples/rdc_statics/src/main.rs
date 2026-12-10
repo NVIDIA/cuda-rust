@@ -10,17 +10,17 @@
 //! plain function reads it. The kernels here call both.
 //!
 //! ```text
-//! RDC mode (default)   the #[device] writer is compiled in statics-lib,
+//! RDC mode             the #[device] writer is compiled in statics-lib,
 //!                      the plain reader is compiled here
-//! whole-program mode   both functions are compiled in this crate
+//! whole-program mode   both functions are compiled in this crate (default)
 //! ```
 //!
 //! In both modes the reader must see what the writer stored. If each crate
 //! had its own copy of the static, the reader would see the initial value.
 //!
 //! ```bash
+//! CUDA_OXIDE_RDC=1 cargo oxide run rdc_statics
 //! cargo oxide run rdc_statics
-//! CUDA_OXIDE_RDC=0 cargo oxide run rdc_statics
 //! ```
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};

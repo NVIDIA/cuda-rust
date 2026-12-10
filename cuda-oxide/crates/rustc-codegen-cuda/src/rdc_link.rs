@@ -115,6 +115,10 @@ pub(crate) struct IrModule {
     public: Vec<String>,
     /// Kernel entry names of this module.
     kernels: Vec<String>,
+    /// The crates whose functions this module holds, each as its name and
+    /// its identity (rustc's stable crate ID, as text). Two versions of one
+    /// crate have one name and two identities; see [`crate_version_clash`].
+    uses: Vec<(String, String)>,
     /// Device target of the module, for example `sm_90a`.
     target: String,
     /// The LLVM IR text.
@@ -125,8 +129,9 @@ pub(crate) struct IrModule {
 ///
 /// `recipe` is the link recipe that the PTX path wrote (it names the LLVM
 /// IR file), `bundle` the name of the crate's artifact bundle, `target`
-/// the crate's device target and `kernels` its kernel entry names. `None`
-/// when the recipe names no readable IR file.
+/// the crate's device target, `kernels` its kernel entry names and `uses`
+/// the name and identity of each crate whose functions the IR holds.
+/// `None` when the recipe names no readable IR file.
 ///
 /// ```text
 /// section .oxir (SHF_EXCLUDE):
@@ -134,6 +139,7 @@ pub(crate) struct IrModule {
 ///   bundle<TAB>name
 ///   target<TAB>sm_90a
 ///   kernel<TAB>name                (one line for each kernel)
+///   uses<TAB>crate name<TAB>crate identity   (one line for each crate)
 ///   recipe lines (tools, opt-arg, llc-arg, public), without the `ir` line
 ///   ---llvm-ir---
 ///   LLVM IR text
@@ -148,6 +154,7 @@ pub(crate) fn ir_container_object(
     bundle: &str,
     target: &str,
     kernels: &[&str],
+    uses: &[(String, String)],
     recipe: &str,
 ) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
     use object::write::Object;
@@ -167,6 +174,9 @@ pub(crate) fn ir_container_object(
     let mut container = format!("crate\t{crate_name}\nbundle\t{bundle}\ntarget\t{target}\n");
     for kernel in kernels {
         container.push_str(&format!("kernel\t{kernel}\n"));
+    }
+    for (name, identity) in uses {
+        container.push_str(&format!("uses\t{name}\t{identity}\n"));
     }
     for line in recipe.lines().filter(|line| !line.starts_with("ir\t")) {
         container.push_str(line);
@@ -217,6 +227,11 @@ fn parse_ir_container(text: &str) -> Option<IrModule> {
         llc_args: values("llc-arg"),
         public: values("public"),
         kernels: values("kernel"),
+        uses: values("uses")
+            .iter()
+            .filter_map(|value| value.split_once('\t'))
+            .map(|(name, identity)| (name.to_string(), identity.to_string()))
+            .collect(),
         target: one("target")?,
         ir: ir.to_string(),
     })
@@ -356,10 +371,11 @@ fn link_components(modules: &[&str]) -> Vec<Vec<usize>> {
 /// error message; `None` if all names differ. `crates` gives each crate's
 /// name with its kernel names.
 ///
-/// A kernel's device symbol is its function name. One device image can
-/// have each name only once, so two crates that are linked to one image
-/// cannot both have a kernel `run`. Crates that no device call connects
-/// are not linked and are free of this rule.
+/// A kernel's device symbol is its function name, and one device image
+/// can have each name only once. `llvm-link` and nvJitLink report such a
+/// clash as a multiply defined symbol; this message comes first and names
+/// the crates. Crates that no device call connects are not linked, so the
+/// device link never sees their kernel names together.
 fn duplicate_kernel<'a>(
     crates: impl IntoIterator<Item = (&'a str, impl IntoIterator<Item = &'a str>)>,
 ) -> Option<String> {
@@ -372,6 +388,42 @@ fn duplicate_kernel<'a>(
                         "crates `{first}` and `{crate_name}` both have a kernel with the name \
                          `{kernel}`, and a device call connects them, so they are linked to one \
                          device image; give one of the kernels another name"
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// An error message when the linked crates hold functions of two
+/// different crates with one name; `None` if each crate name has one
+/// identity.
+///
+/// ```text
+/// app ──► util 1.0 (fn helper)        both versions give the device
+/// lib ──► util 2.0 (fn helper)        symbol `util::helper`
+/// ```
+///
+/// The device name of a non-generic function has the crate's name, not
+/// its version. The link would take the two `helper` functions for one
+/// and keep one body, without a message. Whole-program mode has no such
+/// link between crates, so it is the way out until names carry the
+/// crate's identity.
+fn crate_version_clash(modules: &[&IrModule]) -> Option<String> {
+    let mut seen: std::collections::BTreeMap<&str, (&str, &str)> =
+        std::collections::BTreeMap::new();
+    for module in modules {
+        for (name, identity) in &module.uses {
+            match seen.insert(name, (identity, &module.crate_name)) {
+                Some((first, owner)) if first != identity => {
+                    return Some(format!(
+                        "the device code of crates `{owner}` and `{}` uses two different crates \
+                         with the name `{name}` (two versions of one crate); RDC mode cannot \
+                         tell their functions apart; use one version, or build in whole-program \
+                         mode (without CUDA_OXIDE_RDC=1)",
+                        module.crate_name
                     ));
                 }
                 _ => {}
@@ -758,7 +810,8 @@ fn link_opt_args(modules: &[&IrModule]) -> Vec<String> {
 /// The tools and arguments are those of the first module's recipe. Every
 /// module must agree with it (see [`settings_mismatch`]); a mixed set is
 /// an error, and so are two modules with a kernel of the same name (see
-/// [`duplicate_kernel`]). The result must define every kernel of every
+/// [`duplicate_kernel`]) and functions of two versions of one crate (see
+/// [`crate_version_clash`]). The result must define every kernel of every
 /// module.
 fn link_device_ir(
     modules: &[&IrModule],
@@ -775,6 +828,9 @@ fn link_device_ir(
         )
     })) {
         return Err(duplicate.into());
+    }
+    if let Some(clash) = crate_version_clash(modules) {
+        return Err(clash.into());
     }
     let llvm_link = first
         .llvm_link
@@ -990,6 +1046,55 @@ mod tests {
         assert!(duplicate_kernel([("app_a", vec!["run", "run"])]).is_none());
     }
 
+    /// A diamond of crates is one group: the application calls two
+    /// libraries, and both call one base library.
+    #[test]
+    fn a_diamond_of_crates_is_one_group() {
+        let app = "declare i32 @left(i32)\ndeclare i32 @right(i32)\n\
+                   define ptx_kernel void @run() {\n";
+        let left = "declare i32 @base(i32)\ndefine i32 @left(i32 %x) {\n";
+        let right = "declare i32 @base(i32)\ndefine i32 @right(i32 %x) {\n";
+        let base = "define i32 @base(i32 %x) {\n";
+        let other = "define ptx_kernel void @offset() {\n";
+        assert_eq!(
+            link_components(&[app, other, left, right, base]),
+            [[0, 2, 3, 4]]
+        );
+    }
+
+    /// Functions of two versions of one crate in the linked crates are an
+    /// error that names the crate; one version in several crates is not.
+    #[test]
+    fn two_versions_of_one_crate_are_an_error() {
+        let module = |crate_name: &str, uses: &[(&str, &str)]| IrModule {
+            crate_name: crate_name.to_string(),
+            bundle: crate_name.to_string(),
+            llvm_link: None,
+            opt: None,
+            llc: "llc".to_string(),
+            opt_args: Vec::new(),
+            llc_args: Vec::new(),
+            public: Vec::new(),
+            kernels: Vec::new(),
+            uses: uses
+                .iter()
+                .map(|(name, identity)| (name.to_string(), identity.to_string()))
+                .collect(),
+            target: "sm_89".to_string(),
+            ir: String::new(),
+        };
+        let app = module("app", &[("app", "a1"), ("util", "01")]);
+        let same = module("lib", &[("lib", "b1"), ("util", "01")]);
+        let other = module("lib", &[("lib", "b1"), ("util", "02")]);
+        assert_eq!(crate_version_clash(&[&app, &same]), None);
+        let message = crate_version_clash(&[&app, &other]).expect("clash must be found");
+        assert!(message.contains("`app` and `lib`"), "{message}");
+        assert!(message.contains("`util`"), "{message}");
+        // One crate alone can hold both versions too.
+        let both = module("app", &[("util", "01"), ("util", "02")]);
+        assert!(crate_version_clash(&[&both]).is_some());
+    }
+
     /// The first group keeps the plain file names; each more group gets
     /// its index in the name.
     #[test]
@@ -1073,6 +1178,7 @@ mod tests {
             "math-lib",
             "sm_90a",
             &["kernel"],
+            &[("util".to_string(), "1f".to_string())],
             &recipe,
         )
         .unwrap()
@@ -1082,6 +1188,7 @@ mod tests {
         assert_eq!(module.bundle, "math-lib");
         assert_eq!(module.target, "sm_90a");
         assert_eq!(module.kernels, ["kernel"]);
+        assert_eq!(module.uses, [("util".to_string(), "1f".to_string())]);
         assert_eq!(module.llvm_link.as_deref(), Some("/tools/llvm-link"));
         assert_eq!(module.opt.as_deref(), Some("/tools/opt"));
         assert_eq!(module.llc, "/tools/llc");
@@ -1108,6 +1215,7 @@ mod tests {
             llc_args: vec!["-mcpu=sm_89".to_string()],
             public: Vec::new(),
             kernels: Vec::new(),
+            uses: Vec::new(),
             target: target.to_string(),
             ir: String::new(),
         };

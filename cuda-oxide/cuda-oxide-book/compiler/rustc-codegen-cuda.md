@@ -387,10 +387,10 @@ covered in [The MIR Importer](mir-importer.md).
 ### RDC Mode: Device Functions Compiled Once
 
 In RDC mode each crate emits device code for its own `#[device]` functions
-and kernels once, and the final host link joins the crates. It is the default
-on Linux hosts, for PTX output and for NVVM IR output. `CUDA_OXIDE_RDC=0` selects whole-program mode
-instead, where every crate compiles all device code it reaches again, as
-described above.
+and kernels once, and the final host link joins the crates that call each
+other. `CUDA_OXIDE_RDC=1` selects it, on Linux hosts, for PTX output and for
+NVVM IR output. The default is whole-program mode, where every crate
+compiles all device code it reaches again, as described above.
 
 ```text
  crate A (library)                 crate B (kernels)               final host link
@@ -418,17 +418,31 @@ How the crates meet:
   and `llc` arguments it used in one more rlib member (section `.oxir`,
   which the host linker leaves out of the program).
 - **Link at the final host link.** `link()` knows every crate of the
-  program. When a crate calls a device function of another crate, it joins
-  the IR of all crates with `llvm-link`, runs `opt` and `llc` once more, and
-  embeds the PTX as one more bundle, the device image of the program. `opt`
-  sees the whole program there, so it inlines across crates. A failure of
-  this link stops the build.
+  program. It puts the crates that a device call connects into groups: two
+  crates are in one group when one of them calls a device function of the
+  other, directly or through more crates. For each group it joins the IR
+  with `llvm-link`, runs `opt` and `llc` once more, and embeds the PTX as
+  one more bundle, a linked image. `opt` sees the whole group there, so it
+  inlines across crates. A failure of this link stops the build.
+- **Crates outside every group.** A crate that calls no other crate, and
+  that no crate calls, is not linked. Its own bundle is complete, and it
+  stays a module of its own with its own device globals, as in
+  whole-program mode.
+- **Two versions of one crate.** The device name of a non-generic
+  function has the crate's name, not its version. When the crates of one
+  group hold functions of two versions of one crate, the PTX link stops
+  with an error that names the crate, because it could not tell the
+  functions apart. Whole-program mode builds such a program. The NVVM IR
+  link does not have this check yet.
 - **NVVM IR output.** With `--emit-nvvm-ir` the same link uses NVIDIA's
   tools: each crate's NVVM IR becomes LTOIR (libNVVM), and nvJitLink links
-  the LTOIR modules with `-lto`, which inlines across them. The image is a
-  cubin for the build's target.
-- **Module load.** `cuda-host` loads the image in place of a crate's own
-  bundle when the image has that bundle's kernels.
+  the LTOIR modules with `-lto`, which inlines across them. The image holds
+  a cubin for the build's target. For a standard pre-Blackwell target, such
+  as `sm_80`, it also holds PTX of the same link, which the loader uses on
+  a newer GPU, as it does for a crate's own NVVM IR bundle.
+- **Module load.** The name of a linked image lists the bundles it
+  replaces (`cuda_artifact_finalizer::rdc_image`). `cuda-host` loads the
+  image in place of a crate's own bundle when the image names that bundle.
 
 The stages before LLVM (MIR import, transforms, lowering) are the expensive
 part of the device compile time, and each function goes through them once.
@@ -438,7 +452,8 @@ part of the device compile time, and each function goes through them once.
 code. A call to a `#[device]` function of another crate shows there as
 `.extern .func`, also when the program inlines it. The code that runs is the
 linked image. The final link writes it next to the other outputs as
-`<crate>.linked.ptx` (`<crate>` is the crate of the binary).
+`<crate>.linked.ptx` (`<crate>` is the crate of the binary). A second group
+gets `<crate>.linked.1.ptx`, and so on.
 ```
 
 Whole-program mode stays in use for `--materialize-cubin`, `emit-ltoir`,
@@ -462,7 +477,7 @@ quiet, production-oriented build.
 | `CUDA_OXIDE_PTX_DIR`        | Override the output directory for `.ptx` files (default: next to the host binary)      |
 | `CUDA_OXIDE_TARGET`         | Override the GPU target architecture (e.g., `sm_90a` for Hopper)                       |
 | `CUDA_OXIDE_SHOW_RUSTC_MIR` | Dump the raw rustc MIR before translation to pliron (useful for debugging import bugs) |
-| `CUDA_OXIDE_RDC`            | `0` turns RDC mode off (whole-program mode); see "RDC Mode"                             |
+| `CUDA_OXIDE_RDC`            | `1` turns RDC mode on (default: whole-program mode); see "RDC Mode"                     |
 
 These are intentionally environment variables rather than command-line flags.
 The codegen backend receives very limited information from rustc's argument

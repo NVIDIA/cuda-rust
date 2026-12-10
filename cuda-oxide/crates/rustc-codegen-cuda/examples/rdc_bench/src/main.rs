@@ -9,8 +9,8 @@
 //! round. Build this example in each mode and compare the times:
 //!
 //! ```text
-//! cargo oxide run rdc_bench                    RDC: each crate once, link at the LLVM level (default)
-//! CUDA_OXIDE_RDC=0 cargo oxide run rdc_bench   whole-program mode
+//! CUDA_OXIDE_RDC=1 cargo oxide run rdc_bench   RDC: each crate once, link at the LLVM level
+//! cargo oxide run rdc_bench                    whole-program mode (default)
 //! ```
 //!
 //! ```text

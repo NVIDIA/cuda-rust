@@ -1,0 +1,13 @@
+[package]
+name = "right-lib"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+# Base library: this crate's `#[device]` function calls its `scale`.
+math-lib = { path = "../math-lib" }
+
+cuda-core = { path = "../../../../../../cuda-core" }
+cuda-device = { path = "../../../../cuda-device" }
+cuda-host = { path = "../../../../cuda-host" }

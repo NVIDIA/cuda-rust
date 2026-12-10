@@ -645,8 +645,8 @@ pub(super) fn apply_codegen_configuration_or_exit(
 /// unresolved, so these commands ask for [`Self::WholeProgram`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceCodeMode {
-    /// The mode that `CUDA_OXIDE_RDC` and the host select (RDC by default
-    /// on Linux).
+    /// The mode that `CUDA_OXIDE_RDC` and the host select (whole-program
+    /// by default; RDC with `CUDA_OXIDE_RDC=1` on Linux).
     Selected,
     /// Whole-program device code, whatever `CUDA_OXIDE_RDC` says.
     WholeProgram,

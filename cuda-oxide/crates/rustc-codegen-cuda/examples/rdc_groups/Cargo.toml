@@ -1,0 +1,22 @@
+[package]
+name = "rdc_groups"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Standalone workspace, so that the nested crates are members.
+[workspace]
+members = ["left-lib", "math-lib", "other-kernels", "right-lib"]
+
+[dependencies]
+# Two library crates with a `#[device]` function each. This crate's kernel
+# calls both, and both call the `#[device]` function of math-lib.
+left-lib = { path = "left-lib" }
+right-lib = { path = "right-lib" }
+# Crate with a kernel module of its own. No device call connects it to
+# this crate or to math-lib.
+other-kernels = { path = "other-kernels" }
+
+cuda-device = { path = "../../../cuda-device" }
+cuda-host = { path = "../../../cuda-host" }
+cuda-core = { path = "../../../../../cuda-core" }

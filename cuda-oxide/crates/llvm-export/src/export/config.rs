@@ -135,6 +135,16 @@ pub trait ExportBackendConfig {
     /// This prevents the optimizer from removing "unused" kernels.
     fn emit_llvm_used(&self) -> bool;
 
+    /// Whether `@llvm.used` also lists the `#[device]` exports.
+    ///
+    /// False for a module that a later link joins with its callers (RDC
+    /// mode, PTX path). The exports stay in the public symbol list, which
+    /// keeps them through `opt`, and the link can delete an export after
+    /// all its calls are inlined. `@llvm.used` would keep it forever.
+    fn device_exports_in_llvm_used(&self) -> bool {
+        true
+    }
+
     /// Whether to emit `!nvvmir.version` metadata.
     fn emit_nvvmir_version(&self) -> bool;
 

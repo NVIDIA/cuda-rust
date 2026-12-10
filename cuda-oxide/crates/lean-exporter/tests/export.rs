@@ -4681,3 +4681,1170 @@ builtin.module @loop_copy_ux {
     lean_exporter::runner::check_generated_lean(&loop_copy_lean, &lean_dir)
         .expect("3-step loop-carried unknown chain (prev3 <- prev2 <- prev1 <- loaded) must stabilize and prove cleanly");
 }
+
+/// Assert Lean 4 rejects `lean_src` with a genuine proof failure (not a syntax/import/build error).
+fn assert_lean_proof_rejected(lean_src: &str, lean_dir: &std::path::Path, label: &str) {
+    let err = lean_exporter::runner::check_generated_lean(lean_src, lean_dir)
+        .expect_err(label)
+        .to_string();
+    assert!(
+        err.contains("verifier diagnostic summary:")
+            || err.contains("unsolved goals")
+            || err.contains("type mismatch")
+            || err.contains("failed"),
+        "{label}: expected genuine Lean proof failure, got: {err}"
+    );
+}
+
+/// Return `true` when block `blk_idx` emits `MirStmt::Assign(_, MirRhs::Copy(target_vid))`.
+fn block_copies_vid(
+    prog: &lean_exporter::translate::program::MirProgramData,
+    blk_idx: usize,
+    target_vid: usize,
+) -> bool {
+    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    prog.blocks[blk_idx]
+        .stmts
+        .iter()
+        .any(|s| matches!(s, MirStmt::Assign(_, MirRhs::Copy(v)) if *v == target_vid))
+}
+
+#[test]
+fn alloca_sparse_field_padding_prevents_shift_aliasing() {
+    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    // 1. Out-of-order alloca field store (`field 1` written, `field 0` uninitialized):
+    //    must pad field 0 with `None`, never with field 1's value.
+    let pad_alloca_mir = r#"
+builtin.module @pad_alloca_mod {
+  ^entry():
+    mir.func @k_pad_alloca: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(a: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        a_len = mir.extract_field (a) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        c0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        c9999 = mir.constant () [] [value: builtin.integer <9999: ui64>]: <() -> (builtin.integer ui64)>;
+        ok = mir.lt (c0, a_len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^go, ^exit] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^go():
+        slot = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        p1 = mir.field_addr (slot) [] [field_index: mir.field_index 1, aggregate_ty: builtin.type mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>]: <(mir.ptr <mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (p1, c0) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> ()>;
+        p0 = mir.field_addr (slot) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>]: <(mir.ptr <mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        idx = mir.load (p0) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (a) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^exit] []: <() -> ()>
+
+      ^exit():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let lean_pad = export_named_source(pad_alloca_mir, "k_pad_alloca").unwrap();
+    assert_lean_proof_rejected(
+        &lean_pad,
+        &lean_dir,
+        "uninitialized field 0 must fail Lean 4",
+    );
+
+    // 1b. Positive witness paired with (1): explicitly initializing field 0 with bounded `c0`
+    //     (while field 1 holds 9999) proves in Lean 4, and mutating away the field-0 store fails!
+    let pad_pos_mir = pad_alloca_mir.replace(
+        "mir.store (p1, c0)",
+        "mir.store (p1, c9999) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> ()>;\n        p0_init = mir.field_addr (slot) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <\"Pair\", [\"x\", \"y\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>]: <(mir.ptr <mir.struct <\"Pair\", [\"x\", \"y\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;\n        mir.store (p0_init, c0)",
+    );
+    assert_ne!(
+        pad_pos_mir, pad_alloca_mir,
+        "pad_pos_mir substitution must not be a no-op"
+    );
+    let prog_pos = translate_named_mir_program(&pad_pos_mir, "k_pad_alloca");
+    let c0_vid = prog_pos.blocks[0]
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::Assign(_, MirRhs::CmpOp("lt", lhs, _)) => Some(*lhs),
+            _ => None,
+        })
+        .expect("entry compares c0 < a_len");
+    assert!(
+        block_copies_vid(&prog_pos, 1, c0_vid),
+        "initialized field 0 must emit MirRhs::Copy(c0)"
+    );
+    let lean_pos = export_named_source(&pad_pos_mir, "k_pad_alloca").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_pos, &lean_dir)
+        .expect("initialized field 0 with bounded c0 must prove in Lean 4");
+}
+
+#[test]
+fn insert_field_pads_preceding_fields_with_none() {
+    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    // `mir.insert_field` at index 1 must pad index 0 with `None` (never `val_ids[&res]`).
+    let insert_pad_mir = r#"
+builtin.module @insert_pad_mod {
+  ^entry():
+    mir.func @k_insert_pad: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>, mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(a: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>, base: mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>):
+        a_len = mir.extract_field (a) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        c0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        ok = mir.lt (c0, a_len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^go, ^exit] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^go():
+        s1 = mir.insert_field (base, c0) [] [insert_index: mir.field_index 1]: <(mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, builtin.integer ui64) -> (mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>)>;
+        idx = mir.extract_field (s1) [] [index: mir.field_index 0]: <(mir.struct <"Pair", ["x", "y"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (a) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^exit] []: <() -> ()>
+
+      ^exit():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let prog_ins = translate_named_mir_program(insert_pad_mir, "k_insert_pad");
+    let has_any_copy = prog_ins.blocks[1]
+        .stmts
+        .iter()
+        .any(|s| matches!(s, MirStmt::Assign(_, MirRhs::Copy(_))));
+    assert!(
+        !has_any_copy,
+        "insert_field(1) + extract_field(0) must not emit MirRhs::Copy"
+    );
+    let lean_ins = export_named_source(insert_pad_mir, "k_insert_pad").unwrap();
+    assert_lean_proof_rejected(
+        &lean_ins,
+        &lean_dir,
+        "insert_field padding must fail Lean 4",
+    );
+}
+
+#[test]
+fn multi_field_aggregate_cannot_forward_scalar_or_smem_desc() {
+    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    // 1. Multi-field PairDesc inside Outer.0 must NEVER attach SmemDescSource or emit `>> 4`.
+    let multi_desc_mir = r#"
+builtin.module @multi_field_smem_desc_mod {
+  ^entry():
+    mir.func @_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new: builtin.function <(mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>
+      []
+    {
+      ^entry(_p: mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>):
+        z = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        mir.return (z) [] []: <(builtin.integer ui64) -> ()>
+    };
+    mir.func @k_multi_desc: builtin.function <(builtin.integer ui32) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_shared: builtin.string "0", verify_no_data_race: builtin.string "0", verify_uniform_barriers: builtin.string "true"]
+    {
+      ^entry(_n: builtin.integer ui32):
+        c0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        c9999 = mir.constant () [] [value: builtin.integer <9999: ui64>]: <() -> (builtin.integer ui64)>;
+        s = mir.shared_alloc () [] [alignment: builtin.integer <16: i64>, elem_type: builtin.type builtin.integer ui64, size: builtin.integer <16: i64>, alloc_key: builtin.string "SMEM", source_name: builtin.string "k::SMEM"]: <() -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:3, kind:Erased>)>;
+        sp = mir.ptr_offset (s, c0) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:3, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:3, kind:Erased>)>;
+        _sl = mir.load (sp) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:3, kind:Erased>) -> (builtin.integer ui64)>;
+        raw0 = nvvm.cvta_generic_to_shared_offset (s) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:3, kind:Erased>) -> (builtin.integer ui64)>;
+        pd = mir.construct_struct (raw0, c9999) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>)>;
+        outer = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <"Outer", ["p", "idx"], [mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, builtin.integer ui64], [0, 1], [0, 16], 24, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        p0 = mir.field_addr (outer) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <"Outer", ["p", "idx"], [mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, builtin.integer ui64], [0, 1], [0, 16], 24, 8, Aggregate>]: <(mir.ptr <mir.struct <"Outer", ["p", "idx"], [mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, builtin.integer ui64], [0, 1], [0, 16], 24, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (p0, pd) [] []: <(mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> ()>;
+        p0_ro = mir.cast (p0) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _d = mir.call (p0_ro) [] [callee: builtin.string "_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new"]: <(mir.ptr <mir.struct <"PairDesc", ["d", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let prog_multi_desc = translate_named_mir_program(multi_desc_mir, "k_multi_desc");
+    let has_shr_multi_desc = prog_multi_desc.blocks.iter().any(|b| {
+        b.stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::Assign(_, MirRhs::BinOp("shr", 64, _, _))))
+    });
+    assert!(
+        !has_shr_multi_desc,
+        "multi-field PairDesc passed via field_addr must not emit `>> 4`"
+    );
+
+    // 1b. Direct multi-field PairDesc passed by value to Tcgen05SmemDescriptor.
+    let multi_desc_val_mir = multi_desc_mir.replace(
+        "_d = mir.call (p0_ro) [] [callee: builtin.string \"_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new\"]: <(mir.ptr <mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;",
+        "_d = mir.call (pd) [] [callee: builtin.string \"_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new\"]: <(mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> (builtin.integer ui64)>;",
+    ).replace(
+        "mir.func @_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new: builtin.function <(mir.ptr <mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>",
+        "mir.func @_RINvNtCs11cuda_device7tcgen0521Tcgen05SmemDescriptor3new: builtin.function <(mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> (builtin.integer ui64)>",
+    ).replace(
+        "^entry(_p: mir.ptr <mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>):",
+        "^entry(_p: mir.struct <\"PairDesc\", [\"d\", \"extra\"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>):",
+    );
+    assert_ne!(
+        multi_desc_val_mir, multi_desc_mir,
+        "multi_desc_val_mir substitution must not be a no-op"
+    );
+    assert!(multi_desc_val_mir.contains("_d = mir.call (pd)"));
+    let prog_multi_desc_val = translate_named_mir_program(&multi_desc_val_mir, "k_multi_desc");
+    let has_shr_multi_desc_val = prog_multi_desc_val.blocks.iter().any(|b| {
+        b.stmts
+            .iter()
+            .any(|s| matches!(s, MirStmt::Assign(_, MirRhs::BinOp("shr", 64, _, _))))
+    });
+    assert!(
+        !has_shr_multi_desc_val,
+        "multi-field PairDesc constructed with SmemDescSource must not emit `>> 4`"
+    );
+
+    // 2. Multi-field PairIdx stored to Root alloca passed to ThreadIndex::3get must NOT leak field 0!
+    let multi_root_mir = r#"
+    mir.func @k_multi_root: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(arr: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        len = mir.extract_field (arr) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        lc = mir.alloca () [] []: <() -> (mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>)>;
+        lc_ro = mir.cast (lc) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>)>;
+        tid = mir.call (lc_ro) [] [callee: builtin.string "_RINvNtNtCs11cuda_device6thread10___internal8index_1d"]: <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        c9999 = mir.constant () [] [value: builtin.integer <9999: ui64>]: <() -> (builtin.integer ui64)>;
+        ok = mir.lt (tid, len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^go, ^done] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^go():
+        pi = mir.construct_struct (tid, c9999) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>)>;
+        slot = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (slot, pi) [] []: <(mir.ptr <mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>) -> ()>;
+        slot_ro = mir.cast (slot) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>)>;
+        idx = mir.call (slot_ro) [] [callee: builtin.string "_RNvMs8_NtCs11cuda_device6threadNtB5_11ThreadIndex3get"]: <(mir.ptr <mir.struct <"PairIdx", ["raw", "extra"], [builtin.integer ui64, builtin.integer ui64], [0, 1], [0, 8], 16, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (arr) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^done] []: <() -> ()>
+
+      ^done():
+        mir.return () [] []: <() -> ()>
+    }
+"#;
+    let lean_mr = export_named_source(multi_root_mir, "k_multi_root").unwrap();
+    assert_lean_proof_rejected(
+        &lean_mr,
+        &lean_dir,
+        "multi-field PairIdx must not forward field 0 to ThreadIndex::3get",
+    );
+}
+
+#[test]
+fn union_field_addr_does_not_forward_overlapping_fields() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    // MirUnionType overlapping field_addr must NOT treat fields 0 and 1 as disjoint!
+    let union_mir = r#"
+builtin.module @union_field_addr_mod {
+  ^entry():
+    mir.func @k_union: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(arr: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        len = mir.extract_field (arr) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        c0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        c9999 = mir.constant () [] [value: builtin.integer <9999: ui64>]: <() -> (builtin.integer ui64)>;
+        ok = mir.lt (c0, len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^go, ^done] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^go():
+        u = mir.alloca () [] []: <() -> (mir.ptr <mir.union <"U", ["a", "b"], [builtin.integer ui64, builtin.integer ui64], 8, 8>, mutable:true, addrspace:0, kind:Erased>)>;
+        fa = mir.field_addr (u) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.union <"U", ["a", "b"], [builtin.integer ui64, builtin.integer ui64], 8, 8>]: <(mir.ptr <mir.union <"U", ["a", "b"], [builtin.integer ui64, builtin.integer ui64], 8, 8>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        fb = mir.field_addr (u) [] [field_index: mir.field_index 1, aggregate_ty: builtin.type mir.union <"U", ["a", "b"], [builtin.integer ui64, builtin.integer ui64], 8, 8>]: <(mir.ptr <mir.union <"U", ["a", "b"], [builtin.integer ui64, builtin.integer ui64], 8, 8>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (fa, c0) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> ()>;
+        mir.store (fb, c9999) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> ()>;
+        idx = mir.load (fa) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (arr) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^done] []: <() -> ()>
+
+      ^done():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let lean_u = export_named_source(union_mir, "k_union").unwrap();
+    assert_lean_proof_rejected(
+        &lean_u,
+        &lean_dir,
+        "union field_addr must not forward stale overlapping field",
+    );
+}
+
+#[test]
+fn alloca_load_miss_zst_wrapper_and_tmem_may_taint_soundness() {
+    use lean_exporter::translate::program::{MirRhs, MirStmt};
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+    // Uninitialized mir.load on StackSlot must not fabricate UnverifiedPtr.
+    let stack_miss_mir = r#"
+builtin.module @stack_load_miss_mod {
+  ^entry():
+    mir.func @k_stack_miss: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(a: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        len = mir.extract_field (a) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        c0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+        ok = mir.lt (c0, len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^go, ^done] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^go():
+        ap = mir.extract_field (a) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, c0) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        slot = mir.alloca () [] []: <() -> (mir.ptr <mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, mutable:true, addrspace:0, kind:Erased>)>;
+        p = mir.load (slot) [] []: <(mir.ptr <mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        _v = mir.load (p) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui64)>;
+        mir.goto () [^done] []: <() -> ()>
+
+      ^done():
+        mir.return () [] []: <() -> ()>
+    }
+}
+"#;
+    let stack_miss_err = export_named_source(stack_miss_mir, "k_stack_miss")
+        .expect_err("uninitialized StackSlot load must not fabricate UnverifiedPtr")
+        .to_string();
+    assert!(
+        stack_miss_err.contains("unmodeled raw-pointer load"),
+        "expected `unmodeled raw-pointer load`, got: {stack_miss_err}"
+    );
+
+    // 5. Positive witness + anti-tautology mutation: real PhantomData-bearing ThreadIndex32 wrapper
+    //    (single non-ZST field 0 + ZST marker) STILL forwards cleanly to ThreadIndex::3get!
+    let zst_pos_mir = r#"
+    mir.func @k_zst_pos: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(arr: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        len = mir.extract_field (arr) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        lc = mir.alloca () [] []: <() -> (mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>)>;
+        lc_ro = mir.cast (lc) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>)>;
+        tid = mir.call (lc_ro) [] [callee: builtin.string "_RINvNtNtCs11cuda_device6thread10___internal8index_1d"]: <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>) -> (mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>)>;
+        slot = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (slot, tid) [] []: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>) -> ()>;
+        f0 = mir.field_addr (slot) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>]: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>)>;
+        tid_u64 = mir.load (f0) [] []: <(mir.ptr <builtin.integer ui64, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui64)>;
+        ok = mir.lt (tid_u64, len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^use_blk, ^done] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^use_blk():
+        slot_ro = mir.cast (slot) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>)>;
+        idx = mir.call (slot_ro) [] [callee: builtin.string "_RNvMs8_NtCs11cuda_device6threadNtB5_11ThreadIndex3get"]: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (arr) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^done] []: <() -> ()>
+
+      ^done():
+        mir.return () [] []: <() -> ()>
+    }
+"#;
+    let prog_zst = translate_named_mir_program(zst_pos_mir, "k_zst_pos");
+    let tid_vid = prog_zst.blocks[0]
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::Assign(dst, MirRhs::Index1D) => Some(*dst),
+            _ => None,
+        })
+        .expect("entry defines Index1D");
+    assert!(
+        block_copies_vid(&prog_zst, 1, tid_vid),
+        "PhantomData ThreadIndex32 must emit MirRhs::Copy(tid)"
+    );
+    let lean_zst = export_named_source(zst_pos_mir, "k_zst_pos").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_zst, &lean_dir)
+        .expect("PhantomData ThreadIndex32 must prove in Lean 4");
+    // Anti-tautology mutation: replace ThreadIndex::3get with unmodeled callee -> MUST fail Lean 4!
+    let zst_mut = zst_pos_mir.replace("11ThreadIndex3get", "11ThreadIndex9opaque_fn");
+    assert_ne!(
+        zst_mut, zst_pos_mir,
+        "zst_mut substitution must not be a no-op"
+    );
+    let lean_zst_mut = export_named_source(&zst_mut, "k_zst_pos").unwrap();
+    assert_lean_proof_rejected(
+        &lean_zst_mut,
+        &lean_dir,
+        "without forwarding, k_zst_pos must fail Lean 4",
+    );
+
+    // 6. TmemLoadedReg may-taint preserved on multi-field array `[u32; 2]`.
+    let tmem_agg_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        agg = mir.construct_array (raw_val, raw_val) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (mir.array <builtin.integer ui32, 2>)>;\n        z0_arr = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;\n        el0 = mir.extract_array_element (agg, z0_arr) [] []: <(mir.array <builtin.integer ui32, 2>, builtin.integer ui64) -> (builtin.integer ui32)>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, el0) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    assert_ne!(
+        tmem_agg_mir, TCGEN05_MATMUL_FIXTURE,
+        "tmem_agg_mir substitution must not be a no-op"
+    );
+    assert!(tmem_agg_mir.contains("mir.construct_array (raw_val, raw_val)"));
+    assert!(tmem_agg_mir.contains("mir.store (out_ptr, el0)"));
+    let tmem_agg_lean = export_named_source(&tmem_agg_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(tmem_agg_lean.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &tmem_agg_lean,
+        &lean_dir,
+        "unawaited TmemLoadedReg in multi-field array must fail Lean 4",
+    );
+
+    // 7. Constructed wrapper with trailing ZST (`construct_struct(tid, ph)` stored to root alloca
+    //    and read via `ThreadIndex::3get`) must preserve forwarding and prove in Lean 4.
+    let zst_construct_mir = r#"
+    mir.func @k_zst_construct: builtin.function <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> ()>
+      [gpu_kernel: builtin.string "true", launch_contract_domain: builtin.integer <1: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <1: ui32>, reqntid_z: builtin.integer <1: ui32>, verify_no_oob_idx: builtin.string "0"]
+    {
+      ^entry(arr: mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>):
+        len = mir.extract_field (arr) [] [index: mir.field_index 1]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (builtin.integer ui64)>;
+        lc = mir.alloca () [] []: <() -> (mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>)>;
+        lc_ro = mir.cast (lc) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <builtin.integer ui8, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>)>;
+        tid = mir.call (lc_ro) [] [callee: builtin.string "_RINvNtNtCs11cuda_device6thread10___internal8index_1d"]: <(mir.ptr <builtin.integer ui8, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        ph = mir.construct_struct () [] []: <() -> (mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>)>;
+        tw = mir.construct_struct (tid, ph) [] []: <(builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>) -> (mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>)>;
+        slot = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;
+        mir.store (slot, tw) [] []: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>) -> ()>;
+        ok = mir.lt (tid, len) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+        mir.cond_br (ok) [^use_blk, ^done] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+      ^use_blk():
+        slot_ro = mir.cast (slot) [] [cast_kind: mir.cast_kind PtrToPtr, pointer_kind_authority: mir.pointer_kind_authority Reborrow]: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>)>;
+        idx = mir.call (slot_ro) [] [callee: builtin.string "_RNvMs8_NtCs11cuda_device6threadNtB5_11ThreadIndex3get"]: <(mir.ptr <mir.struct <"ThreadIndex32", ["raw", "_k"], [builtin.integer ui64, mir.struct <"PhantomData", [], [], [], [], 0, 1, Aggregate>], [0, 1], [0, 8], 8, 8, Aggregate>, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        ap = mir.extract_field (arr) [] [index: mir.field_index 0]: <(mir.slice <builtin.integer ui64, mutable:false, kind:SharedRef>) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        ep = mir.ptr_offset (ap, idx) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>)>;
+        _lv = mir.load (ep) [] []: <(mir.ptr <builtin.integer ui64, mutable:false, addrspace:0, kind:SharedRef>) -> (builtin.integer ui64)>;
+        mir.goto () [^done] []: <() -> ()>
+
+      ^done():
+        mir.return () [] []: <() -> ()>
+    }
+"#;
+    let prog_zc = translate_named_mir_program(zst_construct_mir, "k_zst_construct");
+    let zc_tid = prog_zc.blocks[0]
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::Assign(dst, MirRhs::Index1D) => Some(*dst),
+            _ => None,
+        })
+        .expect("entry defines Index1D");
+    assert!(
+        block_copies_vid(&prog_zc, 1, zc_tid),
+        "constructed ZST wrapper must emit MirRhs::Copy(tid)"
+    );
+    let lean_zc = export_named_source(zst_construct_mir, "k_zst_construct").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_zc, &lean_dir)
+        .expect("constructed ZST wrapper ThreadIndex32 must prove in Lean 4");
+    let zc_mut = zst_construct_mir.replace("11ThreadIndex3get", "11ThreadIndex9opaque_fn");
+    assert_ne!(zc_mut, zst_construct_mir);
+    let lean_zc_mut = export_named_source(&zc_mut, "k_zst_construct").unwrap();
+    assert_lean_proof_rejected(
+        &lean_zc_mut,
+        &lean_dir,
+        "without ThreadIndex::get forwarding, k_zst_construct must fail Lean 4",
+    );
+
+    // 8. Unawaited TMEM register stored/reloaded via `mir.field_addr` into a multi-field array
+    //    `[u32; 2]` or single-field composite `WrapU32(u32)` must emit `TmemLoadUse(0)` and fail Lean 4.
+    let tmem_field_arr2_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        c0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        arr2 = mir.construct_array (c0_u32, raw_val) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (mir.array <builtin.integer ui32, 2>)>;\n        outer = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <\"OuterArr\", [\"a\", \"pad\"], [mir.array <builtin.integer ui32, 2>, builtin.integer ui32], [0, 1], [0, 8], 12, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;\n        p0 = mir.field_addr (outer) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <\"OuterArr\", [\"a\", \"pad\"], [mir.array <builtin.integer ui32, 2>, builtin.integer ui32], [0, 1], [0, 8], 12, 4, Aggregate>]: <(mir.ptr <mir.struct <\"OuterArr\", [\"a\", \"pad\"], [mir.array <builtin.integer ui32, 2>, builtin.integer ui32], [0, 1], [0, 8], 12, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>)>;\n        mir.store (p0, arr2) [] []: <(mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>, mir.array <builtin.integer ui32, 2>) -> ()>;\n        reloaded = mir.load (p0) [] []: <(mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>) -> (mir.array <builtin.integer ui32, 2>)>;\n        idx1 = mir.constant () [] [value: builtin.integer <1: ui64>]: <() -> (builtin.integer ui64)>;\n        el1 = mir.extract_array_element (reloaded, idx1) [] []: <(mir.array <builtin.integer ui32, 2>, builtin.integer ui64) -> (builtin.integer ui32)>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, el1) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    assert!(tmem_field_arr2_mir.contains("mir.construct_array (c0_u32, raw_val)"));
+    let lean_fa = export_named_source(&tmem_field_arr2_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_fa.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_fa,
+        &lean_dir,
+        "unawaited TMEM [u32; 2] via field_addr must fail Lean 4",
+    );
+
+    let tmem_field_wrap_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        w1 = mir.construct_struct (raw_val) [] []: <(builtin.integer ui32) -> (mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>)>;\n        outer = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <\"OuterWrap\", [\"w\", \"pad\"], [mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;\n        p0 = mir.field_addr (outer) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <\"OuterWrap\", [\"w\", \"pad\"], [mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>]: <(mir.ptr <mir.struct <\"OuterWrap\", [\"w\", \"pad\"], [mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;\n        mir.store (p0, w1) [] []: <(mir.ptr <mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>) -> ()>;\n        reloaded = mir.load (p0) [] []: <(mir.ptr <mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>)>;\n        el0 = mir.extract_field (reloaded) [] [index: mir.field_index 0]: <(mir.struct <\"WrapU32\", [\"v\"], [builtin.integer ui32], [0], [0], 4, 4, Aggregate>) -> (builtin.integer ui32)>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, el0) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    assert!(tmem_field_wrap_mir.contains("mir.struct <\"WrapU32\""));
+    let lean_fw = export_named_source(&tmem_field_wrap_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_fw.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_fw,
+        &lean_dir,
+        "unawaited TMEM WrapU32 via field_addr must fail Lean 4",
+    );
+
+    // 9. Compiler result bundle (`compiler_result_bundle = true`) stored to an alloca and loaded
+    //    via `field_addr` + `array_element_addr`: rejected if read before `tcgen05_load_wait`,
+    //    accepted when `tcgen05_load_wait` precedes the reload.
+    let bundle_unawaited_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        c0_b = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        arr_b = mir.construct_array (c0_b, raw_val) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (mir.array <builtin.integer ui32, 2>)>;\n        bun = mir.construct_struct (arr_b) [] [compiler_result_bundle: mir.compiler_result_bundle true]: <(mir.array <builtin.integer ui32, 2>) -> (mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>)>;\n        bslot = mir.alloca () [] []: <() -> (mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;\n        mir.store (bslot, bun) [] []: <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>, mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>) -> ()>;\n        bf0 = mir.field_addr (bslot) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>]: <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>)>;\n        bidx = mir.constant () [] [value: builtin.integer <1: ui64>]: <() -> (builtin.integer ui64)>;\n        belp = mir.array_element_addr (bf0, bidx) [] []: <(mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n        bel = mir.load (belp) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, bel) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    assert!(bundle_unawaited_mir.contains("mir.compiler_result_bundle true"));
+    let lean_bun_bad =
+        export_named_source(&bundle_unawaited_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_bun_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_bun_bad,
+        &lean_dir,
+        "unawaited compiler_result_bundle reloaded via array_element_addr must fail Lean 4",
+    );
+    let bundle_waited_mir = bundle_unawaited_mir
+        .replacen(
+            "        bf0 = mir.field_addr (bslot)",
+            "        nvvm.tcgen05_load_wait () [] []: <() -> ()>;\n        bf0 = mir.field_addr (bslot)",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, bel) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        mir.store (out_ptr, bel) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            1,
+        );
+    assert_ne!(bundle_waited_mir, bundle_unawaited_mir);
+    let lean_bun_ok = export_named_source(&bundle_waited_mir, "tcgen05_matmul_verified").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_bun_ok, &lean_dir)
+        .expect("waited compiler_result_bundle store/reload must prove cleanly in Lean 4");
+
+    // 10. `mir.insert_field` inserting an unawaited TMEM register into field 1 preserves taint.
+    let tmem_insert_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        c0_i = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        p_init = mir.construct_struct (c0_i, c0_i) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (mir.struct <\"PairU32\", [\"a\", \"b\"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>)>;\n        p_ins = mir.insert_field (p_init, raw_val) [] [insert_index: mir.field_index 1]: <(mir.struct <\"PairU32\", [\"a\", \"b\"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>, builtin.integer ui32) -> (mir.struct <\"PairU32\", [\"a\", \"b\"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>)>;\n        f1_i = mir.extract_field (p_ins) [] [index: mir.field_index 1]: <(mir.struct <\"PairU32\", [\"a\", \"b\"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>) -> (builtin.integer ui32)>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, f1_i) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    assert!(tmem_insert_mir.contains("mir.insert_field (p_init, raw_val)"));
+    let lean_ins_tmem = export_named_source(&tmem_insert_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_ins_tmem.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_ins_tmem,
+        &lean_dir,
+        "unawaited TMEM inserted via mir.insert_field must fail Lean 4",
+    );
+
+    // 11. TmemMayDeps tracks stack-slot roots through aggregate wrap/extract (`construct_struct`
+    //     + `extract_field`) so reloading a `compiler_result_bundle` via an aggregate-carried
+    //     stack pointer before `tcgen05_load_wait` still emits `TmemLoadUse(0)` and fails Lean 4.
+    let agg_ptr_bundle_mir = bundle_unawaited_mir.replacen(
+        "        bf0 = mir.field_addr (bslot)",
+        "        wp_b = mir.construct_struct (bslot) [] []: <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.struct <\"WrapBSlot\", [\"p\"], [mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>], [0], [0], 8, 8, Aggregate>)>;\n        bslot2 = mir.extract_field (wp_b) [] [index: mir.field_index 0]: <(mir.struct <\"WrapBSlot\", [\"p\"], [mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>], [0], [0], 8, 8, Aggregate>) -> (mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>)>;\n        bf0 = mir.field_addr (bslot2)",
+        1,
+    );
+    assert_ne!(agg_ptr_bundle_mir, bundle_unawaited_mir);
+    let lean_agg_ptr = export_named_source(&agg_ptr_bundle_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_agg_ptr.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_agg_ptr,
+        &lean_dir,
+        "unawaited bundle reloaded through aggregate-wrapped stack pointer must fail Lean 4",
+    );
+
+    // 12. Passing a stack slot holding an unawaited `compiler_result_bundle` to an allowlisted
+    //     `mir.call` (e.g. `core__ptr_read`) before `tcgen05_load_wait` must emit `TmemLoadUse(0)`
+    //     and fail Lean 4.
+    let call_slot_bundle_mir = bundle_unawaited_mir
+        .replacen(
+            "  ^entry():\n    mir.func @tcgen05_matmul_verified:",
+            "  ^entry():\n    mir.func @core__ptr_read: builtin.function <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)> [] {\n      ^entry(_p: mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>):\n        z_r = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        mir.return (z_r) [] []: <(builtin.integer ui32) -> ()>\n    };\n    mir.func @tcgen05_matmul_verified:",
+            1,
+        )
+        .replacen(
+            "        bf0 = mir.field_addr (bslot) [] [field_index: mir.field_index 0, aggregate_ty: builtin.type mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>]: <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>)>;\n        bidx = mir.constant () [] [value: builtin.integer <1: ui64>]: <() -> (builtin.integer ui64)>;\n        belp = mir.array_element_addr (bf0, bidx) [] []: <(mir.ptr <mir.array <builtin.integer ui32, 2>, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n        bel = mir.load (belp) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)>;",
+            "        bel = mir.call (bslot) [] [callee: builtin.string \"core__ptr_read\"]: <(mir.ptr <mir.struct <\"CuSimd\", [\"data\"], [mir.array <builtin.integer ui32, 2>], [0], [0], 8, 4, Aggregate>, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)>;",
+            1,
+        );
+    assert_ne!(call_slot_bundle_mir, bundle_unawaited_mir);
+    let lean_call_slot =
+        export_named_source(&call_slot_bundle_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_call_slot.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_call_slot,
+        &lean_dir,
+        "unawaited bundle stack slot passed to mir.call before load_wait must fail Lean 4",
+    );
+}
+
+/// Multi-field aggregates and multi-element arrays must never leak MAY TMEM taint into the MUST
+/// `nvvm.tcgen05_st_*` load-retirement domain, while exposed bundle slots and by-value non-pure
+/// `mir.call` sinks must still emit `TmemLoadUse`.
+#[test]
+fn multi_field_aggregate_and_exposed_bundle_tmem_must_may_isolation() {
+    let lean_dir = lean_exporter::runner::default_lean_package_dir();
+    let pair_ty = r#"mir.struct <"PairU32", ["a", "b"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>"#;
+    let pair_ptr_ty = format!("mir.ptr <{pair_ty}, mutable:true, addrspace:0, kind:Erased>");
+    let arr_ty = "mir.array <builtin.integer ui32, 2>";
+
+    let make_retire_probe = |body: &str| {
+        let mir = TCGEN05_MATMUL_FIXTURE.replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            body,
+            1,
+        );
+        assert_ne!(mir, TCGEN05_MATMUL_FIXTURE);
+        mir
+    };
+
+    // 1. compiler_result_bundle stored/reloaded via alloca: extracting pure field 0 into
+    //    `tcgen05_st` + `tcgen05_store_wait` must NOT retire ld_id=0, whereas extracting field 1
+    //    (the actual TMEM-loaded register) legitimately retires ld_id=0 and proves in Lean 4.
+    let bundle_f0_body = format!(
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        pslot = mir.alloca () [] []: <() -> ({pair_ptr_ty})>;\n\
+        bun = mir.construct_struct (z0, raw_val) [] [compiler_result_bundle: mir.compiler_result_bundle true]: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        mir.store (pslot, bun) [] []: <({pair_ptr_ty}, {pair_ty}) -> ()>;\n\
+        ld_pair = mir.load (pslot) [] []: <({pair_ptr_ty}) -> ({pair_ty})>;\n\
+        st_arg = mir.extract_field (ld_pair) [] [index: mir.field_index 0]: <({pair_ty}) -> (builtin.integer ui32)>;\n\
+        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, st_arg) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_store_wait () [] []: <() -> ()>;"
+    );
+    let lean_bun_f0 = export_named_source(
+        &make_retire_probe(&bundle_f0_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_bun_f0.contains("(.cfgNote (.tmemStore false))")
+            && lean_bun_f0.contains("(.cfgNote .tmemStoreWait)"),
+        "pure field 0 extracted from reloaded compiler_result_bundle must NOT retire ld_id=0"
+    );
+    assert_lean_proof_rejected(
+        &lean_bun_f0,
+        &lean_dir,
+        "reloaded bundle pure field 0 into tcgen05_st without load_wait must fail Lean 4",
+    );
+
+    let bundle_f1_body =
+        bundle_f0_body.replacen("index: mir.field_index 0", "index: mir.field_index 1", 1);
+    let lean_bun_f1 = export_named_source(
+        &make_retire_probe(&bundle_f1_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_bun_f1.contains("(.cfgNote (.tmemStore true))")
+            && lean_bun_f1.contains("(.cfgNote (.tmemStoreWait [0]))"),
+        "TMEM-loaded field 1 extracted from reloaded compiler_result_bundle should retire ld_id=0"
+    );
+    lean_exporter::runner::check_generated_lean(&lean_bun_f1, &lean_dir)
+        .expect("reloaded bundle field 1 retiring ld_id=0 via tcgen05_st must prove in Lean 4");
+
+    // 2. `mir.insert_field` into field 1 across a block arg: extracting field 0 must NOT retire ld_id=0.
+    let insert_blkarg_body = format!(
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        p0 = mir.construct_struct (z0, z0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        p1 = mir.insert_field (p0, raw_val) [] [insert_index: mir.field_index 1]: <({pair_ty}, builtin.integer ui32) -> ({pair_ty})>;\n\
+        mir.goto (p1) [^st_join] []: <({pair_ty}) -> ()>\n\n\
+      ^st_join(jp: {pair_ty}):\n\
+        f0 = mir.extract_field (jp) [] [index: mir.field_index 0]: <({pair_ty}) -> (builtin.integer ui32)>;\n\
+        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, f0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_store_wait () [] []: <() -> ()>;"
+    );
+    let lean_ins_blk = export_named_source(
+        &make_retire_probe(&insert_blkarg_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_ins_blk.contains("(.cfgNote (.tmemStore false))")
+            && lean_ins_blk.contains("(.cfgNote .tmemStoreWait)"),
+        "insert_field(idx=1) across block arg must NOT let extract_field(0) retire ld_id=0"
+    );
+    assert_lean_proof_rejected(
+        &lean_ins_blk,
+        &lean_dir,
+        "insert_field(idx=1) -> block_arg -> extract_field(0) -> tcgen05_st must fail Lean 4",
+    );
+
+    // 3. `mir.construct_struct(z0, raw_val)` across block arg -> `extract_field(0)` must NOT retire ld_id=0.
+    let struct_blkarg_body = format!(
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        p1 = mir.construct_struct (z0, raw_val) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        mir.goto (p1) [^st_join] []: <({pair_ty}) -> ()>\n\n\
+      ^st_join(jp: {pair_ty}):\n\
+        f0 = mir.extract_field (jp) [] [index: mir.field_index 0]: <({pair_ty}) -> (builtin.integer ui32)>;\n\
+        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, f0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_store_wait () [] []: <() -> ()>;"
+    );
+    let lean_str_blk = export_named_source(
+        &make_retire_probe(&struct_blkarg_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_str_blk.contains("(.cfgNote (.tmemStore false))")
+            && lean_str_blk.contains("(.cfgNote .tmemStoreWait)"),
+        "construct_struct(z0, raw_val) across block arg must NOT let extract_field(0) retire ld_id=0"
+    );
+    assert_lean_proof_rejected(
+        &lean_str_blk,
+        &lean_dir,
+        "construct_struct(z0, raw_val) -> block_arg -> extract_field(0) -> tcgen05_st must fail Lean 4",
+    );
+
+    // 4. Overwriting field 0 of `construct_struct(raw_val, z0)` with `z0` via `mir.insert_field`
+    //    must clear field 0 MUST dependence so `extract_field(0)` cannot retire ld_id=0.
+    let overwrite_f0_body = format!(
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        p0 = mir.construct_struct (raw_val, z0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        p1 = mir.insert_field (p0, z0) [] [insert_index: mir.field_index 0]: <({pair_ty}, builtin.integer ui32) -> ({pair_ty})>;\n\
+        f0 = mir.extract_field (p1) [] [index: mir.field_index 0]: <({pair_ty}) -> (builtin.integer ui32)>;\n\
+        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, f0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_store_wait () [] []: <() -> ()>;"
+    );
+    let lean_ov_f0 = export_named_source(
+        &make_retire_probe(&overwrite_f0_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_ov_f0.contains("(.cfgNote (.tmemStore false))")
+            && lean_ov_f0.contains("(.cfgNote .tmemStoreWait)"),
+        "overwriting field 0 with z0 must NOT let extract_field(0) retire ld_id=0"
+    );
+    assert_lean_proof_rejected(
+        &lean_ov_f0,
+        &lean_dir,
+        "overwritten field 0 passed to tcgen05_st must fail Lean 4",
+    );
+
+    // 5. `mir.construct_array(z0, raw_val)` across block arg -> `extract_array_element(0)` must NOT
+    //    retire ld_id=0.
+    let arr_blkarg_body = format!(
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        a1 = mir.construct_array (z0, raw_val) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ({arr_ty})>;\n\
+        mir.goto (a1) [^st_join] []: <({arr_ty}) -> ()>\n\n\
+      ^st_join(ja: {arr_ty}):\n\
+        i0 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;\n\
+        e0 = mir.extract_array_element (ja, i0) [] []: <({arr_ty}, builtin.integer ui64) -> (builtin.integer ui32)>;\n\
+        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, e0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_store_wait () [] []: <() -> ()>;"
+    );
+    let lean_arr_blk = export_named_source(
+        &make_retire_probe(&arr_blkarg_body),
+        "tcgen05_matmul_verified",
+    )
+    .unwrap();
+    assert!(
+        lean_arr_blk.contains("(.cfgNote (.tmemStore false))")
+            && lean_arr_blk.contains("(.cfgNote .tmemStoreWait)"),
+        "construct_array(z0, raw_val) across block arg must NOT let extract_array_element(0) retire ld_id=0"
+    );
+    assert_lean_proof_rejected(
+        &lean_arr_blk,
+        &lean_dir,
+        "construct_array(z0, raw_val) -> block_arg -> extract_array_element(0) -> tcgen05_st must fail Lean 4",
+    );
+
+    // 6. Exposing a bundle slot's address via `PointerExposeAddress` + arithmetic or via an
+    //    allowlisted `mir.call` before `tcgen05_ld` must disable `is_bundle_store` deferral so the
+    //    unawaited store emits `TmemLoadUse(0)` and fails Lean 4.
+    let exposed_bundle_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            &format!(
+                "        bslot = mir.alloca () [] []: <() -> ({pair_ptr_ty})>;\n\
+        addr0 = mir.cast (bslot) [] [cast_kind: mir.cast_kind PointerExposeAddress]: <({pair_ptr_ty}) -> (builtin.integer ui64)>;\n\
+        c0_64 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;\n\
+        addr1 = mir.add (addr0, c0_64) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n\
+        p2 = mir.cast (addr1) [] [cast_kind: mir.cast_kind PointerWithExposedProvenance, pointer_kind_authority: mir.pointer_kind_authority RustCast]: <(builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:false, addrspace:0, kind:RawConst>)>;\n\
+        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        bun = mir.construct_struct (raw_val, z0) [] [compiler_result_bundle: mir.compiler_result_bundle true]: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        mir.store (bslot, bun) [] []: <({pair_ptr_ty}, {pair_ty}) -> ()>;\n\
+        sneak = mir.load (p2) [] []: <(mir.ptr <builtin.integer ui32, mutable:false, addrspace:0, kind:RawConst>) -> (builtin.integer ui32)>;"
+            ),
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, sneak) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    let lean_exp_bun = export_named_source(&exposed_bundle_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_exp_bun.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_exp_bun,
+        &lean_dir,
+        "exposed bundle slot via PointerExposeAddress + add(0) must emit TmemLoadUse(0) and fail Lean 4",
+    );
+
+    let precall_bundle_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "  ^entry():\n    mir.func @tcgen05_matmul_verified:",
+            &format!(
+                "  ^entry():\n    mir.func @core__ptr__alias: builtin.function <({pair_ptr_ty}) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)> [] {{\n      ^entry(p: {pair_ptr_ty}):\n        q = mir.cast (p) [] [cast_kind: mir.cast_kind PtrToPtr]: <({pair_ptr_ty}) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n        mir.return (q) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>) -> ()>\n    }};\n    mir.func @tcgen05_matmul_verified:"
+            ),
+            1,
+        )
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            &format!(
+                "        bslot = mir.alloca () [] []: <() -> ({pair_ptr_ty})>;\n\
+        p2 = mir.call (bslot) [] [callee: builtin.string \"core__ptr__alias\"]: <({pair_ptr_ty}) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n\
+        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        bun = mir.construct_struct (raw_val, z0) [] [compiler_result_bundle: mir.compiler_result_bundle true]: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        mir.store (bslot, bun) [] []: <({pair_ptr_ty}, {pair_ty}) -> ()>;\n\
+        sneak = mir.load (p2) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)>;"
+            ),
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, sneak) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        );
+    let lean_precall = export_named_source(&precall_bundle_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_precall.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_precall,
+        &lean_dir,
+        "pre-tcgen05_ld mir.call alias of bundle slot must disable deferral and fail Lean 4",
+    );
+
+    // 7. Non-`from_bits` `mir.call` consuming an unawaited TMEM register by value must emit
+    //    `TmemLoadUse(0)` and fail Lean 4.
+    let byval_call_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "  ^entry():\n    mir.func @tcgen05_matmul_verified:",
+            "  ^entry():\n    mir.func @core__ptr__sink_value: builtin.function <(builtin.integer ui32) -> (builtin.integer ui32)> [] {\n      ^entry(v: builtin.integer ui32):\n        mir.return (v) [] []: <(builtin.integer ui32) -> ()>\n    };\n    mir.func @tcgen05_matmul_verified:",
+            1,
+        )
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        sunk = mir.call (raw_val) [] [callee: builtin.string \"core__ptr__sink_value\"]: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, sunk) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            1,
+        );
+    let lean_byval = export_named_source(&byval_call_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_byval.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_byval,
+        &lean_dir,
+        "by-value mir.call on unawaited TMEM register before load_wait must fail Lean 4",
+    );
+}
+
+/// Unawaited TMEM load results flowing into `mir.load` addresses, `mir.cond_br` predicates,
+/// bundle-store destination addresses, or non-`core` `from_bits` calls must emit
+/// `TmemLoadUse(0)` and fail Lean 4 verification, while post-wait and pure `core::from_bits`
+/// controls remain provable.
+#[test]
+fn tmem_load_addr_cond_br_bundle_dst_and_non_core_from_bits_soundness() {
+    let lean_dir = lean_exporter::runner::default_lean_package_dir();
+    let pair_ty = r#"mir.struct <"PairU32", ["a", "b"], [builtin.integer ui32, builtin.integer ui32], [0, 1], [0, 4], 8, 4, Aggregate>"#;
+    let pair_ptr_ty = format!("mir.ptr <{pair_ty}, mutable:true, addrspace:0, kind:Erased>");
+
+    let replace_load_wait = |mir: &str, replacement: &str| {
+        let out = mir.replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            replacement,
+            1,
+        );
+        assert_ne!(out, mir);
+        out
+    };
+
+    // 1. Tainted `mir.load` address on `SharedArray` (`SMEM_OUT`) before `tcgen05_load_wait`
+    //    followed by `mir.store` must emit `TmemLoadUse(0)` and fail Lean 4; moving
+    //    `tcgen05_load_wait` before the address use must prove cleanly.
+    let shared_addr_bad = replace_load_wait(
+        TCGEN05_MATMUL_FIXTURE,
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;",
+    )
+    .replacen(
+        "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        t_u32 = mir.bitand (raw_val, z0_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        t_u64 = mir.cast (t_u32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;\n\
+        t_idx = mir.add (out_idx, t_u64) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n\
+        t_ptr = mir.ptr_offset (smem_out_mut, t_idx) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>)>;\n\
+        loaded = mir.load (t_ptr) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>) -> (builtin.integer ui32)>;\n\
+        mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+        1,
+    );
+    let lean_shared_bad = export_named_source(&shared_addr_bad, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_shared_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_shared_bad,
+        &lean_dir,
+        "mir.load from SharedArray at unawaited TMEM-derived address must fail Lean 4",
+    );
+
+    let shared_addr_ok = shared_addr_bad
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\nnvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            1,
+        );
+    assert_ne!(shared_addr_ok, shared_addr_bad);
+    let lean_shared_ok = export_named_source(&shared_addr_ok, "tcgen05_matmul_verified").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_shared_ok, &lean_dir).expect(
+        "mir.load from SharedArray at TMEM-derived address after load_wait must prove in Lean 4",
+    );
+
+    // 2. Tainted `mir.load` address on `StackSlot` before `tcgen05_load_wait` must emit
+    //    `TmemLoadUse(0)` and fail Lean 4.
+    let stack_addr_bad = replace_load_wait(
+        TCGEN05_MATMUL_FIXTURE,
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;",
+    )
+    .replacen(
+        "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        s_slot = mir.alloca () [] []: <() -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n\
+        mir.store (s_slot, z0_u32) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui32) -> ()>;\n\
+        t_u32 = mir.bitand (raw_val, z0_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        t_u64 = mir.cast (t_u32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;\n\
+        t_sptr = mir.ptr_offset (s_slot, t_u64) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>)>;\n\
+        loaded = mir.load (t_sptr) [] []: <(mir.ptr <builtin.integer ui32, mutable:true, addrspace:0, kind:Erased>) -> (builtin.integer ui32)>;\n\
+        mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n\
+        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+        1,
+    );
+    let lean_stack_bad = export_named_source(&stack_addr_bad, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_stack_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_stack_bad,
+        &lean_dir,
+        "mir.load from StackSlot at unawaited TMEM-derived address must fail Lean 4",
+    );
+
+    // 3. Tainted `mir.load` address whose result is discarded before `tcgen05_load_wait` must
+    //    still emit `TmemLoadUse(0)` and fail Lean 4 (while post-wait control proves).
+    let discard_addr_bad = shared_addr_bad.replacen(
+        "mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        1,
+    );
+    assert_ne!(discard_addr_bad, shared_addr_bad);
+    let lean_discard_bad =
+        export_named_source(&discard_addr_bad, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_discard_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_discard_bad,
+        &lean_dir,
+        "discarded mir.load at unawaited TMEM-derived address must emit TmemLoadUse(0) and fail Lean 4",
+    );
+
+    let discard_addr_ok = shared_addr_ok.replacen(
+        "mir.store (out_ptr, loaded) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        1,
+    );
+    assert_ne!(discard_addr_ok, shared_addr_ok);
+    let lean_discard_ok = export_named_source(&discard_addr_ok, "tcgen05_matmul_verified").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_discard_ok, &lean_dir)
+        .expect("discarded mir.load at TMEM-derived address after load_wait must prove in Lean 4");
+
+    // 4. `mir.cond_br` branching on an unawaited TMEM-derived predicate before `tcgen05_load_wait`
+    //    must emit `TmemLoadUse(0)` and fail Lean 4 (while post-wait control proves).
+    let cond_br_bad = replace_load_wait(
+        TCGEN05_MATMUL_FIXTURE,
+        "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;",
+    )
+    .replacen(
+        "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        is_zero = mir.eq (raw_val, z0_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer i1)>;\n\
+        mir.cond_br (is_zero) [^br_t, ^br_f] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>\n\n\
+      ^br_t():\n\
+        mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n\
+        mir.goto () [^br_join] []: <() -> ()>\n\n\
+      ^br_f():\n\
+        mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n\
+        mir.goto () [^br_join] []: <() -> ()>\n\n\
+      ^br_join():\n\
+        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+        1,
+    );
+    let lean_cond_bad = export_named_source(&cond_br_bad, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_cond_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_cond_bad,
+        &lean_dir,
+        "mir.cond_br on unawaited TMEM predicate before load_wait must fail Lean 4",
+    );
+
+    let cond_br_ok = cond_br_bad
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "^br_join():\nnvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "^br_join():",
+            1,
+        );
+    assert_ne!(cond_br_ok, cond_br_bad);
+    let lean_cond_ok = export_named_source(&cond_br_ok, "tcgen05_matmul_verified").unwrap();
+    lean_exporter::runner::check_generated_lean(&lean_cond_ok, &lean_dir)
+        .expect("mir.cond_br on TMEM predicate after load_wait must prove in Lean 4");
+
+    // 5. `mir.store` of a `compiler_result_bundle` to a `StackSlot` whose destination address is
+    //    TMEM-tainted must NOT defer `TmemLoadUse(0)` and must fail Lean 4.
+    let bundle_dst_bad = replace_load_wait(
+        TCGEN05_MATMUL_FIXTURE,
+        &format!(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n\
+        t_u32 = mir.bitand (raw_val, z0_u32) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;\n\
+        t_u64 = mir.cast (t_u32) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;\n\
+        bun = mir.construct_struct (raw_val, z0_u32) [] [compiler_result_bundle: mir.compiler_result_bundle true]: <(builtin.integer ui32, builtin.integer ui32) -> ({pair_ty})>;\n\
+        bslot = mir.alloca () [] []: <() -> ({pair_ptr_ty})>;\n\
+        t_bslot = mir.ptr_offset (bslot, t_u64) [] []: <({pair_ptr_ty}, builtin.integer ui64) -> ({pair_ptr_ty})>;\n\
+        mir.store (t_bslot, bun) [] []: <({pair_ptr_ty}, {pair_ty}) -> ()>;"
+        ),
+    )
+    .replacen(
+        "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+        "        mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+        1,
+    );
+    let lean_bdst_bad = export_named_source(&bundle_dst_bad, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_bdst_bad.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_bdst_bad,
+        &lean_dir,
+        "compiler_result_bundle store to unawaited TMEM-tainted StackSlot address must fail Lean 4",
+    );
+
+    // 6. Non-`core` `mir.call` whose callee contains `from_bits` must NOT be exempted from
+    //    `TmemLoadUse(0)` and must NOT retire `ld_id=0` via `tcgen05_st`, whereas pure
+    //    `core::...::from_bits` preserves both deferral and MUST retirement.
+    let non_core_use_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "  ^entry():\n    mir.func @tcgen05_matmul_verified:",
+            "  ^entry():\n    mir.func @cuda_device__custom_from_bits: builtin.function <(builtin.integer ui32) -> (builtin.integer ui32)> [] {\n      ^entry(v: builtin.integer ui32):\n        mir.return (v) [] []: <(builtin.integer ui32) -> ()>\n    };\n    mir.func @tcgen05_matmul_verified:",
+            1,
+        )
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        _spoof = mir.call (raw_val) [] [callee: builtin.string \"cuda_device__custom_from_bits\"]: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            1,
+        );
+    let lean_non_core_use =
+        export_named_source(&non_core_use_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_non_core_use.contains("(.cfgNote (.tmemLoadUse 0))"));
+    assert_lean_proof_rejected(
+        &lean_non_core_use,
+        &lean_dir,
+        "non-core mir.call containing from_bits before load_wait must emit TmemLoadUse(0) and fail Lean 4",
+    );
+
+    let non_core_retire_mir = TCGEN05_MATMUL_FIXTURE
+        .replacen(
+            "  ^entry():\n    mir.func @tcgen05_matmul_verified:",
+            "  ^entry():\n    mir.func @cuda_device__custom_from_bits: builtin.function <(builtin.integer ui32) -> (builtin.integer ui32)> [] {\n      ^entry(v: builtin.integer ui32):\n        mir.return (v) [] []: <(builtin.integer ui32) -> ()>\n    };\n    mir.func @tcgen05_matmul_verified:",
+            1,
+        )
+        .replacen(
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_load_wait () [] []: <() -> ()>;",
+            "        raw_val = nvvm.tcgen05_ld_32x32b_x1_raw (ld_addr) [] []: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        z0_u32 = mir.constant () [] [value: builtin.integer <0: ui32>]: <() -> (builtin.integer ui32)>;\n        spoof = mir.call (raw_val) [] [callee: builtin.string \"cuda_device__custom_from_bits\"]: <(builtin.integer ui32) -> (builtin.integer ui32)>;\n        nvvm.tcgen05_st_32x32b_x1_raw (ld_addr, spoof) [] []: <(builtin.integer ui32, builtin.integer ui32) -> ()>;\n        nvvm.tcgen05_store_wait () [] []: <() -> ()>;",
+            1,
+        )
+        .replacen(
+            "        mir.store (out_ptr, raw_val) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            "        mir.store (out_ptr, z0_u32) [] []: <(mir.ptr <builtin.integer ui32 ,mutable:true,addrspace:3,kind:UniqueRef>, builtin.integer ui32) -> ()>;",
+            1,
+        );
+    let lean_non_core_retire =
+        export_named_source(&non_core_retire_mir, "tcgen05_matmul_verified").unwrap();
+    assert!(lean_non_core_retire.contains("(.cfgNote (.tmemStore false))"));
+    assert_lean_proof_rejected(
+        &lean_non_core_retire,
+        &lean_dir,
+        "non-core mir.call containing from_bits must not retire ld_id=0 via tcgen05_st",
+    );
+
+    let core_from_bits_ok = non_core_retire_mir
+        .replacen(
+            "mir.func @cuda_device__custom_from_bits:",
+            "mir.func @_RNvMs0_NtCs1234_4core3f32f9from_bits:",
+            1,
+        )
+        .replacen(
+            "callee: builtin.string \"cuda_device__custom_from_bits\"",
+            "callee: builtin.string \"_RNvMs0_NtCs1234_4core3f32f9from_bits\"",
+            1,
+        );
+    assert_ne!(core_from_bits_ok, non_core_retire_mir);
+    let lean_core_ok = export_named_source(&core_from_bits_ok, "tcgen05_matmul_verified").unwrap();
+    assert!(
+        lean_core_ok.contains("(.cfgNote (.tmemStore true))")
+            && !lean_core_ok.contains("(.cfgNote (.tmemLoadUse 0))")
+    );
+    lean_exporter::runner::check_generated_lean(&lean_core_ok, &lean_dir).expect(
+        "genuine core::...::from_bits feeding tcgen05_st + store_wait must prove in Lean 4",
+    );
+}

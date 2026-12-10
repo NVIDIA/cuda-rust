@@ -242,6 +242,7 @@ pub(crate) fn convert_field_addr(
             );
         }
     };
+    let base_align = aggregate_base_alignment(ctx, ptr_operand, aggregate_abi_align);
 
     let map = build_struct_slot_map(ctx, &layout).map_err(anyhow_to_pliron)?;
 
@@ -306,7 +307,7 @@ pub(crate) fn convert_field_addr(
             let gep = field_ptr
                 .defining_op()
                 .expect("byte_offset_gep always returns a GEP result");
-            stamp_field_address_alignment(ctx, gep, aggregate_abi_align, Some(expected_offset));
+            stamp_field_address_alignment(ctx, gep, base_align, Some(expected_offset));
             rewriter.replace_operation(ctx, op, gep);
             return Ok(());
         }
@@ -323,12 +324,7 @@ pub(crate) fn convert_field_addr(
         GepNoWrapFlags::INBOUNDS,
     );
     rewriter.insert_operation(ctx, gep_op.get_operation());
-    stamp_field_address_alignment(
-        ctx,
-        gep_op.get_operation(),
-        aggregate_abi_align,
-        rustc_offset,
-    );
+    stamp_field_address_alignment(ctx, gep_op.get_operation(), base_align, rustc_offset);
     rewriter.replace_operation(ctx, op, gep_op.get_operation());
 
     Ok(())
@@ -360,32 +356,25 @@ fn gcd_alignment(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Record on a field address what its alignment provably is.
+/// Record on a field address the alignment guaranteed by its base pointer.
 ///
 /// A load reads its alignment from its own result type, and a scalar records
-/// none -- so `p.x` on an `#[repr(C, align(8))]` struct would export with LLVM's
-/// default `align 4`, dropping the guarantee rustc gave the aggregate. That is
-/// what stops LoadStoreVectorizer from fusing two adjacent field reads into one
-/// wide access; a whole-element copy of the same struct already vectorizes,
-/// because there the load's result type *is* the aggregate.
+/// none. The address proof preserves alignment supplied by an aggregate layout
+/// or inherited from an earlier pointer projection. At byte offset `offset`,
+/// a base aligned to `base_align` guarantees `gcd(base_align, offset)`, and
+/// guarantees `base_align` itself at offset zero.
 ///
-/// The aggregate is aligned to `abi_align`, so its field at byte `offset` is
-/// aligned to `gcd(abi_align, offset)`, and to `abi_align` itself at offset
-/// zero. Both numbers are rustc's own layout, so this claims nothing the source
-/// did not already guarantee.
-///
-/// Stamps nothing when the aggregate records no alignment (`abi_align == 0`,
-/// which also stands for "layout unknown") or the field has no recorded offset.
-/// A wrong alignment here is a miscompile, so every uncertain case declines and
-/// leaves the previous, weaker-but-sound behaviour.
+/// Stamps nothing when the base alignment is unknown or the field has no
+/// recorded offset. A wrong alignment here is a miscompile, so every uncertain
+/// case declines and leaves the previous, weaker-but-sound behaviour.
 fn stamp_field_address_alignment(
     ctx: &mut Context,
     gep: Ptr<Operation>,
-    abi_align: u64,
+    base_align: u64,
     field_offset: Option<u64>,
 ) {
     if let Some(align) =
-        field_offset.and_then(|offset| field_alignment_from_base(abi_align, offset))
+        field_offset.and_then(|offset| field_alignment_from_base(base_align, offset))
     {
         llvm_export::ops::set_address_alignment(ctx, gep, align);
     }
@@ -512,6 +501,17 @@ fn element_address_provable_alignment(
         .map(u64::from)
         .or_else(|| mir_type_abi_align(ctx, element_ty))?;
     element_alignment_from_base(ctx, base_align, element_ty, index)
+}
+
+/// The alignment proved for the aggregate at `ptr`: what the operation that
+/// produced the address records, else the aggregate's ABI alignment. A struct
+/// inside a `#[repr(packed)]` parent sits below its own ABI alignment, and only
+/// the parent's field address records that.
+fn aggregate_base_alignment(ctx: &Context, ptr: Value, abi_align: u64) -> u64 {
+    ptr.defining_op()
+        .and_then(|def| llvm_export::ops::address_alignment(ctx, def))
+        .map(u64::from)
+        .unwrap_or(abi_align)
 }
 
 /// Narrow a proven base alignment by a verified element stride and index.
@@ -909,6 +909,199 @@ mod tests {
 
         crate::lower_mir_to_llvm(&mut ctx, module).expect("lowering failed");
         assert_byte_addressed_field(&ctx, module, 2, 2);
+    }
+
+    /// `{ x: u32, y: u8 }`, `repr(C)`: size 8, align 4.
+    fn inner_struct(ctx: &mut Context) -> TypeHandle {
+        let u8_ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Unsigned).into();
+        MirStructType::get_with_full_layout(
+            ctx,
+            "Inner".into(),
+            vec!["x".into(), "y".into()],
+            vec![u32_ty, u8_ty],
+            vec![0, 1],
+            vec![0, 4],
+            8,
+            4,
+        )
+        .into()
+    }
+
+    /// Lower `&(*base).<outer_field>.<inner_field>` and return the alignment
+    /// each field address records, outer first.
+    fn nested_field_alignments(
+        ctx: &mut Context,
+        outer_ty: TypeHandle,
+        outer_field: u32,
+        inner_ty: TypeHandle,
+        inner_field: u32,
+        leaf_ty: TypeHandle,
+    ) -> Vec<Option<u32>> {
+        let outer_ptr_ty: TypeHandle = MirPtrType::get_generic(ctx, outer_ty, false).into();
+        let inner_ptr_ty: TypeHandle = MirPtrType::get_generic(ctx, inner_ty, false).into();
+        let leaf_ptr_ty: TypeHandle = MirPtrType::get_generic(ctx, leaf_ty, false).into();
+        let (module, block) = build_kernel(ctx, vec![outer_ptr_ty], vec![]);
+        let base = block.deref(ctx).get_argument(0);
+
+        let inner =
+            MirFieldAddrOp::build(ctx, base, inner_ptr_ty, outer_field).expect("field_addr build");
+        inner.insert_at_back(block, ctx);
+        let inner_ptr = inner.deref(ctx).get_result(0);
+        let leaf = MirFieldAddrOp::build(ctx, inner_ptr, leaf_ptr_ty, inner_field)
+            .expect("field_addr build");
+        leaf.insert_at_back(block, ctx);
+        append_mir_return(ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm(ctx, module).expect("lowering failed");
+        let body = kernel_blocks(ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(ctx, &body);
+        assert_eq!(geps.len(), 2, "two field_addrs must lower to two GEPs");
+        geps.iter()
+            .map(|gep| llvm_export::ops::address_alignment(ctx, gep.get_operation()))
+            .collect()
+    }
+
+    /// `ps[0].b.x` with `b` at byte 1 of a `repr(packed)` parent (#1888): the
+    /// inner struct is only 1-aligned there, so neither of its fields may claim
+    /// the inner struct's own align 4.
+    #[test]
+    fn field_behind_a_packed_parent_keeps_the_parent_alignment() {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let inner_ty = inner_struct(&mut ctx);
+        let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Packed".into(),
+            vec!["a".into(), "b".into()],
+            vec![u8_ty, inner_ty],
+            vec![0, 1],
+            vec![0, 1],
+            9,
+            1,
+        )
+        .into();
+
+        let x = nested_field_alignments(&mut ctx, packed_ty, 1, inner_ty, 0, u32_ty);
+        assert_eq!(x, vec![Some(1), Some(1)], "b.x sits at byte 1");
+        let y = nested_field_alignments(&mut ctx, packed_ty, 1, inner_ty, 1, u8_ty);
+        assert_eq!(y, vec![Some(1), Some(1)], "b.y sits at byte 5");
+    }
+
+    /// `repr(packed(2))` places an 8-aligned struct at byte 2, so its fields
+    /// are 2-aligned at best, not 8-aligned.
+    #[test]
+    fn field_behind_a_packed_two_parent_is_capped_at_two() {
+        let mut ctx = make_ctx();
+        let u16_ty: TypeHandle = IntegerType::get(&ctx, 16, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let wide_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Wide".into(),
+            vec!["w".into(), "z".into()],
+            vec![u64_ty, u32_ty],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            8,
+        )
+        .into();
+        let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Packed2".into(),
+            vec!["h".into(), "wide".into()],
+            vec![u16_ty, wide_ty],
+            vec![0, 1],
+            vec![0, 2],
+            18,
+            2,
+        )
+        .into();
+
+        let w = nested_field_alignments(&mut ctx, packed_ty, 1, wide_ty, 0, u64_ty);
+        assert_eq!(w, vec![Some(2), Some(2)], "wide.w sits at byte 2");
+        let z = nested_field_alignments(&mut ctx, packed_ty, 1, wide_ty, 1, u32_ty);
+        assert_eq!(z, vec![Some(2), Some(2)], "wide.z sits at byte 10");
+    }
+
+    /// Control: a nested struct at a naturally aligned offset keeps its own
+    /// alignment.
+    #[test]
+    fn field_of_a_naturally_placed_nested_struct_keeps_its_alignment() {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let inner_ty = inner_struct(&mut ctx);
+        let outer_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Outer".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, inner_ty],
+            vec![0, 1],
+            vec![0, 4],
+            12,
+            4,
+        )
+        .into();
+
+        let x = nested_field_alignments(&mut ctx, outer_ty, 1, inner_ty, 0, u32_ty);
+        assert_eq!(x, vec![Some(4), Some(4)]);
+        let y = nested_field_alignments(&mut ctx, outer_ty, 1, inner_ty, 1, u8_ty);
+        assert_eq!(y, vec![Some(4), Some(4)]);
+    }
+
+    /// Control: an address nothing has proved anything about falls back to
+    /// the aggregate's ABI alignment.
+    #[test]
+    fn field_of_an_unproved_pointer_uses_the_abi_alignment() {
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let inner_ty = inner_struct(&mut ctx);
+        let inner_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, inner_ty, false).into();
+        let field_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, false).into();
+        let (module, block) = build_kernel(&mut ctx, vec![inner_ptr_ty], vec![]);
+        let base = block.deref(&ctx).get_argument(0);
+        let field_addr =
+            MirFieldAddrOp::build(&mut ctx, base, field_ptr_ty, 0).expect("field_addr build");
+        field_addr.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module).expect("lowering failed");
+        let body = kernel_blocks(&ctx, module);
+        let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+        assert_eq!(
+            llvm_export::ops::address_alignment(&ctx, geps[0].get_operation()),
+            Some(4)
+        );
+    }
+
+    /// A proof above the ABI alignment is kept, as array-element addresses
+    /// already do: a 4-aligned struct at byte 0 of a 16-aligned one is
+    /// 16-aligned, and so is its first field.
+    #[test]
+    fn field_behind_an_over_aligned_parent_keeps_the_stronger_proof() {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let inner_ty = inner_struct(&mut ctx);
+        let outer_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Aligned16".into(),
+            vec!["b".into()],
+            vec![inner_ty],
+            vec![0],
+            vec![0],
+            16,
+            16,
+        )
+        .into();
+
+        let x = nested_field_alignments(&mut ctx, outer_ty, 0, inner_ty, 0, u32_ty);
+        assert_eq!(x, vec![Some(16), Some(16)]);
+        let y = nested_field_alignments(&mut ctx, outer_ty, 0, inner_ty, 1, u8_ty);
+        assert_eq!(y, vec![Some(16), Some(4)], "b.y sits at byte 4");
     }
 
     /// The decision must compare physical offsets, not merely the selected

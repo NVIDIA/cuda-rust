@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::{kernels, scratch_bytes};
-use cuda_core::{CudaContext, DeviceBuffer, launch_kernel_on_stream};
+use super::{kernels, sort_bytes};
+use cuda_core::{CudaContext, DeviceBuffer, Function, Stream, launch_kernel_on_stream};
 use std::sync::Arc;
 
 pub fn run(ctx: &Arc<CudaContext>, rust: &kernels::LoadedModule, path: &str) {
@@ -12,18 +12,14 @@ pub fn run(ctx: &Arc<CudaContext>, rust: &kernels::LoadedModule, path: &str) {
     let stream = ctx.default_stream();
     let start = ctx.new_event().unwrap();
     let end = ctx.new_event().unwrap();
-    for n in [128usize, 256] {
-        let symbol = match n {
-            128 => kernels::block_sort_ptx_name::<128>(),
-            256 => kernels::block_sort_ptx_name::<256>(),
-            _ => unreachable!(),
-        };
+    for (n, items, signed, symbol) in cases() {
+        let ty = if signed { "i32" } else { "u32" };
         let funcs = [
             rust.as_cuda_module().load_function(symbol).unwrap(),
-            cub.load_function(&format!("cub_{n}")).unwrap(),
+            cub.load_function(&format!("cub_{ty}_{n}_{items}")).unwrap(),
         ];
         for blocks in [1usize, 256, 4096, 16384] {
-            let len = blocks * n - 1;
+            let len = blocks * n * items - 1;
             let mut state = 42u32;
             let mut keys: Vec<_> = (0..len)
                 .map(|_| {
@@ -35,29 +31,26 @@ pub fn run(ctx: &Arc<CudaContext>, rust: &kernels::LoadedModule, path: &str) {
                 .collect();
             let input = DeviceBuffer::from_host(&stream, &keys).unwrap();
             let outputs = [0, 1].map(|_| DeviceBuffer::<i32>::zeroed(&stream, len).unwrap());
-            keys.chunks_mut(n).for_each(|x| x.sort_unstable());
+            keys.chunks_mut(n * items).for_each(|x| {
+                x.sort_unstable_by_key(|v| {
+                    if signed {
+                        *v as u32 ^ 0x8000_0000
+                    } else {
+                        *v as u32
+                    }
+                })
+            });
             let launch = |which: usize| {
-                let mut src = input.cu_deviceptr();
-                let mut dst = outputs[which].cu_deviceptr();
-                let mut count = len;
-                let mut args = [
-                    (&raw mut src).cast(),
-                    (&raw mut dst).cast(),
-                    (&raw mut count).cast(),
-                ];
-                // SAFETY: both symbols have the same pointer/pointer/size_t ABI;
-                // dimensions, allocations and shared scratch match each kernel.
-                unsafe {
-                    launch_kernel_on_stream(
-                        &funcs[which],
-                        (blocks as u32, 1, 1),
-                        (n as u32, 1, 1),
-                        if which == 0 { scratch_bytes(n) } else { 0 },
-                        &stream,
-                        &mut args,
-                    )
-                }
-                .unwrap();
+                launch(
+                    &funcs[which],
+                    &stream,
+                    n,
+                    items,
+                    len,
+                    &input,
+                    &outputs[which],
+                    if which == 0 { sort_bytes(n, items) } else { 0 },
+                );
             };
             for (which, output) in outputs.iter().enumerate() {
                 launch(which);
@@ -84,9 +77,55 @@ pub fn run(ctx: &Arc<CudaContext>, rust: &kernels::LoadedModule, path: &str) {
             }
             let [r, c] = &samples;
             println!(
-                "N={n} blocks={blocks}: Oxide {:.3} us [{:.3}, {:.3}], CUB {:.3} us [{:.3}, {:.3}]",
+                "{ty} N={n} items={items} blocks={blocks}: Oxide {:.3} us [{:.3}, {:.3}], CUB {:.3} us [{:.3}, {:.3}]",
                 r[10], r[5], r[15], c[10], c[5], c[15]
             );
         }
     }
+}
+
+fn cases() -> [(usize, usize, bool, &'static str); 6] {
+    [
+        (128, 1, true, kernels::block_sort_ptx_name::<i32, 128, 1>()),
+        (256, 1, true, kernels::block_sort_ptx_name::<i32, 256, 1>()),
+        (128, 2, true, kernels::block_sort_ptx_name::<i32, 128, 2>()),
+        (128, 4, true, kernels::block_sort_ptx_name::<i32, 128, 4>()),
+        (128, 4, false, kernels::block_sort_ptx_name::<u32, 128, 4>()),
+        (256, 2, false, kernels::block_sort_ptx_name::<u32, 256, 2>()),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch(
+    func: &Function,
+    stream: &Stream,
+    n: usize,
+    items: usize,
+    len: usize,
+    input: &DeviceBuffer<i32>,
+    output: &DeviceBuffer<i32>,
+    scratch: u32,
+) {
+    let mut src = input.cu_deviceptr();
+    let mut dst = output.cu_deviceptr();
+    let mut count = len;
+    let mut args = [
+        (&raw mut src).cast(),
+        (&raw mut dst).cast(),
+        (&raw mut count).cast(),
+    ];
+    // SAFETY: each selected symbol uses the same pointer/pointer/size_t ABI;
+    // signed and unsigned 32-bit keys have identical layout. The specialization
+    // determines the block width, items per lane and scratch requirement.
+    unsafe {
+        launch_kernel_on_stream(
+            func,
+            (len.div_ceil(n * items) as u32, 1, 1),
+            (n as u32, 1, 1),
+            scratch,
+            stream,
+            &mut args,
+        )
+    }
+    .unwrap();
 }

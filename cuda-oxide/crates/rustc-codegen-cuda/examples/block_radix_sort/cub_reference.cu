@@ -2,20 +2,29 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cub/block/block_radix_sort.cuh>
-#include <climits>
+#include <cuda/std/limits>
 
-template <int N>
-__device__ __forceinline__ void sort_block(const int* input, int* output, size_t len) {
-    using Sort = cub::BlockRadixSort<int, N, 1>;
+template <typename T, int N, int Items>
+__device__ __forceinline__ void sort_block(const T* input, T* output, size_t len) {
+    using Sort = cub::BlockRadixSort<T, N, Items>;
     __shared__ typename Sort::TempStorage temp;
-    size_t i = size_t(blockIdx.x) * N + threadIdx.x;
-    int keys[1] = {i < len ? input[i] : INT_MAX};
+    size_t base = (size_t(blockIdx.x) * N + threadIdx.x) * Items;
+    T keys[Items];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i)
+        keys[i] = base + i < len ? input[base+i] : cuda::std::numeric_limits<T>::max();
     Sort(temp).Sort(keys);
-    if (i < len) output[i] = keys[0];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i)
+        if (base + i < len) output[base+i] = keys[i];
 }
-extern "C" __global__ void cub_128(const int* input, int* output, size_t len) {
-    sort_block<128>(input, output, len);
-}
-extern "C" __global__ void cub_256(const int* input, int* output, size_t len) {
-    sort_block<256>(input, output, len);
-}
+#define ENTRY(name, T, N, I) \
+    extern "C" __global__ void cub_##name##_##N##_##I(const T* input, T* output, size_t len) { \
+        sort_block<T, N, I>(input, output, len); \
+    }
+ENTRY(i32, int, 128, 1)
+ENTRY(i32, int, 256, 1)
+ENTRY(i32, int, 128, 2)
+ENTRY(i32, int, 128, 4)
+ENTRY(u32, unsigned, 128, 4)
+ENTRY(u32, unsigned, 256, 2)

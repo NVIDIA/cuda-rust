@@ -163,7 +163,7 @@ fn hash_reference(i: u32, rounds: u32) -> u32 {
     let mut x = i;
     for k in 0..rounds {
         let v = (x ^ k).wrapping_mul(0x9E37_79B1);
-        x = ((v << 13) | (v >> 19)).wrapping_add(k);
+        x = v.rotate_left(13).wrapping_add(k);
     }
     x
 }

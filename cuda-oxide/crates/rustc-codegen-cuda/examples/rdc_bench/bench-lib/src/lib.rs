@@ -25,7 +25,7 @@ use cuda_device::{DisjointSlice, cuda_module, device, kernel, thread};
 #[inline(always)]
 fn mix_body(x: u32, k: u32) -> u32 {
     let v = (x ^ k).wrapping_mul(0x9E37_79B1);
-    ((v << 13) | (v >> 19)).wrapping_add(k)
+    v.rotate_left(13).wrapping_add(k)
 }
 
 /// Integer mix as a `#[device]` function without an inline request.
@@ -78,9 +78,8 @@ pub fn poly_device(x: f32, coeffs: Coeffs) -> f32 {
 /// Each crate that uses an instance emits it. `twice_in_lib` here and
 /// `twice_in_app` in the application both use `gen_twice::<u32>`, so the
 /// program has two equal definitions with one name, and the link must keep
-/// one of them. Never inlined, so that the instance stays a function.
+/// one of them.
 #[device]
-#[inline(never)]
 pub fn gen_twice<T: Copy + core::ops::Add<Output = T>>(a: T) -> T {
     a + a
 }

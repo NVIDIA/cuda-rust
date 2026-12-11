@@ -543,6 +543,9 @@ pub fn compile_translated_module(
         !backend.no_fma,
         backend_selection.intrinsic_backend,
         backend.module_disambiguator,
+        // RDC mode: code of several crates can run in one kernel, so a
+        // static must be one variable for all of them.
+        backend.rdc,
     )?);
 
     let lowered_module_uses_libdevice = module_uses_libdevice(ctx, module);
@@ -709,6 +712,10 @@ pub fn compile_translated_module(
             kind: request.debug_kind,
             function_local_static_placement,
         },
+        // RDC mode on the PTX path: the final link owns the decision to
+        // keep or delete a `#[device]` export. NVVM IR keeps the entries,
+        // because libNVVM has no public symbol list.
+        !backend.rdc || emit_nvvm_ir,
     )?;
     if request.trace.verbose {
         request.trace.emit(format!(

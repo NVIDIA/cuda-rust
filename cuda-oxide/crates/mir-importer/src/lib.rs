@@ -103,6 +103,7 @@ pub mod pipeline;
 pub(crate) mod translator;
 
 pub use cuda_oxide_codegen::__private::{CutlassBackendConfig, DeviceBackend};
+pub use cuda_oxide_codegen::__private::{INTERNALIZE_LIST_ARG, LINK_RECIPE_EXTENSION};
 pub use error::{TranslationErr, TranslationResult};
 pub use pipeline::{
     CollectedFunction, CompilationArtifactKind, CompilationResult, DebugGlobalVariableIdentity,

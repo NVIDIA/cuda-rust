@@ -7699,3 +7699,28 @@ fn setup_prebuilds_lean_proof_library_when_lake_is_available_and_warns_on_failur
 
     fs::remove_dir_all(root).unwrap();
 }
+
+/// `DeviceCodeMode::WholeProgram` reaches the Cargo child process and the
+/// fingerprint's environment snapshot with the same `CUDA_OXIDE_RDC=0`,
+/// and it does not change this process's environment. `Selected` adds
+/// nothing to the command.
+#[test]
+fn whole_program_device_code_is_passed_explicitly() {
+    let key = reserved_oxide_symbols::RDC_ENV;
+    let rdc_of = |cmd: &Command| {
+        cmd.get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+            .map(|(_, value)| value.map(|value| value.to_owned()))
+    };
+
+    let mut cmd = Command::new("cargo");
+    DeviceCodeMode::Selected.apply(&mut cmd);
+    assert_eq!(rdc_of(&cmd), None);
+    DeviceCodeMode::WholeProgram.apply(&mut cmd);
+    assert_eq!(rdc_of(&cmd), Some(Some("0".into())));
+
+    let before = std::env::var_os(key);
+    let snapshot = DeviceCodeMode::WholeProgram.inherited_env();
+    assert_eq!(snapshot.get(key).map(Vec::as_slice), Some(b"0".as_slice()));
+    assert_eq!(std::env::var_os(key), before);
+}

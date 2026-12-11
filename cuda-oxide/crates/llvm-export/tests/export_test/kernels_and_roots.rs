@@ -5,7 +5,7 @@
 
 use llvm_export::{
     export::{
-        DeviceExternDecl, NvvmExportConfig, NvvmIrDialect, PtxExportConfig,
+        DeviceExternDecl, ExportBackendConfig, NvvmExportConfig, NvvmIrDialect, PtxExportConfig,
         export_module_to_string, export_module_to_string_with_config,
         export_module_with_externs_and_roots,
     },
@@ -199,26 +199,26 @@ fn ptx_export_records_kernel_roots_for_internalization() {
     assert_eq!(exported.public_symbols, ["COEFFS", "entry_kernel"]);
 }
 
+/// A module whose only function is the `#[device]` export `name`: an
+/// empty `void` function that no kernel calls.
+fn standalone_device_export_module(ctx: &mut Context, name: &str) -> ModuleOp {
+    let module = ModuleOp::new(ctx, "device_root".try_into().unwrap());
+    let module_block = module_top_block(ctx, &module);
+    let func_ty = FuncType::get(ctx, VoidType::get(ctx).into(), vec![], false);
+    let prefixed_name = format!("{}{name}", reserved_oxide_symbols::LEGACY_DEVICE_PREFIX);
+    let func = FuncOp::new(ctx, prefixed_name.as_str().try_into().unwrap(), func_ty);
+    let entry = func.get_or_create_entry_block(ctx);
+    ReturnOp::new(ctx, None)
+        .get_operation()
+        .insert_at_back(entry, ctx);
+    func.get_operation().insert_at_back(module_block, ctx);
+    module
+}
+
 #[test]
 fn ptx_export_records_standalone_device_function_roots_for_internalization() {
     let mut ctx = Context::new();
-    let module = ModuleOp::new(&mut ctx, "ptx_device_root".try_into().unwrap());
-    let module_block = module_top_block(&mut ctx, &module);
-    let func_ty = FuncType::get(&ctx, VoidType::get(&ctx).into(), vec![], false);
-    let prefixed_name = format!(
-        "{}standalone_export",
-        reserved_oxide_symbols::LEGACY_DEVICE_PREFIX
-    );
-    let func = FuncOp::new(
-        &mut ctx,
-        prefixed_name.as_str().try_into().unwrap(),
-        func_ty,
-    );
-    let entry = func.get_or_create_entry_block(&mut ctx);
-    ReturnOp::new(&mut ctx, None)
-        .get_operation()
-        .insert_at_back(entry, &ctx);
-    func.get_operation().insert_at_back(module_block, &ctx);
+    let module = standalone_device_export_module(&mut ctx, "standalone_export");
 
     let exported = export_module_with_externs_and_roots::<DeviceExternDecl>(
         &ctx,
@@ -232,6 +232,63 @@ fn ptx_export_records_standalone_device_function_roots_for_internalization() {
         exported.llvm_ir.contains(
             "@llvm.used = appending global [1 x ptr] [ptr @standalone_export], section \"llvm.metadata\""
         ),
+        "{}",
+        exported.llvm_ir
+    );
+}
+
+/// PTX export of a module that a later link joins with its callers (RDC
+/// mode): `#[device]` exports stay out of `@llvm.used`.
+struct LinkedLaterConfig;
+
+impl ExportBackendConfig for LinkedLaterConfig {
+    fn datalayout(&self) -> &str {
+        PtxExportConfig.datalayout()
+    }
+
+    fn emit_llvm_used(&self) -> bool {
+        true
+    }
+
+    fn device_exports_in_llvm_used(&self) -> bool {
+        false
+    }
+
+    fn emit_nvvmir_version(&self) -> bool {
+        false
+    }
+
+    fn nvvmir_version(&self) -> [i32; 4] {
+        [0, 0, 0, 0]
+    }
+
+    fn emit_all_kernel_annotations(&self) -> bool {
+        false
+    }
+
+    fn emit_ptx_kernel_keyword(&self) -> bool {
+        true
+    }
+}
+
+/// A module for a later link keeps its `#[device]` export public, so the
+/// crate's own `opt` run keeps it, but does not root it in `@llvm.used`:
+/// the link deletes the export when all its calls are inlined.
+#[test]
+fn device_export_for_a_later_link_is_public_but_not_in_llvm_used() {
+    let mut ctx = Context::new();
+    let module = standalone_device_export_module(&mut ctx, "linked_export");
+
+    let exported = export_module_with_externs_and_roots::<DeviceExternDecl>(
+        &ctx,
+        &module,
+        &[],
+        &LinkedLaterConfig,
+    )
+    .expect("PTX export for a later link succeeds");
+    assert_eq!(exported.public_symbols, ["linked_export"]);
+    assert!(
+        !exported.llvm_ir.contains("@llvm.used"),
         "{}",
         exported.llvm_ir
     );

@@ -129,6 +129,9 @@ pub mod __private {
         ModuleArtifactKind, ModulePipelineOutput, ModulePipelineRequest, OutputFiles,
         PipelineTrace, compile_translated_module,
     };
+    /// Names of the link recipe that the PTX path writes for RDC mode.
+    #[doc(hidden)]
+    pub use crate::ptx::{INTERNALIZE_LIST_ARG, LINK_RECIPE_EXTENSION};
     #[doc(hidden)]
     pub use crate::verify::verify_operation;
     #[doc(hidden)]

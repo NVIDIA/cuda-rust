@@ -145,6 +145,61 @@ fn reject_dropped_debug_info(
     ))
 }
 
+/// File extension of the link recipe that the PTX path writes next to a
+/// module's PTX output in RDC mode (see `write_link_recipe`).
+pub const LINK_RECIPE_EXTENSION: &str = "link-recipe";
+
+/// Argument prefix of `opt`'s list of symbols that stay external. A link
+/// recipe leaves this argument out: the link supplies its own list.
+pub const INTERNALIZE_LIST_ARG: &str = "-internalize-public-api-list=";
+
+/// Write the link recipe of one module next to its PTX output:
+/// `<output stem>.link-recipe`.
+///
+/// RDC mode links the LLVM IR of several crates at the final host link and
+/// then runs `opt` and `llc` once more on the joined module. The recipe
+/// holds what that step needs to repeat this module's own steps exactly:
+///
+/// ```text
+/// ir<TAB>path of the LLVM IR that llc read (after opt, when opt ran)
+/// llvm-link<TAB>path    opt<TAB>path    llc<TAB>path
+/// opt-arg<TAB>one line for each opt argument, without the symbol list
+/// llc-arg<TAB>one line for each llc argument, without input and output
+/// public<TAB>one line for each symbol that must stay external
+/// ```
+///
+/// A failed write is ignored here. The crate then has no recipe, and a
+/// final link that needs this crate's code reports that.
+fn write_link_recipe(
+    ptx_output: &Path,
+    toolchain: &LlvmToolchain,
+    llc_input: &Path,
+    opt_args: &[String],
+    llc_cmd: &std::process::Command,
+    public_symbols: &[String],
+) {
+    let mut recipe = format!("ir\t{}\n", llc_input.display());
+    if let Some(tool) = toolchain.llvm_link.as_ref() {
+        recipe.push_str(&format!("llvm-link\t{}\n", tool.path));
+    }
+    if let Some(tool) = toolchain.opt.as_ref() {
+        recipe.push_str(&format!("opt\t{}\n", tool.path));
+    }
+    recipe.push_str(&format!("llc\t{}\n", toolchain.llc_path));
+    for arg in opt_args {
+        if !arg.starts_with(INTERNALIZE_LIST_ARG) {
+            recipe.push_str(&format!("opt-arg\t{arg}\n"));
+        }
+    }
+    for arg in llc_cmd.get_args() {
+        recipe.push_str(&format!("llc-arg\t{}\n", arg.to_string_lossy()));
+    }
+    for symbol in public_symbols {
+        recipe.push_str(&format!("public\t{symbol}\n"));
+    }
+    let _ = std::fs::write(ptx_output.with_extension(LINK_RECIPE_EXTENSION), recipe);
+}
+
 /// What `opt` must know about the module it optimizes.
 struct OptimizationInput<'a> {
     ll_path: &'a Path,
@@ -827,6 +882,24 @@ fn generate_ptx_impl(
     if linked.is_some() {
         llc_cmd.args(LIBDEVICE_PRECISION_REFLECT_ARGS);
     }
+    // RDC mode: record how this module went from LLVM IR to PTX, so that the
+    // final link of several modules can repeat the same steps.
+    if opts.rdc {
+        let recipe_opt_args = if opts.no_opt || toolchain.opt.is_none() {
+            Vec::new()
+        } else {
+            optimization_args(module.public_symbols, &target.sm(), linked.is_some())?
+        };
+        write_link_recipe(
+            module.output,
+            toolchain,
+            llc_input,
+            &recipe_opt_args,
+            &llc_cmd,
+            module.public_symbols,
+        );
+    }
+
     let result = llc_cmd.arg(llc_input).arg("-o").arg(module.output).output();
 
     match result {

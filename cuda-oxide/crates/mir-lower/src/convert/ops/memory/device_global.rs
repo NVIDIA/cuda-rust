@@ -5,7 +5,7 @@
 
 //! Conversion of `mir.global_alloc` to device globals, including relocated initializers.
 
-use super::common::{anyhow_to_pliron, keyed_global_name};
+use super::common::{anyhow_to_pliron, keyed_global_name, mark_linked_static};
 use crate::context::{DeviceGlobalDeclaration, DeviceGlobalRecord, DeviceGlobalsMap};
 use crate::convert::types::{
     convert_type, llvm_type_size_align, validate_initialized_global_layout,
@@ -269,6 +269,9 @@ fn create_device_global(
     };
     global_op.set_address_space(ctx, spec.addr_space);
     global_op.set_source_global_key(ctx, spec.key);
+    if spec.addr_space != llvm_export::types::address_space::CONSTANT {
+        mark_linked_static(ctx, &global_op, spec.key);
+    }
     if spec.addr_space == llvm_export::types::address_space::CONSTANT {
         // `#[constant]` storage is written by the host after module load. Keep
         // the symbol rooted (`@llvm.used`) even when every read of it is

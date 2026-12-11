@@ -274,8 +274,16 @@ pub fn export_llvm_ir(
     path: &Path,
     target: ExportTarget,
     debug: DebugExport,
+    device_exports_in_llvm_used: bool,
 ) -> Result<llvm_export::export::ExportedModule, PipelineError> {
-    let exported = render_exported_llvm_ir(ctx, module_op_ptr, device_externs, target, debug)?;
+    let exported = render_exported_llvm_ir(
+        ctx,
+        module_op_ptr,
+        device_externs,
+        target,
+        debug,
+        device_exports_in_llvm_used,
+    )?;
 
     std::fs::write(path, &exported.llvm_ir).map_err(|e| PipelineError::Export(e.to_string()))?;
 
@@ -296,7 +304,7 @@ pub fn render_llvm_ir(
     target: ExportTarget,
     debug: DebugExport,
 ) -> Result<String, PipelineError> {
-    render_exported_llvm_ir(ctx, module_op_ptr, device_externs, target, debug)
+    render_exported_llvm_ir(ctx, module_op_ptr, device_externs, target, debug, true)
         .map(|exported| exported.llvm_ir)
 }
 
@@ -306,6 +314,7 @@ fn render_exported_llvm_ir(
     device_externs: &[DeviceExternDecl],
     target: ExportTarget,
     debug: DebugExport,
+    device_exports_in_llvm_used: bool,
 ) -> Result<llvm_export::export::ExportedModule, PipelineError> {
     let module_op = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module_op_ptr, ctx)
         .ok_or_else(|| PipelineError::Export("Not a module op".to_string()))?;
@@ -318,6 +327,7 @@ fn render_exported_llvm_ir(
             device_externs,
             llvm_export::export::NvvmExportConfig::new(dialect),
             debug,
+            device_exports_in_llvm_used,
         ),
         ExportTarget::Ptx(PtxPointerWidth::Short) => export_with(
             ctx,
@@ -325,6 +335,7 @@ fn render_exported_llvm_ir(
             device_externs,
             llvm_export::export::PtxExportConfig,
             debug,
+            device_exports_in_llvm_used,
         ),
         ExportTarget::Ptx(PtxPointerWidth::Wide) => export_with(
             ctx,
@@ -332,6 +343,7 @@ fn render_exported_llvm_ir(
             device_externs,
             llvm_export::export::PtxWideExportConfig,
             debug,
+            device_exports_in_llvm_used,
         ),
     }
 }
@@ -342,12 +354,17 @@ fn export_with<C: ExportBackendConfig>(
     device_externs: &[DeviceExternDecl],
     inner: C,
     debug: DebugExport,
+    device_exports_in_llvm_used: bool,
 ) -> Result<llvm_export::export::ExportedModule, PipelineError> {
     llvm_export::export::export_module_with_externs_and_roots(
         ctx,
         module_op,
         device_externs,
-        &PipelineExportConfig { inner, debug },
+        &PipelineExportConfig {
+            inner,
+            debug,
+            device_exports_in_llvm_used,
+        },
     )
     .map_err(PipelineError::Export)
 }
@@ -355,6 +372,9 @@ fn export_with<C: ExportBackendConfig>(
 struct PipelineExportConfig<C> {
     inner: C,
     debug: DebugExport,
+    /// See [`ExportBackendConfig::device_exports_in_llvm_used`]: false for
+    /// a module of an RDC build on the PTX path, true for all others.
+    device_exports_in_llvm_used: bool,
 }
 
 impl<C: ExportBackendConfig> ExportBackendConfig for PipelineExportConfig<C> {
@@ -364,6 +384,10 @@ impl<C: ExportBackendConfig> ExportBackendConfig for PipelineExportConfig<C> {
 
     fn emit_llvm_used(&self) -> bool {
         self.inner.emit_llvm_used()
+    }
+
+    fn device_exports_in_llvm_used(&self) -> bool {
+        self.device_exports_in_llvm_used
     }
 
     fn emit_nvvmir_version(&self) -> bool {

@@ -1,0 +1,17 @@
+[package]
+name = "rdc_statics"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Standalone workspace, so that the nested statics-lib crate is a member.
+[workspace]
+members = ["statics-lib"]
+
+[dependencies]
+# Library crate that owns the statics and the functions that use them.
+statics-lib = { path = "statics-lib" }
+
+cuda-device = { path = "../../../cuda-device" }
+cuda-host = { path = "../../../cuda-host" }
+cuda-core = { path = "../../../../../cuda-core" }

@@ -2211,6 +2211,7 @@ pub fn translate_body(
     debug_kind: DebugKind,
     debug_source_scopes: Option<&DebugSourceScopeMap>,
     statement_debug_info: Option<&StatementDebugInfoMap>,
+    declaration_only: bool,
 ) -> TranslationResult<Ptr<Operation>> {
     if let Some(statement_debug_info) = statement_debug_info {
         if statement_debug_info.blocks.len() != body.blocks.len() {
@@ -2702,6 +2703,20 @@ pub fn translate_body(
 
     // Get the function body region (region 0)
     let region_ptr = op_ptr.deref(ctx).get_region(0);
+
+    // RDC mode: another crate defines this function, and this module only
+    // declares it. The signature above is all that the declaration needs,
+    // so the body is not translated: one entry block that takes the
+    // parameters and ends in `unreachable` stands in for it. `mir-lower`
+    // drops that block when it emits the declaration.
+    if declaration_only {
+        let entry = BasicBlock::new(ctx, None, arg_types.clone());
+        entry.insert_at_front(region_ptr, ctx);
+        dialect_mir::ops::MirUnreachableOp::new(ctx)
+            .get_operation()
+            .insert_at_back(entry, ctx);
+        return Ok(op_ptr);
+    }
 
     // -------------------------------------------------------------------------
     // PHASE 1: Create all pliron IR blocks
@@ -3214,6 +3229,7 @@ pub fn cuda_oxide_device_generated_kernel(mut wrapped: Wrapper<u16>) -> u32 {
                             kind,
                             Some(&scopes),
                             None,
+                            false,
                         )
                         .unwrap();
                         function.insert_at_back(block, &ctx);

@@ -637,6 +637,47 @@ pub(super) fn apply_codegen_configuration_or_exit(
         });
 }
 
+/// Which device code one crate's artifacts must hold.
+///
+/// `emit-ltoir` and `tilelib` ship the device code of one crate as one
+/// artifact, so that artifact must hold every function it calls. RDC mode
+/// would leave a call to a `#[device]` function of another crate
+/// unresolved, so these commands ask for [`Self::WholeProgram`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCodeMode {
+    /// The mode that `CUDA_OXIDE_RDC` and the host select (whole-program
+    /// by default; RDC with `CUDA_OXIDE_RDC=1` on Linux).
+    Selected,
+    /// Whole-program device code, whatever `CUDA_OXIDE_RDC` says.
+    WholeProgram,
+}
+
+impl DeviceCodeMode {
+    /// Export this mode to the Cargo child process `cmd`.
+    ///
+    /// Call it after the project configuration is applied, so that a
+    /// `CUDA_OXIDE_RDC` entry in `.cargo/cuda-oxide.toml` cannot win.
+    /// [`Self::Selected`] leaves the command as it is.
+    pub(super) fn apply(self, cmd: &mut Command) {
+        if self == Self::WholeProgram {
+            cmd.env(reserved_oxide_symbols::RDC_ENV, "0");
+        }
+    }
+
+    /// The process environment as the Cargo child process will see it.
+    ///
+    /// The codegen fingerprint hashes this snapshot. It must show the same
+    /// `CUDA_OXIDE_RDC` value as the child, or a switch between the modes
+    /// would not rebuild the device code.
+    pub(super) fn inherited_env(self) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut env = inherited_process_env();
+        if self == Self::WholeProgram {
+            env.insert(reserved_oxide_symbols::RDC_ENV.to_string(), b"0".to_vec());
+        }
+        env
+    }
+}
+
 /// Set environment variables for the codegen backend.
 ///
 /// `arch` is an explicit pin (`--arch`); it becomes `CUDA_OXIDE_TARGET`, the

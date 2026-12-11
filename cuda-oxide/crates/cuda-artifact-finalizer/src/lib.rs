@@ -17,6 +17,7 @@ mod nvvm;
 mod options;
 mod provenance;
 mod ptx;
+pub mod rdc_image;
 mod validation;
 
 pub use diagnostics::KernelResourceUsage;

@@ -6,6 +6,7 @@
 //! Host-side loading for embedded device artifact bundles.
 
 use crate::ltoir;
+use cuda_artifact_finalizer::rdc_image::{is_rdc_linked_image_name, rdc_linked_image_members};
 pub use cuda_core::embedded::{
     ArtifactCompileOptions, ArtifactPayloadKind, EmbeddedModule, OwnedArtifactBundle,
     artifact_bundles_from_binary_path, artifact_bundles_from_current_exe,
@@ -65,13 +66,14 @@ pub fn load_embedded_module(
     ctx: &Arc<CudaContext>,
     name: &str,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
-    let bundle = artifact_bundles_from_current_exe()?
-        .into_iter()
+    let bundles = artifact_bundles_from_current_exe()?;
+    let bundle = bundles
+        .iter()
         .find(|bundle| bundle.name == name)
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, &bundle)
+    load_bundle(ctx, linked_image_for(bundle, &bundles))
 }
 
 /// Load a named artifact bundle from the binary containing `anchor`.
@@ -91,13 +93,60 @@ pub fn load_embedded_module_from_anchor(
     name: &str,
     anchor: &u8,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
-    let bundle = artifact_bundles_containing(anchor)?
-        .into_iter()
+    let bundles = artifact_bundles_containing(anchor)?;
+    let bundle = bundles
+        .iter()
         .find(|bundle| bundle.name == name)
         .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, &bundle)
+    load_bundle(ctx, linked_image_for(bundle, &bundles))
+}
+
+/// True if `bundle` is a linked device image and not a crate's own bundle.
+fn is_rdc_linked_image(bundle: &OwnedArtifactBundle) -> bool {
+    is_rdc_linked_image_name(&bundle.name)
+}
+
+/// The bundle to use for `bundle`: the linked image that replaces it, or
+/// `bundle` itself.
+///
+/// ```text
+/// bundle "app"       (PTX, calls helper)   ─┐
+/// bundle "math-lib"  (PTX, defines helper)  ├─► image ":app:math-lib" (complete)
+///                                           ┘      ▲ used for "app"
+/// bundle "other"     (PTX, calls no other crate)   ▲ used for "other": itself
+/// ```
+///
+/// The image is used when it names `bundle` as a member, `bundle` is PTX
+/// or NVVM IR, and the image has every kernel entry of `bundle`. In every
+/// other case `bundle` itself is the answer, as in whole-program mode. A
+/// bundle that is not a member of an image never gets one, also when a
+/// kernel of another crate has the same name.
+fn linked_image_for<'a>(
+    bundle: &'a OwnedArtifactBundle,
+    bundles: &'a [OwnedArtifactBundle],
+) -> &'a OwnedArtifactBundle {
+    if bundle.payload(ArtifactPayloadKind::Ptx).is_none()
+        && bundle.payload(ArtifactPayloadKind::NvvmIr).is_none()
+    {
+        return bundle;
+    }
+    let kernels = |bundle: &'a OwnedArtifactBundle| {
+        bundle
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == ArtifactEntryKind::Kernel)
+            .map(|entry| entry.symbol.as_str())
+    };
+    bundles
+        .iter()
+        .find(|image| {
+            rdc_linked_image_members(&image.name)
+                .is_some_and(|mut members| members.any(|member| member == bundle.name))
+                && kernels(bundle).all(|wanted| kernels(image).any(|symbol| symbol == wanted))
+        })
+        .unwrap_or(bundle)
 }
 
 fn artifact_bundles_containing(
@@ -132,11 +181,23 @@ fn artifact_bundles_containing(
 ///
 /// Bundles with non-PTX payloads (NVVM IR, LTOIR, cubin) are skipped; use
 /// `load_embedded_module` for those.
+///
+/// RDC mode: when the build linked the device code of crates that call
+/// each other, the binary holds each such group as one more bundle, a
+/// linked image. An image takes the place of its member bundles in the
+/// merge; see `without_linked_members`. The image of an NVVM IR build
+/// holds a cubin; the first such image is loaded as it is, which also
+/// gives a module with generic kernels a way to load in such a build.
 pub fn load_all_ptx_bundles_merged(
     ctx: &Arc<CudaContext>,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_from_current_exe()?;
-    let merged = merge_ptx_bundles(&bundles)?;
+    if let Some(image) = bundles.iter().find(|bundle| {
+        is_rdc_linked_image(bundle) && bundle.payload(ArtifactPayloadKind::Cubin).is_some()
+    }) {
+        return load_bundle(ctx, image);
+    }
+    let merged = merge_ptx_bundles(without_linked_members(&bundles))?;
 
     let module = ctx.load_module_from_image(merged.as_bytes())?;
     // Retain the merged module's `.entry` names (a few dozen bytes per
@@ -146,6 +207,28 @@ pub fn load_all_ptx_bundles_merged(
     // opaque "named symbol not found". See `crate::entry_registry`.
     crate::entry_registry::register_merged_module_entries(&module, &merged);
     Ok(module)
+}
+
+/// The bundles of `bundles` that a merged module is made of: each linked
+/// image, and each bundle that is not a member of a linked image.
+///
+/// ```text
+/// "app", "math-lib", image ":app:math-lib", "other"   ->   image, "other"
+/// ```
+///
+/// A linked image already is its members' code in one module. A text
+/// merge of it with a member would define each kernel twice.
+fn without_linked_members(
+    bundles: &[OwnedArtifactBundle],
+) -> impl Iterator<Item = &OwnedArtifactBundle> {
+    let members: std::collections::HashSet<&str> = bundles
+        .iter()
+        .filter_map(|bundle| rdc_linked_image_members(&bundle.name))
+        .flatten()
+        .collect();
+    bundles
+        .iter()
+        .filter(move |bundle| !members.contains(bundle.name.as_str()))
 }
 
 /// Merge the PTX payloads of `bundles`, in iteration order, into one PTX
@@ -167,6 +250,7 @@ pub fn merge_ptx_bundles<'a>(
     // labels, and coalesced DWARF `.section` blocks distinct in the merged module.
     let mut file_index_offset = 0;
     let mut seen_functions = std::collections::HashSet::new();
+    let mut seen_weak_variables = std::collections::HashSet::new();
     let mut section_order: Vec<String> = Vec::new();
     let mut section_bodies: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
@@ -195,6 +279,7 @@ pub fn merge_ptx_bundles<'a>(
                 reason,
             })?;
             file_index_offset = file_index_offset.max(max_file_index);
+            let body = without_repeated_weak_variables(&body, &mut seen_weak_variables);
             merged.push_str(&body);
             if !body.ends_with('\n') {
                 merged.push('\n');
@@ -252,6 +337,55 @@ pub fn merge_ptx_bundles<'a>(
     }
 
     Ok(merged)
+}
+
+/// PTX text `body` without the weak variable definitions whose name is
+/// already in `seen`; the names that `body` defines are added to `seen`.
+///
+/// In RDC mode a Rust `static` is a weak definition with one name in every
+/// crate that uses it (`.weak .global`, `.weak .shared`). A link keeps one
+/// of them. A merge of PTX text must do the same, because the assembler
+/// refuses the second definition of a variable in one module:
+///
+/// ```text
+/// bundle A: .weak .shared .align 4 .b8 __shared_mem_1f[16];   kept
+/// bundle B: .weak .shared .align 4 .b8 __shared_mem_1f[16];   dropped
+/// ```
+fn without_repeated_weak_variables(
+    body: &str,
+    seen: &mut std::collections::HashSet<String>,
+) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        if let Some(name) = weak_variable_name(line)
+            && !seen.insert(name.to_string())
+        {
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// The name of the variable that a PTX line defines as weak, or `None` for
+/// every other line.
+///
+/// ```text
+/// .weak .global .align 4 .b8 NAME[4] = {1, 0, 0, 0};
+/// .weak .shared .align 16 .b8 NAME[64];
+/// ```
+///
+/// The name is the first word after the storage class that is not a
+/// directive (`.align`, the type) or the alignment number.
+fn weak_variable_name(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix(".weak .global ")
+        .or_else(|| line.strip_prefix(".weak .shared "))?;
+    let word = rest
+        .split_whitespace()
+        .find(|word| !word.starts_with('.') && !word.starts_with(|c: char| c.is_ascii_digit()))?;
+    let end = word.find(['[', ';', '=']).unwrap_or(word.len());
+    Some(&word[..end])
 }
 
 /// Single-bundle test wrapper around [`prepare_bundle_body_with_functions`]
@@ -601,11 +735,23 @@ fn load_bundle(
     ctx: &Arc<CudaContext>,
     bundle: &OwnedArtifactBundle,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
+    // A linked image of an NVVM IR build can hold a cubin for its own
+    // target and PTX for a newer GPU. The cubin runs only on its target,
+    // so the route decides, as for an NVVM IR payload below.
+    let ptx = bundle.payload(ArtifactPayloadKind::Ptx);
     if let Some(cubin) = bundle.payload(ArtifactPayloadKind::Cubin) {
-        return Ok(ctx.load_module_from_image(cubin)?);
+        if ptx.is_some() {
+            let emitted = target_arch_for_bundle(bundle)?;
+            let execution = ltoir::execution_arch_for_context(ctx)?;
+            if ltoir::execution_route(&emitted, &execution)? == ltoir::ExecutionRoute::Cubin {
+                return Ok(ctx.load_module_from_image(cubin)?);
+            }
+        } else {
+            return Ok(ctx.load_module_from_image(cubin)?);
+        }
     }
 
-    if let Some(ptx) = bundle.payload(ArtifactPayloadKind::Ptx) {
+    if let Some(ptx) = ptx {
         return Ok(ctx.load_module_from_image(ptx)?);
     }
 
@@ -704,6 +850,32 @@ mod tests {
         }
     }
 
+    /// A weak variable that two bundles define stays once in merged PTX
+    /// text; other lines, and a weak function, are not touched.
+    #[test]
+    fn merged_text_keeps_one_definition_of_a_weak_variable() {
+        let first = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
+                     .weak .global .align 4 .b8 __device_global_2a[4] = {1, 0, 0, 0};\n\
+                     .weak .func helper()\n";
+        let second = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
+                      .weak .global .align 8 .u64 other;\n\
+                      .weak .func helper()\n";
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(without_repeated_weak_variables(first, &mut seen), first);
+        assert_eq!(
+            without_repeated_weak_variables(second, &mut seen),
+            ".weak .global .align 8 .u64 other;\n.weak .func helper()\n"
+        );
+        assert_eq!(
+            weak_variable_name(".weak .global .align 4 .u32 COUNT = 5;"),
+            Some("COUNT")
+        );
+        assert_eq!(
+            weak_variable_name(".visible .global .align 4 .u32 COUNT;"),
+            None
+        );
+    }
+
     #[test]
     fn target_arch_uses_bundle_sm_target() {
         assert_eq!(
@@ -727,6 +899,43 @@ mod tests {
             }],
             entries: Vec::new(),
         }
+    }
+
+    /// A PTX bundle with the kernel entries `kernels`.
+    fn ptx_bundle_with_kernels(name: &str, kernels: &[&str]) -> OwnedArtifactBundle {
+        let mut bundle = ptx_bundle(name, ".version 8.5\n");
+        bundle.entries = kernels
+            .iter()
+            .map(|kernel| oxide_artifacts::OwnedArtifactEntry {
+                symbol: kernel.to_string(),
+                kind: ArtifactEntryKind::Kernel,
+                metadata: None,
+            })
+            .collect();
+        bundle
+    }
+
+    /// A member of a linked image resolves to the image. A crate that is
+    /// not a member keeps its own bundle, also when its kernel has the
+    /// name of a kernel in the image.
+    #[test]
+    fn linked_image_is_used_only_for_its_members() {
+        use cuda_artifact_finalizer::rdc_image::rdc_linked_image_name;
+        let image_name = rdc_linked_image_name(["app", "math-lib"]);
+        let bundles = [
+            ptx_bundle_with_kernels("app", &["run"]),
+            ptx_bundle_with_kernels("math-lib", &[]),
+            ptx_bundle_with_kernels("other", &["run"]),
+            ptx_bundle_with_kernels(&image_name, &["run"]),
+        ];
+
+        assert_eq!(linked_image_for(&bundles[0], &bundles).name, image_name);
+        assert_eq!(linked_image_for(&bundles[1], &bundles).name, image_name);
+        assert_eq!(linked_image_for(&bundles[2], &bundles).name, "other");
+        let merged: Vec<&str> = without_linked_members(&bundles)
+            .map(|bundle| bundle.name.as_str())
+            .collect();
+        assert_eq!(merged, ["other", image_name.as_str()]);
     }
 
     /// The merge is order-explicit: exactly one header set (the first PTX

@@ -365,6 +365,10 @@ pub struct DeviceCodegenConfig {
     pub dump_mir_dialect: bool,
     /// Dump the LLVM dialect module during compilation.
     pub dump_llvm_dialect: bool,
+    /// True in RDC mode: the collector has marked each function that
+    /// another crate owns, and the PTX path writes a link recipe for the
+    /// final host link. False is whole-program mode.
+    pub rdc: bool,
 }
 
 impl Default for DeviceCodegenConfig {
@@ -379,6 +383,7 @@ impl Default for DeviceCodegenConfig {
             dump_rustc_mir: false,
             dump_mir_dialect: false,
             dump_llvm_dialect: false,
+            rdc: false,
         }
     }
 }
@@ -962,6 +967,8 @@ pub fn generate_device_code<'tcx>(
         .iter()
         .map(|f| (f.export_name.clone(), f.is_kernel))
         .collect();
+    // Copied out because the stable_mir closure cannot borrow `config`.
+    let rdc = config.rdc;
     let debug_scope_maps: Vec<_> = functions
         .iter()
         .map(|f| build_debug_source_scope_map(tcx, f))
@@ -1225,6 +1232,7 @@ pub fn generate_device_code<'tcx>(
                         debug_source_scopes: Some(debug_source_scopes.clone()),
                         statement_debug_info,
                         inline: *inline,
+                        linkage: func.linkage,
                     })
                 },
             )
@@ -1282,6 +1290,7 @@ pub fn generate_device_code<'tcx>(
             debug_global_variables,
             allow_fma_contraction,
             module_disambiguator,
+            rdc,
         };
 
         // Resolve the lang-item DefIds the type translator compares

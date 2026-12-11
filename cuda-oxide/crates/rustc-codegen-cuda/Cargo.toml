@@ -31,7 +31,11 @@ dialect-nvvm = { path = "../dialect-nvvm" }
 reserved-oxide-symbols = { path = "../reserved-oxide-symbols" }
 # `#[tile_export]` descriptions, read back out of the metadata functions' MIR.
 oxide-tile-export = { path = "../oxide-tile-export" }
-oxide-artifacts = { version = "0.2.1", features = ["object-write"] }
+oxide-artifacts = { version = "0.2.1", features = ["object-write", "object-read"] }
+# RDC mode: writes the object that carries a crate's LLVM IR, and reads those
+# objects back out of rlib archives at the final host link. Same version as
+# oxide-artifacts uses.
+object = { version = "0.36", default-features = false, features = ["write", "read", "archive", "std"] }
 # Shared driver-independent libNVVM + nvJitLink finalization policy. This
 # crate loads CUDA compiler libraries at run time and never links libcuda.
 cuda-artifact-finalizer = { path = "../cuda-artifact-finalizer" }

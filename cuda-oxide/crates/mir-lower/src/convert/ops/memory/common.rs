@@ -39,13 +39,47 @@ pub(super) fn counter_named_global(ctx: &Context, family: &str, index: usize) ->
 /// between versions, because the name ends up in committed PTX. A
 /// module-local counter never reaches sixteen digits, so the keyed and
 /// counter forms cannot clash.
+///
+/// A linked static (see [`is_linked_static`]) leaves the module
+/// disambiguator out: every crate must compute the same name for it.
 pub(super) fn keyed_global_name(ctx: &Context, family: &str, key: &str) -> String {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let hash = key.bytes().fold(FNV_OFFSET_BASIS, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
     });
+    if is_linked_static(ctx, key) {
+        return format!("{family}_{hash:016x}");
+    }
     crate::context::module_namespaced_symbol(ctx, family, &format!("{hash:016x}"))
+}
+
+/// True if the global with deduplication key `key` is a Rust `static` whose
+/// generated name must be the same in every crate (RDC mode, see
+/// [`crate::LoweringOptions::link_statics`]).
+///
+/// Only a static that rustc names qualifies. Its key holds rustc's symbol
+/// name, which is the same in every crate. A static with a user-chosen name
+/// (`#[no_mangle]`) keeps that name and needs no generated one. A promoted
+/// constant or a keyless allocation is private to its module.
+pub(super) fn is_linked_static(ctx: &Context, key: &str) -> bool {
+    crate::context::lowering_options(ctx).link_statics
+        && dialect_mir::ops::rust_static_symbol_from_global_key(key).is_some()
+        && dialect_mir::ops::exported_rust_static_symbol_from_global_key(key).is_none()
+}
+
+/// Give `global` weak linkage when it is a Rust `static` in RDC mode, with
+/// a generated or a user-chosen name. Each crate that uses the static emits
+/// the same definition, and the device link keeps one of them.
+pub(super) fn mark_linked_static(ctx: &Context, global: &llvm_export::ops::GlobalOp, key: &str) {
+    if crate::context::lowering_options(ctx).link_statics
+        && dialect_mir::ops::rust_static_symbol_from_global_key(key).is_some()
+    {
+        global.set_attr_llvm_global_linkage(
+            ctx,
+            llvm_export::attributes::LinkageAttr::WeakODRLinkage,
+        );
+    }
 }
 
 pub(super) fn anyhow_to_pliron(e: anyhow::Error) -> pliron::result::Error {

@@ -30,6 +30,46 @@ pub(super) fn touch_main_rs(example_dir: &Path) {
     }
 }
 
+/// Touch the sources that `cargo oxide run` and `build` must recompile.
+///
+/// The project's own `src/main.rs` and `src/lib.rs` are always touched: the
+/// command has just deleted the project's generated files, and the backend
+/// must write them again.
+///
+/// ```text
+/// whole-program mode   also touch every nested crate (as before)
+/// RDC mode             leave nested crates to Cargo
+/// ```
+///
+/// In RDC mode a nested crate's device code lives in its rlib, and the final
+/// link reads it from there. A forced rebuild of the library on every call
+/// would redo exactly the work that RDC saves. Cargo still rebuilds the
+/// library when its sources or the device settings change: the CUDA macros
+/// record the settings fingerprint as an input of each crate with device code.
+pub(super) fn touch_project_sources(
+    ctx: &Context,
+    example_dir: &Path,
+    device_code: DeviceCodeMode,
+) {
+    if device_code == DeviceCodeMode::Selected && rdc_mode_selected(ctx) {
+        for rel in ["src/main.rs", "src/lib.rs"] {
+            touch_source_file(&example_dir.join(rel));
+        }
+    } else {
+        touch_main_rs(example_dir);
+    }
+}
+
+/// True if this run builds in RDC mode: a Linux host, and `CUDA_OXIDE_RDC`
+/// (process environment or `.cargo/cuda-oxide.toml`) is `1`. The backend
+/// applies the same rule; see `CudaCodegenConfig::rdc_for`.
+fn rdc_mode_selected(ctx: &Context) -> bool {
+    cfg!(target_os = "linux")
+        && reserved_oxide_symbols::rdc_requested(
+            inherited_or_configured_env(ctx, reserved_oxide_symbols::RDC_ENV).as_deref(),
+        )
+}
+
 pub(super) fn touch_source_file(path: &Path) {
     if path.exists()
         && let Ok(content) = std::fs::read(path)

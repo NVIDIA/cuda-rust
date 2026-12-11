@@ -674,6 +674,7 @@ fn adding_a_kernel_leaves_other_kernels_globals_unchanged() {
             module_ptr,
             crate::LoweringOptions {
                 module_disambiguator: Some(0x00c0_ffee),
+                link_statics: false,
                 ..Default::default()
             },
         )
@@ -729,6 +730,7 @@ fn module_disambiguator_separates_keyed_globals_across_modules() {
             module_ptr,
             crate::LoweringOptions {
                 module_disambiguator: disambiguator,
+                link_statics: false,
                 ..Default::default()
             },
         )
@@ -793,6 +795,80 @@ fn module_disambiguator_separates_keyed_globals_across_modules() {
             .any(|n| n == "__dynamic_smem_kernel_func"),
         "expected the undecorated dynamic pool (got {undecorated:?})"
     );
+}
+
+/// RDC mode: code of two crates can run in one kernel, so a Rust `static`
+/// must be one variable for both. With `link_statics`, its name leaves the
+/// crate disambiguator out and its definition is weak, so two crates emit
+/// the same definition and the device link keeps one. A global that is not
+/// a Rust static (here: a keyed allocation without the static key tag)
+/// stays private to its crate.
+#[test]
+fn link_statics_gives_rust_statics_one_weak_definition_across_modules() {
+    let shared_static = dialect_mir::ops::encode_rust_static_global_key("_RNvCs0_3lib4TILE");
+    let global_static = dialect_mir::ops::encode_rust_static_global_key("_RNvCs0_3lib7COUNTER");
+    let lower = |disambiguator: u64, link_statics: bool| -> Vec<String> {
+        let mut ctx = make_ctx();
+        let (module_ptr, block) = build_kernel(&mut ctx, vec![], vec![]);
+        append_shared_alloc(&mut ctx, block, &shared_static, 64);
+        append_shared_alloc(&mut ctx, block, "not_a_rust_static", 32);
+        append_global_alloc(&mut ctx, block, &global_static, false);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm_with_options(
+            &mut ctx,
+            module_ptr,
+            crate::LoweringOptions {
+                module_disambiguator: Some(disambiguator),
+                link_statics,
+                ..Default::default()
+            },
+        )
+        .expect("lowering failed");
+        let module = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module_ptr, &ctx)
+            .expect("module op");
+        llvm_export::export::export_module_to_string(&ctx, &module)
+            .expect("export")
+            .lines()
+            .filter(|line| line.starts_with("@__"))
+            .map(str::to_string)
+            .collect()
+    };
+    let weak = |lines: &[String]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| line.contains(" = weak_odr "))
+            .cloned()
+            .collect()
+    };
+
+    let crate_a = lower(0x00c0_ffee, true);
+    let crate_b = lower(0xdead_beef, true);
+    // Both statics are weak, and both crates emit the same two lines.
+    assert_eq!(weak(&crate_a).len(), 2, "{crate_a:?}");
+    assert_eq!(weak(&crate_a), weak(&crate_b));
+    for line in weak(&crate_a) {
+        assert!(
+            !line.contains("0000000000c0ffee"),
+            "a linked static must not carry the crate disambiguator: {line}"
+        );
+    }
+    // The other global keeps its crate disambiguator and is not weak.
+    assert!(
+        crate_a
+            .iter()
+            .any(|line| line.starts_with("@__shared_mem_0000000000c0ffee_")
+                && !line.contains("weak_odr")),
+        "{crate_a:?}"
+    );
+
+    // Whole-program mode: nothing is weak, and no name is shared.
+    let plain_a = lower(0x00c0_ffee, false);
+    let plain_b = lower(0xdead_beef, false);
+    assert!(weak(&plain_a).is_empty(), "{plain_a:?}");
+    for line in &plain_a {
+        assert!(!plain_b.contains(line), "{line} repeats across crates");
+    }
 }
 
 /// Symbol names of every global in the lowered module.

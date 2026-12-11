@@ -203,6 +203,26 @@ pub struct LoweringOptions {
     /// `StableCrateId` hash. `None` leaves the family directly followed by
     /// its suffix (`__shared_mem_<hash>`), for output that is never merged.
     pub module_disambiguator: Option<u64>,
+    /// RDC mode: give each Rust `static` one name and one storage across all
+    /// crates of a program.
+    ///
+    /// The module disambiguator above makes every crate's copy of a static a
+    /// separate variable. That is correct while each crate's PTX holds all
+    /// the code of its kernels. In RDC mode one kernel runs code of several
+    /// modules: a `#[device]` function compiled in its own crate and a
+    /// private copy of a generic function compiled in the user crate can
+    /// both use one static. With this option the static's generated name
+    /// leaves the disambiguator out and its definition is weak, so the
+    /// device link joins the copies to one variable:
+    ///
+    /// ```text
+    /// off: __device_global_<crate id>_<hash>   one variable for each crate
+    /// on:  __device_global_<hash>, weak_odr    one variable for the program
+    /// ```
+    ///
+    /// Compiler-made globals (promoted constants, keyless shared arrays, the
+    /// dynamic shared-memory pool) keep the disambiguator.
+    pub link_statics: bool,
 }
 
 impl Default for LoweringOptions {
@@ -211,6 +231,7 @@ impl Default for LoweringOptions {
             allow_fma_contraction: true,
             intrinsic_backend: IntrinsicBackend::LlvmNvptx,
             module_disambiguator: None,
+            link_statics: false,
         }
     }
 }

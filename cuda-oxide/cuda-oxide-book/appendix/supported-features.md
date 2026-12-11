@@ -217,7 +217,7 @@ See `promoted_ref_return`.
 | Feature | Status | Description |
 |:--------|:-------|:------------|
 | Unified Single-Source Compilation | **Full** | Host and device code in the same file. Custom rustc codegen backend intercepts codegen. No `#[cfg]` needed. |
-| PTX Output | **Full** | Default output: Rust MIR → `dialect-mir` → `mem2reg` → annotated loop unroll → LLVM dialect → LLVM IR → `llc` → PTX. Targets sm_80 through sm_100a. |
+| PTX Output | **Full** | Default output: Rust MIR → `dialect-mir` → `mem2reg` → annotated loop unroll → LLVM dialect → LLVM IR → `llc` → PTX. Targets `sm_75` through `sm_121`, including their `a` and `f` variants; CUDA 13 `ptxas` does not accept `sm_70`. Targets with a PTX 9.0 floor (`sm_88`, `sm_110`, `sm_110a`, `sm_110f`) need LLVM 22 or newer. Rubin (`sm_107`) builds through NVVM IR instead. |
 | NVVM IR Output | **Full** | Selects LLVM 7 typed-pointer syntax for pre-Blackwell GPUs and opaque-pointer syntax for Blackwell and newer GPUs. The generated module is verified by libNVVM, and unsupported legacy operations produce a compile error. |
 | LTOIR Linking | **Full** | Device-side LTO via libNVVM and nvJitLink. |
 | Float Math Intrinsics (libdevice) | **Full** | Rust `f32`/`f64` math methods (`sin`, `cos`, `exp`, `pow`, `sqrt`, ...) and intercepted `libm::*` calls lower to CUDA libdevice (`__nv_*`) on pre-Blackwell and Blackwell GPUs; cuda-oxide selects the matching NVVM IR syntax automatically. Because libdevice uses its own polynomial approximations, results can differ by a few ULPs from host `glibc` or pure-Rust `libm`; do not rely on them when bit-for-bit host agreement is required. On Blackwell, the runtime can also JIT PTX produced from a standard pre-Blackwell target such as `sm_86`. |

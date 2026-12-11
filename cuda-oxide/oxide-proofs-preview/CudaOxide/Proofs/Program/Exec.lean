@@ -187,7 +187,9 @@ def symEvalRhsRaw (f : MirFunc) (sregs : SymRegList) : Rhs → SymVal
             match op with
             | .add => .bool (.cmp .le (.const (2 ^ w)) (.binOp .add 0 wa wb))
             | .sub => .bool (.cmp .lt wa wb)
-            | .mul => .bool (.cmp .le (.const (2 ^ w)) (.binOp .mul 0 wa wb))
+            | .mul =>
+                if b == .const 1 then .bool (.lit false)
+                else .bool (.cmp .le (.const (2 ^ w)) (.binOp .mul 0 wa wb))
             | _ => .bool (.lit true)
         | _, _ => .unk
   | .notBool src =>
@@ -349,7 +351,22 @@ theorem symEvalRhs_correct (f : MirFunc) (env : InputEnv) (t : ThreadCtx)
       | succ w' =>
           cases hsl : sregs.getVar l <;> cases hsr : sregs.getVar r <;>
             simp [hsl, hsr, SymVal.matchesVal] at hl hr ⊢
-          cases op <;> simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval, SymInt.eval, evalCmpOp, evalBinOp, wordMod] <;> rfl
+          rename_i b a
+          cases op with
+          | add =>
+              simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval, SymInt.eval,
+                evalCmpOp, wordMod] <;> rfl
+          | sub =>
+              simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval, SymInt.eval,
+                evalCmpOp, wordMod] <;> rfl
+          | mul =>
+              by_cases hb : a = .const 1
+              · subst a
+                simp [evalRhs, evalCheckedOvf_mul_one, hl, hr, SymBool.eval, SymInt.eval]
+              · simp [hb, evalRhs, evalCheckedOvf, hl, hr,
+                  SymBool.eval, SymInt.eval, evalCmpOp, evalBinOp, wordMod] <;> rfl
+          | div | rem | bitAnd | bitOr | bitXor | shl | shr =>
+              simp [evalRhs, evalCheckedOvf, hl, hr, SymBool.eval] <;> rfl
   | notBool src =>
       have hs := hmatch src
       dsimp only [symEvalRhsRaw]

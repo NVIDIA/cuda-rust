@@ -1291,16 +1291,26 @@ pub fn collect_device_functions<'tcx>(
                     eprintln!("[collector] Found kernel: {} -> {}", name, export_name);
                 }
 
-                kernel_roots.push((export_name, tcx.symbol_name(*instance).name, *instance));
+                let fqdn = collector.fqdn(*instance);
+                kernel_roots.push((
+                    base_name,
+                    fqdn,
+                    export_name,
+                    tcx.symbol_name(*instance).name,
+                    *instance,
+                ));
             }
         }
     }
 
     // CGU iteration order can change with -C metadata. Seed the worklist in
-    // export order so those changes don't reorder the device module. Break
-    // ties with the same symbol that add_root uses to identify instances.
-    kernel_roots.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    for (export_name, _, instance) in kernel_roots {
+    // name order so those changes don't reorder the device module. Sort by
+    // base name, then by the path with its generic arguments: a generic
+    // kernel's export name ends in a type hash, which itself changes with
+    // -C metadata. Break ties with the symbol add_root uses to identify
+    // instances.
+    kernel_roots.sort_unstable_by(|a, b| (&a.0, &a.1, a.3).cmp(&(&b.0, &b.1, b.3)));
+    for (_, _, export_name, _, instance) in kernel_roots {
         collector.add_root(instance, true, export_name);
     }
 
@@ -3247,15 +3257,15 @@ mod tests {
     };
     use rustc_middle::mir::BasicBlock;
 
-    /// Roots collected from an in-memory crate of empty `pub fn`s, one per
-    /// `(prefix, name)`, compiled once per `-C metadata` value. Collection stops
-    /// before host code generation, so the test needs no output files.
-    fn collected_roots(functions: &[(&str, &str)]) -> [Vec<String>; 2] {
+    /// The collected functions of an in-memory crate, compiled once per
+    /// `-C metadata` value, as `(export name, generic arguments)`. Collection
+    /// stops before host code generation, so the test needs no output files.
+    fn collected(source: &str) -> [Vec<(String, String)>; 2] {
         use rustc_driver::{Callbacks, Compilation};
         use rustc_interface::interface::{Compiler, Config};
         use rustc_session::config::Input;
 
-        struct Collect(String, Vec<String>);
+        struct Collect(String, Vec<(String, String)>);
 
         impl Callbacks for Collect {
             fn config(&mut self, config: &mut Config) {
@@ -3275,19 +3285,14 @@ mod tests {
                 self.1 = result
                     .functions
                     .into_iter()
-                    .map(|f| f.export_name)
+                    .map(|f| (f.export_name, format!("{:?}", f.instance.args)))
                     .collect();
                 Compilation::Stop
             }
         }
 
-        let source = functions
-            .iter()
-            .map(|(prefix, name)| format!("pub fn {prefix}{name}() {{}}"))
-            .collect::<Vec<_>>()
-            .join("\n");
         ["a", "b"].map(|metadata| {
-            let mut collect = Collect(source.clone(), Vec::new());
+            let mut collect = Collect(source.to_string(), Vec::new());
             let args = [
                 "rustc".into(),
                 "--crate-type=lib".into(),
@@ -3300,6 +3305,17 @@ mod tests {
         })
     }
 
+    /// Export names of the roots of a crate of empty `pub fn`s, one per
+    /// `(prefix, name)`, compiled once per `-C metadata` value.
+    fn collected_roots(functions: &[(&str, &str)]) -> [Vec<String>; 2] {
+        let source = functions
+            .iter()
+            .map(|(prefix, name)| format!("pub fn {prefix}{name}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        collected(&source).map(|roots| roots.into_iter().map(|(name, _)| name).collect())
+    }
+
     /// Changing crate metadata can reorder rustc's mono items. Both compilations
     /// must visit the same kernel roots in PTX export order.
     #[test]
@@ -3309,6 +3325,31 @@ mod tests {
             collected_roots(&kernels),
             [["alpha", "beta", "delta", "gamma"]; 2]
         );
+    }
+
+    /// A generic kernel's export name ends in a type hash that changes with
+    /// crate metadata, so its instances are ordered by their generic
+    /// arguments instead: the same order under both metadata values.
+    #[test]
+    fn generic_kernel_roots_follow_argument_order() {
+        let source = format!(
+            "pub fn {KERNEL_PREFIX}scale<T>() {{}}\n\
+             pub fn instances() {{ {} }}",
+            ["u8", "i64", "u32", "i16", "f32", "u16"]
+                .map(|ty| format!("{KERNEL_PREFIX}scale::<{ty}>();"))
+                .join(" ")
+        );
+        let [a, b] = collected(&source).map(|roots| {
+            roots
+                .into_iter()
+                .map(|(name, args)| {
+                    assert!(name.starts_with("scale_TID_"), "{name}");
+                    args
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(a, ["[f32]", "[i16]", "[i64]", "[u16]", "[u32]", "[u8]"]);
+        assert_eq!(a, b);
     }
 
     /// `#[device(export)]` functions are roots beside kernels, ordered by name

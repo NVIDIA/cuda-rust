@@ -646,7 +646,7 @@ pub(super) fn apply_codegen_configuration_or_exit(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceCodeMode {
     /// The mode that `CUDA_OXIDE_RDC` and the host select (whole-program
-    /// by default; RDC with `CUDA_OXIDE_RDC=1` on Linux).
+    /// by default; RDC with `CUDA_OXIDE_RDC=rdc` or `rdc-fatlto` on Linux).
     Selected,
     /// Whole-program device code, whatever `CUDA_OXIDE_RDC` says.
     WholeProgram,

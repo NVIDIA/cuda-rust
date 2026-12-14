@@ -127,14 +127,15 @@ NO_LAUNCH_EXAMPLES=(wgmma_mma_bf16)
 # afterwards purely to produce the artifacts the shape check reads.
 NO_OPT_SHAPE_EXAMPLES=(const_bool_dead_branch)
 
-# Examples that exist to test RDC mode (`CUDA_OXIDE_RDC=1`): each one has a
+# Examples that exist to test RDC mode (`CUDA_OXIDE_RDC`): each one has a
 # kernel crate that calls `#[device]` functions of a library crate. RDC mode
 # is opt-in, so the ordinary run above covers whole-program mode only. These
-# get one more run with the same flags in RDC mode: each crate emits its own
-# device code, and the final host link joins the two crates.
+# get two more runs with the same flags, one in each RDC mode (`rdc`, then
+# `rdc-fatlto`): each crate emits its own device code, and the final host
+# link joins the two crates.
 RDC_EXAMPLES=(rdc_bench rdc_groups rdc_statics)
 
-# RDC examples that get a third run: RDC mode with
+# RDC examples that get one more run: `rdc-fatlto` mode with
 # `CUDA_OXIDE_DEVICE_CODEGEN_CRATE=<example>` (what `cargo oxide build
 # --device-codegen-crate` sets). The library then emits no device code, so
 # the kernel crate must compile the library's `#[device]` functions itself,
@@ -2387,11 +2388,21 @@ run_cargo() {
         if [[ ${CARGO_EC} -eq 0 && "${ex}" == "${rdc_example}" ]]; then
             # See RDC_EXAMPLES. A failed build or a failed run of the program
             # gives a non-zero exit code, which fails the example.
-            printf '== RDC mode ==\n' >>"${log}"
-            CUDA_OXIDE_RDC=1 cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            # First `rdc`: the final link joins the crates and runs no
+            # `opt`. The shape check, where an example has one, runs on that
+            # image here, because the `rdc-fatlto` run below replaces it.
+            printf '== RDC mode (rdc) ==\n' >>"${log}"
+            CUDA_OXIDE_RDC=rdc cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            if [[ ${CARGO_EC} -eq 0 && -f "${shape_check}" ]]; then
+                CUDA_OXIDE_BUILD_LOG="${log}" bash "${shape_check}" >>"${log}" 2>&1 || CARGO_EC=1
+            fi
+            if [[ ${CARGO_EC} -eq 0 ]]; then
+                printf '== RDC mode (rdc-fatlto) ==\n' >>"${log}"
+                CUDA_OXIDE_RDC=rdc-fatlto cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            fi
             if [[ ${CARGO_EC} -eq 0 && " ${RDC_SELECTED_CRATE_EXAMPLES[*]} " == *" ${ex} "* ]]; then
-                printf '== RDC mode, device code only from %s ==\n' "${ex}" >>"${log}"
-                CUDA_OXIDE_RDC=1 CUDA_OXIDE_DEVICE_CODEGEN_CRATE="${ex}" \
+                printf '== RDC mode (rdc-fatlto), device code only from %s ==\n' "${ex}" >>"${log}"
+                CUDA_OXIDE_RDC=rdc-fatlto CUDA_OXIDE_DEVICE_CODEGEN_CRATE="${ex}" \
                     cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
             fi
             if [[ ${CARGO_EC} -ne 0 ]]; then

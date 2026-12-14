@@ -388,9 +388,21 @@ covered in [The MIR Importer](mir-importer.md).
 
 In RDC mode each crate emits device code for its own `#[device]` functions
 and kernels once, and the final host link joins the crates that call each
-other. `CUDA_OXIDE_RDC=1` selects it, on Linux hosts, for PTX output and for
+other. `CUDA_OXIDE_RDC` selects it, on Linux hosts, for PTX output and for
 NVVM IR output. The default is whole-program mode, where every crate
 compiles all device code it reaches again, as described above.
+
+The value selects what the final link does with the joined code:
+
+| `CUDA_OXIDE_RDC`    | Mode         | Final link of a PTX build                                           |
+| :------------------ | :----------- | :------------------------------------------------------------------ |
+| `rdc`               | `rdc`        | `llvm-link` -> `llc`. A call into another crate stays a call.       |
+| `rdc-fatlto` or `1` | `rdc-fatlto` | `llvm-link` -> `opt` -> `llc`. `opt` can inline across the crates.  |
+
+The diagram and the text below describe `rdc-fatlto`. `rdc` differs only in
+the missing `opt` step: the linked image keeps every `#[device]` function,
+and none of them is inlined into a kernel of another crate. With
+`--emit-nvvm-ir` both values give the same LTOIR link.
 
 ```text
  crate A (library)                 crate B (kernels)               final host link
@@ -479,7 +491,7 @@ quiet, production-oriented build.
 | `CUDA_OXIDE_PTX_DIR`        | Override the output directory for `.ptx` files (default: next to the host binary)      |
 | `CUDA_OXIDE_TARGET`         | Override the GPU target architecture (e.g., `sm_90a` for Hopper)                       |
 | `CUDA_OXIDE_SHOW_RUSTC_MIR` | Dump the raw rustc MIR before translation to pliron (useful for debugging import bugs) |
-| `CUDA_OXIDE_RDC`            | `1` turns RDC mode on (default: whole-program mode); see "RDC Mode"                     |
+| `CUDA_OXIDE_RDC`            | `rdc` or `rdc-fatlto` (also `1`) turns RDC mode on (default: whole-program mode); see "RDC Mode" |
 
 These are intentionally environment variables rather than command-line flags.
 The codegen backend receives very limited information from rustc's argument

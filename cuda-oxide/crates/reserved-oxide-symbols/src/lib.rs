@@ -82,18 +82,42 @@ pub const NO_SHORT_PTR_ENV: &str = "CUDA_OXIDE_NO_SHORT_PTR";
 /// Optional comma-separated filter selecting crates that may own device code.
 pub const DEVICE_CODEGEN_CRATE_ENV: &str = "CUDA_OXIDE_DEVICE_CODEGEN_CRATE";
 
-/// `CUDA_OXIDE_RDC=1` turns RDC mode on. In RDC mode each crate emits its
+/// `CUDA_OXIDE_RDC` turns RDC mode on. In RDC mode each crate emits its
 /// own device code once, and the final host link joins the crates that
 /// call each other: their LLVM IR for PTX output, their LTOIR for NVVM IR
-/// output. Without it, or with another value such as `0`, each crate
+/// output. The value selects the [`RdcMode`]: `rdc`, or `rdc-fatlto`
+/// (also `1`). Without it, or with another value such as `0`, each crate
 /// compiles all device code it reaches (whole-program mode, the default).
 pub const RDC_ENV: &str = "CUDA_OXIDE_RDC";
 
-/// True if `value`, the value of [`RDC_ENV`] (`None` when it is not set),
-/// asks for RDC mode. Only `1` does. The backend and `cargo oxide` both
-/// use this rule, so that they agree on the mode of a build.
+/// What the final link of an RDC build does with the joined device code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdcMode {
+    /// `CUDA_OXIDE_RDC=rdc`: the link joins the crates and nothing more. A
+    /// call into another crate stays a call.
+    Rdc,
+    /// `CUDA_OXIDE_RDC=rdc-fatlto` or `CUDA_OXIDE_RDC=1`: the link also
+    /// optimizes the joined code as one module, so a function of one crate
+    /// can be inlined into another.
+    FatLto,
+}
+
+/// The RDC mode that `value`, the value of [`RDC_ENV`] (`None` when it is
+/// not set), asks for; `None` is whole-program mode. The backend and
+/// `cargo oxide` both use this rule, so that they agree on the mode of a
+/// build.
+pub fn rdc_mode(value: Option<&str>) -> Option<RdcMode> {
+    match value?.trim() {
+        "rdc" => Some(RdcMode::Rdc),
+        "rdc-fatlto" | "1" => Some(RdcMode::FatLto),
+        _ => None,
+    }
+}
+
+/// True if `value`, the value of [`RDC_ENV`], asks for RDC mode in either
+/// [`RdcMode`].
 pub fn rdc_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value.trim() == "1")
+    rdc_mode(value).is_some()
 }
 
 /// Reserved root that prefixes every cuda-oxide internal symbol.
@@ -733,16 +757,21 @@ pub fn tile_export_meta_base_name(name: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    /// Only the value `1` asks for RDC mode; whole-program mode is the
-    /// default, and `0` or any other value keeps it.
+    /// `rdc` and `rdc-fatlto` name the two RDC modes, and `1` is
+    /// `rdc-fatlto`; whole-program mode is the default, and `0` or any
+    /// other value keeps it.
     #[test]
-    fn rdc_mode_is_requested_only_with_one() {
+    fn rdc_mode_follows_the_value() {
+        assert_eq!(rdc_mode(Some("rdc")), Some(RdcMode::Rdc));
+        assert_eq!(rdc_mode(Some("rdc-fatlto")), Some(RdcMode::FatLto));
+        assert_eq!(rdc_mode(Some("1")), Some(RdcMode::FatLto));
+        assert_eq!(rdc_mode(Some(" 1 ")), Some(RdcMode::FatLto));
+        assert!(rdc_requested(Some("rdc")));
         assert!(rdc_requested(Some("1")));
-        assert!(rdc_requested(Some(" 1 ")));
-        assert!(!rdc_requested(None));
-        assert!(!rdc_requested(Some("0")));
-        assert!(!rdc_requested(Some("")));
-        assert!(!rdc_requested(Some("true")));
+        for whole_program in [None, Some("0"), Some(""), Some("true"), Some("fatlto")] {
+            assert_eq!(rdc_mode(whole_program), None);
+            assert!(!rdc_requested(whole_program));
+        }
     }
     use alloc::string::ToString;
 

@@ -404,10 +404,10 @@ pub struct CudaCodegenConfig {
     pub device_codegen_crates: Option<BTreeSet<String>>,
     /// RDC mode: each crate emits its own device code once, and the final
     /// host link joins the crates that call each other (see `rdc_link`).
-    /// True only when `CUDA_OXIDE_RDC=1` asks for it; whole-program mode
-    /// is the default. Read it through `rdc_for`, which also knows the
-    /// host and the output kind.
-    pub rdc: bool,
+    /// Set only when `CUDA_OXIDE_RDC` asks for it (`rdc`, or `rdc-fatlto`
+    /// and `1`); whole-program mode is the default. Read it through
+    /// `rdc_for`, which also knows the host and the output kind.
+    pub rdc: Option<reserved_oxide_symbols::RdcMode>,
 }
 
 impl CudaCodegenConfig {
@@ -445,7 +445,7 @@ impl CudaCodegenConfig {
                     .ok()
                     .as_deref(),
             ),
-            rdc: reserved_oxide_symbols::rdc_requested(
+            rdc: reserved_oxide_symbols::rdc_mode(
                 std::env::var(reserved_oxide_symbols::RDC_ENV)
                     .ok()
                     .as_deref(),
@@ -460,7 +460,7 @@ impl CudaCodegenConfig {
     /// object can be written. The CUTLASS backend and other hosts keep
     /// whole-program mode.
     fn rdc_for(&self, host_target: &str) -> bool {
-        self.rdc
+        self.rdc.is_some()
             && rdc_link::host_is_supported(host_target)
             && matches!(self.device_backend, Ok(mir_importer::DeviceBackend::Native))
     }
@@ -484,7 +484,7 @@ impl Default for CudaCodegenConfig {
             mlir_profile: None,
             device_backend: Ok(mir_importer::DeviceBackend::Native),
             device_codegen_crates: None,
-            rdc: false,
+            rdc: None,
         }
     }
 }
@@ -1153,6 +1153,7 @@ impl CudaCodegenBackend {
             &rlib_paths,
             &work_dir,
             &linked_ptx,
+            self.config.rdc == Some(reserved_oxide_symbols::RdcMode::FatLto),
             mir_importer::resolve_rdc_llvm_tools_from_env,
         )?;
         if self.config.verbose && !blobs.is_empty() {

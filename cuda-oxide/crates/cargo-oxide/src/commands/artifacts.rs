@@ -61,8 +61,9 @@ pub(super) fn touch_project_sources(
     }
 }
 
-/// True if this run builds in RDC mode: a Linux host, `CUDA_OXIDE_RDC=1`, no
-/// single-crate cubin materialization, and the native device backend. Mirrors
+/// True if this run builds in RDC mode: a Linux host, `CUDA_OXIDE_RDC` set to
+/// an RDC mode, no single-crate cubin materialization, and the native device
+/// backend. Mirrors
 /// `CudaCodegenConfig::rdc_for` so `cargo-oxide` and the backend never disagree.
 fn rdc_mode_selected(ctx: &Context, materialize_cubin: bool) -> bool {
     !materialize_cubin

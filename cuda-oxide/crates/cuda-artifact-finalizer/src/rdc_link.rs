@@ -5,7 +5,7 @@
 
 //! Build-time RDC container serialization, call-graph grouping, caching, and linking.
 //!
-//! In RDC mode (`CUDA_OXIDE_RDC=1`) each crate compiles its own kernels and
+//! In RDC mode (`CUDA_OXIDE_RDC`) each crate compiles its own kernels and
 //! `#[device]` functions once and stores a portable `.oxir` container inside
 //! its `.rlib`. At the final host link (`CodegenBackend::link`), all crates of
 //! the program are known, and this `rustc`-free module joins only the groups
@@ -427,7 +427,7 @@ fn crate_version_clash(modules: &[&RdcContainer]) -> Option<String> {
                         "the device code of crates `{owner}` and `{}` uses two different crates \
                          with the name `{name}` (two versions of one crate); RDC mode cannot \
                          tell their functions apart; use one version, or build in whole-program \
-                         mode (without CUDA_OXIDE_RDC=1)",
+                         mode (without CUDA_OXIDE_RDC)",
                         module.crate_name
                     ));
                 }
@@ -676,11 +676,16 @@ fn write_cache_file_atomic(dest: &Path, bytes: &[u8]) {
 ///
 /// Unconnected crates keep their own per-crate bundles untouched. `resolve_ptx_tools`
 /// is invoked at most once, only when at least one PTX group needs linking.
+///
+/// `fat_lto` selects what a PTX link does after `llvm-link`: `true` runs
+/// `opt` over the joined module (`rdc-fatlto`), `false` passes it to `llc`
+/// as it is (`rdc`). An NVVM IR link is an LTOIR link in both modes.
 pub fn link_device_image(
     own_objects: &[PathBuf],
     rlib_paths: &[PathBuf],
     work_dir: &Path,
     linked_ptx: &Path,
+    fat_lto: bool,
     resolve_ptx_tools: impl FnOnce() -> Result<RdcLlvmTools, String>,
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     let loaded = collect_containers_with_bytes(own_objects, rlib_paths);
@@ -723,6 +728,7 @@ pub fn link_device_image(
                 &tools,
                 &group_work_dir(work_dir, index),
                 &cache_dir,
+                fat_lto,
                 verbose,
             )?;
             let _ = std::fs::write(linked_ptx_path(linked_ptx, index), &ptx);
@@ -758,17 +764,20 @@ pub fn link_device_image(
 
 /// Link one PTX RDC group via `llvm-link` -> `opt` -> `llc`, consulting the
 /// content-addressed cache in `cache_dir` before spawning external tools.
+/// Without `fat_lto` the link has no `opt` step.
 fn link_ptx_group(
     modules: &[&RdcContainer],
     raw_bytes: &[&[u8]],
     tools: &RdcLlvmTools,
     work_dir: &Path,
     cache_dir: &Path,
+    fat_lto: bool,
     verbose: bool,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let first = modules.first().ok_or("no LLVM IR to link")?;
     let settings = merged_ptx_settings(modules).ok_or("missing PTX settings in RDC container")?;
-    let cache_key = ptx_cache_key(raw_bytes, settings.optimize, tools);
+    let optimize = settings.optimize && fat_lto;
+    let cache_key = ptx_cache_key(raw_bytes, optimize, tools);
     if let Some(key) = cache_key.as_deref() {
         let cached_ptx = cache_dir.join(format!("{key}.ptx"));
         if let Ok(bytes) = std::fs::read(&cached_ptx)
@@ -820,7 +829,7 @@ fn link_ptx_group(
     )?;
 
     let llc_input = match tools.opt.as_deref() {
-        Some(opt) if settings.optimize => {
+        Some(opt) if optimize => {
             // Keep kernel entries and globals in `opt`'s public list while
             // leaving non-kernel function definitions out so fully inlined
             // cross-crate `#[device]` functions are dead-stripped. Uses the
@@ -1310,7 +1319,7 @@ mod tests {
                     allow_fma: true,
                     line_table_debug: false,
                     debug_variables: false,
-                    optimize: false,
+                    optimize: true,
                     uses_libdevice: false,
                     ptx_feature: None,
                 }),
@@ -1338,16 +1347,18 @@ mod tests {
         let linked_ptx = dir.join("app.linked.ptx");
         let tools = RdcLlvmTools {
             llvm_link: Some(tool_script.clone()),
-            opt: None,
+            opt: Some(tool_script.clone()),
             llc: tool_script.clone(),
         };
 
-        // First link: cache miss -> runs `llvm-link` + `llc` (2 invocations).
+        // First link, `rdc` mode: cache miss -> runs `llvm-link` + `llc`
+        // (2 invocations), and no `opt`.
         let first_blobs = link_device_image(
             &[app_obj.clone(), lib_obj.clone()],
             &[],
             &work,
             &linked_ptx,
+            false,
             || Ok(tools.clone()),
         )
         .unwrap();
@@ -1359,9 +1370,14 @@ mod tests {
         assert_eq!(calls_after_first, 2);
 
         // Second link with identical inputs: cache hit -> 0 new invocations!
-        let second_blobs = link_device_image(&[app_obj, lib_obj], &[], &work, &linked_ptx, || {
-            Ok(tools.clone())
-        })
+        let second_blobs = link_device_image(
+            &[app_obj.clone(), lib_obj.clone()],
+            &[],
+            &work,
+            &linked_ptx,
+            false,
+            || Ok(tools.clone()),
+        )
         .unwrap();
         assert_eq!(second_blobs, first_blobs);
         let calls_after_second = std::fs::read_to_string(&count_file)
@@ -1371,6 +1387,21 @@ mod tests {
         assert_eq!(
             calls_after_second, 2,
             "second link must hit cache without spawning tools"
+        );
+
+        // The same inputs in `rdc-fatlto` mode are another link: it has its
+        // own cache entry and runs `llvm-link` + `opt` + `llc`.
+        link_device_image(&[app_obj, lib_obj], &[], &work, &linked_ptx, true, || {
+            Ok(tools.clone())
+        })
+        .unwrap();
+        let calls_after_fat_lto = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            calls_after_fat_lto, 5,
+            "the fat LTO link must run opt and must not reuse the rdc image"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -40,7 +40,10 @@ use dialect_mir::{
 };
 use pliron::{
     basic_block::BasicBlock,
-    builtin::types::{IntegerType, Signedness},
+    builtin::{
+        ops::ModuleOp,
+        types::{IntegerType, Signedness},
+    },
     context::{Context, Ptr},
     graph::{ControlFlowGraph, dominance::DomInfo},
     irbuild::{
@@ -116,20 +119,54 @@ fn forward_bundles_inner(
     verbose: bool,
     require_marker: bool,
 ) -> Result<usize> {
+    // Unmarked aggregates are rewritten one plan per round. Give each
+    // function its own budget so earlier functions cannot exhaust it.
+    // Marked bundles already process all independent plans in each round.
+    let mut scopes = if !require_marker && Operation::get_op::<ModuleOp>(module, ctx).is_some() {
+        crate::unroll::collect_functions(module, ctx)
+    } else {
+        Vec::new()
+    };
+    if scopes.is_empty() {
+        scopes.push(module);
+    }
+
+    let mut forwarded_loads = 0;
+    for scope in scopes {
+        forwarded_loads += forward_in_scope(scope, module, ctx, analyses, require_marker)?;
+    }
+
+    if forwarded_loads > 0 && verbose {
+        eprintln!(
+            "compiler-result forwarding: replaced {forwarded_loads} aggregate projection load(s)"
+        );
+    }
+    Ok(forwarded_loads)
+}
+
+/// Scan only `scope` on each round. Dominance stays cached on the original
+/// module because forwarding leaves the control-flow graph unchanged.
+fn forward_in_scope(
+    scope: Ptr<Operation>,
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    analyses: &mut AnalysisManager,
+    require_marker: bool,
+) -> Result<usize> {
     let mut forwarded_loads = 0;
     for _ in 0..64 {
         let collapsed = if require_marker {
             0
         } else {
-            collapse_element_populated_array_allocas(module, ctx)
+            collapse_element_populated_array_allocas(scope, ctx)
         };
         let copied = if require_marker {
             0
         } else {
-            forward_single_store_aggregate_copies(module, ctx, analyses)?
+            forward_single_store_aggregate_copies(scope, module, ctx, analyses)?
         };
         let mut operations = Vec::new();
-        collect_ops(ctx, module, &mut operations);
+        collect_ops(ctx, scope, &mut operations);
 
         let mut plans = Vec::new();
         for operation in operations {
@@ -149,12 +186,6 @@ fn forward_bundles_inner(
         for plan in plans {
             forwarded_loads += rewrite_plan(ctx, plan);
         }
-    }
-
-    if forwarded_loads > 0 && verbose {
-        eprintln!(
-            "compiler-result forwarding: replaced {forwarded_loads} aggregate projection load(s)"
-        );
     }
     Ok(forwarded_loads)
 }
@@ -179,9 +210,9 @@ fn collect_allocas(ctx: &Context, root: Ptr<Operation>, output: &mut Vec<Ptr<Ope
 /// element stores (optionally preceded by a whole-array `MirConstructArrayOp` store, as in
 /// `let mut values = [first; N]; values[1] = ...;`) into a single `MirStoreOp` of one
 /// `MirConstructArrayOp` when all writes occur in the same block before any read.
-fn collapse_element_populated_array_allocas(module: Ptr<Operation>, ctx: &mut Context) -> usize {
+fn collapse_element_populated_array_allocas(scope: Ptr<Operation>, ctx: &mut Context) -> usize {
     let mut operations = Vec::new();
-    collect_allocas(ctx, module, &mut operations);
+    collect_allocas(ctx, scope, &mut operations);
     let mut collapsed = 0;
 
     for operation in operations {
@@ -371,12 +402,13 @@ fn collapse_element_populated_array_allocas(module: Ptr<Operation>, ctx: &mut Co
 /// and only non-volatile `MirLoadOp` readers dominated by that store (collapsing inlined return
 /// copy chains `_tmp1 -> _tmp2 -> dst` that `mem2reg` skips on struct/array types).
 fn forward_single_store_aggregate_copies(
+    scope: Ptr<Operation>,
     module: Ptr<Operation>,
     ctx: &mut Context,
     analyses: &mut AnalysisManager,
 ) -> Result<usize> {
     let mut operations = Vec::new();
-    collect_allocas(ctx, module, &mut operations);
+    collect_allocas(ctx, scope, &mut operations);
     let mut forwarded = 0;
 
     for operation in operations {
@@ -1033,7 +1065,6 @@ mod tests {
         builtin::{
             attributes::{IntegerAttr, StringAttr, TypeAttr},
             op_interfaces::{SingleBlockRegionInterface, SymbolOpInterface},
-            ops::ModuleOp,
             types::{FunctionType, IntegerType, Signedness},
         },
         identifier::Identifier,
@@ -1075,11 +1106,33 @@ mod tests {
     ) -> Fixture {
         dialect_mir::register(ctx);
 
+        let module = ModuleOp::new(ctx, "test".try_into().unwrap());
+        append_fixture(
+            ctx,
+            &module,
+            "kernel",
+            marked,
+            extra_store,
+            width,
+            index_shape,
+        )
+    }
+
+    /// Add one independent producer and projected array read to the module.
+    /// A distinct symbol lets several fixtures share one pass invocation.
+    fn append_fixture(
+        ctx: &mut Context,
+        module: &ModuleOp,
+        name: &str,
+        marked: bool,
+        extra_store: bool,
+        width: usize,
+        index_shape: IndexShape,
+    ) -> Fixture {
         let element_type: TypeHandle = IntegerType::get(ctx, 32, Signedness::Unsigned).into();
         let array_type: TypeHandle = MirArrayType::get(ctx, element_type, width as u64).into();
         let pointer_type: TypeHandle = MirPtrType::get_generic(ctx, array_type, true).into();
 
-        let module = ModuleOp::new(ctx, "test".try_into().unwrap());
         let function_type = FunctionType::get(ctx, vec![], vec![element_type]);
         let function = Operation::new(
             ctx,
@@ -1090,7 +1143,7 @@ mod tests {
             1,
         );
         let function_op = MirFuncOp::new(ctx, function, TypeAttr::new(function_type.into()));
-        function_op.set_symbol_name(ctx, "kernel".try_into().unwrap());
+        function_op.set_symbol_name(ctx, name.try_into().unwrap());
         module.append_operation(ctx, function, 0);
 
         let region: Ptr<Region> = function.deref(ctx).get_region(0);
@@ -1580,6 +1633,45 @@ mod tests {
             module: module.get_operation(),
             producer,
             return_op,
+        }
+    }
+
+    /// Each function has one constant projection. The first 64 functions
+    /// used to exhaust the module's budget before the last one was visited.
+    #[test]
+    fn constant_projection_budget_is_per_function() {
+        let mut ctx = Context::new();
+        dialect_mir::register(&mut ctx);
+        let module = ModuleOp::new(&mut ctx, "test".try_into().unwrap());
+        let fixtures: Vec<_> = (0..65)
+            .map(|i| {
+                append_fixture(
+                    &mut ctx,
+                    &module,
+                    &format!("kernel_{i}"),
+                    false,
+                    false,
+                    4,
+                    IndexShape::ConstantLast,
+                )
+            })
+            .collect();
+
+        let forwarded = forward_constant_projected_aggregates(
+            module.get_operation(),
+            &mut ctx,
+            &mut AnalysisManager::default(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(forwarded, fixtures.len());
+        assert_eq!(count::<MirLoadOp>(&ctx, module.get_operation()), 0);
+        for fixture in fixtures {
+            assert_eq!(
+                fixture.return_op.deref(&ctx).get_operand(0),
+                fixture.producer.deref(&ctx).get_result(3)
+            );
         }
     }
 

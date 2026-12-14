@@ -56,7 +56,7 @@ const IR_SECTION: &str = ".oxir";
 const IR_SEPARATOR: &str = "---device-ir---\n";
 
 /// Container wire-format version written to `format\t1`.
-const CONTAINER_FORMAT_VERSION: &str = "1";
+const CONTAINER_FORMAT_VERSION: &str = "2";
 
 /// ELF section flag `SHF_EXCLUDE`: host linkers (`lld`, `wild`, `bfd`) omit
 /// `.oxir` from final executables and shared libraries automatically.
@@ -97,6 +97,10 @@ pub struct RdcContainerSpec<'a> {
     pub compile_options: ArtifactCompileOptions,
     /// Exported kernel entry names defined by this crate.
     pub kernels: &'a [&'a str],
+    /// Device functions of this crate that code outside the program can
+    /// call (`#[device(export)]`, `#[tile_export]` implementations). The
+    /// link keeps them, also when no kernel calls them.
+    pub exports: &'a [&'a str],
     /// `(crate_name, stable_crate_id_hex)` pairs of every crate whose functions
     /// appear in this module, used to reject semver duplicate-crate collisions.
     pub uses: &'a [(String, String)],
@@ -121,6 +125,9 @@ pub struct RdcContainer {
     pub ptx_settings: Option<RdcPtxSettings>,
     /// Exported kernel entry names defined in this crate.
     pub kernels: Vec<String>,
+    /// Device functions of this crate that the link must keep for callers
+    /// outside the program; see [`RdcContainerSpec::exports`].
+    pub exports: Vec<String>,
     /// Exported link names of functions defined in this crate.
     pub defined_functions: Vec<String>,
     /// Exported link names of non-intrinsic functions declared in this crate.
@@ -208,6 +215,9 @@ fn encode_container(spec: &RdcContainerSpec<'_>) -> String {
     for kernel in spec.kernels {
         out.push_str(&format!("kernel\t{kernel}\n"));
     }
+    for export in spec.exports {
+        out.push_str(&format!("export\t{export}\n"));
+    }
     for defined in &spec.module.defined_functions {
         out.push_str(&format!("define\t{defined}\n"));
     }
@@ -282,6 +292,7 @@ fn parse_ir_container(text: &str) -> Option<RdcContainer> {
         payload_kind,
         ptx_settings,
         kernels: list("kernel"),
+        exports: list("export"),
         defined_functions: list("define"),
         declared_functions: list("declare"),
         public_symbols: list("public"),
@@ -762,6 +773,40 @@ pub fn link_device_image(
     Ok(blobs)
 }
 
+/// The symbols that stay public when `opt` runs over the linked module of
+/// `modules`: kernel entries, exported device functions and globals.
+///
+/// ```text
+/// kernel                              public   the host launches it
+/// #[device(export)], #[tile_export]   public   code outside the program calls it
+/// global                              public   the host can look it up by name
+/// other #[device] function            left out: deleted once every call is inlined
+/// ```
+///
+/// Uses the structured `defined_functions` set rather than reparsing `.ll`.
+fn link_public_symbols(modules: &[&RdcContainer]) -> Vec<String> {
+    let kernels = kernels_of_modules(modules);
+    let exports: BTreeSet<&str> = modules
+        .iter()
+        .flat_map(|m| m.exports.iter().map(String::as_str))
+        .collect();
+    let defined_fns: BTreeSet<&str> = modules
+        .iter()
+        .flat_map(|m| m.defined_functions.iter().map(String::as_str))
+        .collect();
+    modules
+        .iter()
+        .flat_map(|m| m.public_symbols.iter().map(String::as_str))
+        .chain(exports.iter().copied())
+        .filter(|name| {
+            kernels.contains(name) || exports.contains(name) || !defined_fns.contains(name)
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 /// Link one PTX RDC group via `llvm-link` -> `opt` -> `llc`, consulting the
 /// content-addressed cache in `cache_dir` before spawning external tools.
 /// Without `fat_lto` the link has no `opt` step.
@@ -830,23 +875,7 @@ fn link_ptx_group(
 
     let llc_input = match tools.opt.as_deref() {
         Some(opt) if optimize => {
-            // Keep kernel entries and globals in `opt`'s public list while
-            // leaving non-kernel function definitions out so fully inlined
-            // cross-crate `#[device]` functions are dead-stripped. Uses the
-            // structured `defined_functions` set rather than reparsing `.ll`.
-            let kernels = kernels_of_modules(modules);
-            let defined_fns: BTreeSet<&str> = modules
-                .iter()
-                .flat_map(|m| m.defined_functions.iter().map(String::as_str))
-                .collect();
-            let public: Vec<String> = modules
-                .iter()
-                .flat_map(|m| m.public_symbols.iter().map(String::as_str))
-                .filter(|name| kernels.contains(name) || !defined_fns.contains(name))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            let public = link_public_symbols(modules);
             let opt_args = rdc_opt_args(&public, &first.target, settings.uses_libdevice)?;
             let optimized = work_dir.join("linked.opt.ll");
             run(
@@ -1031,6 +1060,7 @@ mod tests {
                 ptx_feature: None,
             }),
             kernels: Vec::new(),
+            exports: Vec::new(),
             defined_functions: defines.iter().map(|s| (*s).to_string()).collect(),
             declared_functions: declares.iter().map(|s| (*s).to_string()).collect(),
             public_symbols: Vec::new(),
@@ -1151,6 +1181,32 @@ mod tests {
         assert!(!ptx_has_entry(ptx, "missing"));
     }
 
+    /// The fat LTO link deletes a `#[device]` function once every call to it
+    /// is inlined, so its public list leaves such functions out. A kernel,
+    /// an exported device function (`#[device(export)]`) and a global stay
+    /// public, also when the export is in another crate than the kernel.
+    #[test]
+    fn link_keeps_kernels_exports_and_globals_public() {
+        let mut app = synthetic_container("app", &["run", "app_helper"], &["scale"]);
+        app.kernels = vec!["run".to_string()];
+        app.public_symbols = vec!["COEFFS".to_string(), "run".to_string()];
+        let mut lib = synthetic_container("lib", &["scale", "callable"], &[]);
+        lib.exports = vec!["callable".to_string()];
+        // In RDC mode a crate keeps each of its `#[device]` functions public
+        // for its own `opt` run: another crate may call them.
+        lib.public_symbols = vec!["callable".to_string(), "scale".to_string()];
+
+        assert_eq!(
+            link_public_symbols(&[&app, &lib]),
+            ["COEFFS", "callable", "run"]
+        );
+
+        // Without the export marker the function is an ordinary `#[device]`
+        // function, and the link may delete it.
+        lib.exports.clear();
+        assert_eq!(link_public_symbols(&[&app, &lib]), ["COEFFS", "run"]);
+    }
+
     /// Both LLVM IR and NVVM IR `.oxir` containers round-trip all structured
     /// fields and semantic flags without embedding local tool paths.
     #[test]
@@ -1183,6 +1239,7 @@ mod tests {
                 target: "sm_90a",
                 compile_options: options,
                 kernels: &["kernel"],
+                exports: &["helper"],
                 uses: &uses,
                 module: &ptx_mod,
             },
@@ -1196,6 +1253,7 @@ mod tests {
         assert_eq!(parsed.payload_kind, RdcPayloadKind::LlvmIr);
         assert_eq!(parsed.ptx_settings, ptx_mod.ptx_settings);
         assert_eq!(parsed.kernels, ["kernel"]);
+        assert_eq!(parsed.exports, ["helper"]);
         assert_eq!(parsed.defined_functions, ["helper", "kernel"]);
         assert_eq!(parsed.declared_functions, ["upstream_fn"]);
         assert_eq!(parsed.public_symbols, ["helper", "kernel"]);
@@ -1218,6 +1276,7 @@ mod tests {
                 target: "sm_120a",
                 compile_options: ArtifactCompileOptions::new(),
                 kernels: &[],
+                exports: &[],
                 uses: &uses,
                 module: &nvvm_mod,
             },
@@ -1332,6 +1391,7 @@ mod tests {
                     target: "sm_89",
                     compile_options: ArtifactCompileOptions::new(),
                     kernels,
+                    exports: &[],
                     uses: &[],
                     module: &module,
                 },

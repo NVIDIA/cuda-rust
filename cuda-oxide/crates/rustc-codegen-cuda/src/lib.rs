@@ -973,6 +973,7 @@ impl CodegenBackend for CudaCodegenBackend {
                                 &result,
                                 rdc_module,
                                 device_functions,
+                                &collection_result.tile_exports,
                             ) {
                                 Ok(path) => artifact_objects.push(path),
                                 Err(e) => tcx.dcx().fatal(format!(
@@ -1199,6 +1200,7 @@ impl CudaCodegenBackend {
 
 /// Serialize this crate's in-memory [`cuda_artifact_finalizer::rdc_image::RdcModuleOutput`]
 /// and `rustc`-derived crate-identity list into an `.oxir` container object.
+#[allow(clippy::too_many_arguments)]
 fn write_ir_container_object(
     tcx: TyCtxt<'_>,
     output_dir: &Path,
@@ -1207,12 +1209,29 @@ fn write_ir_container_object(
     result: &device_codegen::DeviceCodegenResult,
     rdc_module: &cuda_artifact_finalizer::rdc_image::RdcModuleOutput,
     functions: &[collector::CollectedFunction<'_>],
+    tile_exports: &[oxide_tile_export::TileExportDesc],
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let kernels: Vec<&str> = functions
         .iter()
         .filter(|function| function.is_kernel)
         .map(|function| function.export_name.as_str())
         .collect();
+    // Functions that code outside the program calls. The link deletes
+    // every other `#[device]` function whose calls are all inlined. The
+    // name is the one in the device code, by the exporter's own rule.
+    let exports: BTreeSet<String> = functions
+        .iter()
+        .filter(|function| {
+            !function.is_kernel
+                && function.linkage.is_none()
+                && reserved_oxide_symbols::is_exported_device_symbol(
+                    &tcx.def_path_str(function.instance.def_id()),
+                )
+        })
+        .map(|function| llvm_export::export::device_code_name(&function.export_name))
+        .chain(tile_exports.iter().map(|export| export.symbol.to_string()))
+        .collect();
+    let exports: Vec<&str> = exports.iter().map(String::as_str).collect();
     let bundle = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
     let carries_compile_policy =
         rdc_module.payload_kind == cuda_artifact_finalizer::rdc_image::RdcPayloadKind::NvvmIr;
@@ -1241,6 +1260,7 @@ fn write_ir_container_object(
             target: &result.target,
             compile_options,
             kernels: &kernels,
+            exports: &exports,
             uses: &uses,
             module: rdc_module,
         },

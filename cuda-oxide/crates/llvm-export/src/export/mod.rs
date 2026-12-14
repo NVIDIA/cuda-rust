@@ -54,6 +54,10 @@ pub use config::{
     PtxExportConfig, PtxWideExportConfig,
 };
 pub use externs::{AsDeviceExtern, DeviceExternAttrs, DeviceExternDecl, DeviceExternType};
+/// The name that the collector's symbol `name` has in the exported device
+/// code (LLVM IR, PTX, LTOIR). One rule for the exporter and for every
+/// caller that must name a device function the way the exporter does.
+pub use names::strip_device_prefix as device_code_name;
 
 use pliron::{builtin::ops::ModuleOp, context::Context};
 

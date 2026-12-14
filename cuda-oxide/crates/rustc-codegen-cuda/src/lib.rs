@@ -923,6 +923,12 @@ impl CodegenBackend for CudaCodegenBackend {
                                 artifact.name, artifact.kind, result.target
                             );
                         }
+                        // RDC mode: the crate's bundle goes into the IR
+                        // container, and the final link of the program
+                        // embeds it only when the crate is in no link
+                        // group. The crate's host code gets the anchors.
+                        let defer_bundle = crate_rdc && result.rdc_module.is_some();
+                        let mut deferred_bundle = None;
                         if rdc_ir_only {
                             if self.config.verbose {
                                 eprintln!(
@@ -940,9 +946,14 @@ impl CodegenBackend for CudaCodegenBackend {
                                 artifact,
                                 device_functions,
                                 self.config.device_codegen_crates.is_some(),
+                                defer_bundle,
                                 materialization_request,
                             ) {
-                                Ok(path) => {
+                                Ok(DeviceArtifactObject {
+                                    path,
+                                    deferred_bundle: bundle,
+                                }) => {
+                                    deferred_bundle = bundle;
                                     if self.config.verbose {
                                         eprintln!(
                                             "[rustc_codegen_cuda] Embedded artifact object complete: {}",
@@ -974,6 +985,7 @@ impl CodegenBackend for CudaCodegenBackend {
                                 rdc_module,
                                 device_functions,
                                 &collection_result.tile_exports,
+                                deferred_bundle.as_deref(),
                             ) {
                                 Ok(path) => artifact_objects.push(path),
                                 Err(e) => tcx.dcx().fatal(format!(
@@ -1123,7 +1135,8 @@ const ARTIFACT_MODULE_PREFIX: &str = "oxide_artifact_embed_";
 
 impl CudaCodegenBackend {
     /// Run the RDC device link for the final image and write one object
-    /// for each linked image bundle. Empty when no link is needed; see
+    /// for each bundle that the image must hold: the linked image of each
+    /// group of crates, and the own bundle of each crate in no group; see
     /// [`rdc_link::link_device_image`].
     fn write_rdc_linked_image(
         &self,
@@ -1159,7 +1172,7 @@ impl CudaCodegenBackend {
         )?;
         if self.config.verbose && !blobs.is_empty() {
             eprintln!(
-                "[rustc_codegen_cuda] RDC device link: {} image bundle(s), {} bytes, work files in {}{}",
+                "[rustc_codegen_cuda] RDC device link: {} bundle(s), {} bytes, work files in {}{}",
                 blobs.len(),
                 blobs.iter().map(Vec::len).sum::<usize>(),
                 work_dir.display(),
@@ -1210,6 +1223,7 @@ fn write_ir_container_object(
     rdc_module: &cuda_artifact_finalizer::rdc_image::RdcModuleOutput,
     functions: &[collector::CollectedFunction<'_>],
     tile_exports: &[oxide_tile_export::TileExportDesc],
+    bundle_blob: Option<&[u8]>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let kernels: Vec<&str> = functions
         .iter()
@@ -1264,6 +1278,7 @@ fn write_ir_container_object(
             uses: &uses,
             module: rdc_module,
         },
+        bundle_blob,
     )?;
     write_artifact_object(
         output_dir,
@@ -1293,6 +1308,26 @@ fn write_tile_export_descriptions(
     Ok(path)
 }
 
+/// The result of [`write_device_artifact_object`].
+struct DeviceArtifactObject {
+    /// The host object that goes into the crate's host code.
+    path: PathBuf,
+    /// The crate's `.oxart` bundle blob, when `path` holds only the
+    /// anchors and the bundle is left to the final link of the program.
+    deferred_bundle: Option<Vec<u8>>,
+}
+
+/// Build this crate's `.oxart` bundle and write the host object that goes
+/// into the crate's host code.
+///
+/// ```text
+/// defer_bundle = false:  object with the bundle and its anchors;  deferred_bundle: None
+/// defer_bundle = true:   object with the anchors only;            deferred_bundle: Some
+/// ```
+///
+/// `defer_bundle` is RDC mode: the caller stores the returned bundle in the
+/// crate's IR container, and the final link of the program embeds it if
+/// the crate is in no link group (`rdc_link::link_device_image`).
 #[allow(clippy::too_many_arguments)]
 fn write_device_artifact_object(
     tcx: TyCtxt<'_>,
@@ -1303,8 +1338,9 @@ fn write_device_artifact_object(
     artifact: &device_codegen::DeviceCodegenArtifact,
     functions: &[collector::CollectedFunction<'_>],
     use_target_specific_anchor: bool,
+    defer_bundle: bool,
     materialization_request: Option<materialize::MaterializationRequest>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<DeviceArtifactObject, Box<dyn std::error::Error>> {
     let bundle_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
     let expected_kernels = functions
         .iter()
@@ -1385,32 +1421,46 @@ fn write_device_artifact_object(
     let package_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let legacy_anchor =
         reserved_oxide_symbols::artifact_anchor_symbol(&bundle_name, &package_version);
-    let fallback_symbols = local_foreign_fn_link_symbols(tcx);
-    let object = if use_target_specific_anchor {
+    let target_anchor = use_target_specific_anchor.then(|| {
         let binary_name = std::env::var("CARGO_BIN_NAME").ok();
-        let target_anchor = reserved_oxide_symbols::artifact_anchor_symbol_v2(
+        reserved_oxide_symbols::artifact_anchor_symbol_v2(
             &bundle_name,
             &package_version,
             output_name,
             binary_name.as_deref(),
-        );
-        oxide_artifacts::build_host_object_for_target_with_fallbacks(
-            &blob,
-            host_target,
-            &target_anchor,
-            Some(&legacy_anchor),
-            &fallback_symbols,
-        )?
-    } else {
-        oxide_artifacts::build_host_object_for_target_with_fallbacks(
-            &blob,
-            host_target,
-            &legacy_anchor,
-            None,
-            &fallback_symbols,
-        )?
+        )
+    });
+    // The anchor that the macro of this build refers to, and the weak
+    // legacy alias next to a target-specific anchor.
+    let (anchor, legacy_alias) = match target_anchor.as_deref() {
+        Some(target_anchor) => (target_anchor, Some(legacy_anchor.as_str())),
+        None => (legacy_anchor.as_str(), None),
     };
-    write_artifact_object(output_dir, output_name, host_target, &object, "embed")
+    if defer_bundle {
+        let object = oxide_artifacts::build_host_anchor_object_for_target_with_legacy_anchor(
+            host_target,
+            anchor,
+            legacy_alias,
+        )?;
+        let path = write_artifact_object(output_dir, output_name, host_target, &object, "anchor")?;
+        return Ok(DeviceArtifactObject {
+            path,
+            deferred_bundle: Some(blob),
+        });
+    }
+    let fallback_symbols = local_foreign_fn_link_symbols(tcx);
+    let object = oxide_artifacts::build_host_object_for_target_with_fallbacks(
+        &blob,
+        host_target,
+        anchor,
+        legacy_alias,
+        &fallback_symbols,
+    )?;
+    let path = write_artifact_object(output_dir, output_name, host_target, &object, "embed")?;
+    Ok(DeviceArtifactObject {
+        path,
+        deferred_bundle: None,
+    })
 }
 
 /// Collects the link symbol names of `extern "C"` functions declared in this

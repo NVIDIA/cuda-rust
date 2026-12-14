@@ -812,6 +812,35 @@ pub fn build_host_anchor_object_for_target(
     )
 }
 
+/// Build a host object that defines the link anchors of an artifact object
+/// and holds no bundle.
+///
+/// ```text
+/// artifact object:  .oxart   bundle        anchor (strong), legacy anchor (weak)
+/// this object:      .oxlink  one zero byte anchor (strong), legacy anchor (weak)
+/// ```
+///
+/// The CUDA backend uses this in RDC mode. The crate's bundle is then not
+/// part of the crate's host code; the final link of the program embeds the
+/// bundles that the program loads. The `#[cuda_module]` macro still refers
+/// to the anchor, to find the binary that holds them, so the anchors keep
+/// the names and the binding they have on an artifact object.
+#[cfg(feature = "object-write")]
+pub fn build_host_anchor_object_for_target_with_legacy_anchor(
+    target: &str,
+    anchor_symbol: &str,
+    legacy_anchor_symbol: Option<&str>,
+) -> Result<Vec<u8>, ArtifactError> {
+    if anchor_symbol.is_empty() || legacy_anchor_symbol.is_some_and(str::is_empty) {
+        return Err(ArtifactError::Malformed(
+            "embedded artifact anchor symbol is empty".to_string(),
+        ));
+    }
+    let mut anchors = vec![(anchor_symbol, false)];
+    anchors.extend(legacy_anchor_symbol.map(|legacy| (legacy, true)));
+    build_host_object_with_section(ARTIFACT_ANCHOR_SECTION_NAME, &[0], target, &anchors, &[])
+}
+
 #[cfg(feature = "object-write")]
 fn build_host_object_with_section(
     section_name: &str,
@@ -1441,6 +1470,57 @@ mod tests {
     fn anchor_only_object_rejects_empty_symbol() {
         assert!(matches!(
             build_host_anchor_object_for_target("x86_64-unknown-linux-gnu", ""),
+            Err(ArtifactError::Malformed(_))
+        ));
+    }
+
+    #[cfg(all(feature = "object-read", feature = "object-write"))]
+    #[test]
+    fn anchor_only_object_keeps_the_anchors_of_an_artifact_object() {
+        use object::{Object, ObjectSymbol};
+
+        let bytes = build_host_anchor_object_for_target_with_legacy_anchor(
+            "x86_64-unknown-linux-gnu",
+            "target_anchor",
+            Some("legacy_anchor"),
+        )
+        .unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let symbol = |name: &str| {
+            file.symbols()
+                .find(|symbol| symbol.name() == Ok(name))
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+        assert!(symbol("target_anchor").is_definition());
+        assert!(!symbol("target_anchor").is_weak());
+        assert!(symbol("legacy_anchor").is_definition());
+        assert!(symbol("legacy_anchor").is_weak());
+        assert!(file.section_by_name(ARTIFACT_SECTION_NAME).is_none());
+        assert!(
+            read_artifact_bundles_from_object_bytes(&bytes)
+                .unwrap()
+                .is_empty()
+        );
+
+        let one = build_host_anchor_object_for_target_with_legacy_anchor(
+            "x86_64-unknown-linux-gnu",
+            "target_anchor",
+            None,
+        )
+        .unwrap();
+        let file = object::File::parse(one.as_slice()).unwrap();
+        assert_eq!(
+            file.symbols()
+                .filter(|symbol| symbol.is_definition() && symbol.is_global())
+                .count(),
+            1
+        );
+        assert!(matches!(
+            build_host_anchor_object_for_target_with_legacy_anchor(
+                "x86_64-unknown-linux-gnu",
+                "",
+                None
+            ),
             Err(ArtifactError::Malformed(_))
         ));
     }

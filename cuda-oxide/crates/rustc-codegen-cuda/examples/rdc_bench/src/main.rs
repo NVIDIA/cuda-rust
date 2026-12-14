@@ -27,7 +27,10 @@
 //! `hash_generic` is a link check for a generic kernel, whose module loads
 //! through the loader that merges all PTX bundles.
 //!
-//! Output: one `LOAD <module> <milliseconds>` line per module load, one
+//! The program also checks which device bundles the binary holds; see
+//! `check_embedded_bundles`.
+//!
+//! Output: one `BUNDLES` line, one `LOAD <module> <milliseconds>` line per module load, one
 //! `BENCH <kernel> <milliseconds>` line per kernel (median of the timed
 //! launches), then `SUCCESS` when every result matches the CPU.
 
@@ -193,6 +196,40 @@ fn time_launches(mut launch: impl FnMut(), sync: impl Fn()) -> f64 {
     times[REPS / 2]
 }
 
+/// Cargo package names of the two crates of this program. Each one is the
+/// name of that crate's own device bundle.
+const CRATE_BUNDLES: [&str; 2] = ["rdc_bench", "bench-lib"];
+
+/// Checks which device bundles the binary holds, prints them as one
+/// `BUNDLES` line, and returns `false` when the binary holds too much.
+///
+/// ```text
+/// whole-program mode:  "rdc_bench", "bench-lib"         each crate's complete module
+/// RDC mode:            one linked image of both crates  and neither crate's own bundle
+/// ```
+///
+/// The two crates call each other, so in RDC mode their own bundles have
+/// open calls and nothing can load them. The binary must not carry them
+/// next to the linked image: that would be the device code twice.
+fn check_embedded_bundles() -> bool {
+    let bundles =
+        cuda_host::embedded::artifact_bundles_from_current_exe().expect("read embedded bundles");
+    let names: Vec<&str> = bundles.iter().map(|bundle| bundle.name.as_str()).collect();
+    let own = names
+        .iter()
+        .filter(|name| CRATE_BUNDLES.contains(name))
+        .count();
+    let images = names.len() - own;
+    println!("BUNDLES {}", names.join(" "));
+    if images > 0 && own > 0 {
+        println!(
+            "  FAILED: the binary holds {images} linked image(s) and also {own} bundle(s) of its member crates"
+        );
+        return false;
+    }
+    true
+}
+
 fn main() {
     let ctx = CudaContext::new(0).expect("create CUDA context");
     let stream = ctx.default_stream();
@@ -208,7 +245,7 @@ fn main() {
     );
     let config = LaunchConfig::for_num_elems(N as u32);
     let sync = || stream.synchronize().expect("synchronize");
-    let mut failures = 0usize;
+    let mut failures = usize::from(!check_embedded_bundles());
 
     let mut out = DeviceBuffer::<u32>::zeroed(&stream, N).expect("allocate output");
     let expected: Vec<(usize, u32)> = (0..N)

@@ -52,6 +52,11 @@ pub const RDC_LINKED_OBJECT_KIND: &str = "rdc-linked";
 /// ELF section holding one crate's serialized [`RdcContainer`].
 const IR_SECTION: &str = ".oxir";
 
+/// ELF section of the container object that holds the crate's own `.oxart`
+/// bundle, as one serialized blob. Excluded from the host link like `.oxir`:
+/// the final link of the program decides which bundles the binary holds.
+const BUNDLE_SECTION: &str = ".oxbundle";
+
 /// Marker separating the structured header lines from the raw IR payload.
 const IR_SEPARATOR: &str = "---device-ir---\n";
 
@@ -140,14 +145,23 @@ pub struct RdcContainer {
     pub ir: String,
 }
 
-/// Serialize `spec` into an ELF `.o` carrying a single `SHF_EXCLUDE` `.oxir`
-/// section.
+/// Serialize `spec` into an ELF `.o` with a `SHF_EXCLUDE` `.oxir` section
+/// and, when the crate has a bundle of its own, a `SHF_EXCLUDE` `.oxbundle`
+/// section with that bundle's blob.
+///
+/// ```text
+/// .oxir      header lines + IR      read by the final link, to link the group
+/// .oxbundle  the crate's bundle     embedded by the final link only when the
+///                                   crate is in no group (it is then complete)
+/// ```
 ///
 /// The object defines no symbols, so host linkers never extract it from an
-/// `.rlib` on their own and discard `.oxir` if the object is passed directly.
+/// `.rlib` on their own and discard both sections if the object is passed
+/// directly. `bundle` is `None` for a crate without kernels.
 pub fn ir_container_object(
     host_target: &str,
     spec: &RdcContainerSpec<'_>,
+    bundle: Option<&[u8]>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use object::write::Object;
     use object::{SectionFlags, SectionKind};
@@ -174,6 +188,18 @@ pub fn ir_container_object(
     section.flags = SectionFlags::Elf {
         sh_flags: SHF_EXCLUDE,
     };
+    if let Some(bundle) = bundle {
+        let section = object.add_section(
+            Vec::new(),
+            BUNDLE_SECTION.as_bytes().to_vec(),
+            SectionKind::Other,
+        );
+        let section = object.section_mut(section);
+        section.set_data(bundle.to_vec(), 1);
+        section.flags = SectionFlags::Elf {
+            sh_flags: SHF_EXCLUDE,
+        };
+    }
     Ok(object.write()?)
 }
 
@@ -336,13 +362,22 @@ fn rdc_members_of_rlib(path: &Path) -> Vec<Vec<u8>> {
     members
 }
 
-/// Collect all `(raw_section_bytes, RdcContainer)` pairs for a final link:
-/// the local crate's `.rdc-ir.` objects first, then `.rlib` archive members in
-/// link order.
+/// One crate's container object, as the final link reads it.
+struct LoadedContainer {
+    /// Raw bytes of the `.oxir` section: the input of the link-cache key.
+    section_bytes: Vec<u8>,
+    /// The parsed `.oxir` section.
+    container: RdcContainer,
+    /// The crate's own `.oxart` bundle blob from `.oxbundle`, if it has one.
+    bundle: Option<Vec<u8>>,
+}
+
+/// Collect the containers for a final link: the local crate's `.rdc-ir.`
+/// objects first, then `.rlib` archive members in link order.
 fn collect_containers_with_bytes(
     own_objects: &[PathBuf],
     rlib_paths: &[PathBuf],
-) -> Vec<(Vec<u8>, RdcContainer)> {
+) -> Vec<LoadedContainer> {
     use object::{Object, ObjectSection};
 
     let marker = format!(".{IR_OBJECT_KIND}.");
@@ -356,7 +391,15 @@ fn collect_containers_with_bytes(
             let file = object::File::parse(obj_bytes.as_slice()).ok()?;
             let section_bytes = file.section_by_name(IR_SECTION)?.data().ok()?.to_vec();
             let container = parse_ir_container(std::str::from_utf8(&section_bytes).ok()?)?;
-            Some((section_bytes, container))
+            let bundle = file
+                .section_by_name(BUNDLE_SECTION)
+                .and_then(|section| section.data().ok())
+                .map(<[u8]>::to_vec);
+            Some(LoadedContainer {
+                section_bytes,
+                container,
+                bundle,
+            })
         })
         .collect()
 }
@@ -682,11 +725,36 @@ fn write_cache_file_atomic(dest: &Path, bytes: &[u8]) {
     }
 }
 
-/// Link all call-connected RDC groups across `own_objects` and `rlib_paths`,
-/// returning one serialized `.oxart` linked-image blob per connected group.
+/// The bundles of the crates that are in no link group, in the order of
+/// `bundles`. `bundles` has one entry for each crate of the program;
+/// `components` are the link groups, as indices into it.
 ///
-/// Unconnected crates keep their own per-crate bundles untouched. `resolve_ptx_tools`
-/// is invoked at most once, only when at least one PTX group needs linking.
+/// ```text
+/// crates:      app   math-lib   other     (app calls math-lib)
+/// components:  [app, math-lib]
+/// result:      bundle of `other`
+/// ```
+///
+/// The bundle of a crate in no group is complete: it is that crate's module.
+/// The bundle of a crate in a group has open calls, and the group's linked
+/// image takes its place.
+fn ungrouped_bundles<'a>(bundles: &[Option<&'a [u8]>], components: &[Vec<usize>]) -> Vec<&'a [u8]> {
+    let grouped: BTreeSet<usize> = components.iter().flatten().copied().collect();
+    bundles
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !grouped.contains(index))
+        .filter_map(|(_, bundle)| *bundle)
+        .collect()
+}
+
+/// Run the device link of a program over the containers in `own_objects`
+/// and `rlib_paths`, and return every serialized `.oxart` bundle that the
+/// binary must hold: one linked image for each group of call-connected
+/// crates, then the own bundle of each crate that is in no group.
+///
+/// `resolve_ptx_tools` is invoked at most once, only when at least one PTX
+/// group needs linking.
 ///
 /// `fat_lto` selects what a PTX link does after `llvm-link`: `true` runs
 /// `opt` over the joined module (`rdc-fatlto`), `false` passes it to `llc`
@@ -700,7 +768,7 @@ pub fn link_device_image(
     resolve_ptx_tools: impl FnOnce() -> Result<RdcLlvmTools, String>,
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     let loaded = collect_containers_with_bytes(own_objects, rlib_paths);
-    let containers: Vec<RdcContainer> = loaded.iter().map(|(_, c)| c.clone()).collect();
+    let containers: Vec<RdcContainer> = loaded.iter().map(|l| l.container.clone()).collect();
     let components = link_components(&containers);
     let cache_dir = cache_dir_for(work_dir);
     let verbose = std::env::var_os("CUDA_OXIDE_VERBOSE").is_some();
@@ -709,7 +777,10 @@ pub fn link_device_image(
     let mut nvvm_groups = Vec::new();
     for component in &components {
         let members: Vec<&RdcContainer> = component.iter().map(|&i| &containers[i]).collect();
-        let raw_bytes: Vec<&[u8]> = component.iter().map(|&i| loaded[i].0.as_slice()).collect();
+        let raw_bytes: Vec<&[u8]> = component
+            .iter()
+            .map(|&i| loaded[i].section_bytes.as_slice())
+            .collect();
         if let Some(mismatch) = settings_mismatch(&members) {
             return Err(mismatch.into());
         }
@@ -769,6 +840,13 @@ pub fn link_device_image(
     if !nvvm_groups.is_empty() {
         blobs.extend(link_nvvm_groups(&nvvm_groups, &cache_dir, verbose)?);
     }
+
+    let bundles: Vec<Option<&[u8]>> = loaded.iter().map(|l| l.bundle.as_deref()).collect();
+    blobs.extend(
+        ungrouped_bundles(&bundles, &components)
+            .into_iter()
+            .map(<[u8]>::to_vec),
+    );
 
     Ok(blobs)
 }
@@ -1207,6 +1285,82 @@ mod tests {
         assert_eq!(link_public_symbols(&[&app, &lib]), ["COEFFS", "run"]);
     }
 
+    /// The binary holds the own bundle of a crate only when the crate is in
+    /// no link group. The bundle of a crate in a group has open calls; the
+    /// group's linked image takes its place.
+    #[test]
+    fn only_crates_in_no_group_keep_their_own_bundle() {
+        let bundles: [Option<&[u8]>; 4] = [Some(b"app"), None, Some(b"other"), Some(b"lib")];
+        // `app` (0) and `lib` (3) call each other; 1 has no kernels and so
+        // no bundle; `other` (2) stands alone.
+        assert_eq!(ungrouped_bundles(&bundles, &[vec![0, 3]]), [b"other"]);
+        assert_eq!(
+            ungrouped_bundles(&bundles, &[]),
+            [&b"app"[..], b"other", b"lib"]
+        );
+        assert!(ungrouped_bundles(&bundles, &[vec![0, 2, 3]]).is_empty());
+    }
+
+    /// A program of one crate has no group: the device link runs no tool
+    /// and returns the crate's bundle as the crate wrote it into the
+    /// container object.
+    #[test]
+    fn device_link_returns_the_bundle_of_a_lone_crate_unchanged() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oxide-rdc-lone-crate-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut module = RdcModuleOutput {
+            payload_kind: RdcPayloadKind::NvvmIr,
+            ir: "; test ir\n".to_string(),
+            defined_functions: vec!["run".to_string()],
+            declared_functions: Vec::new(),
+            public_symbols: vec!["run".to_string()],
+            ptx_settings: None,
+        };
+        let mut object = |name: &str, bundle: Option<&[u8]>| {
+            let path = dir.join(format!("{name}.{IR_OBJECT_KIND}.o"));
+            module.defined_functions = vec![format!("run_{name}")];
+            let bytes = ir_container_object(
+                "x86_64-unknown-linux-gnu",
+                &RdcContainerSpec {
+                    crate_name: name,
+                    bundle: name,
+                    target: "sm_89",
+                    compile_options: ArtifactCompileOptions::new(),
+                    kernels: &[],
+                    exports: &[],
+                    uses: &[],
+                    module: &module,
+                },
+                bundle,
+            )
+            .unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let app = object("app", Some(b"the bundle of app"));
+        let no_kernels = object("lib", None);
+
+        let blobs = link_device_image(
+            &[app, no_kernels],
+            &[],
+            &dir.join("work"),
+            &dir.join("app.linked.ptx"),
+            true,
+            || Err("a program without a link group needs no tool".to_string()),
+        )
+        .unwrap();
+        assert_eq!(blobs, [b"the bundle of app".to_vec()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Both LLVM IR and NVVM IR `.oxir` containers round-trip all structured
     /// fields and semantic flags without embedding local tool paths.
     #[test]
@@ -1243,6 +1397,7 @@ mod tests {
                 uses: &uses,
                 module: &ptx_mod,
             },
+            None,
         )
         .expect("build ELF container");
         let parsed = ir_container_of_object(&obj).expect("parse ELF container");
@@ -1280,6 +1435,7 @@ mod tests {
                 uses: &uses,
                 module: &nvvm_mod,
             },
+            None,
         )
         .expect("build NVVM ELF container");
         let parsed_nvvm = ir_container_of_object(&nvvm_obj).expect("parse NVVM container");
@@ -1395,6 +1551,9 @@ mod tests {
                     uses: &[],
                     module: &module,
                 },
+                // Each crate has a bundle of its own. Both crates are in the
+                // one link group, so the link must not return these.
+                Some(format!("bundle of {name}").as_bytes()),
             )
             .unwrap();
             std::fs::write(&path, bytes).unwrap();

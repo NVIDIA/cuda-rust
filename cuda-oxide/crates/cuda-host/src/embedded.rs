@@ -67,13 +67,11 @@ pub fn load_embedded_module(
     name: &str,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_from_current_exe()?;
-    let bundle = bundles
-        .iter()
-        .find(|bundle| bundle.name == name)
-        .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
+    let bundle =
+        bundle_for_name(name, &bundles).ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, linked_image_for(bundle, &bundles))
+    load_bundle(ctx, bundle)
 }
 
 /// Load a named artifact bundle from the binary containing `anchor`.
@@ -94,18 +92,46 @@ pub fn load_embedded_module_from_anchor(
     anchor: &u8,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_containing(anchor)?;
-    let bundle = bundles
-        .iter()
-        .find(|bundle| bundle.name == name)
-        .ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
+    let bundle =
+        bundle_for_name(name, &bundles).ok_or_else(|| EmbeddedModuleError::ModuleNotFound {
             name: name.to_string(),
         })?;
-    load_bundle(ctx, linked_image_for(bundle, &bundles))
+    load_bundle(ctx, bundle)
 }
 
 /// True if `bundle` is a linked device image and not a crate's own bundle.
 fn is_rdc_linked_image(bundle: &OwnedArtifactBundle) -> bool {
     is_rdc_linked_image_name(&bundle.name)
+}
+
+/// The bundle that holds the code of the module `name`, or `None` if the
+/// binary has none.
+///
+/// ```text
+/// binary of an RDC build:   image ":app:math-lib",  bundle "other"
+///
+/// "other"      -> bundle "other"          its own bundle
+/// "app"        -> image ":app:math-lib"   no own bundle; a member of the image
+/// "math-lib"   -> image ":app:math-lib"
+/// "missing"    -> None
+/// ```
+///
+/// A bundle with the name `name` is looked up first, and
+/// [`linked_image_for`] then picks between it and an image. In an RDC
+/// build a crate in a link group has no bundle of its own in the binary:
+/// its code is only in the group's linked image, which names it as a
+/// member.
+fn bundle_for_name<'a>(
+    name: &str,
+    bundles: &'a [OwnedArtifactBundle],
+) -> Option<&'a OwnedArtifactBundle> {
+    if let Some(bundle) = bundles.iter().find(|bundle| bundle.name == name) {
+        return Some(linked_image_for(bundle, bundles));
+    }
+    bundles.iter().find(|image| {
+        rdc_linked_image_members(&image.name)
+            .is_some_and(|mut members| members.any(|member| member == name))
+    })
 }
 
 /// The bundle to use for `bundle`: the linked image that replaces it, or
@@ -183,9 +209,9 @@ fn artifact_bundles_containing(
 /// `load_embedded_module` for those.
 ///
 /// RDC mode: when the build linked the device code of crates that call
-/// each other, the binary holds each such group as one more bundle, a
-/// linked image. An image takes the place of its member bundles in the
-/// merge; see `without_linked_members`. The image of an NVVM IR build
+/// each other, the binary holds each such group as one bundle, a linked
+/// image, and not the members' own bundles. A member bundle that a binary
+/// still holds is left out of the merge; see `without_linked_members`. The image of an NVVM IR build
 /// holds a cubin; the first such image is loaded as it is, which also
 /// gives a module with generic kernels a way to load in such a build.
 pub fn load_all_ptx_bundles_merged(
@@ -949,6 +975,44 @@ mod tests {
             .map(|bundle| bundle.name.as_str())
             .collect();
         assert_eq!(merged, ["other", image_name.as_str()]);
+    }
+
+    /// The binary of an RDC build holds no bundle of a crate in a link
+    /// group. Each member name still finds its module: the group's linked
+    /// image. A crate in no group finds its own bundle, and a name that is
+    /// neither a bundle nor a member of an image finds nothing.
+    #[test]
+    fn a_member_without_own_bundle_finds_its_linked_image() {
+        use cuda_artifact_finalizer::rdc_image::rdc_linked_image_name;
+        let image_name = rdc_linked_image_name(["app", "math-lib"]);
+        let bundles = [
+            ptx_bundle_with_kernels(&image_name, &["run"]),
+            ptx_bundle_with_kernels("other", &["run"]),
+        ];
+        let found = |name: &str| bundle_for_name(name, &bundles).map(|b| b.name.as_str());
+
+        assert_eq!(found("app"), Some(image_name.as_str()));
+        assert_eq!(found("math-lib"), Some(image_name.as_str()));
+        assert_eq!(found("other"), Some("other"));
+        assert_eq!(found("missing"), None);
+        // Part of a member name is not a member.
+        assert_eq!(found("math"), None);
+        assert_eq!(found(""), None);
+
+        // With the member's own bundle in the binary (a build that still
+        // embeds it), the answer is the same image.
+        let with_own = [
+            ptx_bundle_with_kernels("app", &["run"]),
+            ptx_bundle_with_kernels(&image_name, &["run"]),
+        ];
+        assert_eq!(
+            bundle_for_name("app", &with_own).map(|b| b.name.as_str()),
+            Some(image_name.as_str())
+        );
+        let merged: Vec<&str> = without_linked_members(&bundles)
+            .map(|bundle| bundle.name.as_str())
+            .collect();
+        assert_eq!(merged, [image_name.as_str(), "other"]);
     }
 
     /// The merge is order-explicit: exactly one header set (the first PTX

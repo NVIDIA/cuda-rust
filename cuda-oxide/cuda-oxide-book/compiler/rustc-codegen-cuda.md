@@ -429,8 +429,11 @@ How the crates meet:
 - **IR container.** Each crate stores its device IR (post-`opt` LLVM IR or
   legalized NVVM IR), structured `(defines, declares)` symbol tables, crate
   identities, and portable compilation flags in one rlib member (section
-  `.oxir`, which the host linker leaves out of the final program). Kernel-less
-  `rlib` libraries skip per-crate `llc` and standalone `.oxart` generation.
+  `.oxir`, which the host linker leaves out of the final program). A crate
+  with kernels also stores its own `.oxart` bundle there (section
+  `.oxbundle`, left out in the same way); its host code gets only the
+  bundle's link anchor. Kernel-less `rlib` libraries skip per-crate `llc`
+  and have no bundle.
 - **Link at the final host link.** `cuda_artifact_finalizer::rdc_link` groups
   crates over the structured symbol tables: two crates share a group when one
   declares a device function that the other defines, directly or transitively.
@@ -441,7 +444,12 @@ How the crates meet:
 - **Crates outside every group.** A crate that calls no other crate, and
   that no crate calls, is not linked. Its own bundle is complete, and it
   stays a module of its own with its own device globals, as in
-  whole-program mode.
+  whole-program mode. The final link embeds that bundle as the crate
+  wrote it.
+- **What the binary holds.** One linked image for each group, and the own
+  bundle of each crate with kernels outside every group. The own bundle of
+  a crate in a group has open calls and cannot be loaded, so it is not
+  embedded.
 - **Two versions of one crate.** The device name of a non-generic
   function has the crate's name, not its version. When the crates of one
   group hold functions of two versions of one crate, both the PTX link and
@@ -454,9 +462,10 @@ How the crates meet:
   a cubin for the build's target. For a standard pre-Blackwell target, such
   as `sm_80`, it also holds PTX of the same link, which the loader uses on
   a newer GPU, as it does for a crate's own NVVM IR bundle.
-- **Module load.** The name of a linked image lists the bundles it
-  replaces (`cuda_artifact_finalizer::rdc_image`). `cuda-host` loads the
-  image in place of a crate's own bundle when the image names that bundle.
+- **Module load.** The name of a linked image lists its member crates
+  (`cuda_artifact_finalizer::rdc_image`). `cuda-host` looks a module up by
+  its crate's bundle name: it loads the bundle with that name, or the
+  linked image that names it as a member.
 
 The stages before LLVM (MIR import, transforms, lowering) are the expensive
 part of the device compile time, and each function goes through them once.

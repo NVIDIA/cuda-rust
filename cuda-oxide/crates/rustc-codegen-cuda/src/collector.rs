@@ -1360,44 +1360,53 @@ pub fn collect_device_functions<'tcx>(
     // `.visible .func` definitions alongside kernels. Tile export implementations
     // were rooted above and are skipped here so their export names are not
     // computed twice.
-    {
-        for cgu in cgus {
-            for (item, _data) in cgu.items() {
-                if let MonoItem::Fn(instance) = item
-                    // Host-only metadata, never device code (see the kernel scan).
-                    && !is_tile_export_meta_symbol(&tcx.def_path_str(instance.def_id()))
-                    && is_device_function(tcx, instance.def_id())
-                    && is_fully_monomorphized(tcx, *instance)
-                    && !collector.is_seen(*instance)
-                {
-                    let raw_name = tcx.def_path_str(instance.def_id());
+    let mut device_roots = Vec::new();
+    for cgu in cgus {
+        for (item, _data) in cgu.items() {
+            if let MonoItem::Fn(instance) = item
+                // Host-only metadata, never device code (see the kernel scan).
+                && !is_tile_export_meta_symbol(&tcx.def_path_str(instance.def_id()))
+                && is_device_function(tcx, instance.def_id())
+                && is_fully_monomorphized(tcx, *instance)
+                && !collector.is_seen(*instance)
+            {
+                let raw_name = tcx.def_path_str(instance.def_id());
 
-                    // Skip closures inside device functions
-                    if raw_name.contains("{closure") || raw_name.contains("::closure") {
-                        continue;
-                    }
-                    if has_kernels && !is_exported_device_symbol(&raw_name) {
-                        continue;
-                    }
-
-                    // Use FQDN so the export name matches what the MIR translator
-                    // sees via `CrateDef::name()` on the call side. The lowering
-                    // layer converts `::` to `__` on both sides.
-                    let name = collector.fqdn(*instance);
-                    let export_name = collector.compute_export_name(&name, *instance);
-
-                    if verbose {
-                        eprintln!(
-                            "[collector] Found standalone device function: {} -> {}",
-                            name, export_name
-                        );
-                    }
-
-                    // Add as a non-kernel root — produces .func (not .entry) in PTX
-                    collector.add_root(*instance, false, export_name);
+                // Skip closures inside device functions
+                if raw_name.contains("{closure") || raw_name.contains("::closure") {
+                    continue;
                 }
+                if has_kernels && !is_exported_device_symbol(&raw_name) {
+                    continue;
+                }
+
+                // Use FQDN so the export name matches what the MIR translator
+                // sees via `CrateDef::name()` on the call side. The lowering
+                // layer converts `::` to `__` on both sides.
+                let name = collector.fqdn(*instance);
+                device_roots.push((name, tcx.symbol_name(*instance).name, *instance));
             }
         }
+    }
+
+    // As for kernels, CGU order must not decide the device module's order.
+    // It must not decide export names either: `compute_export_name` gives a
+    // name already taken the mangled symbol instead, so name the roots only
+    // after sorting them. One item can appear in several CGUs.
+    device_roots.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    device_roots.dedup_by(|a, b| a.1 == b.1);
+    for (name, _, instance) in device_roots {
+        let export_name = collector.compute_export_name(&name, instance);
+
+        if verbose {
+            eprintln!(
+                "[collector] Found standalone device function: {} -> {}",
+                name, export_name
+            );
+        }
+
+        // Add as a non-kernel root — produces .func (not .entry) in PTX
+        collector.add_root(instance, false, export_name);
     }
 
     // Process the worklist to collect all reachable functions
@@ -3232,30 +3241,27 @@ mod tests {
         unsupported_codegen_protocol_root,
     };
     use reserved_oxide_symbols::{
-        DEVICE_PREFIX, KERNEL_PREFIX, LEGACY_DEVICE_PREFIX, LEGACY_KERNEL_PREFIX,
-        PTX_MERGE_REQUIRED_PREFIX, is_ptx_merge_required_marker, ptx_merge_required_marker,
+        DEVICE_EXPORT_PREFIX, DEVICE_PREFIX, KERNEL_PREFIX, LEGACY_DEVICE_PREFIX,
+        LEGACY_KERNEL_PREFIX, PTX_MERGE_REQUIRED_PREFIX, is_ptx_merge_required_marker,
+        ptx_merge_required_marker,
     };
     use rustc_middle::mir::BasicBlock;
 
-    /// Changing crate metadata can reorder rustc's mono items. Both compilations
-    /// must visit the same kernel roots in PTX export order.
-    #[test]
-    fn kernel_roots_follow_export_order() {
+    /// Roots collected from an in-memory crate of empty `pub fn`s, one per
+    /// `(prefix, name)`, compiled once per `-C metadata` value. Collection stops
+    /// before host code generation, so the test needs no output files.
+    fn collected_roots(functions: &[(&str, &str)]) -> [Vec<String>; 2] {
         use rustc_driver::{Callbacks, Compilation};
         use rustc_interface::interface::{Compiler, Config};
         use rustc_session::config::Input;
 
-        /// Collect kernel names from a small in-memory crate and stop before
-        /// host code generation so the test needs no output files.
-        struct Collect(Vec<String>);
+        struct Collect(String, Vec<String>);
 
         impl Callbacks for Collect {
             fn config(&mut self, config: &mut Config) {
                 config.input = Input::Str {
-                    name: rustc_span::FileName::Custom("kernels.rs".into()),
-                    input: ["delta", "alpha", "gamma", "beta"]
-                        .map(|name| format!("pub fn {KERNEL_PREFIX}{name}() {{}}"))
-                        .join("\n"),
+                    name: rustc_span::FileName::Custom("roots.rs".into()),
+                    input: std::mem::take(&mut self.0),
                 };
             }
 
@@ -3266,7 +3272,7 @@ mod tests {
             ) -> Compilation {
                 let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
                 let result = super::collect_device_functions(tcx, cgus, false);
-                self.0 = result
+                self.1 = result
                     .functions
                     .into_iter()
                     .map(|f| f.export_name)
@@ -3275,18 +3281,71 @@ mod tests {
             }
         }
 
-        let orders = ["a", "b"].map(|metadata| {
-            let mut roots = Collect(Vec::new());
+        let source = functions
+            .iter()
+            .map(|(prefix, name)| format!("pub fn {prefix}{name}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ["a", "b"].map(|metadata| {
+            let mut collect = Collect(source.clone(), Vec::new());
             let args = [
                 "rustc".into(),
                 "--crate-type=lib".into(),
+                "--crate-name=roots".into(),
                 format!("-Cmetadata={metadata}"),
-                "kernels.rs".into(),
+                "roots.rs".into(),
             ];
-            rustc_driver::run_compiler(&args, &mut roots);
-            roots.0
-        });
-        assert_eq!(orders, [["alpha", "beta", "delta", "gamma"]; 2]);
+            rustc_driver::run_compiler(&args, &mut collect);
+            collect.1
+        })
+    }
+
+    /// Changing crate metadata can reorder rustc's mono items. Both compilations
+    /// must visit the same kernel roots in PTX export order.
+    #[test]
+    fn kernel_roots_follow_export_order() {
+        let kernels = ["delta", "alpha", "gamma", "beta"].map(|name| (KERNEL_PREFIX, name));
+        assert_eq!(
+            collected_roots(&kernels),
+            [["alpha", "beta", "delta", "gamma"]; 2]
+        );
+    }
+
+    /// `#[device(export)]` functions are roots beside kernels, ordered by name
+    /// after them. Ordinary `#[device]` functions are not roots when the crate
+    /// has kernels: nothing calls this one, so it is not collected at all.
+    #[test]
+    fn exported_device_roots_follow_name_order() {
+        let functions = [
+            (DEVICE_EXPORT_PREFIX, "zeta"),
+            (KERNEL_PREFIX, "delta"),
+            (DEVICE_EXPORT_PREFIX, "eta"),
+            (DEVICE_PREFIX, "unused"),
+            (KERNEL_PREFIX, "alpha"),
+            (DEVICE_EXPORT_PREFIX, "epsilon"),
+            (DEVICE_EXPORT_PREFIX, "theta"),
+        ];
+        let export = |name| format!("roots::{DEVICE_EXPORT_PREFIX}{name}");
+        let expected = vec![
+            "alpha".to_string(),
+            "delta".to_string(),
+            export("epsilon"),
+            export("eta"),
+            export("theta"),
+            export("zeta"),
+        ];
+        assert_eq!(collected_roots(&functions), [expected.clone(), expected]);
+    }
+
+    /// A crate without kernels roots every `#[device]` function, in name order.
+    #[test]
+    fn standalone_device_roots_follow_name_order() {
+        let functions =
+            ["delta", "alpha", "gamma", "beta", "eta", "epsilon"].map(|name| (DEVICE_PREFIX, name));
+        let mut expected = functions.map(|(prefix, name)| format!("roots::{prefix}{name}"));
+        expected.sort();
+        let expected = expected.to_vec();
+        assert_eq!(collected_roots(&functions), [expected.clone(), expected]);
     }
 
     #[test]

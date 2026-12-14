@@ -871,6 +871,51 @@ fn link_statics_gives_rust_statics_one_weak_definition_across_modules() {
     }
 }
 
+/// RDC mode: `#[constant]` storage has the Rust symbol as its name in every
+/// crate. A library `#[device]` function and a private copy of a plain
+/// function in the caller crate can both read one constant, so both crates
+/// emit its definition. With `link_statics` that definition is weak and the
+/// device link keeps one; without it the definition is as before.
+#[test]
+fn link_statics_gives_constant_storage_one_weak_definition_across_modules() {
+    let constant = dialect_mir::ops::encode_rust_static_global_key("_RNvCs0_3lib5SCALE");
+    let lower = |disambiguator: u64, link_statics: bool| -> String {
+        let mut ctx = make_ctx();
+        let (module_ptr, block) = build_kernel(&mut ctx, vec![], vec![]);
+        append_global_alloc(&mut ctx, block, &constant, true);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm_with_options(
+            &mut ctx,
+            module_ptr,
+            crate::LoweringOptions {
+                module_disambiguator: Some(disambiguator),
+                link_statics,
+                ..Default::default()
+            },
+        )
+        .expect("lowering failed");
+        let module = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module_ptr, &ctx)
+            .expect("module op");
+        llvm_export::export::export_module_to_string(&ctx, &module)
+            .expect("export")
+            .lines()
+            .find(|line| line.starts_with("@_RNvCs0_3lib5SCALE = "))
+            .expect("the constant's definition")
+            .to_string()
+    };
+
+    let crate_a = lower(0x00c0_ffee, true);
+    let crate_b = lower(0xdead_beef, true);
+    assert!(crate_a.contains(" = weak_odr "), "{crate_a}");
+    assert!(crate_a.contains("addrspace(4)"), "{crate_a}");
+    assert_eq!(crate_a, crate_b);
+
+    // Whole-program mode: the same name, and not weak.
+    let plain = lower(0x00c0_ffee, false);
+    assert!(!plain.contains("weak_odr"), "{plain}");
+}
+
 /// Symbol names of every global in the lowered module.
 fn global_names(ctx: &Context, module_ptr: Ptr<Operation>) -> Vec<String> {
     module_top_block(ctx, module_ptr)

@@ -15,11 +15,20 @@
 //! RDC_STATICS_NAMED       named_set                named_get
 //! ```
 //!
+//! It also owns one `#[constant]`, which the host writes by its symbol
+//! name ([`LIB_SCALE_SYMBOL`]). A `#[device]` function and a plain function
+//! both read it:
+//!
+//! ```text
+//! constant                read by (#[device])      read by (plain function)
+//! LIB_SCALE               scale_in_library         scale_in_caller
+//! ```
+//!
 //! In RDC mode the `#[device]` function is compiled in this crate, and the
 //! plain function is compiled again in the crate that calls it. Both must
 //! still use the same variable.
 
-use cuda_device::{SharedArray, device};
+use cuda_device::{ConstantMemory, SharedArray, constant, device};
 
 /// Number of `u32` slots in [`LIB_TILE`]. Callers pass a slot below this.
 pub const TILE_SLOTS: usize = 256;
@@ -34,6 +43,35 @@ static mut LIB_TILE: SharedArray<u32, TILE_SLOTS> = SharedArray::UNINIT;
 /// global up by this name, so the device symbol is the name itself.
 #[unsafe(no_mangle)]
 pub static mut RDC_STATICS_NAMED: u32 = 0;
+
+/// Device symbol of [`LIB_SCALE`]. The kernels that read the constant are
+/// in the crate that uses this library, so that crate's host code writes the
+/// constant in its own loaded module, which it finds by this name.
+pub const LIB_SCALE_SYMBOL: &str = "rdc_statics_lib_scale";
+
+/// Constant memory of this library: factor and offset of
+/// [`scale_in_library`] and [`scale_in_caller`]. The host writes it before a
+/// kernel reads it.
+#[constant(export_name = "rdc_statics_lib_scale")]
+pub static LIB_SCALE: ConstantMemory<u32> = ConstantMemory::UNINIT;
+
+/// Multiplies `value` by the constant.
+///
+/// `#[device]`: this crate owns the one definition, as for [`counter_set`].
+#[device]
+#[inline(never)]
+pub fn scale_in_library(value: u32) -> u32 {
+    value.wrapping_mul(LIB_SCALE.get())
+}
+
+/// Adds the constant to `value`.
+///
+/// Plain function: each crate that calls it compiles a private copy, which
+/// reads the constant in that crate.
+#[inline(never)]
+pub fn scale_in_caller(value: u32) -> u32 {
+    value.wrapping_add(LIB_SCALE.get())
+}
 
 /// Writes `value` to the counter.
 ///

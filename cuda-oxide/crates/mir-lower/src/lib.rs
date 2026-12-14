@@ -220,6 +220,9 @@ pub struct LoweringOptions {
     /// on:  __device_global_<hash>, weak_odr    one variable for the program
     /// ```
     ///
+    /// `#[constant]` storage already has the Rust symbol as its name in
+    /// every crate; with this option its definition is weak too.
+    ///
     /// Compiler-made globals (promoted constants, keyless shared arrays, the
     /// dynamic shared-memory pool) keep the disambiguator.
     pub link_statics: bool,

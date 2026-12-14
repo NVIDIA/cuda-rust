@@ -18,6 +18,10 @@
 //! In both modes the reader must see what the writer stored. If each crate
 //! had its own copy of the static, the reader would see the initial value.
 //!
+//! `statics-lib` also owns a `#[constant]`, which a `#[device]` function and
+//! a plain function read. In RDC mode both crates then define the constant,
+//! and the device link must keep one definition, which the host writes.
+//!
 //! ```bash
 //! CUDA_OXIDE_RDC=1 cargo oxide run rdc_statics
 //! cargo oxide run rdc_statics
@@ -26,7 +30,8 @@
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig};
 use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
 use statics_lib::{
-    TILE_SLOTS, counter_get, counter_set, named_get, named_set, tile_load, tile_store,
+    LIB_SCALE_SYMBOL, TILE_SLOTS, counter_get, counter_set, named_get, named_set, scale_in_caller,
+    scale_in_library, tile_load, tile_store,
 };
 
 /// Kernels that write a `statics-lib` static through its `#[device]`
@@ -60,6 +65,19 @@ pub mod kernels {
         if let Some(slot) = out.get_mut(idx) {
             named_set(seed);
             *slot = named_get();
+        }
+    }
+
+    /// Reads the library's `#[constant]` through its `#[device]` function
+    /// (compiled in the library) and through its plain function (compiled
+    /// here). Expected output for element `i` and the constant `s`:
+    /// `i * s + s`.
+    #[kernel]
+    pub fn constant_roundtrip(mut out: DisjointSlice<u32>) {
+        let idx = thread::index_1d();
+        let i = idx.get() as u32;
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = scale_in_caller(scale_in_library(i));
         }
     }
 
@@ -109,7 +127,11 @@ fn check(name: &str, got: &[u32], expected: u32) -> bool {
 fn main() {
     let ctx = CudaContext::new(0).expect("create CUDA context");
     let stream = ctx.default_stream();
-    let module = kernels::load(&ctx).expect("load kernels");
+    // The host writes the library's constant in the module that the kernels
+    // run in, so it keeps the loaded module next to the kernel bindings.
+    let image = cuda_host::load_embedded_module(&ctx, env!("CARGO_PKG_NAME"))
+        .expect("load the device module");
+    let module = kernels::from_module(image.clone()).expect("bind kernels");
     let config = LaunchConfig::for_num_elems(N as u32);
     let global_config = LaunchConfig::for_num_elems(GLOBAL_N as u32);
     let mut ok = true;
@@ -138,6 +160,39 @@ fn main() {
         .expect("launch shared_roundtrip");
     let got = out.to_host_vec(&stream).expect("read output");
     ok &= check("shared array", &got, 7);
+
+    let scale = 5u32;
+    let (constant, size) = image
+        .get_global(LIB_SCALE_SYMBOL)
+        .expect("find the library's constant");
+    assert_eq!(size, size_of::<u32>(), "size of the library's constant");
+    // SAFETY: the constant is a `u32` (size checked above), and `scale` is a
+    // readable `u32`.
+    unsafe { image.copy_bytes_to_device_global_sync(constant, (&raw const scale).cast(), size) }
+        .expect("write the constant");
+    let mut out = DeviceBuffer::<u32>::zeroed(&stream, N).expect("allocate output");
+    // SAFETY: the launch shape and the buffer match the kernel.
+    unsafe { module.constant_roundtrip(stream.as_ref(), config, &mut out) }
+        .expect("launch constant_roundtrip");
+    let got = out.to_host_vec(&stream).expect("read output");
+    let bad = got
+        .iter()
+        .enumerate()
+        .filter(|&(i, &value)| value != i as u32 * scale + scale)
+        .count();
+    if bad == 0 {
+        println!(
+            "PASS constant: all {} elements are i * {scale} + {scale}",
+            got.len()
+        );
+    } else {
+        println!(
+            "FAIL constant: {bad} of {} elements differ from i * {scale} + {scale} (first: {})",
+            got.len(),
+            got[0]
+        );
+        ok = false;
+    }
 
     if ok {
         println!("SUCCESS");

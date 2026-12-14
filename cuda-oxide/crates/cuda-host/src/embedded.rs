@@ -342,9 +342,9 @@ pub fn merge_ptx_bundles<'a>(
 /// PTX text `body` without the weak variable definitions whose name is
 /// already in `seen`; the names that `body` defines are added to `seen`.
 ///
-/// In RDC mode a Rust `static` is a weak definition with one name in every
-/// crate that uses it (`.weak .global`, `.weak .shared`). A link keeps one
-/// of them. A merge of PTX text must do the same, because the assembler
+/// In RDC mode a Rust `static` or `#[constant]` is a weak definition with
+/// one name in every crate that uses it (`.weak .global`, `.weak .shared`,
+/// `.weak .const`). A link keeps one of them. A merge of PTX text must do the same, because the assembler
 /// refuses the second definition of a variable in one module:
 ///
 /// ```text
@@ -373,6 +373,7 @@ fn without_repeated_weak_variables(
 /// ```text
 /// .weak .global .align 4 .b8 NAME[4] = {1, 0, 0, 0};
 /// .weak .shared .align 16 .b8 NAME[64];
+/// .weak .const .align 4 .b8 NAME[4];
 /// ```
 ///
 /// The name is the first word after the storage class that is not a
@@ -380,7 +381,8 @@ fn without_repeated_weak_variables(
 fn weak_variable_name(line: &str) -> Option<&str> {
     let rest = line
         .strip_prefix(".weak .global ")
-        .or_else(|| line.strip_prefix(".weak .shared "))?;
+        .or_else(|| line.strip_prefix(".weak .shared "))
+        .or_else(|| line.strip_prefix(".weak .const "))?;
     let word = rest
         .split_whitespace()
         .find(|word| !word.starts_with('.') && !word.starts_with(|c: char| c.is_ascii_digit()))?;
@@ -856,8 +858,10 @@ mod tests {
     fn merged_text_keeps_one_definition_of_a_weak_variable() {
         let first = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
                      .weak .global .align 4 .b8 __device_global_2a[4] = {1, 0, 0, 0};\n\
+                     .weak .const .align 4 .b8 lib_scale[4];\n\
                      .weak .func helper()\n";
         let second = ".weak .shared .align 4 .b8 __shared_mem_1f[16];\n\
+                      .weak .const .align 4 .b8 lib_scale[4];\n\
                       .weak .global .align 8 .u64 other;\n\
                       .weak .func helper()\n";
         let mut seen = std::collections::HashSet::new();
@@ -872,6 +876,15 @@ mod tests {
         );
         assert_eq!(
             weak_variable_name(".visible .global .align 4 .u32 COUNT;"),
+            None
+        );
+        // `#[constant]` storage, as `llc` prints it for an RDC build.
+        assert_eq!(
+            weak_variable_name(".weak .const .align 4 .b8 lib_scale[4];"),
+            Some("lib_scale")
+        );
+        assert_eq!(
+            weak_variable_name(".visible .const .align 4 .b8 lib_scale[4];"),
             None
         );
     }

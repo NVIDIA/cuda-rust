@@ -1235,6 +1235,7 @@ pub fn collect_device_functions<'tcx>(
         })
     });
 
+    let mut kernel_roots = Vec::new();
     // Find all kernel entry points. `#[tile_export]` metadata functions are
     // host-only (their descriptions were read above) and never device code;
     // the prefix cannot match a kernel, but say so here rather than rely on it.
@@ -1290,9 +1291,17 @@ pub fn collect_device_functions<'tcx>(
                     eprintln!("[collector] Found kernel: {} -> {}", name, export_name);
                 }
 
-                collector.add_root(*instance, true, export_name);
+                kernel_roots.push((export_name, tcx.symbol_name(*instance).name, *instance));
             }
         }
+    }
+
+    // CGU iteration order can change with -C metadata. Seed the worklist in
+    // export order so those changes don't reorder the device module. Break
+    // ties with the same symbol that add_root uses to identify instances.
+    kernel_roots.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    for (export_name, _, instance) in kernel_roots {
+        collector.add_root(instance, true, export_name);
     }
 
     let has_kernels = !collector.worklist.is_empty();
@@ -3227,6 +3236,58 @@ mod tests {
         PTX_MERGE_REQUIRED_PREFIX, is_ptx_merge_required_marker, ptx_merge_required_marker,
     };
     use rustc_middle::mir::BasicBlock;
+
+    /// Changing crate metadata can reorder rustc's mono items. Both compilations
+    /// must visit the same kernel roots in PTX export order.
+    #[test]
+    fn kernel_roots_follow_export_order() {
+        use rustc_driver::{Callbacks, Compilation};
+        use rustc_interface::interface::{Compiler, Config};
+        use rustc_session::config::Input;
+
+        /// Collect kernel names from a small in-memory crate and stop before
+        /// host code generation so the test needs no output files.
+        struct Collect(Vec<String>);
+
+        impl Callbacks for Collect {
+            fn config(&mut self, config: &mut Config) {
+                config.input = Input::Str {
+                    name: rustc_span::FileName::Custom("kernels.rs".into()),
+                    input: ["delta", "alpha", "gamma", "beta"]
+                        .map(|name| format!("pub fn {KERNEL_PREFIX}{name}() {{}}"))
+                        .join("\n"),
+                };
+            }
+
+            fn after_analysis<'tcx>(
+                &mut self,
+                _: &Compiler,
+                tcx: rustc_middle::ty::TyCtxt<'tcx>,
+            ) -> Compilation {
+                let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+                let result = super::collect_device_functions(tcx, cgus, false);
+                self.0 = result
+                    .functions
+                    .into_iter()
+                    .map(|f| f.export_name)
+                    .collect();
+                Compilation::Stop
+            }
+        }
+
+        let orders = ["a", "b"].map(|metadata| {
+            let mut roots = Collect(Vec::new());
+            let args = [
+                "rustc".into(),
+                "--crate-type=lib".into(),
+                format!("-Cmetadata={metadata}"),
+                "kernels.rs".into(),
+            ];
+            rustc_driver::run_compiler(&args, &mut roots);
+            roots.0
+        });
+        assert_eq!(orders, [["alpha", "beta", "delta", "gamma"]; 2]);
+    }
 
     #[test]
     fn special_math_cmath_shims_are_an_exact_allowlist() {

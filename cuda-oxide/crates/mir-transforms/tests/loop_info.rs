@@ -11,7 +11,7 @@ mod common;
 
 use common::{
     block, counted_loop, early_exit_counted_loop, empty_func, mir_ctx, multi_latch_counted_loop,
-    multiple_exit_counted_loop, ret,
+    multiple_exit_counted_loop, nested_counted_loop, ret,
 };
 use mir_transforms::analyses::loop_info::LoopInfo;
 use pliron::graph::dominance::DomInfo;
@@ -31,6 +31,25 @@ fn finds_no_loop_in_a_straight_line_function() {
     };
     assert!(info.is_empty(), "a straight-line function has no loops");
     assert_eq!(info.loops().len(), 0);
+}
+
+/// Relinking the same headers changes their region order without changing
+/// their arena indices, back-edges or nesting.
+#[test]
+fn loops_follow_header_order_in_the_region() {
+    let mut ctx = mir_ctx();
+    let lp = nested_counted_loop(&mut ctx, 4, 2);
+    for (first, second) in [
+        (lp.inner_header, lp.outer_header),
+        (lp.outer_header, lp.inner_header),
+    ] {
+        first.unlink(&ctx);
+        first.insert_before(&ctx, second);
+        let mut dom = DomInfo::default();
+        let info = LoopInfo::compute(&ctx, lp.region, dom.get_dom_tree(&ctx, lp.region));
+        let headers: Vec<_> = info.loops().iter().map(|lp| lp.header).collect();
+        assert_eq!(headers, [first, second]);
+    }
 }
 
 /// The canonical counted loop: one natural loop, header + latch, with the
@@ -119,6 +138,9 @@ fn reports_header_and_early_break_as_exiting_blocks() {
 fn reports_all_early_exit_targets() {
     let mut ctx = mir_ctx();
     let lp = multiple_exit_counted_loop(&mut ctx, 4);
+    // The targets can appear in a different order from the branches to them.
+    lp.exit_a.unlink(&ctx);
+    lp.exit_a.insert_before(&ctx, lp.normal_exit);
 
     let mut dom = DomInfo::default();
     let info = {
@@ -130,15 +152,12 @@ fn reports_all_early_exit_targets() {
     let l = &info.loops()[id];
     assert_eq!(l.latches, vec![lp.latch]);
 
-    let exiting = info.exiting_blocks(&ctx, lp.region, id);
-    assert_eq!(exiting.len(), 3);
-    assert!(exiting.contains(&lp.header));
-    assert!(exiting.contains(&lp.check_a));
-    assert!(exiting.contains(&lp.check_b));
-
-    let exits = info.exit_blocks(&ctx, lp.region, id);
-    assert_eq!(exits.len(), 3);
-    assert!(exits.contains(&lp.normal_exit));
-    assert!(exits.contains(&lp.exit_a));
-    assert!(exits.contains(&lp.exit_b));
+    assert_eq!(
+        info.exiting_blocks(&ctx, lp.region, id),
+        [lp.header, lp.check_a, lp.check_b]
+    );
+    assert_eq!(
+        info.exit_blocks(&ctx, lp.region, id),
+        [lp.exit_a, lp.normal_exit, lp.exit_b]
+    );
 }

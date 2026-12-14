@@ -8,7 +8,10 @@
 
 mod common;
 
-use common::{block, cond_br, func, goto, i1, iconst, mir_ctx, ret, u32t};
+use common::{
+    RangeBound, RangeForShape, append_range_for_loop, block, cond_br, func, goto, i1, iconst,
+    mir_ctx, ret, u32t,
+};
 use dialect_mir::ops::{
     MirAddOp, MirAllocaOp, MirArrayElementAddrOp, MirBitXorOp, MirLoadOp, MirLtOp,
     MirNoUnrollHintOp, MirNotOp, MirStoreOp, MirUnrollHintOp,
@@ -271,6 +274,52 @@ fn a_counter_indexed_small_array_loop_is_unrolled() {
         }),
         (0, 0)
     );
+}
+
+/// All nine range loops index one array. Until every iterator exit test
+/// is normalized, the remaining runtime index prevents promotion for all nine.
+#[test]
+fn nine_sibling_range_loops_unroll_together() {
+    let mut ctx = mir_ctx();
+    let ty = u32t(&mut ctx);
+    let array = MirArrayType::get(&mut ctx, ty.into(), 4);
+    let array_ptr = MirPtrType::get_generic(&mut ctx, array.into(), true);
+    let elem_ptr = MirPtrType::get_generic(&mut ctx, ty.into(), true);
+    let (module, region) = func(&mut ctx, vec![], vec![]);
+    let mut entry = block(&mut ctx, region, vec![]);
+    let arr = append!(&mut ctx, entry, MirAllocaOp, vec![array_ptr.into()], vec![]);
+    let shape = RangeForShape::new(RangeBound::Const(0), RangeBound::Const(4));
+    for _ in 0..9 {
+        let (body, exit, _, i) = append_range_for_loop(&mut ctx, ty, shape, region, entry);
+        let term = body.deref(&ctx).get_terminator(&ctx).unwrap();
+        let addr = Operation::new(
+            &mut ctx,
+            MirArrayElementAddrOp::get_concrete_op_info(),
+            vec![elem_ptr.into()],
+            vec![arr, i],
+            vec![],
+            0,
+        );
+        addr.insert_before(&ctx, term);
+        let ptr = addr.deref(&ctx).get_result(0);
+        Operation::new(
+            &mut ctx,
+            MirStoreOp::get_concrete_op_info(),
+            vec![],
+            vec![ptr, i],
+            vec![],
+            0,
+        )
+        .insert_before(&ctx, term);
+        entry = exit;
+    }
+    ret(&mut ctx, entry);
+    assert_eq!(loop_count(&ctx, region), 9);
+    let warnings =
+        unroll_annotated_and_automatic_loops(module, &mut ctx, &mut AnalysisManager::default())
+            .unwrap();
+    assert!(warnings.is_empty());
+    assert_eq!(loop_count(&ctx, region), 0);
 }
 
 /// Runtime trip counts stay rolled silently.

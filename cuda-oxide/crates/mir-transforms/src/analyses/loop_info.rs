@@ -105,8 +105,13 @@ impl LoopInfo {
         //    that can reach a latch without going through the header. We find it
         //    by walking the CFG *backwards* from the latches (block -> its
         //    predecessors), stopping at the header, which we never step past.
+        //    Visit headers in region order so loop IDs are independent of
+        //    the arena indices used to hash block pointers.
         let mut loops: Vec<Loop> = Vec::with_capacity(latches_by_header.len());
-        for (header, latches) in latches_by_header {
+        for header in all_blocks {
+            let Some(latches) = latches_by_header.remove(&header) else {
+                continue;
+            };
             let mut blocks: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
             blocks.insert(header);
             let mut worklist: Vec<Ptr<BasicBlock>> = Vec::new();
@@ -174,7 +179,8 @@ impl LoopInfo {
         }
     }
 
-    /// Every loop that was found, at any nesting depth.
+    /// Every loop at any nesting depth, in the order its header appears
+    /// in the region.
     pub fn loops(&self) -> &[Loop] {
         &self.loops
     }
@@ -227,7 +233,7 @@ impl LoopInfo {
 
     /// The **exiting blocks**: blocks inside the loop that can branch to a block
     /// outside it. These are the places the loop can leave from (in a `while`
-    /// loop, the header, because its test can branch out).
+    /// loop, the header, because its test can branch out). Returned in region order.
     pub fn exiting_blocks(
         &self,
         ctx: &Context,
@@ -235,12 +241,12 @@ impl LoopInfo {
         id: LoopId,
     ) -> Vec<Ptr<BasicBlock>> {
         let l = &self.loops[id];
-        l.blocks
-            .iter()
-            .copied()
-            .filter(|&b| {
+        region
+            .nodes(ctx)
+            .filter(|b| l.blocks.contains(b))
+            .filter(|b| {
                 region
-                    .successors(ctx, &b)
+                    .successors(ctx, b)
                     .iter()
                     .any(|s| !l.blocks.contains(s))
             })
@@ -250,6 +256,7 @@ impl LoopInfo {
     /// The **exit blocks**: blocks outside the loop that the loop branches to.
     /// These are where control lands after leaving the loop. (Exiting blocks are
     /// the inside ends of those branches; exit blocks are the outside ends.)
+    /// Each target appears once, in region order.
     pub fn exit_blocks(
         &self,
         ctx: &Context,
@@ -257,15 +264,14 @@ impl LoopInfo {
         id: LoopId,
     ) -> Vec<Ptr<BasicBlock>> {
         let l = &self.loops[id];
-        let mut seen: FxHashSet<Ptr<BasicBlock>> = FxHashSet::default();
-        let mut out = Vec::new();
+        let mut exits = FxHashSet::default();
         for &b in &l.blocks {
             for s in region.successors(ctx, &b) {
-                if !l.blocks.contains(&s) && seen.insert(s) {
-                    out.push(s);
+                if !l.blocks.contains(&s) {
+                    exits.insert(s);
                 }
             }
         }
-        out
+        region.nodes(ctx).filter(|b| exits.contains(b)).collect()
     }
 }

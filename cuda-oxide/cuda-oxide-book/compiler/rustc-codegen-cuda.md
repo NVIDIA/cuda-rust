@@ -395,8 +395,8 @@ compiles all device code it reaches again, as described above.
 ```text
  crate A (library)                 crate B (kernels)               final host link
  ─────────────────                 ─────────────────               ───────────────
- #[device] fn f  ──► A.ptx         #[kernel] k calls f ──► B.ptx   llvm-link A.ll B.ll
-                 ──► A.ll (IR)        (f is a declaration)         opt  (inlines f into k)
+ #[device] fn f  ──► A.ll (.oxir)  #[kernel] k calls f ──► B.ptx   llvm-link A.ll B.ll
+                     (llc skipped)     (f is a declaration)         opt  (inlines f into k)
                                                        ──► B.ll    llc  ──► one PTX image
 ```
 
@@ -414,26 +414,28 @@ body. So every crate gives the same answer, and a crate can emit its
 
 How the crates meet:
 
-- **IR container.** Each crate stores its optimized LLVM IR and the `opt`
-  and `llc` arguments it used in one more rlib member (section `.oxir`,
-  which the host linker leaves out of the program).
-- **Link at the final host link.** `link()` knows every crate of the
-  program. It puts the crates that a device call connects into groups: two
-  crates are in one group when one of them calls a device function of the
-  other, directly or through more crates. For each group it joins the IR
-  with `llvm-link`, runs `opt` and `llc` once more, and embeds the PTX as
-  one more bundle, a linked image. `opt` sees the whole group there, so it
-  inlines across crates. A failure of this link stops the build.
+- **IR container.** Each crate stores its device IR (post-`opt` LLVM IR or
+  legalized NVVM IR), structured `(defines, declares)` symbol tables, crate
+  identities, and portable compilation flags in one rlib member (section
+  `.oxir`, which the host linker leaves out of the final program). Kernel-less
+  `rlib` libraries skip per-crate `llc` and standalone `.oxart` generation.
+- **Link at the final host link.** `cuda_artifact_finalizer::rdc_link` groups
+  crates over the structured symbol tables: two crates share a group when one
+  declares a device function that the other defines, directly or transitively.
+  For each group it checks a content-addressed SHA-256 link cache (so host-only
+  edits skip re-linking), then joins the IR (`llvm-link` -> `opt` -> `llc` for
+  PTX, or `libNVVM` -> `nvJitLink -lto` for NVVM IR) and embeds the result as
+  a linked image bundle.
 - **Crates outside every group.** A crate that calls no other crate, and
   that no crate calls, is not linked. Its own bundle is complete, and it
   stays a module of its own with its own device globals, as in
   whole-program mode.
 - **Two versions of one crate.** The device name of a non-generic
   function has the crate's name, not its version. When the crates of one
-  group hold functions of two versions of one crate, the PTX link stops
-  with an error that names the crate, because it could not tell the
-  functions apart. Whole-program mode builds such a program. The NVVM IR
-  link does not have this check yet.
+  group hold functions of two versions of one crate, both the PTX link and
+  the NVVM IR link stop with an error that names the crate, because they
+  could not tell the functions apart. Whole-program mode builds such a
+  program.
 - **NVVM IR output.** With `--emit-nvvm-ir` the same link uses NVIDIA's
   tools: each crate's NVVM IR becomes LTOIR (libNVVM), and nvJitLink links
   the LTOIR modules with `-lto`, which inlines across them. The image holds

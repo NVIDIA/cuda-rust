@@ -327,6 +327,8 @@ pub struct DeviceCodegenResult {
     pub kernel_launch_bounds: BTreeMap<String, mir_importer::KernelLaunchBounds>,
     /// Loop annotations the device pipeline could not honour.
     pub warnings: Vec<mir_importer::HintWarning>,
+    /// In-memory RDC module IR, structured symbol tables, and semantic flags.
+    pub rdc_module: Option<cuda_artifact_finalizer::rdc_image::RdcModuleOutput>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,9 +368,12 @@ pub struct DeviceCodegenConfig {
     /// Dump the LLVM dialect module during compilation.
     pub dump_llvm_dialect: bool,
     /// True in RDC mode: the collector has marked each function that
-    /// another crate owns, and the PTX path writes a link recipe for the
-    /// final host link. False is whole-program mode.
+    /// another crate owns, and the pipeline returns in-memory RDC container
+    /// inputs for the final host link. False is whole-program mode.
     pub rdc: bool,
+    /// When `rdc` holds and this crate is a pure `rlib` with no kernels or
+    /// tile exports, skip per-crate `llc` and `.oxart` generation.
+    pub rdc_ir_only: bool,
 }
 
 impl Default for DeviceCodegenConfig {
@@ -384,6 +389,7 @@ impl Default for DeviceCodegenConfig {
             dump_mir_dialect: false,
             dump_llvm_dialect: false,
             rdc: false,
+            rdc_ir_only: false,
         }
     }
 }
@@ -969,6 +975,7 @@ pub fn generate_device_code<'tcx>(
         .collect();
     // Copied out because the stable_mir closure cannot borrow `config`.
     let rdc = config.rdc;
+    let rdc_ir_only = config.rdc_ir_only;
     let debug_scope_maps: Vec<_> = functions
         .iter()
         .map(|f| build_debug_source_scope_map(tcx, f))
@@ -1291,6 +1298,7 @@ pub fn generate_device_code<'tcx>(
             allow_fma_contraction,
             module_disambiguator,
             rdc,
+            rdc_ir_only,
         };
 
         // Resolve the lang-item DefIds the type translator compares
@@ -1359,6 +1367,7 @@ pub fn generate_device_code<'tcx>(
                     debug_kind,
                     kernel_launch_bounds: compilation_result.kernel_launch_bounds,
                     warnings: compilation_result.warnings,
+                    rdc_module: compilation_result.rdc_module,
                 })
             }
             Err(pipeline_err) => Err(DeviceCodegenError::PtxGeneration(format!(
@@ -1412,6 +1421,7 @@ fn read_compilation_artifact(
     result: &mir_importer::CompilationResult,
 ) -> Result<Option<DeviceCodegenArtifact>, DeviceCodegenError> {
     let kind = match result.artifact_kind {
+        mir_importer::CompilationArtifactKind::RdcIrOnly => return Ok(None),
         mir_importer::CompilationArtifactKind::Ptx => DeviceCodegenArtifactKind::Ptx,
         mir_importer::CompilationArtifactKind::NvvmIr => DeviceCodegenArtifactKind::NvvmIr,
         mir_importer::CompilationArtifactKind::Ltoir => DeviceCodegenArtifactKind::Ltoir,
@@ -1503,6 +1513,7 @@ mod tests {
             allow_fma_contraction: false,
             kernel_launch_bounds: BTreeMap::new(),
             warnings: Vec::new(),
+            rdc_module: None,
         };
 
         let artifact = read_compilation_artifact(&result).unwrap().unwrap();
@@ -1531,6 +1542,7 @@ mod tests {
             allow_fma_contraction: true,
             kernel_launch_bounds: BTreeMap::new(),
             warnings: Vec::new(),
+            rdc_module: None,
         };
 
         let artifact = read_compilation_artifact(&result).unwrap().unwrap();

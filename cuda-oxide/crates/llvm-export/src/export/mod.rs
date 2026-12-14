@@ -58,8 +58,8 @@ pub use externs::{AsDeviceExtern, DeviceExternAttrs, DeviceExternDecl, DeviceExt
 use pliron::{builtin::ops::ModuleOp, context::Context};
 
 /// Textual LLVM IR plus the exporter-derived symbols consumed outside the
-/// module. The optimizer uses this semantic root set instead of reparsing the
-/// rendered LLVM syntax.
+/// module. The optimizer and device linker use these semantic symbol tables
+/// instead of reparsing the rendered LLVM syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedModule {
     /// Rendered LLVM IR.
@@ -67,6 +67,12 @@ pub struct ExportedModule {
     /// Kernel entries, standalone device exports, and defined globals whose
     /// external linkage must survive optimization.
     pub public_symbols: Vec<String>,
+    /// Sorted, deduplicated exported link names of every function defined in
+    /// this module (kernels, `#[device]` functions, and private helpers).
+    pub defined_functions: Vec<String>,
+    /// Sorted, deduplicated exported link names of every non-intrinsic
+    /// external function declared (called without a body) in this module.
+    pub declared_functions: Vec<String>,
 }
 
 /// Export a module op to a String containing LLVM IR.

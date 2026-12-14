@@ -334,7 +334,8 @@ mod collector;
 mod device_codegen;
 mod generated_intrinsics;
 mod materialize;
-mod rdc_link;
+
+use cuda_artifact_finalizer::rdc_link;
 
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind};
@@ -806,6 +807,12 @@ impl CodegenBackend for CudaCodegenBackend {
 
                 // Extract references for the pipeline
                 let device_functions = &collection_result.functions;
+                let is_rlib_only = tcx.crate_types() == [rustc_session::config::CrateType::Rlib];
+                let rdc_ir_only = crate_rdc
+                    && is_rlib_only
+                    && kernel_count == 0
+                    && collection_result.tile_exports.is_empty()
+                    && !collection_result.requires_ptx_bundle_merge;
 
                 // Create device codegen config from our config
                 let device_config =
@@ -822,6 +829,7 @@ impl CodegenBackend for CudaCodegenBackend {
                         dump_mir_dialect: self.config.dump_mir_dialect,
                         dump_llvm_dialect: self.config.dump_llvm_dialect,
                         rdc: crate_rdc,
+                        rdc_ir_only,
                     };
 
                 // Hold the cross-process pipeline lock across `generate_device_code`
@@ -915,7 +923,14 @@ impl CodegenBackend for CudaCodegenBackend {
                                 artifact.name, artifact.kind, result.target
                             );
                         }
-                        if let Some(artifact) = result.artifact.as_ref() {
+                        if rdc_ir_only {
+                            if self.config.verbose {
+                                eprintln!(
+                                    "[rustc_codegen_cuda] RDC kernel-less rlib '{}': skipped standalone .oxart bundle",
+                                    device_config.output_name
+                                );
+                            }
+                        } else if let Some(artifact) = result.artifact.as_ref() {
                             match write_device_artifact_object(
                                 tcx,
                                 &device_config.output_dir,
@@ -947,21 +962,21 @@ impl CodegenBackend for CudaCodegenBackend {
                                 "[rustc_codegen_cuda] Device codegen did not produce an embeddable artifact",
                             );
                         }
-                        // RDC mode: keep this crate's optimized LLVM IR in
-                        // the rlib, for the link at the final host link.
-                        if crate_rdc {
+                        // RDC mode: keep this crate's IR and structured symbol
+                        // table in the rlib for the final host link.
+                        if crate_rdc && let Some(rdc_module) = result.rdc_module.as_ref() {
                             match write_ir_container_object(
                                 tcx,
                                 &device_config.output_dir,
                                 &device_config.output_name,
                                 host_target,
-                                &result.target,
+                                &result,
+                                rdc_module,
                                 device_functions,
                             ) {
-                                Ok(Some(path)) => artifact_objects.push(path),
-                                Ok(None) => {}
+                                Ok(path) => artifact_objects.push(path),
                                 Err(e) => tcx.dcx().fatal(format!(
-                                    "[rustc_codegen_cuda] Failed to write the LLVM IR container: {e}"
+                                    "[rustc_codegen_cuda] Failed to write the RDC IR container: {e}"
                                 )),
                             }
                         }
@@ -1101,6 +1116,10 @@ fn links_final_image(crate_info: &CrateInfo) -> bool {
     })
 }
 
+/// Name prefix of the `CompiledModule` entries added for this crate's own
+/// embedded device objects (`join_codegen`).
+const ARTIFACT_MODULE_PREFIX: &str = "oxide_artifact_embed_";
+
 impl CudaCodegenBackend {
     /// Run the RDC device link for the final image and write one object
     /// for each linked image bundle. Empty when no link is needed; see
@@ -1118,8 +1137,24 @@ impl CudaCodegenBackend {
             .join(format!("rdc-link-{}", sanitize_path_component(&crate_name)));
         // The code that runs, as a readable file next to `<crate>.ptx`.
         let linked_ptx = output_dir.join(format!("{crate_name}.linked.ptx"));
-        let blobs =
-            rdc_link::link_device_image(compiled_modules, crate_info, &work_dir, &linked_ptx)?;
+        let own_objects: Vec<PathBuf> = compiled_modules
+            .modules
+            .iter()
+            .filter(|module| module.name.starts_with(ARTIFACT_MODULE_PREFIX))
+            .filter_map(|module| module.object.clone())
+            .collect();
+        let rlib_paths: Vec<PathBuf> = crate_info
+            .used_crates
+            .iter()
+            .filter_map(|cnum| crate_info.used_crate_source.get(cnum)?.rlib.clone())
+            .collect();
+        let blobs = rdc_link::link_device_image(
+            &own_objects,
+            &rlib_paths,
+            &work_dir,
+            &linked_ptx,
+            mir_importer::resolve_rdc_llvm_tools_from_env,
+        )?;
         if self.config.verbose && !blobs.is_empty() {
             eprintln!(
                 "[rustc_codegen_cuda] RDC device link: {} image bundle(s), {} bytes, work files in {}{}",
@@ -1154,43 +1189,38 @@ impl CudaCodegenBackend {
                 &crate_name,
                 host_target,
                 &object,
-                "rdc-linked",
+                rdc_link::RDC_LINKED_OBJECT_KIND,
             )?);
         }
         Ok(objects)
     }
 }
 
-/// Write the object that carries this crate's IR container (RDC mode), from
-/// the link recipe that the PTX path left next to `<output_name>.ptx`. The
-/// recipe is an intermediate file and is removed here. `None` when there is
-/// no recipe; see [`rdc_link::ir_container_object`].
+/// Serialize this crate's in-memory [`cuda_artifact_finalizer::rdc_image::RdcModuleOutput`]
+/// and `rustc`-derived crate-identity list into an `.oxir` container object.
 fn write_ir_container_object(
     tcx: TyCtxt<'_>,
     output_dir: &Path,
     output_name: &str,
     host_target: &str,
-    target: &str,
+    result: &device_codegen::DeviceCodegenResult,
+    rdc_module: &cuda_artifact_finalizer::rdc_image::RdcModuleOutput,
     functions: &[collector::CollectedFunction<'_>],
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    let recipe_path = output_dir
-        .join(output_name)
-        .with_extension(mir_importer::LINK_RECIPE_EXTENSION);
-    let Ok(recipe) = std::fs::read_to_string(&recipe_path) else {
-        return Ok(None);
-    };
-    let _ = std::fs::remove_file(&recipe_path);
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let kernels: Vec<&str> = functions
         .iter()
         .filter(|function| function.is_kernel)
         .map(|function| function.export_name.as_str())
         .collect();
-    // The same name as the crate's artifact bundle gets; see
-    // `write_device_artifact_object`.
     let bundle = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
-    // The crates whose functions this crate's device code holds, each
-    // with its identity. The link refuses two versions of one crate.
-    let uses: BTreeSet<(String, String)> = functions
+    let carries_compile_policy =
+        rdc_module.payload_kind == cuda_artifact_finalizer::rdc_image::RdcPayloadKind::NvvmIr;
+    let compile_options = embedded_compile_options(
+        result.allow_fma_contraction,
+        result.debug_kind,
+        carries_compile_policy,
+    );
+    let uses: Vec<(String, String)> = functions
         .iter()
         .map(|function| {
             let krate = function.instance.def_id().krate;
@@ -1199,20 +1229,21 @@ fn write_ir_container_object(
                 format!("{:016x}", tcx.stable_crate_id(krate).as_u64()),
             )
         })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let uses: Vec<(String, String)> = uses.into_iter().collect();
-    let Some(object) = rdc_link::ir_container_object(
+    let object = rdc_link::ir_container_object(
         host_target,
-        output_name,
-        &bundle,
-        target,
-        &kernels,
-        &uses,
-        &recipe,
-    )?
-    else {
-        return Ok(None);
-    };
+        &rdc_link::RdcContainerSpec {
+            crate_name: output_name,
+            bundle: &bundle,
+            target: &result.target,
+            compile_options,
+            kernels: &kernels,
+            uses: &uses,
+            module: rdc_module,
+        },
+    )?;
     write_artifact_object(
         output_dir,
         output_name,
@@ -1220,7 +1251,6 @@ fn write_ir_container_object(
         &object,
         rdc_link::IR_OBJECT_KIND,
     )
-    .map(Some)
 }
 
 /// Write `<output_name>.tileexports.json` next to the `.ll`/`.ptx`: the JSON

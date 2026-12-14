@@ -8,13 +8,23 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Build-time RDC container serialization, archive extraction, and device linking.
+# Kept opt-in so runtime consumers (`cuda-host`) pull neither `object` write/archive
+# support nor a second `oxide-artifacts` crate into application lockfiles.
+rdc-link = ["dep:object", "dep:oxide-artifacts"]
+
 [dependencies]
 libnvvm-sys = { workspace = true }
 nvjitlink-sys = { workspace = true }
+object = { workspace = true, optional = true, features = ["archive"] }
+oxide-artifacts = { workspace = true, optional = true }
 ptx-parse = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+object = { workspace = true, features = ["archive"] }
+oxide-artifacts = { workspace = true }
 serde_json = { workspace = true }

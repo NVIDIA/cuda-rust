@@ -287,10 +287,60 @@ fn device_export_for_a_later_link_is_public_but_not_in_llvm_used() {
     )
     .expect("PTX export for a later link succeeds");
     assert_eq!(exported.public_symbols, ["linked_export"]);
+    assert_eq!(exported.defined_functions, ["linked_export"]);
+    assert!(exported.declared_functions.is_empty());
     assert!(
         !exported.llvm_ir.contains("@llvm.used"),
         "{}",
         exported.llvm_ir
+    );
+}
+
+/// Exported modules report structured `defined_functions` and
+/// `declared_functions` after device-prefix stripping, while excluding `llvm.*`
+/// intrinsics from link-level declarations.
+#[test]
+fn exported_module_reports_defined_and_declared_link_functions_without_intrinsics() {
+    let mut ctx = Context::new();
+    let module = ModuleOp::new(&mut ctx, "rdc_symbols".try_into().unwrap());
+    let block = module_top_block(&mut ctx, &module);
+    let void_ty = VoidType::get(&ctx);
+    let func_ty = FuncType::get(&ctx, void_ty.into(), vec![], false);
+
+    // 1. Imported cross-crate `#[device]` declaration (no body region).
+    let imported_raw = reserved_oxide_symbols::device_symbol("remote_helper");
+    let imported_prefixed = format!("math_lib__{imported_raw}");
+    FuncOp::new(
+        &mut ctx,
+        imported_prefixed.as_str().try_into().unwrap(),
+        func_ty,
+    )
+    .get_operation()
+    .insert_at_back(block, &ctx);
+
+    // 2. LLVM intrinsic declaration (no body region, must be excluded).
+    FuncOp::new(&mut ctx, "llvm_nvvm_barrier0".try_into().unwrap(), func_ty)
+        .get_operation()
+        .insert_at_back(block, &ctx);
+
+    // 3. Defined kernel + defined local helper.
+    typed_param_function(&mut ctx, block, "run_kernel", vec![], true);
+    typed_param_function(&mut ctx, block, "local_helper", vec![], false);
+
+    let extern_decl = DeviceExternDecl {
+        export_name: "c_ffi_helper".to_string(),
+        param_types: vec![],
+        return_type: llvm_export::export::DeviceExternType::Void,
+        attrs: Default::default(),
+    };
+    let exported =
+        export_module_with_externs_and_roots(&ctx, &module, &[extern_decl], &LinkedLaterConfig)
+            .expect("export succeeds");
+
+    assert_eq!(exported.defined_functions, ["local_helper", "run_kernel"]);
+    assert_eq!(
+        exported.declared_functions,
+        ["c_ffi_helper", "remote_helper"]
     );
 }
 

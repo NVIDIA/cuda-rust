@@ -756,6 +756,8 @@ pub(super) fn export_module_with_externs_impl(
     Ok(ExportedModule {
         llvm_ir: output,
         public_symbols: public_symbols(&state),
+        defined_functions: defined_functions(&state),
+        declared_functions: declared_functions(&state),
     })
 }
 
@@ -768,6 +770,34 @@ fn public_symbols(state: &ModuleExportState<'_>) -> Vec<String> {
     symbols.sort_unstable();
     symbols.dedup();
     symbols
+}
+
+/// Sorted, deduplicated exported link names of every function defined in
+/// `state`. Used by RDC device linking to match callers with definers and to
+/// tell function definitions apart from globals without reparsing `.ll` text.
+fn defined_functions(state: &ModuleExportState<'_>) -> Vec<String> {
+    let mut names: Vec<String> = state.function_definitions.iter().cloned().collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Sorted, deduplicated exported link names of every non-intrinsic function
+/// declared (without a body) in `state`. Includes cross-crate RDC declarations
+/// and `#[device] extern` symbols while excluding `llvm.*` intrinsics.
+fn declared_functions(state: &ModuleExportState<'_>) -> Vec<String> {
+    let mut names: Vec<String> = state
+        .function_types
+        .keys()
+        .chain(state.device_externs.keys())
+        .filter(|name| {
+            !name.starts_with("llvm.") && !state.function_definitions.contains(name.as_str())
+        })
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Export a module op to a String containing LLVM IR with custom backend configuration.

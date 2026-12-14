@@ -153,12 +153,17 @@ pub struct BackendOptions {
     /// the duplicate definition (#1277). The rustc pipeline passes the crate's
     /// `StableCrateId` hash; `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
-    /// RDC mode: the final host link joins the LLVM IR of all crates. The
-    /// PTX path then writes a link recipe next to its output (see
-    /// `ptx::write_link_recipe`), and a Rust `static` gets one name and one
-    /// storage for the whole program (see
-    /// `mir_lower::LoweringOptions::link_statics`). False is whole-program mode.
+    /// RDC mode: the final host link joins the IR of call-connected crates.
+    ///
+    /// Returns in-memory [`cuda_artifact_finalizer::rdc_image::RdcModuleOutput`]
+    /// metadata alongside the compiled module and gives every Rust `static` a
+    /// crate-independent `weak_odr` symbol (see `mir_lower::LoweringOptions::link_statics`).
+    /// False is whole-program mode.
     pub rdc: bool,
+    /// When `rdc` is true and this crate is a pure `rlib` with no kernels or
+    /// tile exports, skip spawning per-crate `llc` after `opt` and target
+    /// validation because no standalone `.ptx` bundle can ever be loaded.
+    pub rdc_ir_only: bool,
 }
 
 impl Default for BackendOptions {
@@ -178,6 +183,7 @@ impl Default for BackendOptions {
             mir_pass_pipeline: None,
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         }
     }
 }
@@ -228,6 +234,7 @@ impl BackendOptions {
             // the pipeline host sets it from its own crate identity.
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         }
     }
 }

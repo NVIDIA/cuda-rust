@@ -153,6 +153,8 @@ pub enum StatementDebugInfo {
 pub enum CompilationArtifactKind {
     /// Textual PTX assembly, loadable by the CUDA driver.
     Ptx,
+    /// Post-`opt` RDC LLVM IR only (`llc` skipped on kernel-less `rlib`s).
+    RdcIrOnly,
     /// NVVM-compatible LLVM IR, intended for libNVVM/nvJitLink.
     NvvmIr,
     /// Binary LTOIR, intended for nvJitLink.
@@ -190,6 +192,9 @@ pub struct CompilationResult {
     /// Loop annotations that could not be honoured, for the frontend to report
     /// as compiler warnings.
     pub warnings: Vec<HintWarning>,
+    /// In-memory RDC IR, structured symbol tables, and semantic flags when
+    /// `PipelineConfig::rdc` is enabled.
+    pub rdc_module: Option<cuda_artifact_finalizer::rdc_image::RdcModuleOutput>,
 }
 
 /// Configuration for the compilation pipeline.
@@ -275,9 +280,11 @@ pub struct PipelineConfig {
     /// `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
     /// RDC mode: each crate emits its own device code once, and the final
-    /// host link joins the LLVM IR of all crates. The PTX path then writes a
-    /// link recipe next to its output. False is whole-program mode.
+    /// host link joins call-connected crates. False is whole-program mode.
     pub rdc: bool,
+    /// When `rdc` holds and this crate is a pure `rlib` with no kernels or
+    /// tile exports, skip per-crate `llc` after middle-end optimization.
+    pub rdc_ir_only: bool,
 }
 
 impl Default for PipelineConfig {
@@ -300,6 +307,7 @@ impl Default for PipelineConfig {
             allow_fma_contraction: true,
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         }
     }
 }
@@ -522,6 +530,7 @@ fn backend_options_for(config: &PipelineConfig) -> BackendOptions {
     backend_options.no_fma = !config.allow_fma_contraction;
     backend_options.module_disambiguator = config.module_disambiguator;
     backend_options.rdc = config.rdc;
+    backend_options.rdc_ir_only = config.rdc_ir_only;
     backend_options
 }
 
@@ -744,6 +753,7 @@ pub fn run_pipeline(
                 allow_fma_contraction: config.allow_fma_contraction,
                 kernel_launch_bounds,
                 warnings: generated.warnings,
+                rdc_module: generated.rdc_module,
             })
         }
         ModuleArtifactKind::Ptx => Ok(CompilationResult {
@@ -755,6 +765,18 @@ pub fn run_pipeline(
             allow_fma_contraction: config.allow_fma_contraction,
             kernel_launch_bounds,
             warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
+        }),
+        ModuleArtifactKind::RdcIrOnly => Ok(CompilationResult {
+            artifact_path: ll_path.clone(),
+            artifact_kind: CompilationArtifactKind::RdcIrOnly,
+            ll_path,
+            ptx_path,
+            target: generated.target,
+            allow_fma_contraction: config.allow_fma_contraction,
+            kernel_launch_bounds,
+            warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
         }),
         ModuleArtifactKind::Cubin => Ok(CompilationResult {
             artifact_path: cubin_path,
@@ -765,6 +787,7 @@ pub fn run_pipeline(
             allow_fma_contraction: config.allow_fma_contraction,
             kernel_launch_bounds,
             warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
         }),
     }
 }
@@ -1610,6 +1633,7 @@ fn adversarial_export_name() -> u64 {
             allow_fma_contraction: true,
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         };
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
 
@@ -1668,6 +1692,7 @@ fn adversarial_export_name() -> u64 {
             allow_fma_contraction: true,
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         };
 
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
@@ -1764,6 +1789,7 @@ fn adversarial_export_name() -> u64 {
             allow_fma_contraction: true,
             module_disambiguator: None,
             rdc: false,
+            rdc_ir_only: false,
         };
         let externs = [DeviceExternDecl {
             export_name: "consume_float".to_string(),

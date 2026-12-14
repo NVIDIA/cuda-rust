@@ -103,7 +103,14 @@ pub mod pipeline;
 pub(crate) mod translator;
 
 pub use cuda_oxide_codegen::__private::{CutlassBackendConfig, DeviceBackend};
-pub use cuda_oxide_codegen::__private::{INTERNALIZE_LIST_ARG, LINK_RECIPE_EXTENSION};
+
+/// Resolve matched-major LLVM binaries (`llvm-link`, `opt`, `llc`) from the
+/// current environment for a final PTX RDC link.
+pub fn resolve_rdc_llvm_tools_from_env()
+-> Result<cuda_artifact_finalizer::rdc_image::RdcLlvmTools, String> {
+    let opts = cuda_oxide_codegen::__private::BackendOptions::from_env();
+    cuda_oxide_codegen::__private::resolve_rdc_llvm_tools(&opts)
+}
 pub use error::{TranslationErr, TranslationResult};
 pub use pipeline::{
     CollectedFunction, CompilationArtifactKind, CompilationResult, DebugGlobalVariableIdentity,

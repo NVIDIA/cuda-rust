@@ -50,8 +50,9 @@ pub(super) fn touch_project_sources(
     ctx: &Context,
     example_dir: &Path,
     device_code: DeviceCodeMode,
+    materialize_cubin: bool,
 ) {
-    if device_code == DeviceCodeMode::Selected && rdc_mode_selected(ctx) {
+    if device_code == DeviceCodeMode::Selected && rdc_mode_selected(ctx, materialize_cubin) {
         for rel in ["src/main.rs", "src/lib.rs"] {
             touch_source_file(&example_dir.join(rel));
         }
@@ -60,11 +61,19 @@ pub(super) fn touch_project_sources(
     }
 }
 
-/// True if this run builds in RDC mode: a Linux host, and `CUDA_OXIDE_RDC`
-/// (process environment or `.cargo/cuda-oxide.toml`) is `1`. The backend
-/// applies the same rule; see `CudaCodegenConfig::rdc_for`.
-fn rdc_mode_selected(ctx: &Context) -> bool {
-    cfg!(target_os = "linux")
+/// True if this run builds in RDC mode: a Linux host, `CUDA_OXIDE_RDC=1`, no
+/// single-crate cubin materialization, and the native device backend. Mirrors
+/// `CudaCodegenConfig::rdc_for` so `cargo-oxide` and the backend never disagree.
+fn rdc_mode_selected(ctx: &Context, materialize_cubin: bool) -> bool {
+    !materialize_cubin
+        && cfg!(target_os = "linux")
+        && matches!(
+            inherited_or_configured_env(ctx, "CUDA_OXIDE_DEVICE_BACKEND")
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            None | Some("native")
+        )
         && reserved_oxide_symbols::rdc_requested(
             inherited_or_configured_env(ctx, reserved_oxide_symbols::RDC_ENV).as_deref(),
         )

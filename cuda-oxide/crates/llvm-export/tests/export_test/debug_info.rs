@@ -36,7 +36,9 @@ use pliron::{
 };
 use std::{num::NonZero, path::PathBuf};
 
-use crate::common::{DebugConfig, PlacementConfig, metadata_id, module_top_block, src_location};
+use crate::common::{
+    DebugConfig, PlacementConfig, metadata_id, module_top_block, null_output_path, src_location,
+};
 
 #[test]
 fn legacy_export_rejects_debug_metadata() {
@@ -703,7 +705,7 @@ fn full_debug_metadata_emits_dbg_declare_for_tagged_allocas() {
     std::fs::write(&ll_path, &ir).expect("write pointer-debug temp .ll");
     let output = std::process::Command::new(llvm_as)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as for pointer debug metadata");
@@ -1593,7 +1595,7 @@ fn full_debug_globals_preserve_qualified_identity_visibility_and_relocations() {
     std::fs::write(&ll_path, &full).expect("write temp .ll");
     let output = std::process::Command::new(llvm_as)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as");
@@ -2266,7 +2268,7 @@ fn full_debug_metadata_emits_diarglist_for_multi_value_locations() {
     std::fs::write(&ll_path, &ir).expect("write temp .ll");
     let output = std::process::Command::new(llvm_as)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as");
@@ -2714,7 +2716,7 @@ fn full_debug_metadata_emits_scalarized_fragment_dbg_declares() {
     std::fs::write(&ll_path, &ir).expect("write fragment temp .ll");
     let output = std::process::Command::new(llvm_as)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as for fragments");
@@ -3218,7 +3220,7 @@ fn run_llvm_as(tool: &str, ir: &str, tag: &str) -> std::process::Output {
     std::fs::write(&ll_path, ir).expect("write temp .ll");
     let output = std::process::Command::new(tool)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as");

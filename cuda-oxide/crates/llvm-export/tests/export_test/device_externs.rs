@@ -21,7 +21,7 @@ use pliron::{
     op::Op,
 };
 
-use crate::common::module_top_block;
+use crate::common::{module_top_block, null_output_path};
 
 #[test]
 fn legacy_device_extern_adapts_exact_pointer_arguments_and_results() {
@@ -787,7 +787,7 @@ fn small_type_extern_module_parses_with_llvm_as() {
     std::fs::write(&ll_path, &ir).expect("write temp .ll");
     let output = std::process::Command::new(llvm_as)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(null_output_path())
         .arg(&ll_path)
         .output()
         .expect("run llvm-as");

@@ -1019,7 +1019,7 @@ fn verify_ptx_only() -> Result<(), Box<dyn std::error::Error>> {
         .arg(format!("-arch={arch}"))
         .arg(&ptx_path)
         .arg("-o")
-        .arg("/dev/null")
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
         .output();
 
     match ptxas_result {

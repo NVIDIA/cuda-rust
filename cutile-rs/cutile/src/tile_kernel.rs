@@ -455,7 +455,10 @@ pub fn _specialization_from_context<F: Fn() -> Module>(
 /// kernel's key was built from before it compiled: a change of the default
 /// libraries misses the probe, and so, for a kernel that calls a foreign
 /// function, does a library or dependency file whose stamp changed. For a
-/// kernel that calls none, this costs one atomic load.
+/// kernel that calls none, this costs one atomic load. The libraries that
+/// foreign declarations name are located in `CUDA_RUST_TILELIB_PATH` when the
+/// site fills; like the toolchain env, a later change of the variable takes
+/// effect for cache misses and new sites only.
 pub struct LaunchSite {
     inner: std::sync::RwLock<Option<std::sync::Arc<SiteResolution>>>,
 }
@@ -578,8 +581,12 @@ impl Default for LaunchSite {
 ///
 /// Each entry also records whether the kernel links tile libraries: only
 /// then do its launch sites check the library files on every launch.
-static KERNEL_CACHE: OnceLock<DashMap<TileFunctionKey, Arc<OnceCell<(CompiledKernel, bool)>>>> =
-    OnceLock::new();
+/// Canonical paths of the tile libraries a compiled kernel links.
+type LinkedTileLibraries = Arc<[std::path::PathBuf]>;
+
+static KERNEL_CACHE: OnceLock<
+    DashMap<TileFunctionKey, Arc<OnceCell<(CompiledKernel, LinkedTileLibraries)>>>,
+> = OnceLock::new();
 
 /// The process-global L1 cache. Crate-internal ONLY: exposing the raw
 /// `DashMap` publicly would hand out safe `.clear()`/`.remove()`/`.retain()`,
@@ -588,7 +595,7 @@ static KERNEL_CACHE: OnceLock<DashMap<TileFunctionKey, Arc<OnceCell<(CompiledKer
 /// re-entrant `.retain()` deadlock. All external mutation must go through the
 /// `unsafe` eviction APIs.
 pub(crate) fn get_kernel_cache(
-) -> &'static DashMap<TileFunctionKey, Arc<OnceCell<(CompiledKernel, bool)>>> {
+) -> &'static DashMap<TileFunctionKey, Arc<OnceCell<(CompiledKernel, LinkedTileLibraries)>>> {
     KERNEL_CACHE.get_or_init(DashMap::new)
 }
 
@@ -705,7 +712,9 @@ pub unsafe fn retain_kernels(mut pred: impl FnMut(&TileFunctionKey) -> bool) -> 
 /// back to `entry()` (write lock + owned key).
 ///
 /// The slot holds the compiled kernel and whether it links tile libraries.
-pub fn kernel_cache_slot(key: &TileFunctionKey) -> Arc<OnceCell<(CompiledKernel, bool)>> {
+pub fn kernel_cache_slot(
+    key: &TileFunctionKey,
+) -> Arc<OnceCell<(CompiledKernel, LinkedTileLibraries)>> {
     let cache = get_kernel_cache();
     if let Some(existing) = cache.get(key) {
         return Arc::clone(existing.value());
@@ -793,7 +802,9 @@ struct KernelBinary {
     capabilities: Arc<ToolkitCapabilities>,
     stage2_source: Stage2Source,
     validator: Arc<Validator>,
-    links_tile_libraries: bool,
+    /// Canonical paths of the tile libraries the kernel links; empty when it
+    /// links none.
+    links_tile_libraries: LinkedTileLibraries,
     stage1_ms: f64,
     stage2_ms: f64,
     check_stats: (u32, u32, u32),
@@ -900,7 +911,10 @@ fn compile_kernel_binary(
     }
     // A kernel with foreign tile-library calls links its tile libraries.
     let tilelibs = tile_libraries.link(&tile_module)?;
-    let links_tile_libraries = !tilelibs.is_empty();
+    let links_tile_libraries: LinkedTileLibraries = tilelibs
+        .iter()
+        .map(|library| library.path.clone())
+        .collect();
     let tileiras_opts =
         TileirasOptions::from_compile_options(compile_options).with_tilelibs(tilelibs);
     let (cubin, stage2_source) = if let Some(control) = control {
@@ -934,7 +948,7 @@ fn load_kernel_binary(
     generics: &[String],
     key_str: &str,
     control: Option<&CompileControl>,
-) -> Result<(CompiledKernel, bool), Error> {
+) -> Result<(CompiledKernel, LinkedTileLibraries), Error> {
     let KernelBinary {
         cubin,
         bytecode,
@@ -1029,7 +1043,7 @@ fn load_kernel_binary(
             function,
             validator: Arc::clone(validator),
         },
-        *links_tile_libraries,
+        links_tile_libraries.clone(),
     ))
 }
 
@@ -1163,87 +1177,86 @@ fn compile_for_launch_site<F: Fn() -> Module>(
 
     // Use OnceCell::get_or_try_init for single-flight compilation dedup.
     // Only one thread executes the closure; others block and see the result.
-    let compiled = match slot.get_or_try_init(|| -> Result<(CompiledKernel, bool), Error> {
-        jit_log!("{module_name}::{function_name} → JIT compiling...");
-        // No CUDA work runs in a preparation worker. Ordinary launches join
-        // the same CPU flight before loading on this foreground thread.
-        let build = || {
-            let modules = CUDATileModules::from_kernel((specialization.module_ast_fn)())?;
-            compile_kernel_binary(
-                &modules,
+    let compiled =
+        match slot.get_or_try_init(|| -> Result<(CompiledKernel, LinkedTileLibraries), Error> {
+            jit_log!("{module_name}::{function_name} → JIT compiling...");
+            // No CUDA work runs in a preparation worker. Ordinary launches join
+            // the same CPU flight before loading on this foreground thread.
+            let build = || {
+                let modules = CUDATileModules::from_kernel((specialization.module_ast_fn)())?;
+                compile_kernel_binary(
+                    &modules,
+                    module_name,
+                    function_name,
+                    &key.function_generics,
+                    &key.stride_args,
+                    &key.spec_args,
+                    &key.scalar_hints,
+                    const_grid,
+                    &gpu_name,
+                    &specialization.compile_options,
+                    &specialization.tile_libraries,
+                    ToolkitCapabilities::for_device(device_id)?,
+                    &key.display_hash(),
+                    None,
+                )
+            };
+            #[cfg(feature = "experimental-tune")]
+            let binary = preparation::compile_shared(&key, None, build)?;
+            #[cfg(not(feature = "experimental-tune"))]
+            let binary = build()?;
+            let kernel = load_kernel_binary(
+                &binary,
+                device_id,
+                function_entry,
                 module_name,
                 function_name,
                 &key.function_generics,
-                &key.stride_args,
-                &key.spec_args,
-                &key.scalar_hints,
-                const_grid,
-                &gpu_name,
-                &specialization.compile_options,
-                &specialization.tile_libraries,
-                ToolkitCapabilities::for_device(device_id)?,
                 &key.display_hash(),
                 None,
-            )
-        };
-        #[cfg(feature = "experimental-tune")]
-        let binary = preparation::compile_shared(&key, None, build)?;
-        #[cfg(not(feature = "experimental-tune"))]
-        let binary = build()?;
-        let kernel = load_kernel_binary(
-            &binary,
-            device_id,
-            function_entry,
-            module_name,
-            function_name,
-            &key.function_generics,
-            &key.display_hash(),
-            None,
-        );
-        // Only a kernel that links its libraries can be stale; a failed
-        // compile may have read a half-written one.
-        let links = kernel.as_ref().map_or(true, |(_, links)| *links);
-        if links && !specialization.tile_libraries.files_unchanged() {
-            return Err(kernel.err().unwrap_or_else(|| {
-                Error::JIT(cutile_compiler::error::JITError::Generic(format!(
-                    "a tile library that {module_name}::{function_name} links changed \
+            );
+            // Only a kernel that links its libraries can be stale; a failed
+            // compile may have read a half-written one.
+            let links = kernel.as_ref().map_or(true, |(_, links)| !links.is_empty());
+            if links && !specialization.tile_libraries.files_unchanged() {
+                return Err(kernel.err().unwrap_or_else(|| {
+                    Error::JIT(cutile_compiler::error::JITError::Generic(format!(
+                        "a tile library that {module_name}::{function_name} links changed \
                      while it compiled; launch it again once the library is rebuilt"
-                )))
-            }));
-        }
-        let kernel = kernel?;
-        // Count only a successful compile: a failed attempt leaves the slot empty
-        // and retries, so counting at the top would double-count on retry and
-        // break the "+1 per cached kernel" contract.
-        record_jit_compile();
-        Ok(kernel)
-    }) {
-        Ok(compiled) => compiled,
-        Err(e) => {
-            // A failed compile leaves an empty slot; evict it so repeated failing
-            // specializations don't grow the cache unbounded.
-            //
-            // On failure, once_cell gives the cell to a blocked waiter to retry.
-            // To avoid removing the slot while that waiter is still compiling
-            // (which would orphan its success and break single-flight), drop our
-            // own `slot` first, then (under the shard write lock) remove only
-            // when the cell is still empty and `strong_count == 1`.
-            drop(slot);
-            get_kernel_cache().remove_if(&key, |_, cell| {
-                cell.get().is_none() && Arc::strong_count(cell) == 1
-            });
-            return Err(e);
-        }
-    };
+                    )))
+                }));
+            }
+            let kernel = kernel?;
+            // Count only a successful compile: a failed attempt leaves the slot empty
+            // and retries, so counting at the top would double-count on retry and
+            // break the "+1 per cached kernel" contract.
+            record_jit_compile();
+            Ok(kernel)
+        }) {
+            Ok(compiled) => compiled,
+            Err(e) => {
+                // A failed compile leaves an empty slot; evict it so repeated failing
+                // specializations don't grow the cache unbounded.
+                //
+                // On failure, once_cell gives the cell to a blocked waiter to retry.
+                // To avoid removing the slot while that waiter is still compiling
+                // (which would orphan its success and break single-flight), drop our
+                // own `slot` first, then (under the shard write lock) remove only
+                // when the cell is still empty and `strong_count == 1`.
+                drop(slot);
+                get_kernel_cache().remove_if(&key, |_, cell| {
+                    cell.get().is_none() && Arc::strong_count(cell) == 1
+                });
+                return Err(e);
+            }
+        };
 
     let (compiled, links_tile_libraries) = compiled;
-    // A kernel that links no library does not depend on the library
-    // files, so its launch site does not check them.
-    let tile_libraries = if *links_tile_libraries {
-        specialization.tile_libraries
-    } else {
-        specialization.tile_libraries.without_files()
-    };
+    // The launch site checks only the library files the kernel links: none
+    // for a kernel without foreign calls.
+    let tile_libraries = specialization
+        .tile_libraries
+        .only_linked(links_tile_libraries);
     Ok((
         Arc::clone(&compiled.function),
         Arc::clone(&compiled.validator),

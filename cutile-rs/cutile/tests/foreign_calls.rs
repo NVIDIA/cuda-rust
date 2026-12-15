@@ -94,6 +94,14 @@ mod lib_decls {
     /// A pointer operand the library reads through, and an output-only result.
     #[cutile::foreign]
     pub unsafe fn read_from<const N: i32, T: ElementType>(src: *const T) -> Tile<T, { [N] }>;
+
+    /// A declaration that names its library.
+    #[cutile::foreign(tilelib = "named_lib.tilelib")]
+    pub unsafe fn named_add(#[inout] x: Tile<f32, { [32] }>) -> Tile<f32, { [32] }>;
+
+    /// The same callee, declared with another library.
+    #[cutile::foreign(name = "named_add", tilelib = "other_lib.tilelib")]
+    pub unsafe fn named_add_elsewhere(#[inout] x: Tile<f32, { [32] }>) -> Tile<f32, { [32] }>;
 }
 
 #[cutile::module]
@@ -206,6 +214,20 @@ mod kernels {
     fn byte_pointer_operands(x: &mut Tensor<i8, { [32] }>, scratch: &mut Tensor<u8, { [64] }>) {
         let t = x.load();
         unsafe { write_to::<32, i8>(t, x.subtensor_mut_ptr(), scratch.subtensor_mut_ptr()) };
+    }
+
+    /// A callee whose declaration names its library, and one whose does not.
+    #[cutile::entry()]
+    fn named_library(y: &mut Tensor<f32, { [32] }>) {
+        let t = unsafe { named_add(y.load()) };
+        let (u,) = unsafe { singleton(t) };
+        y.store(u);
+    }
+
+    #[cutile::entry()]
+    fn conflicting_libraries(y: &mut Tensor<f32, { [32] }>) {
+        let t = unsafe { named_add(y.load()) };
+        y.store(unsafe { named_add_elsewhere(t) });
     }
 
     #[cutile::entry()]
@@ -525,6 +547,94 @@ fn tile_libraries_are_configured_on_the_host() {
             key,
             with(TileLibrarySpec::new(&library)),
             "contents are key material"
+        );
+    });
+}
+
+fn named_l2_key(options: CompileOptions) -> Result<String, String> {
+    KernelCompiler::new(kernels::__module_ast_self, "kernels", "named_library")
+        .strides(&[("y", &[1])])
+        .target("sm_80")
+        .bytecode_version(BytecodeVersion::V13_5)
+        .options(options)
+        .l2_cache_key()
+        .map_err(|e| e.to_string())
+}
+
+/// A declaration's `tilelib` is recorded for its callee, and the library is
+/// linked by name: a configured library with that file name is used, and
+/// without one the error names the library and how to supply it.
+#[test]
+fn declared_tile_libraries_are_linked_by_name() {
+    common::with_test_stack(|| {
+        let artifacts = compile("named_library", vec![], &[("y", &[1])]);
+        assert_eq!(
+            artifacts.module().tile_libraries,
+            [("named_add".to_string(), "named_lib.tilelib".to_string())].into()
+        );
+        // Host metadata: the module names the callee, not the library.
+        assert!(!artifacts.ir_text().contains("named_lib.tilelib"));
+
+        // `singleton` names no library: with none configured, the error names
+        // it, before `tileiras` runs.
+        let message = named_l2_key(CompileOptions::new()).expect_err("unconfigured");
+        assert!(
+            message.contains("`singleton`") && message.contains("no tile library is configured"),
+            "{message}"
+        );
+        assert!(!message.contains("`named_add`"), "{message}");
+
+        let directory = temp_dir::TempDir::new("cutile-named-tilelib");
+        let dir = directory.path();
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::write(dir.join("a/named_lib.tilelib"), b"named").unwrap();
+        std::fs::write(dir.join("unrelated.tilelib"), b"unrelated").unwrap();
+        let configured = |path: &std::path::Path| {
+            named_l2_key(CompileOptions::new().tile_library(TileLibrarySpec::new(path)))
+        };
+        let key = configured(&dir.join("a/named_lib.tilelib")).expect("configured by name");
+        // An unrelated configured library serves `singleton`, but does not
+        // stand in for the named one, which is looked up and not found.
+        if std::env::var_os("CUDA_RUST_TILELIB_PATH").is_none() {
+            let message =
+                configured(&dir.join("unrelated.tilelib")).expect_err("named library not found");
+            for expected in [
+                "`named_add`",
+                "named_lib.tilelib",
+                "CUDA_RUST_TILELIB_PATH",
+                "add_tile_libraries",
+            ] {
+                assert!(message.contains(expected), "{expected}: {message}");
+            }
+        }
+        let both = named_l2_key(
+            CompileOptions::new()
+                .tile_library(TileLibrarySpec::new(dir.join("a/named_lib.tilelib")))
+                .tile_library(TileLibrarySpec::new(dir.join("unrelated.tilelib"))),
+        )
+        .expect("both");
+        assert_ne!(key, both, "every configured library is linked");
+    });
+}
+
+#[test]
+fn one_callee_cannot_name_two_tile_libraries() {
+    common::with_test_stack(|| {
+        let error = KernelCompiler::new(
+            kernels::__module_ast_self,
+            "kernels",
+            "conflicting_libraries",
+        )
+        .strides(&[("y", &[1])])
+        .target("sm_80")
+        .bytecode_version(BytecodeVersion::V13_5)
+        .compile()
+        .map(|_| ())
+        .expect_err("two libraries for one callee");
+        let message = error.to_string();
+        assert!(
+            message.contains("named_lib.tilelib") && message.contains("other_lib.tilelib"),
+            "{message}"
         );
     });
 }

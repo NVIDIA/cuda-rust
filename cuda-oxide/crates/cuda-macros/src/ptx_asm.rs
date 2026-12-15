@@ -14,9 +14,9 @@ use syn::{
 // OptiX cooperative vectors are single `call`s with up to 197 scalar inputs
 // (`_optix_vector_op3_64xi32`: 5 + 3 x 64); 256 covers every `_optix_*` intrinsic.
 const MAX_PTX_ASM_INPUTS: usize = 256;
-// Hopper `wgmma` m64n256 with f32 accumulators names 128 output registers in one instruction.
+// wgmma m64n256 with f32 accumulators has 128 outputs.
 const MAX_PTX_ASM_OUTPUTS: usize = 128;
-// The output markers in `cuda_device::ptx` take the inputs plus one tied input per `inout`.
+// Largest output marker in cuda_device::ptx.
 const MAX_PTX_ASM_OUT_MARKER_ARGS: usize = 320;
 const REGISTER_ONLY_OPTION: &str = "register_only";
 const MAY_DIVERGE_OPTION: &str = "may_diverge";
@@ -748,8 +748,7 @@ mod tests {
             .join(", ");
         let input: PtxAsmInput = syn::parse_str(&format!("\"nop;\", {outputs}")).unwrap();
 
-        build_ptx_asm(input)
-            .expect("128 outputs must build: wgmma m64n256 needs the full accumulator pack");
+        build_ptx_asm(input).expect("128 outputs must build");
     }
 
     #[test]
@@ -769,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_inputs_and_inouts_past_the_marker_arity() {
+    fn rejects_too_many_marker_args() {
         let operands = |inouts: usize, inputs: usize| {
             (0..inouts)
                 .map(|index| format!("inout(\"+f\") acc_{index}"))

@@ -73,8 +73,8 @@ pub const fn __ptx_asm_c<const N: usize>(value: &'static [u8; N]) -> &'static [u
     value
 }
 
-// Rust has no variadic generics, so expose marker stubs for fixed arities. `ptx_asm!` caps
-// `in` plus `inout` operands at 320 for output markers; void markers (no `inout`) need 256.
+// Rust has no variadic generics, so expose marker stubs for fixed arities.
+// Output markers go up to 320 arguments, void markers up to 256.
 define_ptx_asm_out!(__ptx_asm_out_0;);
 define_ptx_asm_out!(__ptx_asm_out_1; a0: A0);
 define_ptx_asm_out!(__ptx_asm_out_2; a0: A0, a1: A1);

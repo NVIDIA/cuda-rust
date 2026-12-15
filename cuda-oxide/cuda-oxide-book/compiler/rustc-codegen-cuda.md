@@ -465,7 +465,10 @@ How the crates meet:
 - **Module load.** The name of a linked image lists its member crates
   (`cuda_artifact_finalizer::rdc_image`). `cuda-host` looks a module up by
   its crate's bundle name: it loads the bundle with that name, or the
-  linked image that names it as a member.
+  linked image that names it as a member. A module with generic kernels is
+  a merge of all PTX bundles of the binary, linked images included. It
+  needs a PTX build, as in whole-program mode: the cubin image of an NVVM
+  IR build is not merged.
 
 The stages before LLVM (MIR import, transforms, lowering) are the expensive
 part of the device compile time, and each function goes through them once.

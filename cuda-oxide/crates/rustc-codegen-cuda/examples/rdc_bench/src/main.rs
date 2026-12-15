@@ -305,9 +305,9 @@ fn main() {
     report_hash("hash_in_lib", ms, &out);
 
     // Link check: a generic kernel that calls a library `#[device]` function.
-    // Without a linked image, a module with generic kernels loads only from
-    // PTX bundles. A whole-program build with NVVM IR output has neither, so
-    // the check is skipped there and says so.
+    // A module with generic kernels loads only from PTX bundles. A build with
+    // NVVM IR output has none, in RDC mode as in whole-program mode, so the
+    // check is skipped there and says so.
     match generic_kernels::load(&ctx) {
         Ok(generic_module) => {
             // SAFETY: the launch shape and the buffer match the kernel.
@@ -327,7 +327,7 @@ fn main() {
             }
         }
         Err(error) if format!("{error:?}").contains("NoModules") => {
-            println!("  SKIPPED: hash_generic: no PTX bundle and no linked image ({error:?})");
+            println!("  SKIPPED: hash_generic: no PTX bundle in this build ({error:?})");
         }
         Err(error) => {
             println!("  FAILED: hash_generic: {error:?}");

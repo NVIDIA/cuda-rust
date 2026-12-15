@@ -6,7 +6,7 @@
 //! Host-side loading for embedded device artifact bundles.
 
 use crate::ltoir;
-use cuda_artifact_finalizer::rdc_image::{is_rdc_linked_image_name, rdc_linked_image_members};
+use cuda_artifact_finalizer::rdc_image::rdc_linked_image_members;
 pub use cuda_core::embedded::{
     ArtifactCompileOptions, ArtifactPayloadKind, EmbeddedModule, OwnedArtifactBundle,
     artifact_bundles_from_binary_path, artifact_bundles_from_current_exe,
@@ -97,11 +97,6 @@ pub fn load_embedded_module_from_anchor(
             name: name.to_string(),
         })?;
     load_bundle(ctx, bundle)
-}
-
-/// True if `bundle` is a linked device image and not a crate's own bundle.
-fn is_rdc_linked_image(bundle: &OwnedArtifactBundle) -> bool {
-    is_rdc_linked_image_name(&bundle.name)
 }
 
 /// The bundle that holds the code of the module `name`, or `None` if the
@@ -210,20 +205,15 @@ fn artifact_bundles_containing(
 ///
 /// RDC mode: when the build linked the device code of crates that call
 /// each other, the binary holds each such group as one bundle, a linked
-/// image, and not the members' own bundles. A member bundle that a binary
-/// still holds is left out of the merge; see `without_linked_members`. The image of an NVVM IR build
-/// holds a cubin; the first such image is loaded as it is, which also
-/// gives a module with generic kernels a way to load in such a build.
+/// image, and not the members' own bundles. The PTX images are merged like
+/// any other PTX bundle; see `merged_module_parts`. The image of an NVVM IR
+/// build is a cubin and is skipped like every other non-PTX bundle, so a
+/// module with generic kernels needs a PTX build in RDC mode too.
 pub fn load_all_ptx_bundles_merged(
     ctx: &Arc<CudaContext>,
 ) -> Result<Arc<CudaModule>, EmbeddedModuleError> {
     let bundles = artifact_bundles_from_current_exe()?;
-    if let Some(image) = bundles.iter().find(|bundle| {
-        is_rdc_linked_image(bundle) && bundle.payload(ArtifactPayloadKind::Cubin).is_some()
-    }) {
-        return load_bundle(ctx, image);
-    }
-    let merged = merge_ptx_bundles(without_linked_members(&bundles))?;
+    let merged = merge_ptx_bundles(merged_module_parts(&bundles))?;
 
     let module = ctx.load_module_from_image(merged.as_bytes())?;
     // Retain the merged module's `.entry` names (a few dozen bytes per
@@ -236,15 +226,23 @@ pub fn load_all_ptx_bundles_merged(
 }
 
 /// The bundles of `bundles` that a merged module is made of: each linked
-/// image, and each bundle that is not a member of a linked image.
+/// image, and each bundle that is not a member of a linked image. A bundle
+/// that holds a cubin is never a part.
 ///
 /// ```text
 /// "app", "math-lib", image ":app:math-lib", "other"   ->   image, "other"
+/// cubin image ":app:math-lib" (with or without PTX)   ->   nothing
 /// ```
 ///
 /// A linked image already is its members' code in one module. A text
 /// merge of it with a member would define each kernel twice.
-fn without_linked_members(
+///
+/// A bundle with a cubin is finished code for one target, and two cubins
+/// cannot become one module. The image of an NVVM IR build for a standard
+/// pre-Blackwell target also holds PTX, but only so that a newer GPU can
+/// load it (see `load_bundle`). That PTX is left out here, so that a merged
+/// module does not depend on the target the program was built for.
+fn merged_module_parts(
     bundles: &[OwnedArtifactBundle],
 ) -> impl Iterator<Item = &OwnedArtifactBundle> {
     let members: std::collections::HashSet<&str> = bundles
@@ -252,9 +250,10 @@ fn without_linked_members(
         .filter_map(|bundle| rdc_linked_image_members(&bundle.name))
         .flatten()
         .collect();
-    bundles
-        .iter()
-        .filter(move |bundle| !members.contains(bundle.name.as_str()))
+    bundles.iter().filter(move |bundle| {
+        !members.contains(bundle.name.as_str())
+            && bundle.payload(ArtifactPayloadKind::Cubin).is_none()
+    })
 }
 
 /// Merge the PTX payloads of `bundles`, in iteration order, into one PTX
@@ -971,7 +970,7 @@ mod tests {
         assert_eq!(linked_image_for(&bundles[0], &bundles).name, image_name);
         assert_eq!(linked_image_for(&bundles[1], &bundles).name, image_name);
         assert_eq!(linked_image_for(&bundles[2], &bundles).name, "other");
-        let merged: Vec<&str> = without_linked_members(&bundles)
+        let merged: Vec<&str> = merged_module_parts(&bundles)
             .map(|bundle| bundle.name.as_str())
             .collect();
         assert_eq!(merged, ["other", image_name.as_str()]);
@@ -1009,10 +1008,64 @@ mod tests {
             bundle_for_name("app", &with_own).map(|b| b.name.as_str()),
             Some(image_name.as_str())
         );
-        let merged: Vec<&str> = without_linked_members(&bundles)
+        let merged: Vec<&str> = merged_module_parts(&bundles)
             .map(|bundle| bundle.name.as_str())
             .collect();
         assert_eq!(merged, [image_name.as_str(), "other"]);
+    }
+
+    /// A bundle with the PTX text `ptx` and also a cubin: the linked image
+    /// of an NVVM IR build for a standard pre-Blackwell target.
+    fn cubin_bundle_with_ptx(name: &str, ptx: &str) -> OwnedArtifactBundle {
+        let mut bundle = ptx_bundle(name, ptx);
+        bundle.payloads.insert(
+            0,
+            oxide_artifacts::OwnedArtifactPayload {
+                kind: ArtifactPayloadKind::Cubin,
+                name: name.to_string(),
+                bytes: b"cubin".to_vec(),
+            },
+        );
+        bundle
+    }
+
+    /// A module with generic kernels is a text merge of PTX bundles. Two
+    /// PTX images of an RDC build both go into it. A cubin image never
+    /// does, with or without PTX next to the cubin, alone or after another
+    /// image: such a build has no merged module, in every bundle order.
+    #[test]
+    fn a_merged_module_takes_every_ptx_image_and_no_cubin_image() {
+        use cuda_artifact_finalizer::rdc_image::rdc_linked_image_name;
+        let header = ".version 8.9\n.target sm_80\n.address_size 64\n";
+        let entry = |kernel: &str| format!("{header}.visible .entry {kernel}() {{ ret; }}\n");
+        let first = rdc_linked_image_name(["app", "math-lib"]);
+        let second = rdc_linked_image_name(["render", "shading-lib"]);
+
+        // PTX build with two link groups: the kernels of both are there.
+        let ptx_images = [
+            ptx_bundle(&first, &entry("run")),
+            ptx_bundle(&second, &entry("shade")),
+        ];
+        let merged = merge_ptx_bundles(merged_module_parts(&ptx_images)).unwrap();
+        assert!(merged.contains(".entry run()") && merged.contains(".entry shade()"));
+
+        // NVVM IR build: a pre-Blackwell image (cubin and PTX) and a
+        // Blackwell image (cubin only).
+        let with_ptx = cubin_bundle_with_ptx(&first, &entry("run"));
+        let mut cubin_only = cubin_bundle_with_ptx(&second, &entry("shade"));
+        cubin_only.payloads.truncate(1);
+        for bundles in [
+            vec![with_ptx.clone()],
+            vec![cubin_only.clone()],
+            vec![with_ptx.clone(), cubin_only.clone()],
+            vec![cubin_only, with_ptx],
+        ] {
+            assert_eq!(merged_module_parts(&bundles).count(), 0);
+            assert!(matches!(
+                merge_ptx_bundles(merged_module_parts(&bundles)),
+                Err(EmbeddedModuleError::NoModules)
+            ));
+        }
     }
 
     /// The merge is order-explicit: exactly one header set (the first PTX

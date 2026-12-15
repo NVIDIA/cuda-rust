@@ -47,8 +47,9 @@ unsafe {
 }
 ```
 
-The macro supports at most 64 output operands across `out` and `inout`, plus at
-most 256 explicit `in` operands. Template placeholders use `%N` (zero-based) for
+The macro supports at most 128 output operands across `out` and `inout`, plus at
+most 256 explicit `in` operands, with at most 320 `in` and `inout` operands
+combined. Template placeholders use `%N` (zero-based) for
 user-visible operands and `%%reg` for literal PTX registers, such as
 `%%laneid` and `%%tid.x`.
 

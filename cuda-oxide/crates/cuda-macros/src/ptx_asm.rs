@@ -14,11 +14,10 @@ use syn::{
 // OptiX cooperative vectors are single `call`s with up to 197 scalar inputs
 // (`_optix_vector_op3_64xi32`: 5 + 3 x 64); 256 covers every `_optix_*` intrinsic.
 const MAX_PTX_ASM_INPUTS: usize = 256;
-// Blackwell tensor-memory loads expose up to 64 scalar destination registers
-// in one indivisible PTX instruction. Keeping the public inline-PTX surface at
-// 16 forces those results through an aggregate-return shim and defeats register
-// promotion, so admit the hardware's complete output pack.
-const MAX_PTX_ASM_OUTPUTS: usize = 64;
+// Hopper `wgmma` m64n256 with f32 accumulators names 128 output registers in one instruction.
+const MAX_PTX_ASM_OUTPUTS: usize = 128;
+// The output markers in `cuda_device::ptx` take the inputs plus one tied input per `inout`.
+const MAX_PTX_ASM_OUT_MARKER_ARGS: usize = 320;
 const REGISTER_ONLY_OPTION: &str = "register_only";
 const MAY_DIVERGE_OPTION: &str = "may_diverge";
 const REGISTER_ONLY_MAY_DIVERGE_OPTIONS: &str = "register_only,may_diverge";
@@ -257,6 +256,19 @@ fn build_ptx_asm(input: PtxAsmInput) -> syn::Result<TokenStream2> {
         return Err(syn::Error::new(
             input.template.span(),
             format!("ptx_asm! supports at most {MAX_PTX_ASM_INPUTS} input operands"),
+        ));
+    }
+
+    let inout_count = outputs
+        .iter()
+        .filter(|output| matches!(output.kind, PtxAsmOutputKind::ReadWrite))
+        .count();
+    if inputs.len() + inout_count > MAX_PTX_ASM_OUT_MARKER_ARGS {
+        return Err(syn::Error::new(
+            input.template.span(),
+            format!(
+                "ptx_asm! supports at most {MAX_PTX_ASM_OUT_MARKER_ARGS} `in` and `inout` operands combined"
+            ),
         ));
     }
 
@@ -730,19 +742,19 @@ mod tests {
 
     #[test]
     fn accepts_maximum_output_pack() {
-        let outputs = (0..64)
-            .map(|index| format!("out(\"=r\") value_{index}"))
+        let outputs = (0..128)
+            .map(|index| format!("inout(\"+f\") value_{index}"))
             .collect::<Vec<_>>()
             .join(", ");
         let input: PtxAsmInput = syn::parse_str(&format!("\"nop;\", {outputs}")).unwrap();
 
         build_ptx_asm(input)
-            .expect("64 outputs must build: Blackwell tensor-memory loads need the full pack");
+            .expect("128 outputs must build: wgmma m64n256 needs the full accumulator pack");
     }
 
     #[test]
     fn rejects_too_many_outputs() {
-        let outputs = (0..65)
+        let outputs = (0..129)
             .map(|index| format!("out(\"=r\") value_{index}"))
             .collect::<Vec<_>>()
             .join(", ");
@@ -751,7 +763,31 @@ mod tests {
         let err = build_ptx_asm(input).unwrap_err();
 
         assert!(
-            err.to_string().contains("at most 64 output operands"),
+            err.to_string().contains("at most 128 output operands"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_inputs_and_inouts_past_the_marker_arity() {
+        let operands = |inouts: usize, inputs: usize| {
+            (0..inouts)
+                .map(|index| format!("inout(\"+f\") acc_{index}"))
+                .chain((0..inputs).map(|index| format!("in(\"r\") arg_{index}")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let at_limit: PtxAsmInput =
+            syn::parse_str(&format!("\"nop;\", {}", operands(128, 192))).unwrap();
+        build_ptx_asm(at_limit).expect("320 marker arguments must build");
+
+        let past_limit: PtxAsmInput =
+            syn::parse_str(&format!("\"nop;\", {}", operands(128, 193))).unwrap();
+        let err = build_ptx_asm(past_limit).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("at most 320 `in` and `inout` operands combined"),
             "unexpected error: {err}"
         );
     }

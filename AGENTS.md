@@ -32,7 +32,7 @@ contribution guide. There is no root `Justfile`. The SIMT recipes live in
   host crates in the root workspace. Both kernel stacks depend on these by path.
 - `cuda-oxide/` — the SIMT model. Its `Cargo.toml` explicitly lists workspace
   members under `crates/`; its `rust-toolchain.toml` pins the stable release
-  (`1.99.1`) and `rustc-dev` / `llvm-tools` components needed for `rustc_private`
+  (`1.100.1`) and `rustc-dev` / `llvm-tools` components needed for `rustc_private`
   (unlocked via `RUSTC_BOOTSTRAP=1`). The book is `cuda-oxide/cuda-oxide-book/`, and
   `cuda-oxide/intrinsics/` holds the intrinsic catalog and ABI ledger.
   `cuda-oxide/crates/rustc-codegen-cuda/` declares its own workspace and inherits

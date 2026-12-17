@@ -12,8 +12,9 @@ help: the trait `TmaPolicy` is implemented for `AsyncCompletion`
 note: required by a bound in `TwoCtaRing::<STAGES, Full, Empty>::producer_expect_tx`
   --> src/pipeline/sm100.rs
    |
+   | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+...
    |     pub unsafe fn producer_expect_tx(self, ticket: u32, bytes: u32)
-   |                   ------------------ required by a bound in this associated function
    |     where
    |         Full: TmaPolicy,
    |               ^^^^^^^^^ required by this bound in `TwoCtaRing::<STAGES, Full, Empty>::producer_expect_tx`
@@ -41,8 +42,9 @@ help: the following other types implement trait `MmaPolicy`
 note: required by a bound in `TwoCtaRing::<STAGES, Full, Empty>::mma_full`
   --> src/pipeline/sm100.rs
    |
+   | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+...
    |     pub unsafe fn mma_full(self, ticket: u32)
-   |                   -------- required by a bound in this associated function
    |     where
    |         Full: MmaPolicy,
    |               ^^^^^^^^^ required by this bound in `TwoCtaRing::<STAGES, Full, Empty>::mma_full`
@@ -64,8 +66,9 @@ help: the following other types implement trait `SignalPolicy`
 note: required by a bound in `TwoCtaRing::<STAGES, Full, Empty>::thread_empty`
   --> src/pipeline/sm100.rs
    |
+   | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+...
    |     pub unsafe fn thread_empty(self, ticket: u32)
-   |                   ------------ required by a bound in this associated function
    |     where
    |         Empty: SignalPolicy,
    |                ^^^^^^^^^^^^ required by this bound in `TwoCtaRing::<STAGES, Full, Empty>::thread_empty`
@@ -87,8 +90,9 @@ help: the following other types implement trait `SignalPolicy`
 note: required by a bound in `TwoCtaRing::<STAGES, Full, Empty>::thread_full`
   --> src/pipeline/sm100.rs
    |
+   | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+...
    |     pub unsafe fn thread_full(self, ticket: u32)
-   |                   ----------- required by a bound in this associated function
    |     where
    |         Full: SignalPolicy,
    |               ^^^^^^^^^^^^ required by this bound in `TwoCtaRing::<STAGES, Full, Empty>::thread_full`
@@ -116,8 +120,9 @@ help: the following other types implement trait `MmaPolicy`
 note: required by a bound in `TwoCtaRing::<STAGES, Full, Empty>::mma_empty`
   --> src/pipeline/sm100.rs
    |
+   | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+...
    |     pub unsafe fn mma_empty(self, ticket: u32)
-   |                   --------- required by a bound in this associated function
    |     where
    |         Empty: MmaPolicy,
    |                ^^^^^^^^^ required by this bound in `TwoCtaRing::<STAGES, Full, Empty>::mma_empty`

@@ -84,7 +84,7 @@
 <text class="sec l" x="530" y="88">2 · WHAT IS ACTUALLY INSIDE AN OFFICIAL STABLE RUST RELEASE</text>
 
 <rect class="dash" x="530" y="102" width="474" height="382" rx="10" stroke-width="1.2"/>
-<text class="th tx-box l" x="550" y="128">Official rustup Stable Toolchain (e.g. 1.99.1)</text>
+<text class="th tx-box l" x="550" y="128">Official rustup Stable Toolchain (e.g. 1.100.1)</text>
 
 <!-- Gatekeeper box -->
 <rect class="k-coral" x="550" y="148" width="434" height="68" rx="7" stroke-width="0.9"/>

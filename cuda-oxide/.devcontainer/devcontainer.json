@@ -17,7 +17,7 @@
       "upgradePackages": false
     },
     "ghcr.io/devcontainers/features/rust:1": {
-      "version": "1.99.1",
+      "version": "1.100.1",
       "profile": "minimal",
       "components": "rust-src,rustc-dev,rust-analyzer,rustfmt,clippy"
     }

@@ -186,7 +186,7 @@ Each product has its own workspace and toolchain under `cuda-oxide/` or
 `cutile-rs/`. The setup commands below cover cuda-oxide; the Tile checks have
 their own section further down.
 
-cuda-oxide pins its stable Rust toolchain (`1.99.1`) and required `rustc-dev`
+cuda-oxide pins its stable Rust toolchain (`1.100.1`) and required `rustc-dev`
 and `llvm-tools` components in `cuda-oxide/rust-toolchain.toml` (with
 `RUSTC_BOOTSTRAP=1` configured via `cuda-oxide/.cargo/config.toml` and
 `cargo-oxide`). See the [cuda-oxide README](cuda-oxide/README.md) for setup

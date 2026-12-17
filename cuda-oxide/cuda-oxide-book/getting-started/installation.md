@@ -13,7 +13,7 @@ This section walks through everything you need to get `cargo oxide run vecadd` w
 | **CUDA Toolkit** | 13.0+               | `nvcc`, `cuda.h` and `curand.h` must be available             |
 | **LLVM**         | 21+                 | Must include the NVPTX backend                                |
 | **Clang**        | 21+                 | `clang-21` — needed by `bindgen` for host `cuda-bindings`     |
-| **Rust**         | 1.99.1 (pinned)     | Pinned in `cuda-oxide/rust-toolchain.toml`                    |
+| **Rust**         | 1.100.1 (pinned)     | Pinned in `cuda-oxide/rust-toolchain.toml`                    |
 
 The host runtime does not link `libcuda` at build time. The shared
 `cuda-bindings` crate loads it at the first driver call, so a binary starts
@@ -312,8 +312,8 @@ automatically.
 If you need to install it manually:
 
 ```bash
-rustup toolchain install 1.99.1
-rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.99.1
+rustup toolchain install 1.100.1
+rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.100.1
 ```
 
 Three of these components are what the codegen backend and doctor need:
@@ -335,7 +335,7 @@ The other three are not needed to build: `rust-analyzer` powers IDE support, `cl
 **For use outside the repo** (your own projects), install it with the pinned toolchain:
 
 ```bash
-cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
+cargo +1.100.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
 ```
 
 On first run, `cargo-oxide` will automatically fetch and build the codegen backend. Subsequent runs reuse the cached build.
@@ -470,9 +470,9 @@ If everything is configured correctly, this compiles a Rust kernel to PTX, launc
 :::{tip}
 **Common issues:**
 
-- `No working llc found` -- prefer `rustup component add llvm-tools --toolchain 1.99.1`, or install LLVM 21+ (`sudo apt install llvm-21`), add `/usr/lib/llvm-21/bin` to your `PATH`, or set `CUDA_OXIDE_LLC=/usr/bin/llc-21`.
+- `No working llc found` -- prefer `rustup component add llvm-tools --toolchain 1.100.1`, or install LLVM 21+ (`sudo apt install llvm-21`), add `/usr/lib/llvm-21/bin` to your `PATH`, or set `CUDA_OXIDE_LLC=/usr/bin/llc-21`.
 - `'stddef.h' file not found` when building host `cuda-bindings` -- install clang dev headers: `sudo apt install clang-21` (or `libclang-common-21-dev`).
 - `cuda.h not found` -- Set `CUDA_TOOLKIT_PATH` to your CUDA install root, or ensure `/usr/local/cuda/include/cuda.h` exists.
-- `rust-src` / `llvm-tools` component missing -- Run `rustup component add rust-src llvm-tools --toolchain 1.99.1`.
+- `rust-src` / `llvm-tools` component missing -- Run `rustup component add rust-src llvm-tools --toolchain 1.100.1`.
 - `could not locate \`lake\` on PATH or at ~/.elan/bin/lake` -- compiling a `#[verify(...)]` kernel requires Lean 4; install it via Elan (see {ref}`Lean 4 verifier <installation-lean-verifier>`), or use `nix develop` / the Dev Container.
 :::

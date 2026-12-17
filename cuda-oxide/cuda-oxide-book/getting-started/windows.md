@@ -8,14 +8,14 @@ For Linux, see [Installation](installation.md).
 - NVIDIA GPU and a driver compatible with the installed CUDA Toolkit.
 - [CUDA Toolkit 13.0+](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/) (including `nvcc`, `libNVVM`, `nvJitLink`, and `cuRAND` headers).
 - Visual Studio 2022 or newer with MSVC x64 Build Tools, Windows SDK, and C++ Clang tools (`libclang.dll` and `lld-link.exe`).
-- Rust 1.99.1 (`x86_64-pc-windows-msvc`) with `rust-src`, `rustc-dev`, `rust-analyzer`, `rustfmt`, `clippy`, and `llvm-tools`.
+- Rust 1.100.1 (`x86_64-pc-windows-msvc`) with `rust-src`, `rustc-dev`, `rust-analyzer`, `rustfmt`, `clippy`, and `llvm-tools`.
 - `libffi:x64-windows` installed via `vcpkg`.
 
 Install the pinned Rust toolchain and components:
 
 ```powershell
-rustup toolchain install 1.99.1
-rustup component add rust-src rustc-dev rust-analyzer rustfmt clippy llvm-tools --toolchain 1.99.1
+rustup toolchain install 1.100.1
+rustup component add rust-src rustc-dev rust-analyzer rustfmt clippy llvm-tools --toolchain 1.100.1
 ```
 
 ## CUDA and LLVM Environment

@@ -14,7 +14,7 @@ Atomic operations require **LLVM 22 or newer** for correct syncscope
 generation. Without it, scopes (`.gpu`, `.cta`, `.sys`) will be missing
 from generated PTX.
 
-The pinned Rust toolchain (`1.99.1`) ships LLVM 23 with NVPTX
+The pinned Rust toolchain (`1.100.1`) ships LLVM 23 with NVPTX
 enabled via the `llvm-tools` component, so the default onboarding path
 already satisfies this requirement:
 
@@ -83,22 +83,26 @@ CUDA_OXIDE_VERBOSE=1 cargo oxide run atomics
 
 ### Floating-point add lowering
 
-With the pinned `1.99.1` toolchain's LLVM 23 NVPTX defaults,
-`atomic_f32_fetch_add_test` uses a compare-and-swap (CAS) loop for global memory.
-Generic-address-space `f32` adds also use a loop; shared `f32` and `f64` adds
-still use native instructions on supported targets. For example:
+The pinned Rust 1.100.1 toolchain ships LLVM 23.1.5. Its NVPTX backend
+lowers `atomic_f32_fetch_add_test` to a native global add. For example,
+the following instructions are generated for relaxed device-scope adds
+on `sm_80` and `sm_120a` with the default LLVM options.
 
 ```text
-global f32: add.f32 + atom.relaxed.gpu.global.cas.b32 + retry
+global f32: atom.relaxed.gpu.global.add.f32
 shared f32: atom.relaxed.gpu.shared.add.f32
 ```
 
-This is a property of that LLVM snapshot and its options, not every LLVM 23
-build or the separate libNVVM backend. Native global `atom.add.f32` flushes
-subnormal inputs and results to zero; the loop preserves them under the default
-floating-point mode. Switching instructions therefore changes numerical
-behavior, not just performance. See [#1234](https://github.com/NVlabs/cuda-oxide/issues/1234)
-for the investigation.
+The [PTX atomic instructions](https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-atom)
+flush subnormal inputs and results to signed zero for this global add
+and preserve them for the shared add. This applies to both `fetch_add` and
+`fetch_sub`, which adds the negated operand.
+
+Rust 1.99.1's LLVM 23.1.1 emitted a
+compare-and-swap loop for global and generic `f32` adds, preserving
+subnormals under the default floating-point mode. Other LLVM builds,
+options and libNVVM may choose different instructions.
+See [#1234](https://github.com/NVIDIA/cuda-rust/issues/1234).
 
 ### Phase 3: Remaining types, scopes, and coverage
 
@@ -248,7 +252,7 @@ All types are defined in `cuda_device::atomic`:
 | `load`             | Yes                                                  | Yes                          |
 | `store`            | Yes                                                  | Yes                          |
 | `fetch_add`        | Yes                                                  | Yes (native or a CAS loop; see the lowering note above) |
-| `fetch_sub`        | Yes                                                  | --                           |
+| `fetch_sub`        | Yes                                                  | Yes (adds the negated operand) |
 | `fetch_and`        | Yes                                                  | --                           |
 | `fetch_or`         | Yes                                                  | --                           |
 | `fetch_xor`        | Yes                                                  | --                           |

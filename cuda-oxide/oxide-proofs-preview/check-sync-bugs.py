@@ -5,7 +5,7 @@
 """End-to-end GPU synchronization bug/fix regression runner for Lean 4 `#[verify]`.
 
 Compiles every real Rust kernel pair (`fixed.rs` vs. `bad.rs`) and standalone bug
-probe under `oxide-proofs-preview/sync-bugs/` through `rustc_codegen_cuda` (`1.99.1`),
+probe under `oxide-proofs-preview/sync-bugs/` through `rustc_codegen_cuda` (`1.100.1`),
 `mir-importer`, `mem2reg`, `lean-exporter`, and the Lean 4 `CudaOxide` kernel
 type-checker (`CUDA_OXIDE_EMIT_NVVM_IR=1`, `CUDA_OXIDE_NO_LEAN_CACHE=1`), requiring
 zero CUDA toolkit or GPU hardware on CI runners.

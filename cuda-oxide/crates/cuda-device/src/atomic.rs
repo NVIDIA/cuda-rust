@@ -513,17 +513,18 @@ define_float_atomic! {
     /// 32-bit float atomic, **device scope** (`.gpu`).
     ///
     /// `swap` lowers to hardware `atom.exch.b32`; this API does not expose
-    /// `compare_exchange` for floats. `fetch_add` uses LLVM `atomicrmw fadd`.
-    /// With the pinned `1.99.1` toolchain's LLVM 23 NVPTX defaults,
-    /// global and generic `f32` adds use a compare-and-swap loop; shared `f32`
-    /// and `f64` adds still use native instructions on supported targets.
+    /// `compare_exchange` for floats. Both `fetch_add` and `fetch_sub` use LLVM
+    /// `atomicrmw fadd`. Subtraction negates the operand before adding it.
     ///
-    /// Native global `atom.add.f32` flushes subnormal inputs and results to
-    /// zero. The loop preserves subnormals under the default floating-point
-    /// mode, so instruction choice also affects numerical behavior. This is
-    /// specific to that LLVM snapshot and its options, not a guarantee for
-    /// every LLVM 23 build or the separate libNVVM backend. See
-    /// <https://github.com/NVlabs/cuda-oxide/issues/1234>.
+    /// The pinned Rust 1.100.1 toolchain's LLVM 23.1.5 emits native
+    /// `atom.add.f32` for global and shared memory on supported targets.
+    /// Global adds flush subnormal inputs and results to signed zero.
+    /// Shared adds preserve them.
+    ///
+    /// The previous Rust 1.99.1 toolchain used a compare-and-swap loop for
+    /// global adds, preserving subnormals in the default floating-point mode.
+    /// Other LLVM versions, options and libNVVM can select different instructions.
+    /// See <https://github.com/NVIDIA/cuda-rust/issues/1234>.
     pub struct DeviceAtomicF32(f32);
 }
 

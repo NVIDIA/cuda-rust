@@ -30,6 +30,56 @@ pub(super) fn touch_main_rs(example_dir: &Path) {
     }
 }
 
+/// Touch the sources that `cargo oxide run` and `build` must recompile.
+///
+/// The project's own `src/main.rs` and `src/lib.rs` are always touched: the
+/// command has just deleted the project's generated files, and the backend
+/// must write them again.
+///
+/// ```text
+/// whole-program mode   also touch every nested crate (as before)
+/// RDC mode             leave nested crates to Cargo
+/// ```
+///
+/// In RDC mode a nested crate's device code lives in its rlib, and the final
+/// link reads it from there. A forced rebuild of the library on every call
+/// would redo exactly the work that RDC saves. Cargo still rebuilds the
+/// library when its sources or the device settings change: the CUDA macros
+/// record the settings fingerprint as an input of each crate with device code.
+pub(super) fn touch_project_sources(
+    ctx: &Context,
+    example_dir: &Path,
+    device_code: DeviceCodeMode,
+    materialize_cubin: bool,
+) {
+    if device_code == DeviceCodeMode::Selected && rdc_mode_selected(ctx, materialize_cubin) {
+        for rel in ["src/main.rs", "src/lib.rs"] {
+            touch_source_file(&example_dir.join(rel));
+        }
+    } else {
+        touch_main_rs(example_dir);
+    }
+}
+
+/// True if this run builds in RDC mode: a Linux host, `CUDA_OXIDE_RDC` set to
+/// an RDC mode, no single-crate cubin materialization, and the native device
+/// backend. Mirrors
+/// `CudaCodegenConfig::rdc_for` so `cargo-oxide` and the backend never disagree.
+fn rdc_mode_selected(ctx: &Context, materialize_cubin: bool) -> bool {
+    !materialize_cubin
+        && cfg!(target_os = "linux")
+        && matches!(
+            inherited_or_configured_env(ctx, "CUDA_OXIDE_DEVICE_BACKEND")
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            None | Some("native")
+        )
+        && reserved_oxide_symbols::rdc_requested(
+            inherited_or_configured_env(ctx, reserved_oxide_symbols::RDC_ENV).as_deref(),
+        )
+}
+
 pub(super) fn touch_source_file(path: &Path) {
     if path.exists()
         && let Ok(content) = std::fs::read(path)

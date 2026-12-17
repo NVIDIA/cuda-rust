@@ -1082,6 +1082,7 @@ mod tests {
                 allow_fma_contraction: false,
                 intrinsic_backend: crate::IntrinsicBackend::LlvmNvptx,
                 module_disambiguator: None,
+                link_statics: false,
             },
         )
         .expect("lowering failed");

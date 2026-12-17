@@ -615,7 +615,7 @@ fn build_interop_device_crate(
     }
 
     apply_interop_device_codegen_options(&mut cmd, ctx, verbose, options);
-    let fingerprint = interop_codegen_fingerprint(
+    let fingerprint = interop_codegen_fingerprint_with_env(
         ctx,
         verbose,
         options,
@@ -625,6 +625,7 @@ fn build_interop_device_crate(
         device_crate.artifact_kind.emits_nvvm_ir(),
         device_features,
         materialization,
+        &DeviceCodeMode::WholeProgram.inherited_env(),
     );
     apply_codegen_configuration_or_exit(
         &mut cmd,
@@ -636,6 +637,9 @@ fn build_interop_device_crate(
     // This is an internal artifact contract, so it must override a project
     // `[env]` default for the same variable.
     cmd.env("CUDA_OXIDE_PTX_DIR", &artifact_dir);
+    // The foreign host loads this crate's artifact alone, so it must hold
+    // all code of its kernels: whole-program mode, not RDC.
+    DeviceCodeMode::WholeProgram.apply(&mut cmd);
     apply_output_mode(
         &mut cmd,
         device_crate.artifact_kind.emits_nvvm_ir(),

@@ -82,7 +82,7 @@ fi
 extract_ptx_function() {
     local pattern="$1"
     awk -v pattern="${pattern}" '
-        /^\.(visible )?\.(entry|func) / && $0 ~ pattern && $0 ~ /\($/ { in_function = 1 }
+        /^\.(visible |weak )?\.(entry|func) / && $0 ~ pattern && $0 ~ /\($/ { in_function = 1 }
         in_function { print }
         in_function && /^}/ { exit }
     ' "${root}/const_bool_dead_branch.ptx"

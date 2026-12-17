@@ -335,6 +335,8 @@ mod device_codegen;
 mod generated_intrinsics;
 mod materialize;
 
+use cuda_artifact_finalizer::rdc_link;
+
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind};
 use rustc_metadata::EncodedMetadata;
@@ -400,6 +402,12 @@ pub struct CudaCodegenConfig {
     /// When set, emit device code only for these normalized local crate names.
     /// Host code still goes through the wrapped LLVM backend for every crate.
     pub device_codegen_crates: Option<BTreeSet<String>>,
+    /// RDC mode: each crate emits its own device code once, and the final
+    /// host link joins the crates that call each other (see `rdc_link`).
+    /// Set only when `CUDA_OXIDE_RDC` asks for it (`rdc`, or `rdc-fatlto`
+    /// and `1`); whole-program mode is the default. Read it through
+    /// `rdc_for`, which also knows the host and the output kind.
+    pub rdc: Option<reserved_oxide_symbols::RdcMode>,
 }
 
 impl CudaCodegenConfig {
@@ -437,7 +445,24 @@ impl CudaCodegenConfig {
                     .ok()
                     .as_deref(),
             ),
+            rdc: reserved_oxide_symbols::rdc_mode(
+                std::env::var(reserved_oxide_symbols::RDC_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
         }
+    }
+
+    /// True if a build with this configuration for `host_target` uses RDC
+    /// mode. RDC mode needs the IR of each crate at the final host link: the
+    /// LLVM IR of a PTX build, or the NVVM IR of a libNVVM build. So it
+    /// applies to the native backend, on a host for which the IR container
+    /// object can be written. The CUTLASS backend and other hosts keep
+    /// whole-program mode.
+    fn rdc_for(&self, host_target: &str) -> bool {
+        self.rdc.is_some()
+            && rdc_link::host_is_supported(host_target)
+            && matches!(self.device_backend, Ok(mir_importer::DeviceBackend::Native))
     }
 
     fn allows_device_codegen_for(&self, crate_name: &str) -> bool {
@@ -459,6 +484,7 @@ impl Default for CudaCodegenConfig {
             mlir_profile: None,
             device_backend: Ok(mir_importer::DeviceBackend::Native),
             device_codegen_crates: None,
+            rdc: None,
         }
     }
 }
@@ -741,11 +767,20 @@ impl CodegenBackend for CudaCodegenBackend {
                     eprintln!("[rustc_codegen_cuda] Compiling device code via cuda-oxide...");
                 }
 
+                // A cubin that the build materializes for this one crate
+                // must hold all code of its kernels, so that build stays in
+                // whole-program mode.
+                let host_target = tcx.sess.target.llvm_target.as_ref();
+                let crate_rdc =
+                    materialization_request.is_none() && self.config.rdc_for(host_target);
+
                 // Collect all device-reachable functions (kernels + their callees)
                 let collection_result = collector::collect_device_functions(
                     tcx,
                     mono_partitions.codegen_units,
                     self.config.verbose,
+                    crate_rdc,
+                    self.config.device_codegen_crates.as_ref(),
                 );
 
                 materialize::validate_collection(
@@ -772,6 +807,12 @@ impl CodegenBackend for CudaCodegenBackend {
 
                 // Extract references for the pipeline
                 let device_functions = &collection_result.functions;
+                let is_rlib_only = tcx.crate_types() == [rustc_session::config::CrateType::Rlib];
+                let rdc_ir_only = crate_rdc
+                    && is_rlib_only
+                    && kernel_count == 0
+                    && collection_result.tile_exports.is_empty()
+                    && !collection_result.requires_ptx_bundle_merge;
 
                 // Create device codegen config from our config
                 let device_config =
@@ -787,6 +828,8 @@ impl CodegenBackend for CudaCodegenBackend {
                         dump_rustc_mir: self.config.dump_rustc_mir,
                         dump_mir_dialect: self.config.dump_mir_dialect,
                         dump_llvm_dialect: self.config.dump_llvm_dialect,
+                        rdc: crate_rdc,
+                        rdc_ir_only,
                     };
 
                 // Hold the cross-process pipeline lock across `generate_device_code`
@@ -880,7 +923,20 @@ impl CodegenBackend for CudaCodegenBackend {
                                 artifact.name, artifact.kind, result.target
                             );
                         }
-                        if let Some(artifact) = result.artifact.as_ref() {
+                        // RDC mode: the crate's bundle goes into the IR
+                        // container, and the final link of the program
+                        // embeds it only when the crate is in no link
+                        // group. The crate's host code gets the anchors.
+                        let defer_bundle = crate_rdc && result.rdc_module.is_some();
+                        let mut deferred_bundle = None;
+                        if rdc_ir_only {
+                            if self.config.verbose {
+                                eprintln!(
+                                    "[rustc_codegen_cuda] RDC kernel-less rlib '{}': skipped standalone .oxart bundle",
+                                    device_config.output_name
+                                );
+                            }
+                        } else if let Some(artifact) = result.artifact.as_ref() {
                             match write_device_artifact_object(
                                 tcx,
                                 &device_config.output_dir,
@@ -890,9 +946,14 @@ impl CodegenBackend for CudaCodegenBackend {
                                 artifact,
                                 device_functions,
                                 self.config.device_codegen_crates.is_some(),
+                                defer_bundle,
                                 materialization_request,
                             ) {
-                                Ok(path) => {
+                                Ok(DeviceArtifactObject {
+                                    path,
+                                    deferred_bundle: bundle,
+                                }) => {
+                                    deferred_bundle = bundle;
                                     if self.config.verbose {
                                         eprintln!(
                                             "[rustc_codegen_cuda] Embedded artifact object complete: {}",
@@ -911,6 +972,26 @@ impl CodegenBackend for CudaCodegenBackend {
                             tcx.dcx().fatal(
                                 "[rustc_codegen_cuda] Device codegen did not produce an embeddable artifact",
                             );
+                        }
+                        // RDC mode: keep this crate's IR and structured symbol
+                        // table in the rlib for the final host link.
+                        if crate_rdc && let Some(rdc_module) = result.rdc_module.as_ref() {
+                            match write_ir_container_object(
+                                tcx,
+                                &device_config.output_dir,
+                                &device_config.output_name,
+                                host_target,
+                                &result,
+                                rdc_module,
+                                device_functions,
+                                &collection_result.tile_exports,
+                                deferred_bundle.as_deref(),
+                            ) {
+                                Ok(path) => artifact_objects.push(path),
+                                Err(e) => tcx.dcx().fatal(format!(
+                                    "[rustc_codegen_cuda] Failed to write the RDC IR container: {e}"
+                                )),
+                            }
                         }
                         if !collection_result.tile_exports.is_empty() {
                             match write_tile_export_descriptions(
@@ -1004,9 +1085,208 @@ impl CodegenBackend for CudaCodegenBackend {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        // RDC mode: a final image (not an rlib) knows every crate of the
+        // program. Join their device code now and embed the result.
+        let mut compiled_modules = compiled_modules;
+        let host_target = sess.target.llvm_target.as_ref();
+        if self.config.rdc_for(host_target) && links_final_image(&crate_info) {
+            match self.write_rdc_linked_image(host_target, &compiled_modules, &crate_info) {
+                Ok(objects) => {
+                    for (index, object) in objects.into_iter().enumerate() {
+                        compiled_modules.modules.push(CompiledModule {
+                            name: format!("oxide_artifact_rdc_linked_{index}"),
+                            kind: ModuleKind::Regular,
+                            object: Some(object),
+                            dwarf_object: None,
+                            bytecode: None,
+                            assembly: None,
+                            llvm_ir: None,
+                            global_asm_object: None,
+                            links_from_incr_cache: Vec::new(),
+                        });
+                    }
+                }
+                Err(error) => sess.dcx().fatal(format!(
+                    "[rustc_codegen_cuda] The device link of the program failed: {error}"
+                )),
+            }
+        }
         self.llvm_backend
             .link(sess, compiled_modules, crate_info, metadata, outputs);
     }
+}
+
+/// True if this rustc session links a final image (an executable or a
+/// dynamic or static library), not only an rlib. Only a final image knows
+/// all crates of the program, so only it can hold the linked device image.
+fn links_final_image(crate_info: &CrateInfo) -> bool {
+    use rustc_session::config::CrateType;
+    crate_info.crate_types.iter().any(|crate_type| {
+        matches!(
+            crate_type,
+            CrateType::Executable | CrateType::Dylib | CrateType::Cdylib | CrateType::StaticLib
+        )
+    })
+}
+
+/// Name prefix of the `CompiledModule` entries added for this crate's own
+/// embedded device objects (`join_codegen`).
+const ARTIFACT_MODULE_PREFIX: &str = "oxide_artifact_embed_";
+
+impl CudaCodegenBackend {
+    /// Run the RDC device link for the final image and write one object
+    /// for each bundle that the image must hold: the linked image of each
+    /// group of crates, and the own bundle of each crate in no group; see
+    /// [`rdc_link::link_device_image`].
+    fn write_rdc_linked_image(
+        &self,
+        host_target: &str,
+        compiled_modules: &CompiledModules,
+        crate_info: &CrateInfo,
+    ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+        let crate_name = crate_info.local_crate_name.to_string();
+        let output_dir = rdc_link::output_dir(self.config.ptx_output_dir.as_deref());
+        let work_dir = output_dir
+            .join(".oxide-artifacts")
+            .join(format!("rdc-link-{}", sanitize_path_component(&crate_name)));
+        // The code that runs, as a readable file next to `<crate>.ptx`.
+        let linked_ptx = output_dir.join(format!("{crate_name}.linked.ptx"));
+        let own_objects: Vec<PathBuf> = compiled_modules
+            .modules
+            .iter()
+            .filter(|module| module.name.starts_with(ARTIFACT_MODULE_PREFIX))
+            .filter_map(|module| module.object.clone())
+            .collect();
+        let rlib_paths: Vec<PathBuf> = crate_info
+            .used_crates
+            .iter()
+            .filter_map(|cnum| crate_info.used_crate_source.get(cnum)?.rlib.clone())
+            .collect();
+        let blobs = rdc_link::link_device_image(
+            &own_objects,
+            &rlib_paths,
+            &work_dir,
+            &linked_ptx,
+            self.config.rdc == Some(reserved_oxide_symbols::RdcMode::FatLto),
+            mir_importer::resolve_rdc_llvm_tools_from_env,
+        )?;
+        if self.config.verbose && !blobs.is_empty() {
+            eprintln!(
+                "[rustc_codegen_cuda] RDC device link: {} bundle(s), {} bytes, work files in {}{}",
+                blobs.len(),
+                blobs.iter().map(Vec::len).sum::<usize>(),
+                work_dir.display(),
+                if linked_ptx.exists() {
+                    format!(", linked PTX in {}", linked_ptx.display())
+                } else {
+                    String::new()
+                }
+            );
+        }
+        let mut objects = Vec::new();
+        for (index, blob) in blobs.iter().enumerate() {
+            // The anchor only has to be unique in the image; nothing refers
+            // to it, because the final link takes this object directly.
+            let anchor = format!(
+                "{}linked_image_{}_{index}",
+                reserved_oxide_symbols::ARTIFACT_ANCHOR_PREFIX,
+                sanitize_path_component(&crate_name)
+            );
+            let object = oxide_artifacts::build_host_object_for_target_with_fallbacks(
+                blob,
+                host_target,
+                &anchor,
+                None,
+                &[],
+            )?;
+            objects.push(write_artifact_object(
+                &output_dir,
+                &crate_name,
+                host_target,
+                &object,
+                rdc_link::RDC_LINKED_OBJECT_KIND,
+            )?);
+        }
+        Ok(objects)
+    }
+}
+
+/// Serialize this crate's in-memory [`cuda_artifact_finalizer::rdc_image::RdcModuleOutput`]
+/// and `rustc`-derived crate-identity list into an `.oxir` container object.
+#[allow(clippy::too_many_arguments)]
+fn write_ir_container_object(
+    tcx: TyCtxt<'_>,
+    output_dir: &Path,
+    output_name: &str,
+    host_target: &str,
+    result: &device_codegen::DeviceCodegenResult,
+    rdc_module: &cuda_artifact_finalizer::rdc_image::RdcModuleOutput,
+    functions: &[collector::CollectedFunction<'_>],
+    tile_exports: &[oxide_tile_export::TileExportDesc],
+    bundle_blob: Option<&[u8]>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let kernels: Vec<&str> = functions
+        .iter()
+        .filter(|function| function.is_kernel)
+        .map(|function| function.export_name.as_str())
+        .collect();
+    // Functions that code outside the program calls. The link deletes
+    // every other `#[device]` function whose calls are all inlined. The
+    // name is the one in the device code, by the exporter's own rule.
+    let exports: BTreeSet<String> = functions
+        .iter()
+        .filter(|function| {
+            !function.is_kernel
+                && function.linkage.is_none()
+                && reserved_oxide_symbols::is_exported_device_symbol(
+                    &tcx.def_path_str(function.instance.def_id()),
+                )
+        })
+        .map(|function| llvm_export::export::device_code_name(&function.export_name))
+        .chain(tile_exports.iter().map(|export| export.symbol.to_string()))
+        .collect();
+    let exports: Vec<&str> = exports.iter().map(String::as_str).collect();
+    let bundle = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
+    let carries_compile_policy =
+        rdc_module.payload_kind == cuda_artifact_finalizer::rdc_image::RdcPayloadKind::NvvmIr;
+    let compile_options = embedded_compile_options(
+        result.allow_fma_contraction,
+        result.debug_kind,
+        carries_compile_policy,
+    );
+    let uses: Vec<(String, String)> = functions
+        .iter()
+        .map(|function| {
+            let krate = function.instance.def_id().krate;
+            (
+                tcx.crate_name(krate).to_string(),
+                format!("{:016x}", tcx.stable_crate_id(krate).as_u64()),
+            )
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let object = rdc_link::ir_container_object(
+        host_target,
+        &rdc_link::RdcContainerSpec {
+            crate_name: output_name,
+            bundle: &bundle,
+            target: &result.target,
+            compile_options,
+            kernels: &kernels,
+            exports: &exports,
+            uses: &uses,
+            module: rdc_module,
+        },
+        bundle_blob,
+    )?;
+    write_artifact_object(
+        output_dir,
+        output_name,
+        host_target,
+        &object,
+        rdc_link::IR_OBJECT_KIND,
+    )
 }
 
 /// Write `<output_name>.tileexports.json` next to the `.ll`/`.ptx`: the JSON
@@ -1028,6 +1308,26 @@ fn write_tile_export_descriptions(
     Ok(path)
 }
 
+/// The result of [`write_device_artifact_object`].
+struct DeviceArtifactObject {
+    /// The host object that goes into the crate's host code.
+    path: PathBuf,
+    /// The crate's `.oxart` bundle blob, when `path` holds only the
+    /// anchors and the bundle is left to the final link of the program.
+    deferred_bundle: Option<Vec<u8>>,
+}
+
+/// Build this crate's `.oxart` bundle and write the host object that goes
+/// into the crate's host code.
+///
+/// ```text
+/// defer_bundle = false:  object with the bundle and its anchors;  deferred_bundle: None
+/// defer_bundle = true:   object with the anchors only;            deferred_bundle: Some
+/// ```
+///
+/// `defer_bundle` is RDC mode: the caller stores the returned bundle in the
+/// crate's IR container, and the final link of the program embeds it if
+/// the crate is in no link group (`rdc_link::link_device_image`).
 #[allow(clippy::too_many_arguments)]
 fn write_device_artifact_object(
     tcx: TyCtxt<'_>,
@@ -1038,8 +1338,9 @@ fn write_device_artifact_object(
     artifact: &device_codegen::DeviceCodegenArtifact,
     functions: &[collector::CollectedFunction<'_>],
     use_target_specific_anchor: bool,
+    defer_bundle: bool,
     materialization_request: Option<materialize::MaterializationRequest>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+) -> Result<DeviceArtifactObject, Box<dyn std::error::Error>> {
     let bundle_name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| output_name.to_string());
     let expected_kernels = functions
         .iter()
@@ -1120,32 +1421,46 @@ fn write_device_artifact_object(
     let package_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let legacy_anchor =
         reserved_oxide_symbols::artifact_anchor_symbol(&bundle_name, &package_version);
-    let fallback_symbols = local_foreign_fn_link_symbols(tcx);
-    let object = if use_target_specific_anchor {
+    let target_anchor = use_target_specific_anchor.then(|| {
         let binary_name = std::env::var("CARGO_BIN_NAME").ok();
-        let target_anchor = reserved_oxide_symbols::artifact_anchor_symbol_v2(
+        reserved_oxide_symbols::artifact_anchor_symbol_v2(
             &bundle_name,
             &package_version,
             output_name,
             binary_name.as_deref(),
-        );
-        oxide_artifacts::build_host_object_for_target_with_fallbacks(
-            &blob,
-            host_target,
-            &target_anchor,
-            Some(&legacy_anchor),
-            &fallback_symbols,
-        )?
-    } else {
-        oxide_artifacts::build_host_object_for_target_with_fallbacks(
-            &blob,
-            host_target,
-            &legacy_anchor,
-            None,
-            &fallback_symbols,
-        )?
+        )
+    });
+    // The anchor that the macro of this build refers to, and the weak
+    // legacy alias next to a target-specific anchor.
+    let (anchor, legacy_alias) = match target_anchor.as_deref() {
+        Some(target_anchor) => (target_anchor, Some(legacy_anchor.as_str())),
+        None => (legacy_anchor.as_str(), None),
     };
-    write_artifact_object(output_dir, output_name, host_target, &object, "embed")
+    if defer_bundle {
+        let object = oxide_artifacts::build_host_anchor_object_for_target_with_legacy_anchor(
+            host_target,
+            anchor,
+            legacy_alias,
+        )?;
+        let path = write_artifact_object(output_dir, output_name, host_target, &object, "anchor")?;
+        return Ok(DeviceArtifactObject {
+            path,
+            deferred_bundle: Some(blob),
+        });
+    }
+    let fallback_symbols = local_foreign_fn_link_symbols(tcx);
+    let object = oxide_artifacts::build_host_object_for_target_with_fallbacks(
+        &blob,
+        host_target,
+        anchor,
+        legacy_alias,
+        &fallback_symbols,
+    )?;
+    let path = write_artifact_object(output_dir, output_name, host_target, &object, "embed")?;
+    Ok(DeviceArtifactObject {
+        path,
+        deferred_bundle: None,
+    })
 }
 
 /// Collects the link symbol names of `extern "C"` functions declared in this

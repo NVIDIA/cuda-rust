@@ -351,6 +351,7 @@ pub(super) fn lean_export_codegen_fingerprint(
     finish_codegen_fingerprint(hash)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interop_codegen_fingerprint(
     ctx: &Context,

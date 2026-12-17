@@ -126,6 +126,7 @@
 //! Kernel export names are separate — they use `compute_kernel_export_name`
 //! with human-readable base names derived from the `#[kernel]` macro.
 
+use dialect_mir::ops::MirFuncLinkage;
 use mir_importer::{is_cute_compiler_hook_path, is_panic_entry_path};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_index::{Idx, bit_set::DenseBitSet};
@@ -139,7 +140,7 @@ use rustc_middle::ty::{
     TypingEnv,
 };
 use rustc_span::Span;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Blocks reachable under the values CUDA Oxide emits for device-only runtime
 /// checks.
@@ -476,6 +477,11 @@ pub struct CollectedFunction<'tcx> {
     /// For kernels: the user-visible name (e.g., `add_one`)
     /// For generics: the mangled symbol name (e.g., `_RNvMNtNtCs...`)
     pub export_name: String,
+
+    /// RDC mode: linkage other than the one ordinary definition; see
+    /// `DeviceCollector::rdc_linkage`. For a declaration the body was not
+    /// walked, so the callees of the function are not collected here.
+    pub linkage: Option<MirFuncLinkage>,
 }
 
 /// An external device function declaration (for linking with external LTOIR).
@@ -1225,8 +1231,10 @@ pub fn collect_device_functions<'tcx>(
     tcx: TyCtxt<'tcx>,
     cgus: &[CodegenUnit<'tcx>],
     verbose: bool,
+    rdc: bool,
+    device_owners: Option<&BTreeSet<String>>,
 ) -> CollectionResult<'tcx> {
-    let mut collector = DeviceCollector::new(tcx, verbose);
+    let mut collector = DeviceCollector::new(tcx, verbose, rdc, device_owners.cloned());
     let tile_exports = collect_tile_exports(tcx, cgus, verbose);
     let mut requires_ptx_bundle_merge = cgus.iter().any(|cgu| {
         cgu.items().iter().any(|(item, _data)| match item {
@@ -1367,7 +1375,20 @@ pub fn collect_device_functions<'tcx>(
                     if raw_name.contains("{closure") || raw_name.contains("::closure") {
                         continue;
                     }
-                    if has_kernels && !is_exported_device_symbol(&raw_name) {
+                    // RDC mode: this crate owns each of its `#[device]`
+                    // functions. Another crate can call any of them, so
+                    // each one is a root even when no local kernel uses it.
+                    if has_kernels && !rdc && !is_exported_device_symbol(&raw_name) {
+                        continue;
+                    }
+                    // A panic-only body is never emitted: every call site
+                    // lowers to a trap instead. The extra RDC roots must
+                    // follow the same rule.
+                    if has_kernels
+                        && rdc
+                        && !is_exported_device_symbol(&raw_name)
+                        && collector.is_unreachable_body(instance.def_id())
+                    {
                         continue;
                     }
 
@@ -1430,10 +1451,23 @@ struct DeviceCollector<'tcx> {
     warned_dynamic_shared_array: bool,
     /// Print progress to stderr.
     verbose: bool,
+    /// RDC mode: a non-generic `#[device]` function of another crate is
+    /// declared, not compiled again; see `is_owned_by_upstream`.
+    rdc: bool,
+    /// The crates that emit device code, when `--device-codegen-crate`
+    /// selects them (names with `_`, as rustc has them). `None` when every
+    /// crate with device code emits it. A crate outside this set emits no
+    /// body that another crate could link to.
+    device_owners: Option<BTreeSet<String>>,
 }
 
 impl<'tcx> DeviceCollector<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, verbose: bool) -> Self {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        verbose: bool,
+        rdc: bool,
+        device_owners: Option<BTreeSet<String>>,
+    ) -> Self {
         Self {
             tcx,
             seen: HashSet::new(),
@@ -1445,7 +1479,77 @@ impl<'tcx> DeviceCollector<'tcx> {
             seen_device_externs: HashSet::new(),
             warned_dynamic_shared_array: false,
             verbose,
+            rdc,
+            device_owners,
         }
+    }
+
+    /// True when another crate emits the definition of `instance` and this
+    /// crate must not emit a second one (RDC mode).
+    ///
+    /// ```text
+    /// non-generic #[device] fn of another crate  -> owned by that crate
+    /// generic instance, closure, plain function  -> private copy here
+    /// ```
+    ///
+    /// The rule reads only the item's name and generics. It does not read
+    /// the body of the other crate, so it gives the same answer in every
+    /// crate, and the owning crate roots the function without knowing its
+    /// callers.
+    ///
+    /// The other crate must really emit it. With `--device-codegen-crate`
+    /// a crate that is not selected emits no device code, so a call to its
+    /// `#[device]` function would stay open in the program. This crate
+    /// then compiles a private copy, as in whole-program mode.
+    fn is_owned_by_upstream(&self, instance: Instance<'tcx>) -> bool {
+        let def_id = instance.def_id();
+        self.rdc
+            && !def_id.is_local()
+            && matches!(instance.def, InstanceKind::Item(_))
+            && is_device_function(self.tcx, def_id)
+            && !self
+                .tcx
+                .generics_of(def_id)
+                .requires_monomorphization(self.tcx)
+            && self
+                .device_owners
+                .as_ref()
+                .is_none_or(|owners| owners.contains(self.tcx.crate_name(def_id.krate).as_str()))
+    }
+
+    /// The linkage of `instance` in RDC mode; `None` for the one ordinary
+    /// definition, and always in whole-program mode.
+    ///
+    /// ```text
+    /// kernel                                       -> None (one crate has it)
+    /// non-generic #[device] fn of this crate       -> None (this crate owns it)
+    /// non-generic #[device] fn of another crate    -> Declaration
+    ///   (of a crate that emits no device code      -> Weak, a private copy)
+    /// every other function: a private copy         -> Weak
+    ///   (generic instance, plain function, closure, drop glue: each crate
+    ///    that uses it emits the same definition under the same name)
+    /// ```
+    ///
+    /// Two crates that emit the same private copy must not clash when the
+    /// final link joins them, so the copy is weak and the link keeps one.
+    /// On the PTX path `opt` makes a copy that nothing exports internal
+    /// again, as before. NVVM IR has no such step before the LTO link.
+    fn rdc_linkage(&self, instance: Instance<'tcx>, is_kernel: bool) -> Option<MirFuncLinkage> {
+        if !self.rdc || is_kernel {
+            return None;
+        }
+        if self.is_owned_by_upstream(instance) {
+            return Some(MirFuncLinkage::Declaration);
+        }
+        let def_id = instance.def_id();
+        let owned_here = def_id.is_local()
+            && matches!(instance.def, InstanceKind::Item(_))
+            && is_device_function(self.tcx, def_id)
+            && !self
+                .tcx
+                .generics_of(def_id)
+                .requires_monomorphization(self.tcx);
+        (!owned_here).then_some(MirFuncLinkage::Weak)
     }
 
     /// Returns the fully qualified domain name (FQDN) for an instance.
@@ -1498,14 +1602,19 @@ impl<'tcx> DeviceCollector<'tcx> {
                 instance,
                 is_kernel,
                 export_name,
+                linkage: None,
             });
         }
     }
 
     /// Runs collection to completion, returning all discovered functions and extern declarations.
     fn collect(mut self) -> CollectionResult<'tcx> {
-        while let Some(func) = self.worklist.pop_front() {
+        while let Some(mut func) = self.worklist.pop_front() {
             let def_id = func.instance.def_id();
+            // RDC mode: a function that this crate only declares needs no
+            // body here, so its callees are not collected either.
+            func.linkage = self.rdc_linkage(func.instance, func.is_kernel);
+            let declared_only = func.linkage == Some(MirFuncLinkage::Declaration);
 
             // Look up where this function was discovered from. Every
             // enqueued function gets an entry; the fallback only guards
@@ -1550,7 +1659,7 @@ impl<'tcx> DeviceCollector<'tcx> {
                     // shim that backs `FnPtr::addr`.
                     InstanceKind::Shim(ShimKind::DropGlue(..) | ShimKind::FnPtrAddr(..))
                 );
-            if has_mir {
+            if has_mir && !declared_only {
                 // Use instance_mir for monomorphized MIR.
                 // This returns OPTIMIZED MIR (post -C opt-level passes).
                 let mir = self.tcx.instance_mir(func.instance.def);
@@ -1800,6 +1909,7 @@ impl<'tcx> DeviceCollector<'tcx> {
             instance: drop_instance,
             is_kernel: false,
             export_name,
+            linkage: None,
         });
     }
 
@@ -2102,6 +2212,7 @@ impl<'tcx> DeviceCollector<'tcx> {
                 instance: resolved,
                 is_kernel: false,
                 export_name,
+                linkage: None,
             });
             return;
         }
@@ -2232,6 +2343,7 @@ impl<'tcx> DeviceCollector<'tcx> {
             instance: resolved,
             is_kernel: false,
             export_name,
+            linkage: None,
         });
     }
 
@@ -2379,6 +2491,7 @@ impl<'tcx> DeviceCollector<'tcx> {
             instance,
             is_kernel: false,
             export_name,
+            linkage: None,
         });
     }
 

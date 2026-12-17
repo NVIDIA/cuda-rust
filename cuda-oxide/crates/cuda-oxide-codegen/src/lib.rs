@@ -129,6 +129,9 @@ pub mod __private {
         ModuleArtifactKind, ModulePipelineOutput, ModulePipelineRequest, OutputFiles,
         PipelineTrace, compile_translated_module,
     };
+    /// Resolve matched-major LLVM binaries for a final PTX RDC link.
+    #[doc(hidden)]
+    pub use crate::ptx::resolve_rdc_llvm_tools;
     #[doc(hidden)]
     pub use crate::verify::verify_operation;
     #[doc(hidden)]

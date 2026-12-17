@@ -102,6 +102,12 @@ pub struct CollectedFunction {
     /// helper boundaries, `#[inline(never)]` ones included, from depending
     /// entirely on optimizer heuristics.
     pub inline: Option<dialect_mir::attributes::InlineIntentAttr>,
+    /// RDC mode: linkage other than the one ordinary definition. Set for a
+    /// function that another crate owns (only the signature is translated,
+    /// the module declares it) and for an instance of a generic `#[device]`
+    /// function that several crates emit (weak). `None` means this crate
+    /// owns the one definition.
+    pub linkage: Option<dialect_mir::ops::MirFuncLinkage>,
 }
 
 /// Per-function statement debug records aligned with the stable MIR body.
@@ -147,6 +153,8 @@ pub enum StatementDebugInfo {
 pub enum CompilationArtifactKind {
     /// Textual PTX assembly, loadable by the CUDA driver.
     Ptx,
+    /// Post-`opt` RDC LLVM IR only (`llc` skipped on kernel-less `rlib`s).
+    RdcIrOnly,
     /// NVVM-compatible LLVM IR, intended for libNVVM/nvJitLink.
     NvvmIr,
     /// Binary LTOIR, intended for nvJitLink.
@@ -184,6 +192,9 @@ pub struct CompilationResult {
     /// Loop annotations that could not be honoured, for the frontend to report
     /// as compiler warnings.
     pub warnings: Vec<HintWarning>,
+    /// In-memory RDC IR, structured symbol tables, and semantic flags when
+    /// `PipelineConfig::rdc` is enabled.
+    pub rdc_module: Option<cuda_artifact_finalizer::rdc_image::RdcModuleOutput>,
 }
 
 /// Configuration for the compilation pipeline.
@@ -268,6 +279,12 @@ pub struct PipelineConfig {
     /// when `load_all_ptx_bundles_merged` concatenates their PTX (#1277).
     /// `None` keeps the undecorated historical names.
     pub module_disambiguator: Option<u64>,
+    /// RDC mode: each crate emits its own device code once, and the final
+    /// host link joins call-connected crates. False is whole-program mode.
+    pub rdc: bool,
+    /// When `rdc` holds and this crate is a pure `rlib` with no kernels or
+    /// tile exports, skip per-crate `llc` after middle-end optimization.
+    pub rdc_ir_only: bool,
 }
 
 impl Default for PipelineConfig {
@@ -289,6 +306,8 @@ impl Default for PipelineConfig {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
+            rdc_ir_only: false,
         }
     }
 }
@@ -510,6 +529,8 @@ fn backend_options_for(config: &PipelineConfig) -> BackendOptions {
     backend_options.verbose = backend_options.verbose || config.verbose;
     backend_options.no_fma = !config.allow_fma_contraction;
     backend_options.module_disambiguator = config.module_disambiguator;
+    backend_options.rdc = config.rdc;
+    backend_options.rdc_ir_only = config.rdc_ir_only;
     backend_options
 }
 
@@ -628,6 +649,7 @@ pub fn run_pipeline(
             config.debug_kind,
             func.debug_source_scopes.as_ref(),
             func.statement_debug_info.as_ref(),
+            func.linkage == Some(dialect_mir::ops::MirFuncLinkage::Declaration),
         )
         .map_err(|e| {
             // Use .disp(&ctx) for rich error formatting with location and backtrace
@@ -636,6 +658,13 @@ pub fn run_pipeline(
 
         if config.debug_kind.variables_enabled() {
             attach_debug_global_variables(&mut ctx, func_op_ptr, &config.debug_global_variables);
+        }
+
+        // RDC mode: this crate is not the one owner of the definition.
+        if let Some(linkage) = func.linkage
+            && let Some(mir_func) = dialect_mir::ops::MirFuncOp::wrap(&ctx, func_op_ptr)
+        {
+            mir_func.set_linkage(&mut ctx, linkage);
         }
 
         // Dump the per-function IR BEFORE verification so users can see
@@ -724,6 +753,7 @@ pub fn run_pipeline(
                 allow_fma_contraction: config.allow_fma_contraction,
                 kernel_launch_bounds,
                 warnings: generated.warnings,
+                rdc_module: generated.rdc_module,
             })
         }
         ModuleArtifactKind::Ptx => Ok(CompilationResult {
@@ -735,6 +765,18 @@ pub fn run_pipeline(
             allow_fma_contraction: config.allow_fma_contraction,
             kernel_launch_bounds,
             warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
+        }),
+        ModuleArtifactKind::RdcIrOnly => Ok(CompilationResult {
+            artifact_path: ll_path.clone(),
+            artifact_kind: CompilationArtifactKind::RdcIrOnly,
+            ll_path,
+            ptx_path,
+            target: generated.target,
+            allow_fma_contraction: config.allow_fma_contraction,
+            kernel_launch_bounds,
+            warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
         }),
         ModuleArtifactKind::Cubin => Ok(CompilationResult {
             artifact_path: cubin_path,
@@ -745,6 +787,7 @@ pub fn run_pipeline(
             allow_fma_contraction: config.allow_fma_contraction,
             kernel_launch_bounds,
             warnings: generated.warnings,
+            rdc_module: generated.rdc_module,
         }),
     }
 }
@@ -1589,6 +1632,8 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
+            rdc_ir_only: false,
         };
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
 
@@ -1646,6 +1691,8 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
+            rdc_ir_only: false,
         };
 
         let result = run_pipeline(&[], &[], &config, Default::default()).expect("pipeline run");
@@ -1741,6 +1788,8 @@ fn adversarial_export_name() -> u64 {
             debug_global_variables: BTreeMap::new(),
             allow_fma_contraction: true,
             module_disambiguator: None,
+            rdc: false,
+            rdc_ir_only: false,
         };
         let externs = [DeviceExternDecl {
             export_name: "consume_float".to_string(),

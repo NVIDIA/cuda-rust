@@ -76,7 +76,10 @@ pub(super) fn has_device_prefix(name: &str) -> bool {
 /// device-extern declarations (those keep their original-name `link_name`
 /// attribute). A mangling may contain a device marker in a generic argument
 /// or closure's parent path; stripping it would discard instance identity.
-pub(super) fn strip_device_prefix(name: &str) -> String {
+///
+/// Public as `export::device_code_name`, so that a caller that lists device
+/// functions by name (the exports of an RDC build) uses this same rule.
+pub fn strip_device_prefix(name: &str) -> String {
     // The collector deliberately uses rustc manglings for generic instances
     // and name collisions. Keep the entire symbol, including any device
     // marker nested inside it, so definitions and references stay distinct.

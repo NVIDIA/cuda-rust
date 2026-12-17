@@ -52,6 +52,55 @@ const REFERENCE_PARAM_VALIDITY_ATTR_PREFIX: &str = "reference_param_validity_";
 /// Operation attribute key carrying a `mir.func`'s [`InlineIntentAttr`].
 pub const INLINE_INTENT_ATTR_KEY: &str = "inline_intent";
 
+/// Operation attribute key carrying a `mir.func`'s [`MirFuncLinkage`].
+///
+/// The value is a string attribute: `"declare"` or `"weak"`. A function
+/// without the key has the ordinary linkage: one definition that this
+/// module owns.
+pub const LINKAGE_ATTR_KEY: &str = "linkage";
+
+/// Linkage of a `mir.func` that is not the one ordinary definition.
+///
+/// RDC mode sets this. Each crate emits its own module, and the final host
+/// link joins them, so a function that several modules see needs a rule
+/// for who defines it:
+///
+/// ```text
+/// Declaration  another crate owns the definition; this module only calls
+///              it                              -> LLVM `declare`
+/// Weak         every crate that uses the function emits the same
+///              definition (a private copy); the link keeps one
+///                                              -> LLVM `define weak_odr`
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MirFuncLinkage {
+    /// Another crate owns the definition: a non-generic `#[device]`
+    /// function of that crate. The body is not translated here.
+    Declaration,
+    /// No crate owns the definition alone: a generic instance, a plain
+    /// function, a closure or drop glue. Each crate that uses it emits it,
+    /// with one name, and the link keeps one copy.
+    Weak,
+}
+
+impl MirFuncLinkage {
+    /// Every linkage, for decoding the attribute spelling.
+    const ALL: [MirFuncLinkage; 2] = [MirFuncLinkage::Declaration, MirFuncLinkage::Weak];
+
+    /// The attribute spelling of this linkage.
+    fn as_str(self) -> &'static str {
+        match self {
+            MirFuncLinkage::Declaration => "declare",
+            MirFuncLinkage::Weak => "weak",
+        }
+    }
+}
+
+/// Identifier form of [`LINKAGE_ATTR_KEY`].
+fn linkage_key() -> Identifier {
+    Identifier::try_new(LINKAGE_ATTR_KEY.to_string()).expect("linkage attribute name is valid")
+}
+
 fn reference_param_validity_key(index: usize) -> Identifier {
     Identifier::try_new(format!("{REFERENCE_PARAM_VALIDITY_ATTR_PREFIX}{index}"))
         .expect("reference parameter validity attribute name is valid")
@@ -169,6 +218,25 @@ impl MirFuncOp {
             .attributes
             .get::<InlineIntentAttr>(&inline_intent_key())
             .copied()
+    }
+
+    /// Record a linkage other than the one ordinary definition (RDC mode).
+    /// `mir-lower` turns it into the LLVM form; see [`MirFuncLinkage`].
+    pub fn set_linkage(&self, ctx: &mut Context, linkage: MirFuncLinkage) {
+        self.get_operation()
+            .deref_mut(ctx)
+            .attributes
+            .set(linkage_key(), StringAttr::new(linkage.as_str().to_string()));
+    }
+
+    /// The recorded [`MirFuncLinkage`]; `None` for the one ordinary
+    /// definition. An unknown spelling also gives `None`.
+    pub fn linkage(&self, ctx: &Context) -> Option<MirFuncLinkage> {
+        let op = self.get_operation().deref(ctx);
+        let value = op.attributes.get::<StringAttr>(&linkage_key())?;
+        MirFuncLinkage::ALL
+            .into_iter()
+            .find(|linkage| linkage.as_str() == value.as_str())
     }
 }
 

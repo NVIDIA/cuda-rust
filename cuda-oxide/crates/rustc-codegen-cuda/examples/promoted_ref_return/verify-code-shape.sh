@@ -180,7 +180,7 @@ require_shape_count "read-only promoted pointer relocated into the TABLE static"
 require_shape_count "read-only promoted array behind STATIC_SLICE" 1 \
     '^@__device_global[A-Za-z0-9_]* = addrspace\(1\) constant \[12 x i8\] c"\\1F\\00\\00\\00\\25\\00\\00\\00\\29\\00\\00\\00"'
 require_shape_count "STATIC_SLICE relocated to a promoted global" 1 \
-    '^@__device_global[A-Za-z0-9_]* = addrspace\(1\) global \{ i64, \[8 x i8\] \} \{ i64 ptrtoint \(ptr addrspacecast \(ptr addrspace\(1\) @__device_global[A-Za-z0-9_]* to ptr\) to i64\), \[8 x i8\] c"\\03\\00\\00\\00\\00\\00\\00\\00" \}'
+    '^@__device_global[A-Za-z0-9_]* = (weak_odr )?addrspace\(1\) global \{ i64, \[8 x i8\] \} \{ i64 ptrtoint \(ptr addrspacecast \(ptr addrspace\(1\) @__device_global[A-Za-z0-9_]* to ptr\) to i64\), \[8 x i8\] c"\\03\\00\\00\\00\\00\\00\\00\\00" \}'
 
 # `BOTH` views one allocation as `Option<u32>` and as the `u32` in its payload;
 # both views must share the allocation's single global

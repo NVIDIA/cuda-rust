@@ -17,6 +17,9 @@ mod nvvm;
 mod options;
 mod provenance;
 mod ptx;
+pub mod rdc_image;
+#[cfg(any(feature = "rdc-link", test))]
+pub mod rdc_link;
 mod validation;
 
 pub use diagnostics::KernelResourceUsage;

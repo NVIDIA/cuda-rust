@@ -327,8 +327,16 @@ fn root_function_names<'a>(state: &'a ModuleExportState<'_>) -> Vec<&'a str> {
     names
 }
 
-fn emit_llvm_used(output: &mut String, state: &ModuleExportState<'_>) -> Result<(), String> {
-    let function_names = root_function_names(state);
+fn emit_llvm_used(
+    output: &mut String,
+    state: &ModuleExportState<'_>,
+    device_exports: bool,
+) -> Result<(), String> {
+    let mut function_names = root_function_names(state);
+    // See `ExportBackendConfig::device_exports_in_llvm_used`.
+    if !device_exports {
+        function_names.retain(|name| state.all_kernels.iter().any(|k| k.name == *name));
+    }
     let mut global_names = state
         .retained_globals
         .iter()
@@ -704,7 +712,7 @@ pub(super) fn export_module_with_externs_impl(
     // device functions have no callers when compiled without a kernel (consumed by
     // external C++ via LTOIR). Both need @llvm.used to survive optimization.
     if config.emit_llvm_used() {
-        emit_llvm_used(&mut output, &state)?;
+        emit_llvm_used(&mut output, &state, config.device_exports_in_llvm_used())?;
     }
 
     // 5. Debug intrinsic declarations used by full-debug local variables.
@@ -748,6 +756,8 @@ pub(super) fn export_module_with_externs_impl(
     Ok(ExportedModule {
         llvm_ir: output,
         public_symbols: public_symbols(&state),
+        defined_functions: defined_functions(&state),
+        declared_functions: declared_functions(&state),
     })
 }
 
@@ -760,6 +770,34 @@ fn public_symbols(state: &ModuleExportState<'_>) -> Vec<String> {
     symbols.sort_unstable();
     symbols.dedup();
     symbols
+}
+
+/// Sorted, deduplicated exported link names of every function defined in
+/// `state`. Used by RDC device linking to match callers with definers and to
+/// tell function definitions apart from globals without reparsing `.ll` text.
+fn defined_functions(state: &ModuleExportState<'_>) -> Vec<String> {
+    let mut names: Vec<String> = state.function_definitions.iter().cloned().collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Sorted, deduplicated exported link names of every non-intrinsic function
+/// declared (without a body) in `state`. Includes cross-crate RDC declarations
+/// and `#[device] extern` symbols while excluding `llvm.*` intrinsics.
+fn declared_functions(state: &ModuleExportState<'_>) -> Vec<String> {
+    let mut names: Vec<String> = state
+        .function_types
+        .keys()
+        .chain(state.device_externs.keys())
+        .filter(|name| {
+            !name.starts_with("llvm.") && !state.function_definitions.contains(name.as_str())
+        })
+        .cloned()
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
 }
 
 /// Export a module op to a String containing LLVM IR with custom backend configuration.
@@ -857,7 +895,7 @@ pub(super) fn export_module_to_string_with_config(
     // Without explicit marking, LLVM's optimizer sees them as "dead code" and removes them.
     // The @llvm.used global tells LLVM: "preserve these symbols, they're used externally."
     if config.emit_llvm_used() {
-        emit_llvm_used(&mut output, &state)?;
+        emit_llvm_used(&mut output, &state, config.device_exports_in_llvm_used())?;
     }
 
     // Emit debug intrinsic declarations used by full-debug local variables.

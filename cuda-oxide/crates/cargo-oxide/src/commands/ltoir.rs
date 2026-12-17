@@ -73,6 +73,8 @@ pub fn emit_ltoir(
         device_debug,
         false,
         false,
+        // One crate, one artifact: no call may stay open for a device link.
+        DeviceCodeMode::WholeProgram,
     );
 
     // Step 2: compile that NVVM IR to LTOIR via libNVVM -gen-lto.

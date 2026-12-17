@@ -54,12 +54,16 @@ pub use config::{
     PtxExportConfig, PtxWideExportConfig,
 };
 pub use externs::{AsDeviceExtern, DeviceExternAttrs, DeviceExternDecl, DeviceExternType};
+/// The name that the collector's symbol `name` has in the exported device
+/// code (LLVM IR, PTX, LTOIR). One rule for the exporter and for every
+/// caller that must name a device function the way the exporter does.
+pub use names::strip_device_prefix as device_code_name;
 
 use pliron::{builtin::ops::ModuleOp, context::Context};
 
 /// Textual LLVM IR plus the exporter-derived symbols consumed outside the
-/// module. The optimizer uses this semantic root set instead of reparsing the
-/// rendered LLVM syntax.
+/// module. The optimizer and device linker use these semantic symbol tables
+/// instead of reparsing the rendered LLVM syntax.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportedModule {
     /// Rendered LLVM IR.
@@ -67,6 +71,12 @@ pub struct ExportedModule {
     /// Kernel entries, standalone device exports, and defined globals whose
     /// external linkage must survive optimization.
     pub public_symbols: Vec<String>,
+    /// Sorted, deduplicated exported link names of every function defined in
+    /// this module (kernels, `#[device]` functions, and private helpers).
+    pub defined_functions: Vec<String>,
+    /// Sorted, deduplicated exported link names of every non-intrinsic
+    /// external function declared (called without a body) in this module.
+    pub declared_functions: Vec<String>,
 }
 
 /// Export a module op to a String containing LLVM IR.

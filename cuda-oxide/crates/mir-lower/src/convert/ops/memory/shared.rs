@@ -5,7 +5,9 @@
 
 //! Conversion of `mir.shared_alloc` to static shared-memory globals.
 
-use super::common::{anyhow_to_pliron, counter_named_global, keyed_global_name};
+use super::common::{
+    anyhow_to_pliron, counter_named_global, keyed_global_name, mark_linked_static,
+};
 use crate::context::{
     SharedGlobalDeclaration, SharedGlobalKind, SharedGlobalRecord, SharedGlobalsMap,
 };
@@ -261,6 +263,9 @@ fn create_shared_global(
         llvm::GlobalOp::new(ctx, name.clone(), array_type.into())
     };
     global_op.set_address_space(ctx, llvm_export::types::address_space::SHARED);
+    if let Some(key) = spec.alloc_key.as_deref() {
+        mark_linked_static(ctx, &global_op, key);
+    }
     if let Some(source_name) = spec.source_name {
         use llvm_export::ops::GlobalOpExt;
         global_op.set_shared_source_name(ctx, source_name);

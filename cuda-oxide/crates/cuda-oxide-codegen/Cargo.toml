@@ -11,6 +11,7 @@ description = "Rustc-independent cuda-oxide PTX backend"
 readme = "README.md"
 
 [dependencies]
+cuda-artifact-finalizer = { workspace = true }
 cuda-target-spec = { workspace = true }
 pliron = { workspace = true }
 ptx-parse = { workspace = true }

@@ -195,6 +195,8 @@ version = "0.5.0"
 dependencies = [
  "libnvvm-sys",
  "nvjitlink-sys",
+ "object",
+ "oxide-artifacts",
  "ptx-parse",
  "serde",
  "sha2",
@@ -205,6 +207,7 @@ dependencies = [
 name = "cuda-oxide-codegen"
 version = "0.5.0"
 dependencies = [
+ "cuda-artifact-finalizer",
  "cuda-oxide-mlir-export",
  "cuda-target-spec",
  "dialect-cute",

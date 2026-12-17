@@ -376,6 +376,8 @@ version = "0.5.0"
 dependencies = [
  "libnvvm-sys",
  "nvjitlink-sys",
+ "object",
+ "oxide-artifacts 0.2.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "ptx-parse",
  "serde",
  "serde_json",
@@ -497,6 +499,7 @@ dependencies = [
 name = "cuda-oxide-codegen"
 version = "0.5.0"
 dependencies = [
+ "cuda-artifact-finalizer",
  "cuda-oxide-mlir-export",
  "cuda-target-spec",
  "dialect-cute",

@@ -812,6 +812,35 @@ pub fn build_host_anchor_object_for_target(
     )
 }
 
+/// Build a host object that defines the link anchors of an artifact object
+/// and holds no bundle.
+///
+/// ```text
+/// artifact object:  .oxart   bundle        anchor (strong), legacy anchor (weak)
+/// this object:      .oxlink  one zero byte anchor (strong), legacy anchor (weak)
+/// ```
+///
+/// The CUDA backend uses this in RDC mode. The crate's bundle is then not
+/// part of the crate's host code; the final link of the program embeds the
+/// bundles that the program loads. The `#[cuda_module]` macro still refers
+/// to the anchor, to find the binary that holds them, so the anchors keep
+/// the names and the binding they have on an artifact object.
+#[cfg(feature = "object-write")]
+pub fn build_host_anchor_object_for_target_with_legacy_anchor(
+    target: &str,
+    anchor_symbol: &str,
+    legacy_anchor_symbol: Option<&str>,
+) -> Result<Vec<u8>, ArtifactError> {
+    if anchor_symbol.is_empty() || legacy_anchor_symbol.is_some_and(str::is_empty) {
+        return Err(ArtifactError::Malformed(
+            "embedded artifact anchor symbol is empty".to_string(),
+        ));
+    }
+    let mut anchors = vec![(anchor_symbol, false)];
+    anchors.extend(legacy_anchor_symbol.map(|legacy| (legacy, true)));
+    build_host_object_with_section(ARTIFACT_ANCHOR_SECTION_NAME, &[0], target, &anchors, &[])
+}
+
 #[cfg(feature = "object-write")]
 fn build_host_object_with_section(
     section_name: &str,
@@ -820,8 +849,8 @@ fn build_host_object_with_section(
     anchor_symbols: &[(&str, bool)],
     fallback_symbols: &[String],
 ) -> Result<Vec<u8>, ArtifactError> {
-    use object::write::{Object, Symbol, SymbolSection};
-    use object::{FileFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
+    use object::write::{Comdat, Object, Symbol, SymbolSection};
+    use object::{ComdatKind, FileFlags, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
     let target = HostObjectTarget::parse(target)?;
     let mut object = Object::new(target.format, target.architecture, target.endianness);
@@ -842,20 +871,57 @@ fn build_host_object_with_section(
     section.flags = target.section_flags();
 
     for (anchor_symbol, weak) in anchor_symbols {
+        // COFF has no weak definition. The `object` crate writes a weak
+        // symbol there as a weak external without its auxiliary record,
+        // which `lld-link` reports as an undefined symbol. A strong symbol
+        // in a COMDAT section that the linker may pick from any object gives
+        // the same result: several objects may define the anchor, and an
+        // undefined reference to it extracts the archive member. The anchor
+        // gets a section of its own, because the linker drops every copy of
+        // a COMDAT section but one, and `.oxart` must stay in each object.
+        let coff_weak = *weak && target.format == object::BinaryFormat::Coff;
+        let anchor_section = if coff_weak {
+            let comdat_section = if section_name == ARTIFACT_ANCHOR_SECTION_NAME {
+                section_id
+            } else {
+                let id = object.add_section(
+                    Vec::new(),
+                    ARTIFACT_ANCHOR_SECTION_NAME.as_bytes().to_vec(),
+                    SectionKind::Data,
+                );
+                let section = object.section_mut(id);
+                section.set_data(vec![0], 1);
+                section.flags = target.section_flags();
+                id
+            };
+            // The COFF writer needs the section symbol before the COMDAT
+            // symbol.
+            object.section_symbol(comdat_section);
+            comdat_section
+        } else {
+            section_id
+        };
         // Global binding so the symbol can satisfy undefined references
         // from other objects (that is what triggers archive extraction);
         // `Linkage` scope so it stays hidden and never leaks into the
         // dynamic symbol table of the final binary.
-        object.add_symbol(Symbol {
+        let symbol = object.add_symbol(Symbol {
             name: anchor_symbol.as_bytes().to_vec(),
             value: 0,
             size: 0,
             kind: SymbolKind::Data,
             scope: SymbolScope::Linkage,
-            weak: *weak,
-            section: SymbolSection::Section(section_id),
+            weak: *weak && !coff_weak,
+            section: SymbolSection::Section(anchor_section),
             flags: SymbolFlags::None,
         });
+        if coff_weak {
+            object.add_comdat(Comdat {
+                kind: ComdatKind::Any,
+                symbol,
+                sections: vec![anchor_section],
+            });
+        }
     }
 
     if target.format == object::BinaryFormat::Coff
@@ -1410,6 +1476,57 @@ mod tests {
 
     #[cfg(all(feature = "object-read", feature = "object-write"))]
     #[test]
+    fn anchor_only_object_keeps_the_anchors_of_an_artifact_object() {
+        use object::{Object, ObjectSymbol};
+
+        let bytes = build_host_anchor_object_for_target_with_legacy_anchor(
+            "x86_64-unknown-linux-gnu",
+            "target_anchor",
+            Some("legacy_anchor"),
+        )
+        .unwrap();
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        let symbol = |name: &str| {
+            file.symbols()
+                .find(|symbol| symbol.name() == Ok(name))
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+        assert!(symbol("target_anchor").is_definition());
+        assert!(!symbol("target_anchor").is_weak());
+        assert!(symbol("legacy_anchor").is_definition());
+        assert!(symbol("legacy_anchor").is_weak());
+        assert!(file.section_by_name(ARTIFACT_SECTION_NAME).is_none());
+        assert!(
+            read_artifact_bundles_from_object_bytes(&bytes)
+                .unwrap()
+                .is_empty()
+        );
+
+        let one = build_host_anchor_object_for_target_with_legacy_anchor(
+            "x86_64-unknown-linux-gnu",
+            "target_anchor",
+            None,
+        )
+        .unwrap();
+        let file = object::File::parse(one.as_slice()).unwrap();
+        assert_eq!(
+            file.symbols()
+                .filter(|symbol| symbol.is_definition() && symbol.is_global())
+                .count(),
+            1
+        );
+        assert!(matches!(
+            build_host_anchor_object_for_target_with_legacy_anchor(
+                "x86_64-unknown-linux-gnu",
+                "",
+                None
+            ),
+            Err(ArtifactError::Malformed(_))
+        ));
+    }
+
+    #[cfg(all(feature = "object-read", feature = "object-write"))]
+    #[test]
     fn target_anchor_object_also_defines_weak_legacy_alias() {
         use object::{Object, ObjectSymbol};
 
@@ -1441,6 +1558,61 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// On COFF the legacy alias and the anchor of a filtered crate are strong
+    /// symbols in a COMDAT section. A weak symbol there is a weak external
+    /// without a definition, which `lld-link` reports as undefined.
+    #[cfg(all(feature = "object-read", feature = "object-write"))]
+    #[test]
+    fn coff_weak_anchors_are_comdat_definitions() {
+        use object::{Object, ObjectComdat, ObjectSection, ObjectSymbol};
+
+        let with_alias = build_host_object_for_target_with_legacy_anchor(
+            &sample_blob(),
+            "x86_64-pc-windows-msvc",
+            "target_anchor",
+            "legacy_anchor",
+        )
+        .unwrap();
+        let anchor_only =
+            build_host_anchor_object_for_target("x86_64-pc-windows-msvc", "legacy_anchor").unwrap();
+
+        for (bytes, bundles) in [(&with_alias, 1), (&anchor_only, 0)] {
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            let legacy = file
+                .symbols()
+                .find(|symbol| symbol.name() == Ok("legacy_anchor"))
+                .expect("legacy anchor missing");
+            assert!(legacy.is_definition());
+            assert!(legacy.is_global());
+            assert!(!legacy.is_weak());
+            let section = file
+                .section_by_index(legacy.section_index().unwrap())
+                .unwrap();
+            assert_eq!(section.name(), Ok(ARTIFACT_ANCHOR_SECTION_NAME));
+            let comdats: Vec<_> = file.comdats().collect();
+            assert_eq!(comdats.len(), 1);
+            assert_eq!(comdats[0].kind(), object::ComdatKind::Any);
+            assert_eq!(comdats[0].symbol(), legacy.index());
+            assert_eq!(
+                read_artifact_bundles_from_object_bytes(bytes)
+                    .unwrap()
+                    .len(),
+                bundles
+            );
+        }
+
+        // The target-specific anchor stays at the start of `.oxart`.
+        let file = object::File::parse(with_alias.as_slice()).unwrap();
+        let target = file
+            .symbols()
+            .find(|symbol| symbol.name() == Ok("target_anchor"))
+            .unwrap();
+        let section = file
+            .section_by_index(target.section_index().unwrap())
+            .unwrap();
+        assert_eq!(section.name(), Ok(ARTIFACT_SECTION_NAME));
     }
 
     /// A strong undefined reference must pull an archive member whose matching

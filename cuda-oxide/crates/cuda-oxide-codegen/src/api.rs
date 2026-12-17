@@ -695,6 +695,8 @@ impl Compiler {
             opt_override: None,
             mir_pass_pipeline: options.mir_pass_pipeline.clone(),
             module_disambiguator: None,
+            rdc: false,
+            rdc_ir_only: false,
         };
         let request = ModulePipelineRequest::for_standalone_ptx(
             &backend_options,

@@ -127,6 +127,23 @@ NO_LAUNCH_EXAMPLES=(wgmma_mma_bf16)
 # afterwards purely to produce the artifacts the shape check reads.
 NO_OPT_SHAPE_EXAMPLES=(const_bool_dead_branch)
 
+# Examples that exist to test RDC mode (`CUDA_OXIDE_RDC`): each one has a
+# kernel crate that calls `#[device]` functions of a library crate. RDC mode
+# is opt-in, so the ordinary run above covers whole-program mode only. These
+# get two more runs with the same flags, one in each RDC mode (`rdc`, then
+# `rdc-fatlto`): each crate emits its own device code, and the final host
+# link joins the two crates.
+RDC_EXAMPLES=(rdc_bench rdc_groups rdc_statics)
+
+# RDC examples that get one more run: `rdc-fatlto` mode with
+# `CUDA_OXIDE_DEVICE_CODEGEN_CRATE=<example>` (what `cargo oxide build
+# --device-codegen-crate` sets). The library then emits no device code, so
+# the kernel crate must compile the library's `#[device]` functions itself,
+# and no open call may stay in the program. `rdc_bench` is not here: its
+# library has kernels of its own, which an unselected crate cannot provide
+# in any mode.
+RDC_SELECTED_CRATE_EXAMPLES=(rdc_statics)
+
 # This example intentionally configures a cubin artifact in Cargo metadata.
 # Its supported project route necessarily includes NVVM IR + libNVVM +
 # nvJitLink; the full-debug census must exercise that reality rather than
@@ -561,8 +578,16 @@ ptxas_verify() {
     case "${OSTYPE:-}" in
         msys*|cygwin*|win32*) ptxas_null="NUL" ;;
     esac
-    if stderr_out="$("${PTXAS_BIN}" -arch="${arch}" "${ptx}" -o "${ptxas_null}" 2>&1)"; then
-        PTXAS_NOTE="ptxas ${arch} ok"
+    # RDC mode: a crate's PTX can declare device functions that the PTX of
+    # another crate defines (`.extern .func`). It is then one module of the
+    # program, not a whole program, so assemble it as a relocatable object
+    # (`-c`). ptxas refuses an unresolved function without that flag.
+    local relocatable=""
+    if grep -qE '^\.extern \.func' "${ptx}"; then
+        relocatable="-c"
+    fi
+    if stderr_out="$("${PTXAS_BIN}" -arch="${arch}" ${relocatable} "${ptx}" -o "${ptxas_null}" 2>&1)"; then
+        PTXAS_NOTE="ptxas ${arch} ok${relocatable:+ (relocatable)}"
         return 0
     fi
     # An arch this ptxas predates (or a PTX ISA newer than it parses) is a
@@ -2358,6 +2383,34 @@ run_cargo() {
             fi
         done
     fi
+    local rdc_example
+    for rdc_example in "${RDC_EXAMPLES[@]}"; do
+        if [[ ${CARGO_EC} -eq 0 && "${ex}" == "${rdc_example}" ]]; then
+            # See RDC_EXAMPLES. A failed build or a failed run of the program
+            # gives a non-zero exit code, which fails the example.
+            # First `rdc`: the final link joins the crates and runs no
+            # `opt`. The shape check, where an example has one, runs on that
+            # image here, because the `rdc-fatlto` run below replaces it.
+            printf '== RDC mode (rdc) ==\n' >>"${log}"
+            CUDA_OXIDE_RDC=rdc cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            if [[ ${CARGO_EC} -eq 0 && -f "${shape_check}" ]]; then
+                CUDA_OXIDE_BUILD_LOG="${log}" bash "${shape_check}" >>"${log}" 2>&1 || CARGO_EC=1
+            fi
+            if [[ ${CARGO_EC} -eq 0 ]]; then
+                printf '== RDC mode (rdc-fatlto) ==\n' >>"${log}"
+                CUDA_OXIDE_RDC=rdc-fatlto cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            fi
+            if [[ ${CARGO_EC} -eq 0 && " ${RDC_SELECTED_CRATE_EXAMPLES[*]} " == *" ${ex} "* ]]; then
+                printf '== RDC mode (rdc-fatlto), device code only from %s ==\n' "${ex}" >>"${log}"
+                CUDA_OXIDE_RDC=rdc-fatlto CUDA_OXIDE_DEVICE_CODEGEN_CRATE="${ex}" \
+                    cargo oxide "${args[@]}" >>"${log}" 2>&1 || CARGO_EC=$?
+            fi
+            if [[ ${CARGO_EC} -ne 0 ]]; then
+                printf '%s failed in RDC mode\n' "${ex}" >>"${log}"
+            fi
+            break
+        fi
+    done
     if [[ ${CARGO_EC} -eq 0 && -f "${shape_check}" ]]; then
         # the build log lets a check assert on compiler warnings as well as
         # on artifacts; scripts that only read artifacts ignore it

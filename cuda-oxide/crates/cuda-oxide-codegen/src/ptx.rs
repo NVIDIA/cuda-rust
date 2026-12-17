@@ -15,7 +15,6 @@ use crate::target::{
     validate_target_features, validate_target_for_llvm_major,
 };
 use llvm_export::export::DebugKind;
-use ptx_parse::{Document, EditScript, split_top_level};
 use std::path::{Path, PathBuf};
 
 /// Links `libdevice.10.bc` into the emitted IR using `llvm-link`.
@@ -143,6 +142,22 @@ fn reject_dropped_debug_info(
          without it, but device debug information was requested:\n{}",
         stderr.trim()
     ))
+}
+
+/// Resolve the LLVM `llvm-link` / `opt` / `llc` binaries for a final RDC link.
+///
+/// Uses the same matched-major discovery rules as per-crate compilation so the
+/// final link step never mixes incompatible LLVM major versions.
+#[doc(hidden)]
+pub fn resolve_rdc_llvm_tools(
+    opts: &BackendOptions,
+) -> Result<cuda_artifact_finalizer::rdc_image::RdcLlvmTools, String> {
+    let toolchain = discover_llvm_toolchain(opts).map_err(|error| error.to_string())?;
+    Ok(cuda_artifact_finalizer::rdc_image::RdcLlvmTools {
+        llvm_link: toolchain.llvm_link.map(|tool| PathBuf::from(tool.path)),
+        opt: toolchain.opt.map(|tool| PathBuf::from(tool.path)),
+        llc: PathBuf::from(toolchain.llc_path),
+    })
 }
 
 /// What `opt` must know about the module it optimizes.
@@ -287,6 +302,7 @@ fn optimize_ll(
 /// and llc lowers dense ones to `brx.idx` code-label tables, which PTX
 /// encodes fine, and which swap a dependent `.global` data load on the hot
 /// path for a few uniform ALU ops.
+#[cfg(doc)]
 const DISABLE_SWITCH_LOOKUP_TABLES: &str = "-switch-to-lookup=false";
 
 /// Disable llc's late branch folding so loops keep the two-jump layout
@@ -334,29 +350,31 @@ const DISABLE_SWITCH_LOOKUP_TABLES: &str = "-switch-to-lookup=false";
 /// Permanent until ptxas learns to unroll both layouts or upstream adds
 /// an opt-out for the NVPTX folding; an internal NVBug and an LLVM issue
 /// are to be filed to track both ends.
+#[cfg(doc)]
 const DISABLE_BRANCH_FOLD: &str = "-disable-branch-fold";
-
-/// Companion to [`DISABLE_BRANCH_FOLD`]: MachineBlockPlacement performs
-/// the same rotation and tail layout on its own, so both passes must be
-/// off or the folded form comes back.
-const DISABLE_BLOCK_PLACEMENT: &str = "-disable-block-placement";
 
 /// The unconditional head of every `llc` invocation: target selection, the
 /// pointer model, and the branch-layout controls ptxas depends on (see
-/// [`DISABLE_BRANCH_FOLD`]). Kept as a function so the tests can assert
-/// the argument list verbatim.
+/// [`DISABLE_BRANCH_FOLD`]). Kept as a test helper asserting the shared
+/// [`cuda_artifact_finalizer::rdc_image::rdc_llc_args`] head verbatim.
 ///
 /// `--nvptx-short-ptr` follows [`PtxPointerWidth`]; the exported module's
 /// data layout follows the same value (`render_exported_llvm_ir`), so `opt`
 /// and `llc` see one pointer model.
+#[cfg(test)]
 fn base_llc_args(target: &str, pointer_width: PtxPointerWidth) -> Vec<String> {
-    let mut args = vec!["-march=nvptx64".to_string(), format!("-mcpu={target}")];
-    if pointer_width == PtxPointerWidth::Short {
-        args.push("--nvptx-short-ptr".to_string());
-    }
-    args.push(DISABLE_BRANCH_FOLD.to_string());
-    args.push(DISABLE_BLOCK_PLACEMENT.to_string());
-    args
+    cuda_artifact_finalizer::rdc_image::rdc_llc_args(
+        target,
+        &cuda_artifact_finalizer::rdc_image::RdcPtxSettings {
+            short_ptr: pointer_width == PtxPointerWidth::Short,
+            allow_fma: false,
+            line_table_debug: false,
+            debug_variables: false,
+            optimize: false,
+            uses_libdevice: false,
+            ptx_feature: None,
+        },
+    )
 }
 
 /// Full-debug modules need PTX ISA 7.5 or newer declared, whatever the
@@ -409,10 +427,8 @@ fn ptx_isa_with_debug_floor(
 ///
 /// Both `opt` and `llc` take these: whichever runs `NVVMReflectPass` first
 /// folds the calls, so the two must never disagree.
-const LIBDEVICE_PRECISION_REFLECT_ARGS: [&str; 2] = [
-    "--nvvm-reflect-add=__CUDA_PREC_SQRT=1",
-    "--nvvm-reflect-add=__CUDA_PREC_DIV=1",
-];
+#[cfg(test)]
+use cuda_artifact_finalizer::rdc_image::LIBDEVICE_PRECISION_REFLECT_ARGS;
 
 /// Build the middle-end arguments for a self-contained PTX module.
 ///
@@ -435,25 +451,8 @@ fn optimization_args(
     target_sm: &str,
     libdevice_linked: bool,
 ) -> Result<Vec<String>, PipelineError> {
-    let mut args = if public_symbols.is_empty() {
-        vec!["-O2".to_string()]
-    } else {
-        if let Some(symbol) = public_symbols.iter().find(|symbol| symbol.contains(',')) {
-            return Err(PipelineError::Optimization(format!(
-                "external symbol `{symbol}` cannot be represented in LLVM's comma-separated internalization API list"
-            )));
-        }
-        vec![
-            "-passes=internalize,default<O2>".to_string(),
-            format!("-internalize-public-api-list={}", public_symbols.join(",")),
-        ]
-    };
-    args.push(format!("-mcpu={target_sm}"));
-    args.push(DISABLE_SWITCH_LOOKUP_TABLES.to_string());
-    if libdevice_linked {
-        args.extend(LIBDEVICE_PRECISION_REFLECT_ARGS.map(str::to_string));
-    }
-    Ok(args)
+    cuda_artifact_finalizer::rdc_image::rdc_opt_args(public_symbols, target_sm, libdevice_linked)
+        .map_err(PipelineError::Optimization)
 }
 
 /// Legacy rustc-pipeline result, including messages the CLI should print.
@@ -463,6 +462,9 @@ fn optimization_args(
 pub struct GeneratedPtx {
     pub target: String,
     pub diagnostics: Vec<String>,
+    /// Post-`opt` LLVM IR and semantic PTX flags captured in memory when
+    /// `BackendOptions::rdc` holds.
+    pub rdc_ptx: Option<(String, cuda_artifact_finalizer::rdc_image::RdcPtxSettings)>,
 }
 
 struct PtxBackend<'a> {
@@ -797,36 +799,57 @@ fn generate_ptx_impl(
         );
     }
 
-    let mut llc_cmd = std::process::Command::new(&toolchain.llc_path);
-    llc_cmd.args(base_llc_args(&target.sm(), opts.ptx_pointer_width));
-    if let Some(feature) = required_ptx_feature(
+    let ptx_feature = required_ptx_feature(
         &target,
         ptx_isa_with_debug_floor(requirements.ptx_isa, debug_kind),
     )
-    .map_err(PipelineError::PtxGeneration)?
-    {
-        llc_cmd.arg(format!("-mattr={feature}"));
+    .map_err(PipelineError::PtxGeneration)?;
+    let ptx_settings = cuda_artifact_finalizer::rdc_image::RdcPtxSettings {
+        short_ptr: opts.ptx_pointer_width == PtxPointerWidth::Short,
+        allow_fma: !opts.no_fma,
+        line_table_debug: matches!(debug_kind, DebugKind::LineTables),
+        debug_variables: debug_kind.variables_enabled(),
+        optimize: optimized.is_some(),
+        uses_libdevice: linked.is_some(),
+        ptx_feature: ptx_feature.map(str::to_string),
+    };
+    let rdc_ptx = if opts.rdc {
+        let ir = std::fs::read_to_string(llc_input).map_err(|error| {
+            PipelineError::PtxGeneration(format!(
+                "failed to read LLVM IR for RDC container ({}): {error}",
+                llc_input.display()
+            ))
+        })?;
+        Some((ir, ptx_settings.clone()))
+    } else {
+        None
+    };
+
+    // Kernel-less `rlib` crates in RDC mode have no standalone loadable PTX
+    // bundle: downstream crates read only the `.oxir` IR container. Target
+    // selection, `opt`, and feature/PTX-ISA validation have all run above, so
+    // skipping `llc` avoids a wasted assembly pass per library crate.
+    if opts.rdc && opts.rdc_ir_only {
+        if opts.verbose {
+            record_diagnostic(
+                &mut diagnostics,
+                diagnostic_sink,
+                "Skipping per-crate llc (RDC kernel-less library)".to_string(),
+            );
+        }
+        return Ok(GeneratedPtx {
+            target: target.to_string(),
+            diagnostics,
+            rdc_ptx,
+        });
     }
-    // Full-debug (`-G`-style): run llc at -O0 so its own mem2reg/SROA does not
-    // promote the stack slots we deliberately kept in memory, which would
-    // invalidate the `llvm.dbg.declare` locations cuda-gdb reads.
-    if debug_kind.variables_enabled() {
-        llc_cmd.arg("-O0");
-    }
-    // Fuse fmul+fadd/fsub into fma.rn.f32, matching nvcc's default --fmad=true.
-    // The IR-side `contract` flag (set during lowering when contraction is
-    // allowed) grants permission; this llc flag activates the NVPTX backend's
-    // contract mode. `opts.no_fma` (allow_fma_contraction = !no_fma) drives both
-    // stages, so IR permission and this backend gate cannot disagree.
-    if !opts.no_fma {
-        llc_cmd.arg("-fp-contract=fast");
-    }
-    // Match nvcc's precision defaults when libdevice is in the module. `opt`
-    // normally folds the reflect calls first; this covers the unoptimized
-    // routes (`no_opt`, full debug) where llc's own reflect pass is the only one
-    if linked.is_some() {
-        llc_cmd.args(LIBDEVICE_PRECISION_REFLECT_ARGS);
-    }
+
+    let mut llc_cmd = std::process::Command::new(&toolchain.llc_path);
+    llc_cmd.args(cuda_artifact_finalizer::rdc_image::rdc_llc_args(
+        &target.sm(),
+        &ptx_settings,
+    ));
+
     let result = llc_cmd.arg(llc_input).arg("-o").arg(module.output).output();
 
     match result {
@@ -849,6 +872,7 @@ fn generate_ptx_impl(
             Ok(GeneratedPtx {
                 target: target.to_string(),
                 diagnostics,
+                rdc_ptx,
             })
         }
         Ok(output) => Err(PipelineError::PtxGeneration(format!(
@@ -1100,31 +1124,7 @@ fn strip_target_debug_from_ptx(ptx_path: &Path) -> Result<(), PipelineError> {
 }
 
 fn strip_target_debug_from_ptx_text(ptx: &str) -> Result<String, String> {
-    let document = Document::parse(ptx).map_err(|error| error.to_string())?;
-    let mut edits = EditScript::new();
-    for directive in document
-        .directives()
-        .iter()
-        .filter(|directive| directive.name() == ".target")
-    {
-        let Some(arguments) = split_top_level(directive.arguments()) else {
-            continue;
-        };
-        if arguments.first().is_none_or(|arch| *arch == "debug")
-            || !arguments[1..].contains(&"debug")
-        {
-            continue;
-        }
-        let replacement = arguments
-            .into_iter()
-            .filter(|argument| *argument != "debug")
-            .collect::<Vec<_>>()
-            .join(", ");
-        edits
-            .replace(directive.arguments_span(), replacement)
-            .map_err(|error| error.to_string())?;
-    }
-    edits.apply(ptx).map_err(|error| error.to_string())
+    cuda_artifact_finalizer::rdc_image::strip_target_debug_from_ptx_text(ptx)
 }
 
 #[cfg(test)]

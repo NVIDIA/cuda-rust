@@ -5,7 +5,7 @@
 """End-to-end GPU synchronization bug/fix regression runner for Lean 4 `#[verify]`.
 
 Compiles every real Rust kernel pair (`fixed.rs` vs. `bad.rs`) and standalone bug
-probe under `oxide-proofs-preview/sync-bugs/` through `rustc_codegen_cuda` (`1.99.1`),
+probe under `oxide-proofs-preview/sync-bugs/` through `rustc_codegen_cuda` (`1.100.1`),
 `mir-importer`, `mem2reg`, `lean-exporter`, and the Lean 4 `CudaOxide` kernel
 type-checker (`CUDA_OXIDE_EMIT_NVVM_IR=1`, `CUDA_OXIDE_NO_LEAN_CACHE=1`), requiring
 zero CUDA toolkit or GPU hardware on CI runners.
@@ -14,16 +14,14 @@ zero CUDA toolkit or GPU hardware on CI runners.
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import glob
 import json
 import os
-from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CUDA_OXIDE_DIR = SCRIPT_DIR.parent
@@ -103,7 +101,40 @@ EXPECTED_PROBES: dict[str, bool] = {
 }
 
 
-def build_compiler_and_device_deps(work_root: Path) -> tuple[Path, Path, Path, dict[str, str]]:
+def build_library(
+    cwd: Path, env: dict[str, str], name: str, suffix: str, *args: str
+) -> tuple[Path, list[Path]]:
+    """Return the requested library and the directories rustc needs for its dependencies."""
+    output = subprocess.check_output(
+        ["cargo", "build", "--quiet", "--message-format=json-render-diagnostics", *args],
+        cwd=cwd,
+        env=env,
+        text=True,
+    )
+    libraries = []
+    dep_dirs = set()
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        message = json.loads(line)
+        if message.get("reason") != "compiler-artifact":
+            continue
+        for filename in message["filenames"]:
+            path = Path(filename)
+            if message["target"]["name"] == name:
+                if path.suffix == suffix:
+                    libraries.append(path)
+            elif path.suffix in {".rlib", ".so", ".dylib", ".dll"}:
+                # Cargo 1.100 can place each dependency in a separate directory.
+                dep_dirs.add(path.parent)
+    if len(libraries) != 1:
+        raise RuntimeError(f"Expected one {name} {suffix} artifact, found {libraries}")
+    return libraries[0], sorted(dep_dirs)
+
+
+def build_compiler_and_device_deps(
+    work_root: Path,
+) -> tuple[Path, list[Path], Path, dict[str, str]]:
     """Build `CudaOxide` `.olean`s, `librustc_codegen_cuda.so`, and release `cuda-device`."""
     env = os.environ.copy()
     env.pop("CARGO_TARGET_DIR", None)
@@ -124,22 +155,8 @@ def build_compiler_and_device_deps(work_root: Path) -> tuple[Path, Path, Path, d
     subprocess.run(["lake", "build"], cwd=SCRIPT_DIR, env=env, check=True)
 
     backend_dir = CUDA_OXIDE_DIR / "crates" / "rustc-codegen-cuda"
-    subprocess.run(["cargo", "build", "--quiet"], cwd=backend_dir, env=env, check=True)
-    ext = "dylib" if sys.platform == "darwin" else ("dll" if os.name == "nt" else "so")
-    candidates = sorted(
-        (backend_dir / "target").glob(f"**/deps/*rustc_codegen_cuda*.{ext}"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    if not candidates:
-        candidates = sorted(
-            (backend_dir / "target").glob(f"**/*rustc_codegen_cuda*.{ext}"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-    if not candidates:
-        raise RuntimeError("Could not locate compiled librustc_codegen_cuda shared library")
-    backend_so = candidates[0]
+    ext = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
+    backend_so, _ = build_library(backend_dir, env, "rustc_codegen_cuda", ext)
 
     dev_target = work_root / "device-deps"
     dev_env = env.copy()
@@ -147,35 +164,25 @@ def build_compiler_and_device_deps(work_root: Path) -> tuple[Path, Path, Path, d
     dev_env["RUSTFLAGS"] = (
         "-Zmir-enable-passes=-JumpThreading -Zalways-encode-mir -Csymbol-mangling-version=v0"
     )
-    subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--quiet",
-            "--release",
-            "-p",
-            "cuda-device",
-            "--target-dir",
-            str(dev_target),
-        ],
-        cwd=CUDA_OXIDE_DIR,
-        env=dev_env,
-        check=True,
+    cdev_rlib, dep_dirs = build_library(
+        CUDA_OXIDE_DIR,
+        dev_env,
+        "cuda_device",
+        ".rlib",
+        "--release",
+        "-p",
+        "cuda-device",
+        "--target-dir",
+        str(dev_target),
     )
-    deps_dir = dev_target / "release" / "deps"
-    rlibs = sorted(
-        deps_dir.glob("libcuda_device-*.rlib"), key=lambda p: p.stat().st_mtime, reverse=True
-    )
-    if not rlibs:
-        raise RuntimeError(f"Could not locate libcuda_device rlib in {deps_dir}")
-    return backend_so, deps_dir, rlibs[0], env
+    return backend_so, dep_dirs, cdev_rlib, env
 
 
 def compile_one_kernel(
     rs_file: Path,
     crate_tag: str,
     backend_so: Path,
-    deps_dir: Path,
+    dep_dirs: list[Path],
     cdev_rlib: Path,
     base_env: dict[str, str],
 ) -> tuple[bool, str]:
@@ -203,8 +210,7 @@ def compile_one_kernel(
             "-Zmir-enable-passes=-JumpThreading",
             "-Zalways-encode-mir",
             "-Csymbol-mangling-version=v0",
-            "-L",
-            f"dependency={deps_dir}",
+            *(f"-Ldependency={directory}" for directory in dep_dirs),
             "--extern",
             f"cuda_device={cdev_rlib}",
             str(rs_file),
@@ -245,7 +251,7 @@ def main() -> int:
     t0 = time.monotonic()
     cache_root = Path(tempfile.gettempdir()) / "cuda-oxide-sync-bugs-deps"
     cache_root.mkdir(parents=True, exist_ok=True)
-    backend_so, deps_dir, cdev_rlib, base_env = build_compiler_and_device_deps(cache_root)
+    backend_so, dep_dirs, cdev_rlib, base_env = build_compiler_and_device_deps(cache_root)
 
     tasks: list[tuple[str, str, Path]] = []
     for pair in sorted(EXPECTED_PAIRS):
@@ -274,7 +280,7 @@ def main() -> int:
                 rs_file,
                 f"sb_{idx}",
                 backend_so,
-                deps_dir,
+                dep_dirs,
                 cdev_rlib,
                 base_env,
             ): (kind, key)

@@ -287,7 +287,7 @@ cuda-oxide pins an official **stable** Rust release via
 
 ```toml
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rust-src", "rustc-dev", "rust-analyzer", "clippy", "rustfmt", "llvm-tools"]
 ```
 
@@ -323,7 +323,7 @@ stabilization cycle.
 :align: center
 :width: 100%
 
-Pinning an official stable release (`1.99.1`) in `cuda-oxide/rust-toolchain.toml` with `RUSTC_BOOTSTRAP=1` managed by cargo-oxide.
+Pinning an official stable release (`1.100.1`) in `cuda-oxide/rust-toolchain.toml` with `RUSTC_BOOTSTRAP=1` managed by cargo-oxide.
 ```
 
 ### Upstreaming to rustc_public without emergency toolchain bumps

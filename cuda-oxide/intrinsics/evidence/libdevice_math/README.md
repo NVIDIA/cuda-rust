@@ -8,7 +8,7 @@ the compiler math shard (120 of 124 libm exports plus core-only routes),
 including tgamma, ilogb, ldexp, frexp, modf, remquo, plain libm aliases, the
 j1 Bessel pair, and core powi.
 They were extracted from NVIDIA's CUDA
-13.0.88 `libdevice.10.bc` with LLVM 23.1.1 from the pinned Rust 1.99.1 toolchain.
+13.0.88 `libdevice.10.bc` with LLVM 23.1.1 from the then-pinned Rust 1.99.1 toolchain.
 
 Source: [NVIDIA nvidia-nvvm 13.0.88](https://pypi.org/project/nvidia-nvvm/13.0.88/),
 Linux x86-64 wheel

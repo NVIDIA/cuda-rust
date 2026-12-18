@@ -7,7 +7,7 @@ This dev container provides the toolchain expected by cuda-oxide:
 - LLVM 21 with NVPTX support
 - Clang 21 resource headers for `bindgen`
 - Lean 4 `v4.33.1` (via Elan at `/usr/local/elan`) for `#[verify(...)]` kernels
-- Rust `1.99.1` with `rust-src`, `rustc-dev`, `rust-analyzer`,
+- Rust `1.100.1` with `rust-src`, `rustc-dev`, `rust-analyzer`,
   `rustfmt` and `clippy`. `llvm-tools` is not preinstalled in the image;
   rustup adds it on your first cargo command under `cuda-oxide/`, because
   `cuda-oxide/rust-toolchain.toml` names it. The image ships LLVM 21 and

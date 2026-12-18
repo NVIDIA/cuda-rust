@@ -494,7 +494,7 @@ Doctor checks:
 
 | Check             | What it verifies                                     |
 |:------------------|:-----------------------------------------------------|
-| Rust toolchain    | Pinned compiler (`1.99.1`) with required components  |
+| Rust toolchain    | Pinned compiler (`1.100.1`) with required components  |
 | Codegen backend   | `librustc_codegen_cuda.so` built                     |
 | CUDA headers      | `cuda.h` present under the toolkit root              |
 | CUDA toolkit      | `nvcc` found and version compatible                  |

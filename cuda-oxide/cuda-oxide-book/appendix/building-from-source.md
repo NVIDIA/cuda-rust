@@ -10,7 +10,7 @@ from a fresh checkout. If you just want to run an example, the
 
 | Dependency       | Version                       | Purpose                                                     |
 |:-----------------|:----------------------------- |:------------------------------------------------------------|
-| **Rust**         | `1.99.1` (pinned stable)      | Compiler toolchain with `rustc-dev` for the codegen backend |
+| **Rust**         | `1.100.1` (pinned stable)      | Compiler toolchain with `rustc-dev` for the codegen backend |
 | **CUDA Toolkit** | 13.0+ (with cuRAND headers)   | Driver API, `nvcc`, PTX assembler; `curand.h` for bindgen   |
 | **Clang**        | 21+ (`clang-21` pkg)          | `bindgen` in host `cuda-bindings` needs clang's headers     |
 | **Linux**        | Tested on Ubuntu 24.04        | Windows and macOS are not supported                         |
@@ -32,15 +32,15 @@ commands run inside `cuda-oxide/`:
 ```toml
 # cuda-oxide/rust-toolchain.toml
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rust-src", "rustc-dev", "rust-analyzer", "clippy", "rustfmt", "llvm-tools"]
 ```
 
 If you need to install manually:
 
 ```bash
-rustup toolchain install 1.99.1
-rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.99.1
+rustup toolchain install 1.100.1
+rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.100.1
 ```
 
 `rust-src` provides the standard library source for cross-compilation,
@@ -65,7 +65,8 @@ required for `ptxas` and header files, but you will not be able to run kernels.
 ## Install LLVM (usually optional)
 
 The codegen pipeline emits LLVM IR and invokes `llc` to produce PTX. The
-pinned Rust toolchain (`1.99.1`) already ships LLVM 23 with the
+pinned Rust toolchain (`1.100.1`, rustc `20ddd0171` from 2026-11-25)
+already ships LLVM 23.1.5 with the
 NVPTX backend enabled via the `llvm-tools` component, so the recommended
 path is:
 
@@ -174,7 +175,7 @@ building it transparently.
 pipeline. Inside the repo, it works via a workspace alias. For standalone use, install it with the pinned toolchain:
 
 ```bash
-cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
+cargo +1.100.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
 ```
 
 On first run, `cargo-oxide` automatically fetches and builds the codegen backend
@@ -265,7 +266,7 @@ repository/
 ├── cutile-rs/              # Tile DSL (nested import)
 └── cuda-oxide/
     ├── Cargo.toml          # SIMT workspace
-    ├── rust-toolchain.toml # Pinned stable toolchain (1.99.1) + components
+    ├── rust-toolchain.toml # Pinned stable toolchain (1.100.1) + components
     ├── crates/
     │   ├── cuda-device/          # Device intrinsics (#![no_std])
     │   ├── cuda-host/            # Host launch APIs
@@ -302,7 +303,7 @@ repository/
 
 `error[E0463]: can't find crate for rustc_middle`
 : You are missing the `rustc-dev` component. Run:
-  `rustup component add rustc-dev --toolchain 1.99.1`.
+  `rustup component add rustc-dev --toolchain 1.100.1`.
 
 CUDA driver version mismatch
 : The toolkit version (compile-time) and driver version (runtime) must be

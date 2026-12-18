@@ -7,7 +7,7 @@ provenance = "Public rust-lang/llvm-project source revision used by Rust commit 
 public_output_allowed = true
 
 [rust_toolchain]
-commit_hash = "58cf8f9c35b355199727627d07ae34a4e2846d67"
+commit_hash = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
 
 [llvm_tblgen]
 name = "llvm-tblgen"

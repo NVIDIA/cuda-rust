@@ -51,7 +51,7 @@
 
 <rect class="bg" width="1040" height="470" rx="10"/>
 <text class="title l" x="36" y="32">Track 1: Moving Development &amp; Repo Toolchains to Stable Rust</text>
-<text class="ts l" x="36" y="54">Pins an official stable Rust release (`1.99.1`) in `cuda-oxide/rust-toolchain.toml` while keeping `rustc_private` and `rustc_public`.</text>
+<text class="ts l" x="36" y="54">Pins an official stable Rust release (`1.100.1`) in `cuda-oxide/rust-toolchain.toml` while keeping `rustc_private` and `rustc_public`.</text>
 
 <!-- Top Row: Before -->
 <text class="sec l" x="36" y="88">BEFORE · DAILY NIGHTLY PIN IN CUDA-OXIDE</text>
@@ -72,15 +72,15 @@
 <text class="ts tx-box l" x="564" y="204">• Needed -Z codegen-backend and -Z mir-enable-passes</text>
 
 <!-- Bottom Row: Unified Stable -->
-<text class="sec l" x="36" y="252">NEW WORKFLOW · PINNED STABLE RELEASE (1.99.1)</text>
+<text class="sec l" x="36" y="252">NEW WORKFLOW · PINNED STABLE RELEASE (1.100.1)</text>
 
 <rect class="k-teal" x="36" y="266" width="308" height="172" rx="8" stroke-width="0.9"/>
 <text class="th tx-teal l" x="56" y="290">Step 1: Pin Stable Toolchain</text>
 <line class="hair" x1="56" y1="306" x2="324" y2="306" stroke-width="0.8"/>
 <rect class="k-box" x="56" y="318" width="268" height="58" rx="5" stroke-width="0.7"/>
-<text class="tm tx-box l" x="68" y="336">channel = "1.99.1" # Stable!</text>
+<text class="tm tx-box l" x="68" y="336">channel = "1.100.1" # Stable!</text>
 <text class="tm tx-box l" x="68" y="358">components = ["rustc-dev", ...]</text>
-<text class="ts tx-teal l" x="56" y="398">Ships LLVM 23.1.1 with NVPTX.</text>
+<text class="ts tx-teal l" x="56" y="398">Ships LLVM 23.1.5 with NVPTX.</text>
 <text class="ts tx-teal l" x="56" y="418">librustc_public.rlib included!</text>
 
 <line class="arr" x1="344" y1="352" x2="362" y2="352" marker-end="url(#arr-dev)"/>
@@ -100,7 +100,7 @@
 <text class="th tx-amber l" x="716" y="290">Step 3: 6-Week Release Cadence</text>
 <line class="hair" x1="716" y1="306" x2="984" y2="306" stroke-width="0.8"/>
 <rect class="k-box" x="716" y="318" width="268" height="58" rx="5" stroke-width="0.7"/>
-<text class="tm tx-box l" x="728" y="336">1.99.1 -&gt; 1.100.0 -&gt; 1.101.0</text>
+<text class="tm tx-box l" x="728" y="336">1.100.1 -&gt; 1.101.0 -&gt; 1.102.0</text>
 <text class="ts tx-box l" x="728" y="358">Vetted through 6 weeks of beta</text>
 <text class="ts tx-amber l" x="716" y="398">No daily nightly regressions.</text>
 <text class="ts tx-amber l" x="716" y="418">Same model as Microsoft UTC.</text>

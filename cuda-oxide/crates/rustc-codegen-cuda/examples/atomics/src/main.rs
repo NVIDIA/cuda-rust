@@ -508,14 +508,16 @@ mod kernels {
         let gid = thread::index_1d();
         let pointer = counter;
         let current = unsafe {
-            core::intrinsics::atomic_load::<u32, { core::intrinsics::AtomicOrdering::Acquire }>(
+            core::intrinsics::atomic_load::<u32, { core::intrinsics::AtomicOrdering::Acquire }, false>(
                 pointer,
             )
         };
         unsafe {
-            core::intrinsics::atomic_store::<u32, { core::intrinsics::AtomicOrdering::Release }>(
-                pointer, current,
-            )
+            core::intrinsics::atomic_store::<
+                u32,
+                { core::intrinsics::AtomicOrdering::Release },
+                false,
+            >(pointer, current)
         };
         let swapped = unsafe {
             core::intrinsics::atomic_xchg::<u32, { core::intrinsics::AtomicOrdering::AcqRel }>(

@@ -15,7 +15,6 @@ note: required by a bound in `StridedTensor`
   --> src/tensor/partition.rs
    |
    | pub struct StridedTensor<'a, Element, Layout = Strided1D, Storage = Element>
-   |            ------------- required by a bound in this struct
    | where
    |     Element: TensorElement<Storage>,
    |              ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `StridedTensor`
@@ -37,7 +36,6 @@ note: required by a bound in `StridedTensor`
   --> src/tensor/partition.rs
    |
    | pub struct StridedTensor<'a, Element, Layout = Strided1D, Storage = Element>
-   |            ------------- required by a bound in this struct
    | where
    |     Element: TensorElement<Storage>,
    |              ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `StridedTensor`

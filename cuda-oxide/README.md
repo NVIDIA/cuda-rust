@@ -153,7 +153,7 @@ For native Windows (`x86_64-pc-windows-msvc`), see the [Windows Setup guide](cud
 ### Requirements
 
 - **cargo-oxide** — cargo subcommand that drives the build pipeline (`cargo oxide run`, `build`, `sanitize`, `debug`, etc.)
-- **Rust 1.99.1 (stable)** with `rust-src`, `rustc-dev`, and `llvm-tools` components (pinned in `rust-toolchain.toml`)
+- **Rust 1.100.1 (stable)** with `rust-src`, `rustc-dev`, and `llvm-tools` components (pinned in `rust-toolchain.toml`)
 - **CUDA Toolkit** (13.0+, including the cuRAND headers; `libcurand-dev` on Ubuntu). The shared `cuda-bindings` crate loads `libcuda` at run time and needs a CUDA 13.x driver (R580+)
 - **Clang + libclang dev headers** (`clang-21` / `libclang-common-21-dev`) — needed by `bindgen` when building the host `cuda-bindings` crate
 - **Linux** (tested on Ubuntu 24.04) or **Windows x86_64 MSVC** (Windows 10 22H2 / Windows 11)
@@ -167,7 +167,7 @@ From `cuda-oxide/`, `cargo oxide` works out of the box via a workspace alias.
 For use outside the repo (your own projects), install it with the pinned toolchain:
 
 ```bash
-cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
+cargo +1.100.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
 ```
 
 On first run, `cargo-oxide` will automatically fetch and build the codegen backend.
@@ -190,8 +190,8 @@ nix run 'github:NVIDIA/cuda-rust?dir=cuda-oxide#new' -- my-project
 ```bash
 # Toolchain installed automatically via rust-toolchain.toml
 # Manual install if needed:
-rustup toolchain install 1.99.1
-rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.99.1
+rustup toolchain install 1.100.1
+rustup component add rust-src rustc-dev rust-analyzer clippy rustfmt llvm-tools --toolchain 1.100.1
 ```
 
 #### CUDA

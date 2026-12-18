@@ -9,7 +9,7 @@ This section walks through installing cuda-oxide, creating a project, writing a 
 If you haven't already, install the build tool with the pinned toolchain:
 
 ```bash
-cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
+cargo +1.100.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
 ```
 
 ---
@@ -32,7 +32,7 @@ my_first_kernel/
 ├── Cargo.toml          # dependencies on cuda-device, cuda-host, cuda-core
 ├── README.md           # doctor + run instructions
 ├── .gitignore          # target/ and generated device artifacts
-├── rust-toolchain.toml # pins the required Rust toolchain (1.99.1)
+├── rust-toolchain.toml # pins the required Rust toolchain (1.100.1)
 └── src/
     └── main.rs          # kernel + host code in one file
 ```

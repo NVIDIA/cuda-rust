@@ -2473,6 +2473,13 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     };
                     let iterand_lower_const = start_val.bounds;
                     let iterand_upper_const = end_val.bounds;
+                    // True if the range has an unsigned integer type.
+                    let counts_unsigned = start_val
+                        .ty
+                        .get_instantiated_rust_element_type(self.modules.primitives())
+                        .is_some_and(|element| {
+                            super::utils::rust_int_signedness(&element) == "unsigned"
+                        });
                     let lower_bound = start_val.value.unwrap();
                     let upper_bound = end_val.value.unwrap();
                     let step_value = if let Some(step_expr) = maybe_step_expr {
@@ -2582,6 +2589,29 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         let iterand_ty = start_val.ty.clone();
                         // If the loop bounds are const, then we can put a bound on the iterand.
                         // Subtract upper bound by 1, since it is the open end of the interval [start, end).
+                        //
+                        // The assumption holds `i32` numbers, and Tile IR
+                        // compares them with the counter as a signed integer
+                        // of the counter width. Emit the assumption only if:
+                        // - each number fits the counter width as a signed
+                        //   integer (`0u8..200u8` gets no assumption,
+                        //   because 199 does not fit an `i8`),
+                        // - the range is not empty, and
+                        // - the counter is signed, for a lower bound alone.
+                        // The compiler keeps its own interval for the
+                        // counter in each case, unless the range is empty.
+                        let counter_bits = start_val
+                            .ty
+                            .get_cuda_tile_element_type(self.modules.primitives())?
+                            .and_then(|name| super::_type::scalar_from_name(&name))
+                            .map_or(32, |scalar| (scalar.byte_width() * 8).min(32));
+                        let stated = |number: i64| {
+                            let limit = 1i64 << (counter_bits - 1);
+                            (-limit..limit).contains(&number).then_some(number as i32)
+                        };
+                        let unassumed = || {
+                            TileRustValue::new_value_kind_like(iterand_val, start_val.ty.clone())
+                        };
                         let mut iterand_val = match (iterand_lower_const, iterand_upper_const) {
                             (Some(iterand_lower_const), Some(iterand_upper_const)) => {
                                 // `[lower, upper - 1]` over-approximates what a stepped
@@ -2615,40 +2645,54 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                     _ => None,
                                 };
                                 let assumed = attained.unwrap_or(over_approx);
-                                let mut iterand_val = self.compile_value_assumption(
-                                    module,
-                                    loop_block_id,
-                                    iterand_val,
-                                    "assume_bounds",
-                                    &[assumed.start as i32, assumed.end as i32],
-                                    iterand_ty,
-                                    &for_expr.span(),
-                                )?;
-                                iterand_val.bounds = attained;
+                                let mut iterand_val =
+                                    match (stated(assumed.start), stated(assumed.end)) {
+                                        (Some(first), Some(last)) if first <= last => self
+                                            .compile_value_assumption(
+                                                module,
+                                                loop_block_id,
+                                                iterand_val,
+                                                "assume_bounds",
+                                                &[first, last],
+                                                iterand_ty,
+                                                &for_expr.span(),
+                                            )?,
+                                        _ => unassumed(),
+                                    };
+                                iterand_val.bounds =
+                                    attained.filter(|range| range.start <= range.end);
                                 iterand_val
                             }
-                            (Some(iterand_lower_const), None) => self.compile_value_assumption(
-                                module,
-                                loop_block_id,
-                                iterand_val,
-                                "assume_bounds_lower",
-                                &[iterand_lower_const.start as i32],
-                                iterand_ty,
-                                &for_expr.span(),
-                            )?,
-                            (None, Some(iterand_upper_const)) => self.compile_value_assumption(
-                                module,
-                                loop_block_id,
-                                iterand_val,
-                                "assume_bounds_upper",
-                                &[iterand_upper_const.end as i32 - 1],
-                                iterand_ty,
-                                &for_expr.span(),
-                            )?,
-                            (None, None) => TileRustValue::new_value_kind_like(
-                                iterand_val,
-                                start_val.ty.clone(),
-                            ),
+                            (Some(iterand_lower_const), None) => {
+                                match stated(iterand_lower_const.start) {
+                                    Some(first) if !counts_unsigned => self
+                                        .compile_value_assumption(
+                                            module,
+                                            loop_block_id,
+                                            iterand_val,
+                                            "assume_bounds_lower",
+                                            &[first],
+                                            iterand_ty,
+                                            &for_expr.span(),
+                                        )?,
+                                    _ => unassumed(),
+                                }
+                            }
+                            (None, Some(iterand_upper_const)) => {
+                                match iterand_upper_const.end.checked_sub(1).and_then(stated) {
+                                    Some(last) => self.compile_value_assumption(
+                                        module,
+                                        loop_block_id,
+                                        iterand_val,
+                                        "assume_bounds_upper",
+                                        &[last],
+                                        iterand_ty,
+                                        &for_expr.span(),
+                                    )?,
+                                    None => unassumed(),
+                                }
+                            }
+                            (None, None) => unassumed(),
                         };
                         // A loop from exactly 0 up to a partition-axis count
                         // ranges over precisely that axis's tiles, so the
@@ -2747,12 +2791,6 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     // Tile IR compares the counter with the upper bound as
                     // signed integers by default. With a signed comparison,
                     // an unsigned range that reaches 2^31 does not run.
-                    let counts_unsigned = start_val
-                        .ty
-                        .get_instantiated_rust_element_type(self.modules.primitives())
-                        .is_some_and(|element| {
-                            super::utils::rust_int_signedness(&element) == "unsigned"
-                        });
                     if counts_unsigned {
                         for_builder = for_builder.attr("unsigned_cmp", Attribute::Bool(true));
                     }

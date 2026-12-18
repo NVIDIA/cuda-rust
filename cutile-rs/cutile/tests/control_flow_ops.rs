@@ -201,6 +201,46 @@ mod control_flow_ops_module {
         output.store(acc);
     }
 
+    /// Adds one for each number in `0u32..last`.
+    #[cutile::entry()]
+    fn unsigned_counter_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, last: u32) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 0u32..last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number in `0u8..200u8` from 128 up. The range is
+    /// constant, and its last number is above `i8::MAX`.
+    #[cutile::entry()]
+    fn narrow_unsigned_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for i in 0u8..200u8 {
+            if i >= 128u8 {
+                let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+                acc = acc + ones;
+            }
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number from 2000000000 up among `0`, `1000000000`,
+    /// `2000000000` and `3000000000`. The range is constant, and its end,
+    /// 4000000000, is above `i32::MAX`.
+    #[cutile::entry()]
+    fn high_unsigned_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for i in (0u32..(2000000000u32 + 2000000000u32)).step_by(1000000000) {
+            if i >= 2000000000u32 {
+                let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+                acc = acc + ones;
+            }
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn assume_non_negative_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
         let tile: Tile<i64, S> = load_tile_mut(output);
@@ -818,6 +858,127 @@ fn compile_unsigned_range_test() {
     common::with_test_stack(|| {
         assert_eq!(loops_compare_unsigned("unsigned_range_test_kernel"), [true]);
         assert_eq!(loops_compare_unsigned("step_by_test_kernel"), [false]);
+    });
+}
+
+/// The compiler states the known bounds of a `for` as an assumption about
+/// the counter. Tile IR compares the `i32` numbers of the assumption with
+/// the counter as a signed integer. An unsigned counter with an unknown end
+/// can reach 2^31, which is negative as a signed integer, so the compiler
+/// emits no assumption for it. A signed counter keeps its assumption.
+#[test]
+fn compile_unsigned_counter_assumption_test() {
+    common::with_test_stack(|| {
+        let unsigned = compile_ir(
+            "unsigned_counter_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        let counter = unsigned
+            .split(" for ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .expect("Expected for loop in MLIR output");
+        let about_counter = format!(", {counter} :");
+        assert!(
+            !unsigned
+                .lines()
+                .any(|line| line.contains(" assume ") && line.contains(&about_counter)),
+            "{unsigned}"
+        );
+
+        let signed = compile_ir(
+            "step_by_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        assert!(signed.contains("assume bounded<0, 90>"), "{signed}");
+    });
+}
+
+/// Compiles the kernel `function_name` with the generic arguments `generics`
+/// for each supported bytecode version and serializes the module. The
+/// compilation validates the module for the target.
+fn compile_for_each_version(function_name: &str, generics: &[&str]) {
+    for version in cutile_ir::bytecode::BytecodeVersion::SUPPORTED {
+        let artifacts = cutile::compile_api::KernelCompiler::new(
+            __module_ast_self,
+            "control_flow_ops_module",
+            function_name,
+        )
+        .generics(generics.iter().map(|generic| generic.to_string()).collect())
+        .strides(&[("output", &[1])])
+        .target("sm_120")
+        .bytecode_version(version)
+        .compile()
+        .unwrap_or_else(|error| panic!("{function_name} does not compile: {error}"));
+        let bytecode = artifacts
+            .bytecode()
+            .expect("Expected the kernel to serialize");
+        assert!(!bytecode.is_empty());
+    }
+}
+
+/// A constant range of unsigned integers with a last number above
+/// `i32::MAX` compiles for each supported bytecode version. An assumption
+/// with these bounds cast to `i32` has an upper end below its lower end,
+/// and the target validation rejects it.
+#[test]
+fn compile_high_unsigned_range_test() {
+    common::with_test_stack(|| {
+        compile_for_each_version("high_unsigned_range_test_kernel", &["128"]);
+    });
+}
+
+/// The assumption about a counter passes the target validation: the numbers
+/// fit the signed integer type of the counter width, and the lower end is
+/// not above the upper end. `0u8..200u8` ends above `i8::MAX`, and `0..N`
+/// is empty for `N = 0`. Both loops get no assumption.
+#[test]
+fn compile_counter_assumption_fits_test() {
+    common::with_test_stack(|| {
+        compile_for_each_version("narrow_unsigned_range_test_kernel", &["128"]);
+        compile_for_each_version("if_for_carry_const_kernel", &["128", "1", "0"]);
+    });
+}
+
+/// A `for` over `0..N` compiles and does not run for `N = 0`.
+#[test]
+fn execute_empty_const_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        if_for_carry_const_kernel((&mut output).partition([128]))
+            .generics(vec![
+                "128".to_string(), // S
+                "1".to_string(),   // FLAG
+                "0".to_string(),   // N
+            ])
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| x.abs() < 1e-3),
+            "Expected 0.0 (no round), got {}",
+            host[0]
+        );
+    });
+}
+
+/// The loop of `high_unsigned_range_test_kernel` reaches 2000000000 and
+/// 3000000000.
+#[test]
+fn execute_high_unsigned_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::high_unsigned_range_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 2.0).abs() < 1e-3),
+            "Expected 2.0 (2000000000 and 3000000000), got {}",
+            host[0]
+        );
     });
 }
 

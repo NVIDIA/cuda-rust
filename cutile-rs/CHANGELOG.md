@@ -88,6 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
 - Compare the counter of a `for` loop over unsigned integers as unsigned. It
   was compared as signed, so a range that reaches 2^31 did not run.
+- State what is known about the counter of a `for` loop as an assumption only
+  where it holds: Tile IR reads the assumption's numbers against the counter
+  as a signed integer of its width. A constant range of unsigned integers
+  whose last number is above the largest signed one of the counter's width
+  (`0u8..200u8`), and a range known to be empty (`0..N` for `N = 0`), were
+  rejected with `cuda_tile.assume: bounded endpoints must be ordered`, and an
+  unsigned counter was assumed to be non-negative as a signed integer.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON

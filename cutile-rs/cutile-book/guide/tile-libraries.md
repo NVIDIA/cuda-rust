@@ -22,8 +22,9 @@ install every provider's `.tilelib` files.
 Use the provider's installation instructions to obtain a `.tilelib` and its
 dependencies for your toolkit. Its interface determines the function names,
 constant arguments, shapes, types, and architectures you can use. Then declare
-the functions as below and pass the installed paths to
-[`TileLibrarySpec`](#configuring-tile-libraries). The provider list describes
+the functions as below, and either add the installed directory to
+[`CUDA_RUST_TILELIB_PATH`](#locating-a-named-library) or pass the installed
+paths to [`TileLibrarySpec`](#configuring-tile-libraries). The provider list describes
 Tile IR support; cuTile Rust's [current operand limitations](#limitations)
 also apply, including the lack of pointer operands in foreign calls.
 
@@ -89,7 +90,7 @@ pub mod solver {
     /// # Safety
     ///
     /// The declaration matches `solver.tilelib`'s `cholesky`.
-    #[cutile::foreign]
+    #[cutile::foreign(tilelib = "solver.tilelib")]
     pub unsafe fn cholesky<const Batch: i32, const M: i32, T: ElementType>(
         Function: &str,
         FillMode: &str,
@@ -98,9 +99,13 @@ pub mod solver {
 }
 ```
 
-- The declaration names a library function, not a library: the host chooses
-  the libraries a kernel links (see [Configuring tile
-  libraries](#configuring-tile-libraries)).
+- `tilelib = "..."` names the tile library that implements the function, by
+  its file name: a kernel that calls the function links that library, which
+  the host locates (see [Locating a named
+  library](#locating-a-named-library)). An absolute path is linked as it is,
+  without a lookup; it ties the source to one installation, so prefer the
+  file name. Without `tilelib`, the host configures the library (see
+  [Configuring tile libraries](#configuring-tile-libraries)).
 - `name = "..."` is the function's name in the library; it defaults to the
   Rust name.
 - **The constant arguments** are the `&str` parameters, then the generic
@@ -190,7 +195,7 @@ that function's module.
 | Output-only operands | implicit, from `multi_outputs` | passed explicitly | implicit: results after the `#[inout]` operands |
 | Scalars | rank-0 tiles | rank-0 tiles | rank-0 tiles |
 | Pointers | `ct::tile<T*, ct::shape<>>` | `array.foreign_pointer` | `*const T` / `*mut T` |
-| Library | `-Xtileiras -l=path` | `Tilelib(path, version)` | `TileLibrarySpec::new(path)`, on the host |
+| Library | `-Xtileiras -l=path` | `Tilelib(path, version)` | `tilelib = "name.tilelib"`, located on the host, or `TileLibrarySpec::new(path)` |
 
 ## Calling a foreign function
 
@@ -343,14 +348,52 @@ When a kernel cannot guarantee a whole tile, prefer a library function
 that returns the tile, and `y.store()` the result: the store masks the
 partial tile.
 
+## Locating a named library
+
+A library that a declaration names by its file name (`tilelib =
+"solver.tilelib"`) is located when a kernel that calls the function
+compiles, in this order:
+
+1. A [configured library](#configuring-tile-libraries) with that file name, a
+   process-wide default or one the launch adds. It is used with its
+   dependencies and settings, so it also selects one build of the library
+   for one launch.
+2. The directories that `CUDA_RUST_TILELIB_PATH` lists, in order, in the
+   platform's `PATH` syntax (`dir1:dir2` on Linux, `dir1;dir2` on
+   Windows). Empty entries are ignored. The first directory that holds a
+   file of that name is used.
+
+```sh
+export CUDA_RUST_TILELIB_PATH=/opt/mathdx/lib:$HOME/tilelibs
+```
+
+A library that is not found fails the launch before `tileiras` runs, with an
+error that names the library, the functions that need it and the directories
+searched.
+
+- A kernel links only the named libraries of the functions it calls, in
+  addition to the configured ones.
+- The libraries named in the binary are looked up, and the ones found are
+  hashed, before a kernel compiles, so the cache keys cover them. A launch
+  reads `CUDA_RUST_TILELIB_PATH` when it resolves a kernel, not on every
+  launch: a launch site that already resolved a kernel keeps the library it
+  found until that library file changes. Set the variable before the first
+  launch.
+- The lookup does not know the files an implementation-provider library
+  loads, so they are not key material. To make the caches miss when they
+  change, configure the library with
+  [`TileLibrarySpec::dependency`](#configuring-tile-libraries) instead.
+- The same callee declared with two different `tilelib` values in one kernel
+  is a compile error.
+
 ## Configuring tile libraries
 
 Obtain a compatible provider package through
 [Finding tile libraries](#finding-tile-libraries) before configuring these paths.
 
-The host chooses the tile libraries that kernels link, so the same kernel
-source can link a debug or a release build of a library, or one built for
-each architecture:
+The host can also choose the tile libraries that kernels link, so the same
+kernel source can link a debug or a release build of a library, or one built
+for each architecture:
 
 ```rust
 use cutile::tile_kernel::{set_default_tile_libraries, TileLibrarySpec};
@@ -374,9 +417,11 @@ let (y,) = kernels::fft_kernel(y)
   canonicalized, sorted and de-duplicated before `tileiras` links them. A
   relative path is relative to the current directory. Adding a library that
   is already a default changes nothing.
-- A kernel without foreign calls links nothing. A kernel with foreign calls
-  and no configured library fails to compile with an error that names the
-  library functions it calls.
+- A configured library with the file name that a declaration's `tilelib`
+  names is used for it instead of the [lookup](#locating-a-named-library).
+- A kernel without foreign calls links nothing. A kernel that calls a
+  function whose declaration has no `tilelib`, with no library configured,
+  fails to compile with an error that names those functions.
 - An *implementation-provider* library generates code for each call with a
   shared library it loads at link time. Declare every file it loads and
   every setting that changes the code it generates, so the caches miss when

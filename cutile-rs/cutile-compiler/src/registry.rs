@@ -52,3 +52,11 @@ pub struct CutileModuleEntry {
 /// Read at JIT time to look up modules by absolute path.
 #[distributed_slice]
 pub static CUTILE_MODULES: [CutileModuleEntry] = [..];
+
+/// The tile libraries foreign declarations name
+/// (`#[cutile::foreign(tilelib = "..")]`), one entry per library and
+/// `#[cutile::module]`, as written. The host looks them up before a kernel
+/// compiles, so its cache key covers them (see
+/// [`crate::tile_library::declared_tile_libraries`]).
+#[distributed_slice]
+pub static CUTILE_TILE_LIBRARIES: [&'static str] = [..];

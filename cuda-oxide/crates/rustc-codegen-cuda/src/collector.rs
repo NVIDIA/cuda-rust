@@ -135,8 +135,8 @@ use rustc_middle::mir::{
 };
 use rustc_middle::mono::{CodegenUnit, MonoItem};
 use rustc_middle::ty::{
-    GenericArgsRef, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypeVisitableExt,
-    TypingEnv,
+    GenericArgKind, GenericArgsRef, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind,
+    TypeVisitableExt, TypingEnv,
 };
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1292,13 +1292,15 @@ pub fn collect_device_functions<'tcx>(
                 }
 
                 let fqdn = collector.fqdn(*instance);
-                kernel_roots.push((
+                let structural_key = structural_instance_key(tcx, *instance);
+                kernel_roots.push(PendingKernelRoot {
                     base_name,
                     fqdn,
+                    structural_key,
                     export_name,
-                    tcx.symbol_name(*instance).name,
-                    *instance,
-                ));
+                    symbol: tcx.symbol_name(*instance).name,
+                    instance: *instance,
+                });
             }
         }
     }
@@ -1307,11 +1309,19 @@ pub fn collect_device_functions<'tcx>(
     // name order so those changes don't reorder the device module. Sort by
     // base name, then by the path with its generic arguments: a generic
     // kernel's export name ends in a type hash, which itself changes with
-    // -C metadata. Break ties with the symbol add_root uses to identify
-    // instances.
-    kernel_roots.sort_unstable_by(|a, b| (&a.0, &a.1, a.3).cmp(&(&b.0, &b.1, b.3)));
-    for (_, _, export_name, _, instance) in kernel_roots {
-        collector.add_root(instance, true, export_name);
+    // -C metadata. When display paths tie (for example, local closures in a
+    // generic helper only print their span), break ties with a structural
+    // key that walks parent substitutions without crate metadata hashes.
+    kernel_roots.sort_unstable_by(|a, b| {
+        (&a.base_name, &a.fqdn, &a.structural_key, a.symbol).cmp(&(
+            &b.base_name,
+            &b.fqdn,
+            &b.structural_key,
+            b.symbol,
+        ))
+    });
+    for root in kernel_roots {
+        collector.add_root(root.instance, true, root.export_name);
     }
 
     let has_kernels = !collector.worklist.is_empty();
@@ -1338,6 +1348,10 @@ pub fn collect_device_functions<'tcx>(
                 {
                     continue;
                 }
+                found = true;
+                if collector.is_seen(*instance) {
+                    continue;
+                }
                 let name = collector.fqdn(*instance);
                 let export_name = collector.compute_export_name(&name, *instance);
                 if verbose {
@@ -1347,7 +1361,6 @@ pub fn collect_device_functions<'tcx>(
                     );
                 }
                 collector.add_root(*instance, false, export_name);
-                found = true;
             }
         }
         if !found {
@@ -1394,7 +1407,13 @@ pub fn collect_device_functions<'tcx>(
                 // sees via `CrateDef::name()` on the call side. The lowering
                 // layer converts `::` to `__` on both sides.
                 let name = collector.fqdn(*instance);
-                device_roots.push((name, tcx.symbol_name(*instance).name, *instance));
+                let structural_key = structural_instance_key(tcx, *instance);
+                device_roots.push(PendingDeviceRoot {
+                    name,
+                    structural_key,
+                    symbol: tcx.symbol_name(*instance).name,
+                    instance: *instance,
+                });
             }
         }
     }
@@ -1403,20 +1422,22 @@ pub fn collect_device_functions<'tcx>(
     // It must not decide export names either: `compute_export_name` gives a
     // name already taken the mangled symbol instead, so name the roots only
     // after sorting them. One item can appear in several CGUs.
-    device_roots.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-    device_roots.dedup_by(|a, b| a.1 == b.1);
-    for (name, _, instance) in device_roots {
-        let export_name = collector.compute_export_name(&name, instance);
+    device_roots.sort_unstable_by(|a, b| {
+        (&a.name, &a.structural_key, a.symbol).cmp(&(&b.name, &b.structural_key, b.symbol))
+    });
+    device_roots.dedup_by(|a, b| a.symbol == b.symbol);
+    for root in device_roots {
+        let export_name = collector.compute_export_name(&root.name, root.instance);
 
         if verbose {
             eprintln!(
                 "[collector] Found standalone device function: {} -> {}",
-                name, export_name
+                root.name, export_name
             );
         }
 
         // Add as a non-kernel root — produces .func (not .entry) in PTX
-        collector.add_root(instance, false, export_name);
+        collector.add_root(root.instance, false, export_name);
     }
 
     // Process the worklist to collect all reachable functions
@@ -1424,6 +1445,181 @@ pub fn collect_device_functions<'tcx>(
     result.requires_ptx_bundle_merge = requires_ptx_bundle_merge;
     result.tile_exports = tile_exports;
     result
+}
+
+/// Staged kernel entry point collected across codegen units before deterministic sorting.
+struct PendingKernelRoot<'tcx> {
+    /// Unmangled kernel base identifier after stripping the reserved kernel prefix.
+    base_name: String,
+    /// Full display path including concrete generic arguments.
+    fqdn: String,
+    /// Crate-hash-free structural key that distinguishes equal display paths.
+    structural_key: String,
+    /// Final PTX `.entry` symbol name (`<base>` or `<base>_TID_<hex>`).
+    export_name: String,
+    /// Mangled Rust symbol name used for deduplication and last-resort ordering.
+    symbol: &'tcx str,
+    /// Monomorphized kernel instance to seed into the collector worklist.
+    instance: Instance<'tcx>,
+}
+
+/// Staged standalone or `#[device(export)]` function root collected before naming.
+struct PendingDeviceRoot<'tcx> {
+    /// Full display path passed to [`DeviceCollector::compute_export_name`].
+    name: String,
+    /// Crate-hash-free structural key that distinguishes equal display paths.
+    structural_key: String,
+    /// Mangled Rust symbol name used to deduplicate appearances across CGUs.
+    symbol: &'tcx str,
+    /// Monomorphized device function instance to seed into the collector worklist.
+    instance: Instance<'tcx>,
+}
+
+/// Canonical, `-C metadata`-independent sort key for a monomorphized instance.
+///
+/// Display paths (`def_path_str_with_args`) print local closures using only
+/// their source span (`{closure@file:line:col}`), omitting the enclosing
+/// generic function's substitutions, while mangled symbols embed crate
+/// metadata hashes (`StableCrateId`). Walking the disambiguated `DefPath` and
+/// every generic argument (including closure parent substitutions) breaks
+/// display-path ties without leaking `-C metadata` into root ordering.
+fn structural_instance_key<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
+    let mut out = String::new();
+    write_structural_def_id(tcx, instance.def_id(), &mut out);
+    write_structural_args(tcx, instance.args, &mut out);
+    out
+}
+
+/// Append a crate-hash-free disambiguated definition path for `def_id`.
+fn write_structural_def_id(tcx: TyCtxt<'_>, def_id: DefId, out: &mut String) {
+    use std::fmt::Write;
+    if def_id.krate == LOCAL_CRATE {
+        out.push_str("local");
+    } else {
+        let _ = write!(out, "ext:{}", tcx.crate_name(def_id.krate));
+    }
+    for seg in &tcx.def_path(def_id).data {
+        let _ = write!(out, "::{:?}#{}", seg.data, seg.disambiguator);
+    }
+}
+
+/// Append structural representations of every generic argument in `args`.
+fn write_structural_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgsRef<'tcx>, out: &mut String) {
+    out.push('[');
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match arg.kind() {
+            GenericArgKind::Lifetime(_) => out.push_str("lt"),
+            GenericArgKind::Type(ty) => write_structural_ty(tcx, ty, out),
+            GenericArgKind::Const(ct) => {
+                let rendered = rustc_middle::ty::print::with_resolve_crate_name!(
+                    rustc_middle::ty::print::with_no_trimmed_paths!(format!("{ct}"))
+                );
+                out.push_str("const(");
+                out.push_str(&rendered);
+                out.push(')');
+            }
+        }
+    }
+    out.push(']');
+}
+
+/// Append a crate-hash-free structural representation of `ty`, recursing into
+/// closure/coroutine parent substitutions that rustc's display printer omits.
+fn write_structural_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, out: &mut String) {
+    use std::fmt::Write;
+    match ty.kind() {
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never => {
+            let _ = write!(out, "{ty:?}");
+        }
+        TyKind::Adt(adt_def, args) => {
+            out.push_str("adt(");
+            write_structural_def_id(tcx, adt_def.did(), out);
+            write_structural_args(tcx, args, out);
+            out.push(')');
+        }
+        TyKind::Closure(def_id, args)
+        | TyKind::CoroutineClosure(def_id, args)
+        | TyKind::Coroutine(def_id, args) => {
+            out.push_str("callable(");
+            write_structural_def_id(tcx, *def_id, out);
+            write_structural_args(tcx, args, out);
+            out.push(')');
+        }
+        TyKind::FnDef(def_id, args) => {
+            out.push_str("fndef(");
+            write_structural_def_id(tcx, *def_id, out);
+            write_structural_args(tcx, args.skip_binder(), out);
+            out.push(')');
+        }
+        TyKind::Tuple(tys) => {
+            out.push_str("tup(");
+            for (idx, elem) in tys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_structural_ty(tcx, elem, out);
+            }
+            out.push(')');
+        }
+        TyKind::Array(elem, len) => {
+            let rendered_len = rustc_middle::ty::print::with_resolve_crate_name!(
+                rustc_middle::ty::print::with_no_trimmed_paths!(format!("{len}"))
+            );
+            out.push_str("arr(");
+            write_structural_ty(tcx, *elem, out);
+            out.push(';');
+            out.push_str(&rendered_len);
+            out.push(')');
+        }
+        TyKind::Slice(elem) => {
+            out.push_str("slice(");
+            write_structural_ty(tcx, *elem, out);
+            out.push(')');
+        }
+        TyKind::RawPtr(inner, mutbl) => {
+            let _ = write!(out, "ptr({mutbl:?},");
+            write_structural_ty(tcx, *inner, out);
+            out.push(')');
+        }
+        TyKind::Ref(_, inner, mutbl) => {
+            let _ = write!(out, "ref({mutbl:?},");
+            write_structural_ty(tcx, *inner, out);
+            out.push(')');
+        }
+        TyKind::FnPtr(sig_tys, hdr) => {
+            let sig = sig_tys.skip_binder();
+            let _ = write!(out, "fnptr({hdr:?},(");
+            for (idx, input) in sig.inputs().iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_structural_ty(tcx, *input, out);
+            }
+            out.push_str(")->");
+            write_structural_ty(tcx, sig.output(), out);
+            out.push(')');
+        }
+        TyKind::Foreign(def_id) => {
+            out.push_str("extern(");
+            write_structural_def_id(tcx, *def_id, out);
+            out.push(')');
+        }
+        _ => {
+            let rendered = rustc_middle::ty::print::with_resolve_crate_name!(
+                rustc_middle::ty::print::with_no_trimmed_paths!(format!("{ty}"))
+            );
+            out.push_str(&rendered);
+        }
+    }
 }
 
 /// Worklist-based collector for device-reachable functions.
@@ -3257,17 +3453,23 @@ mod tests {
     };
     use rustc_middle::mir::BasicBlock;
 
-    /// The collected functions of an in-memory crate, compiled once per
-    /// `-C metadata` value, as `(export name, generic arguments)`. Collection
-    /// stops before host code generation, so the test needs no output files.
-    fn collected(source: &str) -> [Vec<(String, String)>; 2] {
+    /// The collected functions of an in-memory crate, compiled under each of
+    /// `metadatas` with `extra_args`, as `(export name, generic arguments)`.
+    /// Collection stops before host code generation, so no output files are written.
+    fn collected_with_args(
+        source: &str,
+        metadatas: [&str; 2],
+        extra_args: &[&str],
+    ) -> [Vec<(String, String)>; 2] {
         use rustc_driver::{Callbacks, Compilation};
         use rustc_interface::interface::{Compiler, Config};
         use rustc_session::config::Input;
 
+        /// In-memory `rustc_driver` callback that records collected device functions.
         struct Collect(String, Vec<(String, String)>);
 
         impl Callbacks for Collect {
+            /// Supply `roots.rs` directly from memory instead of touching disk.
             fn config(&mut self, config: &mut Config) {
                 config.input = Input::Str {
                     name: rustc_span::FileName::Custom("roots.rs".into()),
@@ -3275,6 +3477,7 @@ mod tests {
                 };
             }
 
+            /// Partition mono items, run [`super::collect_device_functions`], and stop.
             fn after_analysis<'tcx>(
                 &mut self,
                 _: &Compiler,
@@ -3291,18 +3494,25 @@ mod tests {
             }
         }
 
-        ["a", "b"].map(|metadata| {
+        metadatas.map(|metadata| {
             let mut collect = Collect(source.to_string(), Vec::new());
-            let args = [
-                "rustc".into(),
-                "--crate-type=lib".into(),
-                "--crate-name=roots".into(),
+            let mut args = vec![
+                "rustc".to_string(),
+                "--crate-type=lib".to_string(),
+                "--crate-name=roots".to_string(),
                 format!("-Cmetadata={metadata}"),
-                "roots.rs".into(),
             ];
+            args.extend(extra_args.iter().map(|s| (*s).to_string()));
+            args.push("roots.rs".to_string());
             rustc_driver::run_compiler(&args, &mut collect);
             collect.1
         })
+    }
+
+    /// The collected functions of an in-memory crate, compiled once per
+    /// `-C metadata` value (`"a"` and `"b"`), as `(export name, generic arguments)`.
+    fn collected(source: &str) -> [Vec<(String, String)>; 2] {
+        collected_with_args(source, ["a", "b"], &[])
     }
 
     /// Export names of the roots of a crate of empty `pub fn`s, one per
@@ -3387,6 +3597,65 @@ mod tests {
         expected.sort();
         let expected = expected.to_vec();
         assert_eq!(collected_roots(&functions), [expected.clone(), expected]);
+    }
+
+    /// Closures instantiated at the same source span inside a generic helper
+    /// share an identical display FQDN, and their v0 mangled back-reference
+    /// order flips across `-C metadata=0` vs `-C metadata=2`. Structural
+    /// instance ordering inspects closure parent substitutions so both
+    /// metadata values collect the roots in the same order.
+    #[test]
+    fn closure_generic_kernel_roots_ignore_metadata() {
+        let source = format!(
+            "pub struct A;\n\
+             pub struct B;\n\
+             pub fn {KERNEL_PREFIX}run<F: Fn() -> usize>(f: F) -> usize {{ f() }}\n\
+             pub fn instantiate<T>() -> usize {{ {KERNEL_PREFIX}run(|| core::mem::size_of::<T>()) }}\n\
+             pub fn instances() -> usize {{ instantiate::<(A, B, A)>() + instantiate::<(A, B, B)>() }}"
+        );
+        for extra in [
+            &[][..],
+            &["-Zunstable-options", "-Csymbol-mangling-version=legacy"][..],
+        ] {
+            let [m0, m2] = collected_with_args(&source, ["0", "2"], extra).map(|roots| {
+                roots
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with("run_TID_"))
+                    .map(|(_, args)| {
+                        if args.contains("(A, B, A)") {
+                            "(A, B, A)"
+                        } else if args.contains("(A, B, B)") {
+                            "(A, B, B)"
+                        } else {
+                            panic!("unexpected closure args: {args}");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(m0, ["(A, B, A)", "(A, B, B)"], "extra_args={extra:?}");
+            assert_eq!(m0, m2, "extra_args={extra:?}");
+        }
+    }
+
+    /// Under multiple codegen units (`-Ccodegen-units=4`), inline standalone
+    /// `#[device]` roots duplicated across callers in separate modules are
+    /// deduplicated and ordered independent of metadata.
+    #[test]
+    fn multi_cgu_device_roots_deduplicate_in_name_order() {
+        let source = ["delta", "alpha", "gamma", "beta"]
+            .map(|name| format!("#[inline] pub fn {DEVICE_PREFIX}{name}() {{}}"))
+            .join("\n")
+            + &format!(
+                "\npub mod m1 {{ pub fn c1() {{ super::{DEVICE_PREFIX}delta(); super::{DEVICE_PREFIX}alpha(); super::{DEVICE_PREFIX}gamma(); super::{DEVICE_PREFIX}beta(); }} }}\
+                 \npub mod m2 {{ pub fn c2() {{ super::{DEVICE_PREFIX}beta(); super::{DEVICE_PREFIX}gamma(); super::{DEVICE_PREFIX}alpha(); super::{DEVICE_PREFIX}delta(); }} }}"
+            );
+        let [a, b] = collected_with_args(&source, ["a", "b"], &["-Ccodegen-units=4"])
+            .map(|roots| roots.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+        let expected: Vec<String> = ["alpha", "beta", "delta", "gamma"]
+            .map(|name| format!("roots::{DEVICE_PREFIX}{name}"))
+            .into();
+        assert_eq!(a, expected);
+        assert_eq!(a, b);
     }
 
     #[test]

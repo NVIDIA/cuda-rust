@@ -756,6 +756,7 @@ pub(super) fn unchecked_indexing_impl_clone(
         /// generated kernel entry calls it; its marker elides bounds checks
         /// solely for launches of the opted kernel.
         #[doc(hidden)]
+        #[allow(clippy::inline_always)]
         #[inline(always)]
         #[allow(non_snake_case)]
         #clone_fn

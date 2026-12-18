@@ -86,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Run a `for` loop over `start..=end` through `end`. The range was compiled as
   `start..end`, so the loop stopped one round early.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
+- Compare the counter of a `for` loop over unsigned integers as unsigned. It
+  was compared as signed, so a range that reaches 2^31 did not run.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON

@@ -2738,13 +2738,25 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         blocks: vec![loop_block_id],
                     });
 
-                    let (for_op_id, result_values) =
+                    let mut for_builder =
                         OpBuilder::new(Opcode::For, self.ir_location(&for_expr.span()))
                             .operands([lower_bound, upper_bound, step].iter().copied())
                             .operands(loop_carry_args.iter().copied())
                             .results(loop_carry_arg_tys.iter().cloned())
-                            .region(region_id)
-                            .build(module);
+                            .region(region_id);
+                    // Tile IR compares the counter with the upper bound as
+                    // signed integers by default. With a signed comparison,
+                    // an unsigned range that reaches 2^31 does not run.
+                    let counts_unsigned = start_val
+                        .ty
+                        .get_instantiated_rust_element_type(self.modules.primitives())
+                        .is_some_and(|element| {
+                            super::utils::rust_int_signedness(&element) == "unsigned"
+                        });
+                    if counts_unsigned {
+                        for_builder = for_builder.attr("unsigned_cmp", Attribute::Bool(true));
+                    }
+                    let (for_op_id, result_values) = for_builder.build(module);
                     append_op(module, block_id, for_op_id);
 
                     // TODO (hme): This fails with "operand #0 does not dominate this use"

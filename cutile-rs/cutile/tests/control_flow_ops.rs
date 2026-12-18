@@ -185,6 +185,22 @@ mod control_flow_ops_module {
         output.store(result);
     }
 
+    /// Adds one for each number in `first..last`, a range of unsigned
+    /// integers.
+    #[cutile::entry()]
+    fn unsigned_range_test_kernel<const S: [i32; 1]>(
+        output: &mut Tensor<f32, S>,
+        first: u32,
+        last: u32,
+    ) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in first..last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn assume_non_negative_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
         let tile: Tile<i64, S> = load_tile_mut(output);
@@ -751,6 +767,78 @@ fn compile_assume_test() {
 
         println!(
             "\n✓ assume operation verified (compiler optimization hint with bounded predicate)"
+        );
+    });
+}
+
+/// Returns, for each `for` of the kernel `function_name` in source order,
+/// whether the loop has the `unsigned_cmp` attribute. The Tile IR text does
+/// not print this attribute.
+fn loops_compare_unsigned(function_name: &str) -> Vec<bool> {
+    use cutile_ir::bytecode::Opcode;
+    use cutile_ir::ir::{Attribute, Module, OpId};
+    fn visit(module: &Module, ids: &[OpId], found: &mut Vec<bool>) {
+        for &id in ids {
+            let op = module.op(id);
+            if op.opcode == Opcode::For {
+                found.push(op.attributes.iter().any(|(name, value)| {
+                    name == "unsigned_cmp" && matches!(value, Attribute::Bool(true))
+                }));
+            }
+            for &region in &op.regions {
+                for &block in &module.region(region).blocks {
+                    visit(module, &module.block(block).ops, found);
+                }
+            }
+        }
+    }
+    let artifacts = cutile::compile_api::KernelCompiler::new(
+        __module_ast_self,
+        "control_flow_ops_module",
+        function_name,
+    )
+    .generics(vec!["128".into()])
+    .strides(&[("output", &[1])])
+    .target("sm_120")
+    .compile()
+    .expect("Failed.");
+    let mut found = Vec::new();
+    visit(
+        artifacts.module(),
+        &artifacts.module().functions,
+        &mut found,
+    );
+    found
+}
+
+/// A `for` over unsigned integers has an unsigned comparison. A `for` over
+/// signed integers has a signed comparison.
+#[test]
+fn compile_unsigned_range_test() {
+    common::with_test_stack(|| {
+        assert_eq!(loops_compare_unsigned("unsigned_range_test_kernel"), [true]);
+        assert_eq!(loops_compare_unsigned("step_by_test_kernel"), [false]);
+    });
+}
+
+/// A range of unsigned integers that reaches 2^31 runs five rounds. With a
+/// signed comparison, the end of the range is below its start.
+#[test]
+fn execute_unsigned_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::unsigned_range_test_kernel(
+            (&mut output).partition([128]),
+            2_147_483_645u32,
+            2_147_483_650u32,
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 5.0).abs() < 1e-3),
+            "Expected 5.0 (five rounds across 2^31), got {}",
+            host[0]
         );
     });
 }

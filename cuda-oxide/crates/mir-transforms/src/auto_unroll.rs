@@ -154,8 +154,12 @@ pub(crate) fn normalize_candidate_range_loops(
     changed: &mut bool,
 ) -> Result<()> {
     let region = func_op.deref(ctx).get_region(0);
-    for _ in 0..8 {
-        let info = compute_loop_info(module, region, ctx)?;
+    let mut info = compute_loop_info(module, region, ctx)?;
+    // A CFG rewrite ends the round, and a checked range step can take a
+    // separate round before its exit test can be threaded. Allow eight
+    // rounds per original loop so siblings don't share a fixed limit.
+    let max_rounds = info.loops().len().saturating_mul(8);
+    for _ in 0..max_rounds {
         let mut order: Vec<usize> = (0..info.loops().len()).collect();
         order.sort_by_key(|&id| info.loops()[id].blocks.len());
         let mut step_changed = false;
@@ -175,7 +179,7 @@ pub(crate) fn normalize_candidate_range_loops(
                 step_changed = true;
                 break;
             }
-            if fold_branches_to_unreachable(ctx, &info.loops()[loop_id].blocks) {
+            if fold_branches_to_unreachable(ctx, &info.ordered_blocks(loop_id)) {
                 step_changed = true;
                 break;
             }
@@ -186,6 +190,7 @@ pub(crate) fn normalize_candidate_range_loops(
         *function_changed = true;
         *changed = true;
         simplify_cfg(func_op, ctx)?;
+        info = compute_loop_info(module, region, ctx)?;
     }
     Ok(())
 }

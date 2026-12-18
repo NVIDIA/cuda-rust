@@ -80,7 +80,7 @@ use pliron::operation::Operation;
 use pliron::opts::constants::sccp::sccp;
 use pliron::opts::dce::{SideEffects, dce};
 use pliron::opts::simplify_cfg::simplify_cfg;
-use pliron::pass::AnalysisManager;
+use pliron::pass::{AnalysisManager, PassResult};
 use pliron::region::Region;
 use pliron::result::Result;
 use pliron::r#type::{TypeHandle, Typed, TypedHandle};
@@ -266,13 +266,9 @@ fn check_clone_budget(
 pub fn unroll_annotated_loops(
     module: Ptr<Operation>,
     ctx: &mut Context,
-    // The caller threads in the manager mem2reg used. We deliberately do not use
-    // it: the CFG-normalization step below changes block structure, which would
-    // stale that manager's cached dominator trees. We build a fresh manager
-    // afterwards instead. (Kept in the signature to match pliron's pass shape.)
-    _analyses: &mut AnalysisManager,
+    analyses: &mut AnalysisManager,
 ) -> Result<Vec<HintWarning>> {
-    unroll_hinted_loops(module, ctx, false)
+    unroll_hinted_loops(module, ctx, analyses, false)
 }
 
 /// [`unroll_annotated_loops`], plus constant-trip loops whose unrolling promotes
@@ -286,9 +282,9 @@ pub fn unroll_annotated_loops(
 pub fn unroll_annotated_and_automatic_loops(
     module: Ptr<Operation>,
     ctx: &mut Context,
-    _analyses: &mut AnalysisManager,
+    analyses: &mut AnalysisManager,
 ) -> Result<Vec<HintWarning>> {
-    unroll_hinted_loops(module, ctx, true)
+    unroll_hinted_loops(module, ctx, analyses, true)
 }
 
 /// Push `warning`, unless it is about an automatic hint: nobody asked for that
@@ -306,6 +302,7 @@ fn report(warnings: &mut Vec<HintWarning>, automatic: bool, warning: HintWarning
 fn unroll_hinted_loops(
     module: Ptr<Operation>,
     ctx: &mut Context,
+    analyses: &mut AnalysisManager,
     allow_auto: bool,
 ) -> Result<Vec<HintWarning>> {
     // Nothing annotated or eligible => leave every function byte-for-byte untouched.
@@ -335,7 +332,10 @@ fn unroll_hinted_loops(
         // Normalize only the candidate function. The marker call often gets its
         // own MIR block; `simplify_cfg` merges that block back into the loop body
         // without changing unrelated functions in the module.
-        simplify_cfg(func_op, ctx)?;
+        if simplify_cfg(func_op, ctx)? == IRStatus::Changed {
+            function_changed = true;
+            changed = true;
+        }
 
         // Fold constant expressions before reading any trip count. A bound
         // written `N / 8` with a const generic `N` arrives as a `mir.div` of
@@ -500,7 +500,7 @@ fn unroll_hinted_loops(
             // runs after the range `for` rewrite, which matches that branch,
             // and `continue` recomputes `LoopInfo` so the exit check below
             // never sees the folded branch.
-            if fold_branches_to_unreachable(ctx, &info.loops()[loop_id].blocks) {
+            if fold_branches_to_unreachable(ctx, &info.ordered_blocks(loop_id)) {
                 function_changed = true;
                 changed = true;
                 continue;
@@ -648,6 +648,11 @@ fn unroll_hinted_loops(
     }
 
     if changed {
+        // Invalidate cached dominance/CFG analyses on the shared manager so
+        // downstream post-unroll passes never read pre-unroll block trees.
+        let mut pass_res = PassResult::default();
+        pass_res.ir_changed = IRStatus::Changed;
+        analyses.retain_preserved(&pass_res);
         // The input was verified before this pass, so a failure here is a bug in
         // the unroller. Verify after cleanup, when unreachable original loop
         // blocks are gone and the dominator-based verifier sees the final CFG.

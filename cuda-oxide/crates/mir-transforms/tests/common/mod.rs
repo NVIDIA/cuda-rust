@@ -1717,6 +1717,32 @@ pub fn range_for_loop(
     ty: TypedHandle<IntegerType>,
     shape: RangeForShape,
 ) -> RangeForLoop {
+    let params: Vec<TypeHandle> = [shape.start, shape.end]
+        .iter()
+        .filter(|bound| matches!(bound, RangeBound::Param))
+        .map(|_| ty.into())
+        .collect();
+    let (module, region) = func(ctx, params.clone(), vec![ty.into()]);
+
+    let entry = block(ctx, region, params);
+    let (body, exit, result, _) = append_range_for_loop(ctx, ty, shape, region, entry);
+    ret_values(ctx, exit, vec![result]);
+    RangeForLoop {
+        module,
+        region,
+        body,
+    }
+}
+
+/// Append a range loop starting in `entry`, leaving the exit unterminated
+/// so another loop can follow. Return the body, exit, result and counter.
+pub fn append_range_for_loop(
+    ctx: &mut Context,
+    ty: TypedHandle<IntegerType>,
+    shape: RangeForShape,
+    region: Ptr<Region>,
+    entry: Ptr<BasicBlock>,
+) -> (Ptr<BasicBlock>, Ptr<BasicBlock>, Value, Value) {
     let i1 = i1(ctx);
     let u64t = IntegerType::get(ctx, 64, Signedness::Unsigned);
     let i64t = IntegerType::get(ctx, 64, Signedness::Signed);
@@ -1730,14 +1756,6 @@ pub fn range_for_loop(
             EnumVariant::new("Some".to_string(), vec![ty.into()]),
         ],
     );
-    let params: Vec<TypeHandle> = [shape.start, shape.end]
-        .iter()
-        .filter(|bound| matches!(bound, RangeBound::Param))
-        .map(|_| ty.into())
-        .collect();
-    let (module, region) = func(ctx, params.clone(), vec![ty.into()]);
-
-    let entry = block(ctx, region, params);
     let header = block(ctx, region, vec![ty.into(), ty.into()]); // (acc, i)
     let some = block(ctx, region, vec![]);
     let none = block(ctx, region, vec![]);
@@ -2012,11 +2030,5 @@ pub fn range_for_loop(
             next
         );
     }
-    ret_values(ctx, exit, vec![result]);
-
-    RangeForLoop {
-        module,
-        region,
-        body,
-    }
+    (body, exit, result, i)
 }

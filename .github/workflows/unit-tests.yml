@@ -161,11 +161,11 @@ jobs:
         cuda:
           - image: nvidia/cuda:13.3.1-devel-ubuntu24.04
             suffix: ""
-          # Same image digest as Docker Hub's nvidia/cuda:13.5.0-devel-ubuntu24.04;
+          # Same image digest as Docker Hub's nvidia/cuda:13.5.1-devel-ubuntu24.04;
           # nvcr.io has no anonymous pull limit. Pinned to the newest CUDA
           # release published as of 2026-11-09.
-          - image: nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04
-            suffix: " (CUDA 13.5.0)"
+          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
+            suffix: " (CUDA 13.5.1)"
         test:
           # Includes a real llc -> ptxas spine-kernel validation.
           - package: cuda-oxide-codegen

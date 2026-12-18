@@ -96,6 +96,48 @@ mod type_conversion_ops_module {
         let floats: Tile<f32, S> = itof(ints, rounding::NearestEven);
         output.store(floats);
     }
+
+    /// Adds one to the tile if `a` read as `u32` is above `b` read as
+    /// `u32`.
+    #[cutile::entry()]
+    fn cast_unsigned_compare_kernel<const S: [i32; 1]>(
+        output: &mut Tensor<f32, S>,
+        a: i32,
+        b: i32,
+    ) {
+        let x: u32 = a as u32;
+        let y: u32 = b as u32;
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        if x > y {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            sum = sum + ones;
+        }
+        output.store(sum);
+    }
+
+    /// Adds one to the tile for each correct result of a division, a
+    /// remainder and a shift. The results are correct only if `a` is read
+    /// as `u32`.
+    #[cutile::entry()]
+    fn cast_unsigned_arithmetic_kernel<const S: [i32; 1]>(
+        output: &mut Tensor<f32, S>,
+        a: i32,
+        y: u32,
+    ) {
+        let x: u32 = a as u32;
+        let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        if x / y == 3u32 {
+            sum = sum + ones;
+        }
+        if x % y == 1073741822u32 {
+            sum = sum + ones;
+        }
+        if x >> 30u32 == 3u32 {
+            sum = sum + ones;
+        }
+        output.store(sum);
+    }
 }
 
 use type_conversion_ops_module::__module_ast_self;
@@ -297,6 +339,48 @@ fn compile_explicit_conversion_ops() {
     });
 }
 
+/// A value cast with `as u32` has the type `u32`. A comparison, a division
+/// and a shift of the value are unsigned.
+#[test]
+fn compile_cast_unsigned() {
+    common::with_test_stack(|| {
+        let compare = compile_ir(
+            "cast_unsigned_compare_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== CAST UNSIGNED COMPARE MLIR ===\n{}", compare);
+        let line = compare
+            .lines()
+            .find(|line| line.contains("= cmpi greater_than "))
+            .expect("Expected the comparison");
+        assert!(
+            line.contains(", unsigned :"),
+            "Expected `{line}` to be unsigned"
+        );
+
+        let arithmetic = compile_ir(
+            "cast_unsigned_arithmetic_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== CAST UNSIGNED ARITHMETIC MLIR ===\n{}", arithmetic);
+        for op in ["= divi ", "= remi ", "= shri "] {
+            let line = arithmetic
+                .lines()
+                .find(|line| line.contains(op))
+                .unwrap_or_else(|| panic!("Expected `{op}`"));
+            assert!(
+                line.contains(" unsigned :"),
+                "Expected `{line}` to be unsigned"
+            );
+        }
+        for text in [&compare, &arithmetic] {
+            assert!(!text.contains(" signed"), "Expected no signed operation");
+        }
+    });
+}
+
 #[test]
 fn execute_bf16_f32_roundtrip() {
     common::with_test_stack(|| {
@@ -383,6 +467,51 @@ fn execute_f32_to_bf16_conversion() {
         assert_eq!(
             result_host, expected,
             "Expected f32->bf16 conversion output to match host-side bf16::from_f32"
+        );
+    });
+}
+
+/// `-2i32` read as `u32` is 4294967294, which is above 2^30. As a signed
+/// integer, -2 is below 2^30.
+#[test]
+fn execute_cast_unsigned_compare() {
+    common::with_test_stack(|| {
+        let mut output = zeros::<f32>(&[128]).sync().expect("alloc");
+        type_conversion_ops_module::cast_unsigned_compare_kernel(
+            (&mut output).partition([128]),
+            -2i32,
+            1073741824i32,
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 1.0).abs() < 1e-3),
+            "Expected 1.0 (4294967294 is above 2^30), got {}",
+            host[0]
+        );
+    });
+}
+
+/// 4294967294 divided by 2^30 is 3 with a remainder of 1073741822, and
+/// 4294967294 shifted right by 30 is 3. The signed operations on -2 give
+/// three other numbers.
+#[test]
+fn execute_cast_unsigned_arithmetic() {
+    common::with_test_stack(|| {
+        let mut output = zeros::<f32>(&[128]).sync().expect("alloc");
+        type_conversion_ops_module::cast_unsigned_arithmetic_kernel(
+            (&mut output).partition([128]),
+            -2i32,
+            1073741824u32,
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 3.0).abs() < 1e-3),
+            "Expected 3.0 (a division, a remainder and a shift), got {}",
+            host[0]
         );
     });
 }

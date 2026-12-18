@@ -117,6 +117,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Update the optional `cuda-tile-rs` bindings and `cuda-tile-translate` build
   from CUDA Tile IR 13.2 to the public 13.5 release, including SIMT preview
   support and translator round-trip tests.
+- Give a value cast with `as u32` or `as u64` the unsigned type. It kept its
+  signed type, so a division, a remainder, a right shift and a comparison of
+  two such values were signed, and one beside a `u32` value was rejected with
+  "requires operands of the same type".
 - A kernel's in-memory cache key no longer holds the tile-library list as
   written, only the digest of the resolved, de-duplicated libraries. A launch
   that names a default library again, or names a library through another

@@ -4209,6 +4209,19 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             src_expr.bounds = None;
                         }
                     }
+                    // Give the value the type that the cast names. Tile IR
+                    // has one type for the signed and the unsigned integer
+                    // of a width, so the cast emits no operation. The type
+                    // of the operands selects the signed or the unsigned
+                    // form of a division, a shift and a comparison. A
+                    // binary operation requires operands of the same type.
+                    if matches!(dst_elem_ty.as_str(), "u32" | "u64") {
+                        if let Some(dst_ty) =
+                            self.compile_type(&cast_expr.ty, generic_vars, &HashMap::new())?
+                        {
+                            src_expr.ty = dst_ty;
+                        }
+                    }
                     Ok(Some(src_expr))
                 }
                 Expr::Lit(lit_expr) => {

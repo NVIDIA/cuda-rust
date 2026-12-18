@@ -2434,6 +2434,43 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             "failed to compile range end expression",
                         );
                     };
+                    // `start..=end` includes `end`, so the upper bound of
+                    // the loop is `end + 1`. Known limit: if `end` is the
+                    // maximum value of its type, `end + 1` wraps and the
+                    // loop does not run.
+                    let end_val = if matches!(range_expr.limits, syn::RangeLimits::Closed(_)) {
+                        // The `1` has the type of `end`. A value from
+                        // `tile_to_scalar` keeps the type instance of its
+                        // tile, and a constant needs the type instance of a
+                        // scalar. In that case, compile the type from the
+                        // Rust type of `end`.
+                        let one_ty = match &end_val.ty.type_instance {
+                            TypeInstance::ElementType(_) => end_val.ty.clone(),
+                            _ => self
+                                .compile_type(&end_val.ty.rust_ty, generic_vars, &HashMap::new())?
+                                .unwrap_or_else(|| end_val.ty.clone()),
+                        };
+                        let one = self.compile_constant_from_exact_bounds(
+                            module,
+                            block_id,
+                            Bounds::exact(1),
+                            one_ty,
+                            &end_expr.span(),
+                        )?;
+                        self.compile_binary_op_from_values(
+                            module,
+                            block_id,
+                            end_val,
+                            one,
+                            &TileBinaryOp::Add,
+                            generic_vars,
+                            ctx,
+                            None,
+                            &end_expr.span(),
+                        )?
+                    } else {
+                        end_val
+                    };
                     let iterand_lower_const = start_val.bounds;
                     let iterand_upper_const = end_val.bounds;
                     let lower_bound = start_val.value.unwrap();

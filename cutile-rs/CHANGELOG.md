@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   step differ in type: a range of `i64`, `u64`, or an 8- or 16-bit integer.
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
+- Run a `for` loop over `start..=end` through `end`. The range was compiled as
+  `start..end`, so the loop stopped one round early.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.

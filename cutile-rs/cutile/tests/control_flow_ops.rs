@@ -64,6 +64,37 @@ mod control_flow_ops_module {
         output.store(val);
     }
 
+    /// Adds one in each round of two loops over inclusive ranges. The loops
+    /// run `last + 1` rounds and four rounds.
+    #[cutile::entry()]
+    fn inclusive_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, last: i32) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 0i32..=last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        for _i in 1i32..=4i32 {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number in `0..=last`. `last` is the largest element
+    /// of `output`, read from a tile as a scalar.
+    #[cutile::entry()]
+    fn inclusive_range_from_tile_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i32, S>) {
+        let held: Tile<i32, S> = load_tile_mut(output);
+        let largest: Tile<i32, { [] }> = reduce_max(held, 0i32);
+        let last: i32 = tile_to_scalar(largest);
+        let mut acc: Tile<i32, S> = constant(0i32, output.shape());
+        for _i in 0i32..=last {
+            let ones: Tile<i32, S> = constant(1i32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn while_loop_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
         // Test while loop
@@ -446,6 +477,98 @@ fn compile_while_loop_test() {
         assert!(has_break, "Expected break operation for while loop exit");
 
         println!("\n✓ while loop compiled to cuda_tile.loop with break!");
+    });
+}
+
+/// A `for` over `start..=end` includes `end`. The upper bound of the Tile
+/// IR loop is `end + 1`, which is a constant if `end` is a constant.
+#[test]
+fn compile_inclusive_range_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "inclusive_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== INCLUSIVE RANGE TEST MLIR ===\n{}", module_op_str);
+
+        let sum = module_op_str
+            .lines()
+            .find(|line| line.contains(" = addi "))
+            .expect("Expected `last + 1` in MLIR output");
+        let upper = sum.trim().split(' ').next().unwrap();
+        assert!(
+            module_op_str.contains(&format!(" to {upper}, step ")),
+            "Expected the first loop to run up to `last + 1`"
+        );
+        assert!(
+            module_op_str.contains("constant <i32: 5> : tile<i32>"),
+            "Expected the second loop to run up to 5"
+        );
+    });
+}
+
+/// The loops of `inclusive_range_test_kernel` run `last + 1` and four times.
+#[test]
+fn execute_inclusive_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::inclusive_range_test_kernel((&mut output).partition([128]), 2i32)
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 7.0).abs() < 1e-3),
+            "Expected 7.0 (three rounds and four), got {}",
+            host[0]
+        );
+    });
+}
+
+/// The end of a `for` over `start..=end` can be a scalar from
+/// `tile_to_scalar`. The upper bound of the Tile IR loop is `end + 1`.
+#[test]
+fn compile_inclusive_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "inclusive_range_from_tile_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!(
+            "\n=== INCLUSIVE RANGE FROM TILE TEST MLIR ===\n{}",
+            module_op_str
+        );
+
+        let sum = module_op_str
+            .lines()
+            .find(|line| line.contains(" = addi "))
+            .expect("Expected `last + 1` in MLIR output");
+        let upper = sum.trim().split(' ').next().unwrap();
+        assert!(
+            module_op_str.contains(&format!(" to {upper}, step ")),
+            "Expected the loop to run up to `last + 1`"
+        );
+    });
+}
+
+/// The loop of `inclusive_range_from_tile_test_kernel` runs `last + 1`
+/// times.
+#[test]
+fn execute_inclusive_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::full(2i32, &[128]).sync().expect("alloc");
+        control_flow_ops_module::inclusive_range_from_tile_test_kernel(
+            (&mut output).partition([128]),
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<i32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| *x == 3),
+            "Expected 3 (three rounds), got {}",
+            host[0]
+        );
     });
 }
 

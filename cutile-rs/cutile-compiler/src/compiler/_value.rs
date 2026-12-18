@@ -637,6 +637,18 @@ impl TileRustValue {
     }
 }
 
+/// The innermost source loop that encloses a block.
+#[derive(Debug, Clone)]
+pub(crate) struct InnermostLoop {
+    /// The Tile IR loop op the loop lowers to. Decides whether a `break` is
+    /// representable (only inside `cuda_tile.loop`).
+    pub(crate) kind: LoopKind,
+    /// The label of the loop, if the loop has a label. A Tile IR `break` or
+    /// `continue` applies to the loop that contains it, so the compiler
+    /// rejects a `break` or `continue` with the label of a different loop.
+    pub(crate) label: Option<String>,
+}
+
 /// Variable scope and control-flow state for a compilation block.
 #[derive(Debug, Clone)]
 pub struct CompilerContext {
@@ -668,10 +680,9 @@ pub struct CompilerContext {
     pub(crate) kernel_entry: bool,
     /// Return is prohibited under any `for`, including an inner `loop`.
     pub(crate) inside_for: bool,
-    /// The Tile IR loop op of the innermost enclosing source loop, if any.
-    /// Inherited by nested blocks; decides whether a `break` is
-    /// representable (only inside `cuda_tile.loop`).
-    pub(crate) innermost_loop: Option<LoopKind>,
+    /// The innermost enclosing source loop, if any. Inherited by nested
+    /// blocks.
+    pub(crate) innermost_loop: Option<InnermostLoop>,
 }
 
 impl CompilerContext {
@@ -690,6 +701,20 @@ impl CompilerContext {
             inside_for: false,
             innermost_loop: None,
         }
+    }
+
+    /// Sets the innermost enclosing loop to a loop with the kind `kind` and
+    /// the label `label`. Call this on the context of the loop body.
+    pub(crate) fn enter_loop(&mut self, kind: LoopKind, label: &Option<syn::Label>) {
+        self.innermost_loop = Some(InnermostLoop {
+            kind,
+            label: label.as_ref().map(|label| label.name.ident.to_string()),
+        });
+    }
+
+    /// The Tile IR loop op of the innermost enclosing source loop, if any.
+    pub(crate) fn loop_kind(&self) -> Option<LoopKind> {
+        self.innermost_loop.as_ref().map(|innermost| innermost.kind)
     }
 
     pub fn var_keys(&self) -> Vec<String> {
@@ -722,7 +747,7 @@ impl CompilerContext {
             fn_body: false,
             kernel_entry: self.kernel_entry,
             inside_for: self.inside_for,
-            innermost_loop: self.innermost_loop,
+            innermost_loop: self.innermost_loop.clone(),
         })
     }
 

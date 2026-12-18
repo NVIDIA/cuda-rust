@@ -108,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.
+- Reject `break` and `continue` with the label of an outer loop. The label was
+  ignored, so `break 'outer` left only the inner loop and `continue 'outer`
+  continued it.
 - Update the optional `cuda-tile-rs` bindings and `cuda-tile-translate` build
   from CUDA Tile IR 13.2 to the public 13.5 release, including SIMT preview
   support and translator round-trip tests.

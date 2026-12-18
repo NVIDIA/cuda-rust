@@ -50,6 +50,60 @@ mod control_flow_ops_module {
         output.store(sum);
     }
 
+    /// Doubles the tile twice. The `continue` and the `break` have the
+    /// label of their own loop.
+    #[cutile::entry()]
+    fn labeled_exit_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                continue 'rounds;
+            }
+            break 'rounds;
+        }
+        output.store(sum);
+    }
+
+    /// The `break` has the label of the outer loop. The compiler rejects it.
+    #[cutile::entry()]
+    fn outer_break_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: loop {
+            loop {
+                sum = sum + sum;
+                i = i + 1i32;
+                if i >= 2i32 {
+                    break 'rounds;
+                }
+            }
+        }
+        output.store(sum);
+    }
+
+    /// The `continue` has the label of the outer loop. The compiler rejects
+    /// it.
+    #[cutile::entry()]
+    fn outer_continue_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: while i < 4i32 {
+            i = i + 1i32;
+            let mut j: i32 = 0;
+            while j < 4i32 {
+                j = j + 1i32;
+                if j >= 2i32 {
+                    continue 'rounds;
+                }
+                sum = sum + sum;
+            }
+        }
+        output.store(sum);
+    }
+
     #[cutile::entry()]
     fn if_return_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>, conditional: bool) {
         let mut val: Tile<i64, S> = output.load();
@@ -496,6 +550,51 @@ fn execute_break_test() {
             "Expected all elements to be 4.0, got: {:?}",
             result
         );
+    });
+}
+
+/// The compiler accepts a `break` or `continue` with the label of its own
+/// loop. The compiler rejects a `break` or `continue` with the label of an
+/// outer loop, because a Tile IR `break` or `continue` applies only to the
+/// loop that contains it.
+#[test]
+fn compile_labeled_exit_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "labeled_exit_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== LABELED EXIT TEST MLIR ===\n{}", module_op_str);
+        assert!(
+            module_op_str.contains("break") && module_op_str.contains("continue"),
+            "Expected break and continue in MLIR output"
+        );
+
+        for (kernel, exit) in [
+            ("outer_break_test_kernel", "break"),
+            ("outer_continue_test_kernel", "continue"),
+        ] {
+            let error = common::compile_to_ir(
+                __module_ast_self,
+                "control_flow_ops_module",
+                kernel,
+                &[128.to_string()],
+                &[("output", &[1])],
+                &[],
+                &[],
+                None,
+                &CompileOptions::default(),
+            )
+            .expect_err("Expected the label of an outer loop to be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "`{exit} 'rounds` names a loop that is not the innermost one"
+                )),
+                "Unexpected error for {kernel}: {message}"
+            );
+        }
     });
 }
 

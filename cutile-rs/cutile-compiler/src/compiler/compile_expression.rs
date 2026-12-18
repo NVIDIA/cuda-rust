@@ -1793,7 +1793,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         self.join_ffi_token_into_views(module, loop_block_id, &mut for_variables, &for_expr.span());
         for_variables.carry_vars = Some(loop_carry_vars.clone());
         for_variables.default_terminator = Some(BlockTerminator::Continue);
-        for_variables.innermost_loop = Some(LoopKind::For);
+        for_variables.enter_loop(LoopKind::For, &for_expr.label);
         for_variables.inside_for = true;
         // Persistent tile-id loop: the step is the physical grid size, so
         // induction-substitution hoisting stays off (unit_step = false), but
@@ -2270,7 +2270,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
         for_variables.carry_vars = Some(loop_carry_vars.clone());
         for_variables.default_terminator = Some(BlockTerminator::Continue);
-        for_variables.innermost_loop = Some(LoopKind::For);
+        for_variables.enter_loop(LoopKind::For, &for_expr.label);
         for_variables.inside_for = true;
 
         self.compile_block(
@@ -2764,7 +2764,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     }
                     for_variables.carry_vars = Some(loop_carry_vars.clone());
                     for_variables.default_terminator = Some(BlockTerminator::Continue);
-                    for_variables.innermost_loop = Some(LoopKind::For);
+                    for_variables.enter_loop(LoopKind::For, &for_expr.label);
                     for_variables.inside_for = true;
                     // `return` inside the body is rejected by `compile_block`
                     // (it cannot be lowered); `break` too, since `cuda_tile.for`
@@ -2844,7 +2844,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     );
                     loop_variables.carry_vars = Some(loop_carry_vars.clone());
                     loop_variables.default_terminator = Some(BlockTerminator::Continue);
-                    loop_variables.innermost_loop = Some(LoopKind::Loop);
+                    loop_variables.enter_loop(LoopKind::Loop, &while_expr.label);
 
                     // Evaluate condition
                     let Some(TileRustValue {
@@ -2962,7 +2962,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     );
                     loop_variables.carry_vars = Some(loop_carry_vars.clone());
                     loop_variables.default_terminator = Some(BlockTerminator::Continue);
-                    loop_variables.innermost_loop = Some(LoopKind::Loop);
+                    loop_variables.enter_loop(LoopKind::Loop, &loop_expr.label);
 
                     // Execute loop body (must contain break to exit)
                     // The body should handle its own terminator (break/continue)

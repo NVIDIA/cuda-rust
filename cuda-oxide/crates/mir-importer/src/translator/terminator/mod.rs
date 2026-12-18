@@ -299,10 +299,14 @@ fn translate_return(
                 .deref(ctx)
                 .downcast_ref::<dialect_mir::types::MirTupleType>()
                 .is_some_and(|tuple| tuple.get_types().is_empty());
-            if types::is_zst_type(ctx, return_ty) && !is_unit {
+            let is_zero_sized =
+                types::is_zst_type(ctx, return_ty) || types::is_zero_sized_enum(ctx, return_ty);
+            if is_zero_sized && !is_unit {
                 // Non-unit ZST returns still need a MIR-level value so the
                 // `mir.return` verifier agrees with the function signature.
                 // LLVM lowering erases the value and emits a void return.
+                // A single-variant, field-less enum (`enum E { V }`) is one of
+                // these: it has no slot either (#1890).
                 let undef = dialect_mir::ops::MirUndefOp::new(ctx, return_ty).get_operation();
                 undef.deref_mut(ctx).set_loc(loc.clone());
                 if let Some(prev) = prev_op {

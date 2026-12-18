@@ -4110,11 +4110,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                 }
                                 Lit::Int(int_lit) => {
                                     let str = format!("-{}", int_lit.base10_digits());
-                                    let val = -int_lit
-                                        .base10_parse::<i32>()
-                                        .unwrap_or_else(|_| panic!("Failed to parse literal {str}"))
-                                        as i64;
-                                    (str, Some(Bounds::exact(val)))
+                                    let bounds = int_literal_bounds(&str);
+                                    (str, bounds)
                                 }
                                 _ => {
                                     return self.jit_error_result(
@@ -4250,11 +4247,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         Lit::Float(float_lit) => (float_lit.base10_digits().to_string(), None),
                         Lit::Int(int_lit) => {
                             let str = int_lit.base10_digits().to_string();
-                            let val = int_lit
-                                .base10_parse::<i32>()
-                                .unwrap_or_else(|_| panic!("Failed to parse literal {str}"))
-                                as i64;
-                            (str, Some(Bounds::exact(val)))
+                            let bounds = int_literal_bounds(&str);
+                            (str, bounds)
                         }
                         Lit::Bool(bool_lit) => (
                             format!("{}", bool_lit.value as i32),
@@ -4435,7 +4429,15 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                 "index must be a compile-time constant with exact bounds",
                             );
                         }
-                        index_bounds.start as i32
+                        // An index that does not fit an `i32` is out of
+                        // bounds. Do not truncate it.
+                        let Ok(idx) = i32::try_from(index_bounds.start) else {
+                            return self.jit_error_result(
+                                &index_expr.index.span(),
+                                &format!("index {} is out of bounds", index_bounds.start),
+                            );
+                        };
+                        idx
                     };
                     if idx < 0 {
                         return self.jit_error_result(
@@ -4561,6 +4563,14 @@ pub(crate) fn splat_dense_elements(
         shape: vec![],
         data,
     })
+}
+
+/// Returns the exact bounds of the integer literal `text` (decimal digits
+/// with an optional leading `-`). Returns `None` if the value does not fit
+/// an `i64`, such as a `u64` above `i64::MAX`. The constant still holds all
+/// bits of the value.
+fn int_literal_bounds(text: &str) -> Option<Bounds<i64>> {
+    text.parse::<i64>().ok().map(Bounds::exact)
 }
 
 /// Returns the low `width` bytes of the integer in `lit_string`, least

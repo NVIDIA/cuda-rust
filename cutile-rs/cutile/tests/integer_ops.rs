@@ -94,6 +94,46 @@ mod integer_ops_module {
         let mids: Tile<u8, S> = constant(150u8, output.shape());
         output.store(x + highs - mids);
     }
+
+    /// Adds `i64` literals that do not fit an `i32`.
+    #[cutile::entry()]
+    fn wide_literal_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
+        let x: Tile<i64, S> = load_tile_mut(output);
+        let big: i64 = 5000000000i64;
+        let least: i64 = -9223372036854775808i64;
+        let bigs: Tile<i64, S> = broadcast_scalar(big, output.shape());
+        let leasts: Tile<i64, S> = broadcast_scalar(least, output.shape());
+        output.store(x + bigs + leasts);
+    }
+
+    /// Adds `u32` literals above `i32::MAX`.
+    #[cutile::entry()]
+    fn wide_unsigned_literal_kernel<const S: [i32; 1]>(output: &mut Tensor<u32, S>) {
+        let x: Tile<u32, S> = load_tile_mut(output);
+        let high: u32 = 3000000000u32;
+        let all: u32 = 0xFFFF_FFFFu32;
+        let highs: Tile<u32, S> = broadcast_scalar(high, output.shape());
+        let alls: Tile<u32, S> = broadcast_scalar(all, output.shape());
+        output.store(x + highs + alls);
+    }
+
+    /// Adds `i32::MIN`. Its digits without the sign do not fit an `i32`.
+    #[cutile::entry()]
+    fn least_literal_kernel<const S: [i32; 1]>(output: &mut Tensor<i32, S>) {
+        let x: Tile<i32, S> = load_tile_mut(output);
+        let least: i32 = -2147483648i32;
+        let leasts: Tile<i32, S> = broadcast_scalar(least, output.shape());
+        output.store(x + leasts);
+    }
+
+    /// Reads the shape at an index that does not fit an `i32`.
+    #[cutile::entry()]
+    fn wide_index_kernel<const S: [i32; 1]>(output: &mut Tensor<i32, S>) {
+        let x: Tile<i32, S> = load_tile_mut(output);
+        let dim: i32 = output.shape()[4294967296];
+        let dims: Tile<i32, S> = broadcast_scalar(dim, output.shape());
+        output.store(x + dims);
+    }
 }
 
 use integer_ops_module::__module_ast_self;
@@ -300,6 +340,77 @@ fn compile_high_unsigned_literal() {
         assert!(
             !module_op_str.contains("i8: 0>"),
             "Expected no literal to be stored as zero"
+        );
+    });
+}
+
+/// An integer literal that does not fit an `i32` compiles to a constant
+/// with the type and the value of the literal. Tile IR prints a `u32` as
+/// the `i32` with the same bits.
+#[test]
+fn compile_wide_literal() {
+    common::with_test_stack(|| {
+        let wide = compile_ir(
+            "wide_literal_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== WIDE LITERAL MLIR ===\n{}", wide);
+        for constant in [
+            "constant <i64: 5000000000> : tile<i64>",
+            "constant <i64: -9223372036854775808> : tile<i64>",
+        ] {
+            assert!(wide.contains(constant), "Expected `{constant}`");
+        }
+
+        let unsigned = compile_ir(
+            "wide_unsigned_literal_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== WIDE UNSIGNED LITERAL MLIR ===\n{}", unsigned);
+        for constant in [
+            "constant <i32: -1294967296> : tile<i32>",
+            "constant <i32: -1> : tile<i32>",
+        ] {
+            assert!(unsigned.contains(constant), "Expected `{constant}`");
+        }
+
+        let least = compile_ir(
+            "least_literal_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== LEAST LITERAL MLIR ===\n{}", least);
+        assert!(
+            least.contains("constant <i32: -2147483648> : tile<i32>"),
+            "Expected the least `i32` as a constant"
+        );
+    });
+}
+
+/// The compiler reports a constant index that does not fit an `i32` as out
+/// of bounds. The low 32 bits of the index are zero, and the compiler must
+/// not use them as index 0.
+#[test]
+fn compile_wide_index_literal() {
+    common::with_test_stack(|| {
+        let error = common::compile_to_ir(
+            __module_ast_self,
+            "integer_ops_module",
+            "wide_index_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+            &[],
+            &[],
+            None,
+            &CompileOptions::default(),
+        )
+        .expect_err("Expected the index to be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("index 4294967296 is out of bounds"),
+            "Unexpected error: {message}"
         );
     });
 }

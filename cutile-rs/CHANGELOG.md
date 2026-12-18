@@ -100,6 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Store an unsigned integer literal above the largest value of the signed type
   of its width (`200u8`, `constant(150u8, shape)`). Such a literal was stored
   as zero.
+- Compile an integer literal that an `i32` does not hold (`5000000000i64`,
+  `3000000000u32`, `0xFFFF_FFFFu32`, `-2147483648i32`). The compiler panicked
+  with "Failed to parse literal".
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON
   validation and stack overflow on untrusted input.
 

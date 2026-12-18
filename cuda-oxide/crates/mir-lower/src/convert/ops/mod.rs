@@ -21,6 +21,7 @@
 //! | [`control_flow`] | Return, goto, branch, assert        | Block terminators           |
 //! | [`float_math`]   | Float math intrinsic placeholders   | LLVM and libdevice lowering |
 //! | [`memory`]       | Load, store, ref, ptr_offset        | Memory access operations    |
+//! | [`wide_int_float`] | 128-bit int <-> float casts       | Expanded without libcalls   |
 //!
 //! # Common Patterns
 //!
@@ -40,6 +41,7 @@ pub mod constants;
 pub mod control_flow;
 pub mod float_math;
 pub mod memory;
+pub mod wide_int_float;
 
 #[cfg(test)]
 pub(crate) mod test_util;

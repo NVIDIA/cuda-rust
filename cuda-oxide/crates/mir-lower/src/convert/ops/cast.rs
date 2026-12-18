@@ -17,8 +17,8 @@
 //! | IntToInt (wider, unsigned)     | `zext`                                                 |
 //! | IntToInt (narrower)            | `trunc`                                                |
 //! | IntToInt (same width)          | `bitcast`                                              |
-//! | IntToFloat                     | `sitofp` or `uitofp`                                   |
-//! | FloatToInt                     | `llvm.fptosi.sat` / `llvm.fptoui.sat` (Rust semantics) |
+//! | IntToFloat                     | `sitofp` or `uitofp`; 128-bit: `wide_int_float`        |
+//! | FloatToInt                     | `llvm.fpto[su]i.sat` (Rust semantics); 128-bit: `wide_int_float` |
 //! | FloatToFloat                   | `fpext` or `fptrunc`                                   |
 //! | PtrToPtr / FnPtrToPtr          | `emit_pointer_cast` (see below)                        |
 //! | PointerCoercionUnsize          | `emit_unsize_cast` → `emit_pointer_cast` (see below)   |
@@ -290,7 +290,7 @@ fn convert_int_to_int(
 /// Integer → float: signed or unsigned conversion.
 fn convert_int_to_float(
     ctx: &mut Context,
-    _rewriter: &mut DialectConversionRewriter,
+    rewriter: &mut DialectConversionRewriter,
     op: Ptr<Operation>,
     val: pliron::value::Value,
     val_ty: pliron::r#type::TypeHandle,
@@ -318,10 +318,16 @@ fn convert_int_to_float(
                 "IntToFloat: operand type is not an integer"
             )
         })?;
+    if int_width == super::wide_int_float::WIDE_INT_BITS {
+        // No device library provides `__floattidf` and friends; expand inline.
+        return super::wide_int_float::emit_wide_int_to_float(
+            ctx, rewriter, op, val, is_signed, llvm_ty,
+        );
+    }
     if int_width > 64 {
         return pliron::input_err!(
             op.deref(ctx).loc(),
-            "IntToFloat: integer source widths wider than 64 bits are not yet supported on the device"
+            "IntToFloat: {int_width}-bit integer sources are not supported on the device"
         );
     }
 
@@ -374,10 +380,16 @@ fn convert_float_to_int(
                 "FloatToInt: result type is not an integer"
             )
         })?;
+    if int_width == super::wide_int_float::WIDE_INT_BITS {
+        // `llvm.fpto[su]i.sat.i128` needs a libcall on the device; expand inline.
+        return super::wide_int_float::emit_float_to_wide_int(
+            ctx, rewriter, op, val, val_ty, is_signed,
+        );
+    }
     if int_width > 64 {
         return pliron::input_err!(
             op.deref(ctx).loc(),
-            "FloatToInt: integer destinations wider than 64 bits are not yet supported on the device"
+            "FloatToInt: {int_width}-bit integer destinations are not supported on the device"
         );
     }
 
@@ -1159,7 +1171,7 @@ fn convert_float_to_float(
 }
 
 /// Return the IEEE bit width of a lowered floating-point type, or error if non-float.
-fn float_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Result<usize> {
+pub(crate) fn float_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Result<usize> {
     let ty_ref = ty.deref(ctx);
     let Some(float_ty) = type_cast::<dyn FloatTypeInterface>(&*ty_ref) else {
         return pliron::input_err_noloc!("expected floating-point type");
@@ -1870,36 +1882,75 @@ mod tests {
         assert_cast_lowered_to::<llvm::SIToFPOp>(&ctx, module_ptr, "llvm.sitofp");
     }
 
+    /// Check that a 128-bit int <-> float cast was expanded inline: no
+    /// conversion instruction on a 128-bit operand or result is left for the
+    /// backend to turn into a compiler-builtins call, and the only call is
+    /// `llvm.ctlz.i64` (present exactly when `expect_ctlz`).
+    fn assert_wide_cast_expanded_inline(
+        ctx: &Context,
+        module_ptr: Ptr<Operation>,
+        description: &str,
+        expect_ctlz: bool,
+    ) {
+        let blocks = kernel_blocks(ctx, module_ptr);
+        assert_eq!(
+            count_ops::<mir::MirCastOp>(ctx, &blocks),
+            0,
+            "{description}: mir.cast must be replaced during lowering"
+        );
+        let width_of = |ty: TypeHandle| {
+            ty.deref(ctx)
+                .downcast_ref::<IntegerType>()
+                .map(|int| int.width())
+        };
+        for conv in find_all::<llvm::UIToFPOp>(ctx, &blocks) {
+            let opd = conv.get_operation().deref(ctx).get_operand(0);
+            assert_eq!(
+                width_of(opd.get_type(ctx)),
+                Some(64),
+                "{description}: uitofp must only see the 64-bit halves"
+            );
+        }
+        assert!(
+            find_all::<llvm::SIToFPOp>(ctx, &blocks).is_empty(),
+            "{description}: sitofp on i128 needs __floattixf on the device"
+        );
+        assert!(
+            find_all::<llvm::FPToSIOp>(ctx, &blocks).is_empty()
+                && find_all::<llvm::FPToUIOp>(ctx, &blocks).is_empty(),
+            "{description}: fpto[su]i to i128 needs __fix*ti on the device"
+        );
+        let callees: Vec<String> = find_all::<llvm::CallOp>(ctx, &blocks)
+            .iter()
+            .map(|call| match call.callee(ctx) {
+                CallOpCallable::Direct(callee) => callee.to_string(),
+                CallOpCallable::Indirect(_) => "<indirect>".to_string(),
+            })
+            .collect();
+        let expected: &[&str] = if expect_ctlz { &["llvm_ctlz_i64"] } else { &[] };
+        assert_eq!(callees, expected, "{description}: unexpected calls");
+    }
+
     #[test]
-    fn int_to_float_rejects_integer_source_wider_than_64_bits() {
+    fn int_to_float_i128_to_f64_expands_inline() {
         let mut ctx = make_ctx();
         let i128_ty = int_ty(&mut ctx, 128, Signedness::Signed);
         let f64_ty: TypeHandle = FP64Type::get(&ctx).into();
 
-        let module = build_single_cast(&mut ctx, i128_ty, f64_ty, MirCastKindAttr::IntToFloat);
-        let error = crate::lower_mir_to_llvm(&mut ctx, module).expect_err(
-            "i128 -> f64 cast must be rejected before an unsupported soft-float helper is emitted",
-        );
-        assert!(
-            error.to_string().contains("wider than 64 bits"),
-            "unexpected diagnostic: {error}"
-        );
+        let module_ptr = lower_single_cast(&mut ctx, i128_ty, f64_ty, MirCastKindAttr::IntToFloat);
+
+        assert_wide_cast_expanded_inline(&ctx, module_ptr, "i128 -> f64", true);
     }
 
     #[test]
-    fn int_to_float_rejects_unsigned_integer_source_wider_than_64_bits() {
+    fn int_to_float_u128_to_f32_expands_inline() {
         let mut ctx = make_ctx();
         let u128_ty = int_ty(&mut ctx, 128, Signedness::Unsigned);
-        let f64_ty: TypeHandle = FP64Type::get(&ctx).into();
+        let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
 
-        let module = build_single_cast(&mut ctx, u128_ty, f64_ty, MirCastKindAttr::IntToFloat);
-        let error = crate::lower_mir_to_llvm(&mut ctx, module).expect_err(
-            "u128 -> f64 cast must be rejected before an unsupported soft-float helper is emitted",
-        );
-        assert!(
-            error.to_string().contains("wider than 64 bits"),
-            "unexpected diagnostic: {error}"
-        );
+        let module_ptr = lower_single_cast(&mut ctx, u128_ty, f32_ty, MirCastKindAttr::IntToFloat);
+
+        assert_wide_cast_expanded_inline(&ctx, module_ptr, "u128 -> f32", true);
     }
 
     #[test]
@@ -1920,35 +1971,25 @@ mod tests {
     }
 
     #[test]
-    fn float_to_int_rejects_integer_destination_wider_than_64_bits() {
+    fn float_to_int_f64_to_i128_expands_inline() {
         let mut ctx = make_ctx();
         let f64_ty: TypeHandle = FP64Type::get(&ctx).into();
         let i128_ty = int_ty(&mut ctx, 128, Signedness::Signed);
 
-        let module = build_single_cast(&mut ctx, f64_ty, i128_ty, MirCastKindAttr::FloatToInt);
-        let error = crate::lower_mir_to_llvm(&mut ctx, module).expect_err(
-            "f64 -> i128 saturating cast must be rejected before an unsupported intrinsic is emitted",
-        );
-        assert!(
-            error.to_string().contains("wider than 64 bits"),
-            "unexpected diagnostic: {error}"
-        );
+        let module_ptr = lower_single_cast(&mut ctx, f64_ty, i128_ty, MirCastKindAttr::FloatToInt);
+
+        assert_wide_cast_expanded_inline(&ctx, module_ptr, "f64 -> i128", false);
     }
 
     #[test]
-    fn float_to_int_rejects_unsigned_integer_destination_wider_than_64_bits() {
+    fn float_to_int_f32_to_u128_expands_inline() {
         let mut ctx = make_ctx();
-        let f64_ty: TypeHandle = FP64Type::get(&ctx).into();
+        let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
         let u128_ty = int_ty(&mut ctx, 128, Signedness::Unsigned);
 
-        let module = build_single_cast(&mut ctx, f64_ty, u128_ty, MirCastKindAttr::FloatToInt);
-        let error = crate::lower_mir_to_llvm(&mut ctx, module).expect_err(
-            "f64 -> u128 saturating cast must be rejected before an unsupported intrinsic is emitted",
-        );
-        assert!(
-            error.to_string().contains("wider than 64 bits"),
-            "unexpected diagnostic: {error}"
-        );
+        let module_ptr = lower_single_cast(&mut ctx, f32_ty, u128_ty, MirCastKindAttr::FloatToInt);
+
+        assert_wide_cast_expanded_inline(&ctx, module_ptr, "f32 -> u128", false);
     }
 
     #[test]

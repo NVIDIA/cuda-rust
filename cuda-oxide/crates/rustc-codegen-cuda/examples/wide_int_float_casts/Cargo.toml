@@ -1,0 +1,24 @@
+[package]
+name = "wide_int_float_casts"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Standalone crate, not part of the parent workspace.
+[workspace]
+
+# 128-bit integer <-> float casts (`i128 as f64`, `f32 as u128`, ...). On CPU
+# targets these become compiler-builtins calls (`__floattidf`, `__fixsfti`);
+# the device has no such library, so mir-lower expands them inline. The
+# kernels compare every conversion against the host's `as` on edge cases and
+# pseudo-random inputs.
+#
+# Build with:
+#   cargo oxide run wide_int_float_casts
+
+[dependencies]
+cuda-device = { path = "../../../cuda-device" }
+cuda-host = { path = "../../../cuda-host" }
+# Primitive `f16` is nightly-only, so the shared crate gates its `DeviceCopy`
+# impl behind this feature.
+cuda-core = { path = "../../../../../cuda-core", features = ["f16"] }

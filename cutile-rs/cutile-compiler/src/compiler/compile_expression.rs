@@ -4563,32 +4563,26 @@ pub(crate) fn splat_dense_elements(
     })
 }
 
+/// Returns the low `width` bytes of the integer in `lit_string`, least
+/// significant byte first. A Tile IR integer has no sign: a constant stores
+/// `200u8` and `-56i8` as the same byte. If `lit_string` is not an integer,
+/// the bytes are zero.
+fn int_literal_bytes(lit_string: &str, width: usize) -> Vec<u8> {
+    let value: i128 = lit_string.parse().unwrap_or(0);
+    value.to_le_bytes()[..width].to_vec()
+}
+
 /// Encode a literal value string into bytes for a DenseElements attribute.
 pub fn encode_literal_bytes(lit_string: &str, cuda_tile_ty: &str) -> Vec<u8> {
     use cutile_ir::ir::ScalarType;
     let scalar = super::_type::scalar_from_name(cuda_tile_ty).unwrap_or(ScalarType::I32);
     match scalar {
         ScalarType::I1 => vec![if lit_string != "0" { 0xFF } else { 0x00 }],
-        ScalarType::I4 => {
-            let v: i8 = lit_string.parse().unwrap_or(0);
-            vec![(v as u8) & 0x0F]
-        }
-        ScalarType::I8 => {
-            let v: i8 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I16 => {
-            let v: i16 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I32 => {
-            let v: i32 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I64 => {
-            let v: i64 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
+        ScalarType::I4 => vec![int_literal_bytes(lit_string, 1)[0] & 0x0F],
+        ScalarType::I8 => int_literal_bytes(lit_string, 1),
+        ScalarType::I16 => int_literal_bytes(lit_string, 2),
+        ScalarType::I32 => int_literal_bytes(lit_string, 4),
+        ScalarType::I64 => int_literal_bytes(lit_string, 8),
         ScalarType::F16 => {
             let v = parse_float_or_hex(lit_string);
             half::f16::from_f64(v).to_le_bytes().to_vec()

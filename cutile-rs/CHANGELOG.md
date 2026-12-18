@@ -97,6 +97,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   unsigned counter was assumed to be non-negative as a signed integer.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.
+- Store an unsigned integer literal above the largest value of the signed type
+  of its width (`200u8`, `constant(150u8, shape)`). Such a literal was stored
+  as zero.
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON
   validation and stack overflow on untrusted input.
 

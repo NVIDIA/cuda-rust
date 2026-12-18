@@ -83,6 +83,17 @@ mod integer_ops_module {
         let result: Tile<i64, S> = select(mask, x, y);
         output.store(result);
     }
+
+    /// Adds 200 to each element and subtracts 150. Both literals are above
+    /// 127, which is `i8::MAX`.
+    #[cutile::entry()]
+    fn high_unsigned_literal_kernel<const S: [i32; 1]>(output: &mut Tensor<u8, S>) {
+        let x: Tile<u8, S> = load_tile_mut(output);
+        let high: u8 = 200u8;
+        let highs: Tile<u8, S> = broadcast_scalar(high, output.shape());
+        let mids: Tile<u8, S> = constant(150u8, output.shape());
+        output.store(x + highs - mids);
+    }
 }
 
 use integer_ops_module::__module_ast_self;
@@ -261,6 +272,34 @@ fn compile_cmpi() {
         assert!(
             module_op_str.contains("select"),
             "Expected select consuming the cmpi mask"
+        );
+    });
+}
+
+/// A constant holds the bits of an unsigned literal that is above the
+/// maximum of the signed type of its width. `200u8` is the byte `-56i8`,
+/// and Tile IR prints it as -56.
+#[test]
+fn compile_high_unsigned_literal() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "high_unsigned_literal_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== HIGH UNSIGNED LITERAL MLIR ===\n{}", module_op_str);
+
+        assert!(
+            module_op_str.contains("constant <i8: -56> : tile<i8>"),
+            "Expected the scalar literal `200u8` as the byte -56"
+        );
+        assert!(
+            module_op_str.contains("i8: -106>"),
+            "Expected the tile constant `150u8` as the byte -106"
+        );
+        assert!(
+            !module_op_str.contains("i8: 0>"),
+            "Expected no literal to be stored as zero"
         );
     });
 }

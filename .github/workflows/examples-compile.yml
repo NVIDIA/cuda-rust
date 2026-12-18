@@ -90,13 +90,13 @@ jobs:
       fail-fast: false
       # The baseline lane keeps its existing job name (empty suffix); the newer
       # image is a separate lane. The nvcr.io image has the same digest as Docker
-      # Hub's nvidia/cuda:13.5.0-devel-ubuntu24.04 and no anonymous pull limit.
+      # Hub's nvidia/cuda:13.5.1-devel-ubuntu24.04 and no anonymous pull limit.
       matrix:
         cuda:
           - image: nvidia/cuda:13.3.1-devel-ubuntu24.04
             suffix: ""
-          - image: nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04
-            suffix: " (CUDA 13.5.0)"
+          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
+            suffix: " (CUDA 13.5.1)"
     steps:
       # $/ installs git before checkout. The CUDA image has no git; without
       # it checkout stores a tarball. The same step installs python3 for

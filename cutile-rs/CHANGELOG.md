@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that names a default library again, or names a library through another
   path, used to compile the kernel a second time and load a second module,
   with its own copy of every `Global` (#1749).
+- Give the result of `scalar_to_tile` and `tile_to_scalar` the element type
+  the call names. It kept the operand's type: for an `i32` named a `u32`, a
+  division, a remainder, a right shift and a comparison of two such results
+  were signed, and one beside a `u32` value was rejected. Another named type,
+  such as `f32` for an `i32`, gave Tile IR that the assembler rejects and is
+  now an error at the call.
 
 ## [0.5.0] - 2026-11-04
 

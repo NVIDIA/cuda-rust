@@ -8,12 +8,18 @@
 This is the first automation layer over `rustlantis-smoke`. The smoke example
 stays as the stable CPU/GPU execution harness; this script rewrites only its
 `src/generated_case.rs` file for each seed.
+
+With `--compile-only` it stops before the GPU: it builds the example, then
+assembles the emitted PTX with `ptxas`. That finds the bugs a build can show
+(backend rejections, verifier failures, compiler panics, PTX the assembler
+refuses) on a machine with the CUDA toolkit and no GPU or driver.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import shlex
 import subprocess
@@ -153,6 +159,44 @@ def remove_stale_ptx() -> None:
             path.unlink()
 
 
+RUSTC_ERROR_RE = re.compile(r"^error\[E\d{4}\]")
+
+# The smoke example builds, then creates a CUDA context before it launches
+# anything. On a machine without the driver that is where it stops, after a
+# successful build, so this message means "no GPU here", not a compile error.
+NO_GPU_MARKERS = ("Failed to create CUDA context",)
+
+
+def build_failure(output: str) -> tuple[str, str]:
+    """Classify a failed build by the compiler stage that refused it.
+
+    A rustc error code (`error[E0425]`) means rustc rejected the generated
+    source before cuda-oxide saw it: the adapter wrote invalid Rust, which is
+    a harness gap, not a compiler bug, and is reported as stage `rustc`.
+    Anything else that stops the build is the backend's.
+    """
+    lines = [line.strip() for line in output.splitlines()]
+    for line in lines:
+        if RUSTC_ERROR_RE.match(line):
+            return ("rustc", line)
+    for idx, line in enumerate(lines):
+        if "panicked at" in line:
+            # The panic message is on the line after the location.
+            detail = lines[idx + 1] if idx + 1 < len(lines) else ""
+            return ("backend", f"{line} {detail}".strip())
+    raw = output.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith("error") and "could not compile" not in line:
+            # cuda-oxide prints the generic "invalid input program" first and
+            # the actual cause on the indented line under it; keep both, so
+            # failures can be grouped by cause rather than by that header.
+            detail = raw[idx + 1] if idx + 1 < len(raw) else ""
+            if detail.startswith((" ", "\t")) and detail.strip()[:1] not in ("|", "-", "="):
+                return ("backend", f"{line} {detail.strip()}")
+            return ("backend", line)
+    return ("backend", reason_from_output(output))
+
+
 def classify_run(returncode: int, output: str) -> tuple[str, str, str]:
     if returncode == 0 and (
         "\nMATCH\n" in output or "PASS: CPU/GPU traces match" in output
@@ -160,10 +204,49 @@ def classify_run(returncode: int, output: str) -> tuple[str, str, str]:
         return ("PASS", "run", "CPU/GPU traces matched")
     if "MISMATCH" in output:
         return ("MISMATCH", "run", "CPU/GPU traces differed")
-    return ("COMPILE_FAIL", "backend", reason_from_output(output))
+    if any(marker in output for marker in NO_GPU_MARKERS):
+        return ("NO_GPU", "run", "built, but no CUDA driver or device to run on")
+    stage, reason = build_failure(output)
+    return ("COMPILE_FAIL", stage, reason)
 
 
-def run_seed(seed: int, *, no_build: bool, keep_logs: bool) -> dict[str, object]:
+def ptx_target(ptx: str) -> str | None:
+    match = re.search(r"(?m)^\.target\s+(sm_\w+)", ptx)
+    return match.group(1) if match else None
+
+
+def assemble_ptx() -> tuple[str, str, str, list[str], int, str]:
+    """Assemble the emitted PTX with `ptxas` for the target it declares.
+
+    A build that succeeds can still hand the driver PTX it will refuse at
+    load time, and on a GPU that shows up as a launch failure far from its
+    cause. `ptxas` reports it here, without a device.
+    """
+    ptx_path = SMOKE_EXAMPLE / "rustlantis_smoke.ptx"
+    if not ptx_path.exists():
+        return ("COMPILE_FAIL", "backend", "build succeeded but emitted no PTX", [], 1, "")
+    arch = ptx_target(ptx_path.read_text())
+    if arch is None:
+        return ("COMPILE_FAIL", "ptxas", "PTX declares no .target", [], 1, "")
+    cmd = ["ptxas", f"-arch={arch}", str(ptx_path), "-o", "/dev/null"]
+    try:
+        result = run(cmd, cwd=SMOKE_EXAMPLE)
+    except FileNotFoundError:
+        return ("NO_PTXAS", "ptxas", "ptxas not on PATH; PTX left unchecked", cmd, 0, "")
+    if result.returncode != 0:
+        return ("COMPILE_FAIL", "ptxas", reason_from_output(result.stdout), cmd, result.returncode, result.stdout)
+    return ("PASS", "ptxas", f"built and assembled for {arch}", cmd, 0, result.stdout)
+
+
+def run_seed(
+    seed: int,
+    *,
+    no_build: bool,
+    keep_logs: bool,
+    compile_only: bool = False,
+    profile: str = "tiny",
+    whole_program: bool = False,
+) -> dict[str, object]:
     generator_cmd = [
         sys.executable,
         str(MIR_GENERATOR),
@@ -171,9 +254,13 @@ def run_seed(seed: int, *, no_build: bool, keep_logs: bool) -> dict[str, object]
         str(seed),
         "--output",
         str(GENERATED_CASE),
+        "--profile",
+        profile,
     ]
     if no_build:
         generator_cmd.append("--no-build")
+    if whole_program:
+        generator_cmd.append("--whole-program")
 
     generated = run(generator_cmd, cwd=ROOT)
     if generated.returncode != 0:
@@ -209,9 +296,22 @@ def run_seed(seed: int, *, no_build: bool, keep_logs: bool) -> dict[str, object]
     # trace difference says nothing about a miscompile, and it would mask the
     # differences that do. Contraction is worth fuzzing on its own terms, as
     # a comparison against a contracted reference.
-    run_cmd = ["cargo", "oxide", "run", "--no-fmad", "rustlantis-smoke"]
+    verb = "build" if compile_only else "run"
+    run_cmd = ["cargo", "oxide", verb, "--no-fmad", "rustlantis-smoke"]
     result = run(run_cmd, cwd=ROOT)
-    status, stage, reason = classify_run(result.returncode, result.stdout)
+    output = result.stdout
+    returncode = result.returncode
+    if compile_only:
+        if returncode == 0:
+            status, stage, reason, ptxas_cmd, ptxas_rc, ptxas_out = assemble_ptx()
+            if status != "PASS":
+                run_cmd, returncode = ptxas_cmd or run_cmd, ptxas_rc
+                output = f"{output.rstrip()}\n\n=== ptxas ===\n{ptxas_out}"
+        else:
+            stage, reason = build_failure(output)
+            status = "COMPILE_FAIL"
+    else:
+        status, stage, reason = classify_run(returncode, output)
 
     if status == "PASS":
         print(f"seed {seed}: PASS")
@@ -223,8 +323,8 @@ def run_seed(seed: int, *, no_build: bool, keep_logs: bool) -> dict[str, object]
                 stage=stage,
                 reason=reason,
                 command=run_cmd,
-                returncode=result.returncode,
-                output=result.stdout,
+                returncode=returncode,
+                output=output,
                 include_generated_case=True,
             )
             print(f"  log: {display_path(log_path)}")
@@ -235,8 +335,8 @@ def run_seed(seed: int, *, no_build: bool, keep_logs: bool) -> dict[str, object]
             stage=stage,
             reason=reason,
             command=run_cmd,
-            returncode=result.returncode,
-            output=result.stdout,
+            returncode=returncode,
+            output=output,
             include_generated_case=True,
         )
         print(f"seed {seed}: {status} [{stage}] {reason} ({display_path(log_path)})")
@@ -278,6 +378,25 @@ def main() -> int:
         help="skip building the vendored rustlantis generator",
     )
     parser.add_argument(
+        "--compile-only",
+        action="store_true",
+        help=(
+            "build and ptxas-assemble each seed instead of running it; "
+            "needs the CUDA toolkit but no GPU"
+        ),
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("tiny", "wide", "deep"),
+        default="tiny",
+        help="rustlantis generation profile, passed to mir_generator.py",
+    )
+    parser.add_argument(
+        "--whole-program",
+        action="store_true",
+        help="carry every generated function and ADT to the device",
+    )
+    parser.add_argument(
         "--keep-logs",
         action="store_true",
         help="write logs for passing seeds as well as failures",
@@ -288,6 +407,8 @@ def main() -> int:
         help="continue after the first non-PASS seed",
     )
     args = parser.parse_args()
+    if args.profile != "tiny" and not args.whole_program:
+        parser.error(f"--profile {args.profile} needs --whole-program: its functions call each other")
 
     seeds = [args.seed] if args.seed is not None else range(args.start, args.start + args.count)
     statuses: dict[str, int] = {}
@@ -298,7 +419,14 @@ def main() -> int:
     for idx, seed in enumerate(seeds):
         # Build the vendored rustlantis generator once, then reuse it.
         skip_generator_build = args.no_build or idx > 0
-        record = run_seed(seed, no_build=skip_generator_build, keep_logs=args.keep_logs)
+        record = run_seed(
+            seed,
+            no_build=skip_generator_build,
+            keep_logs=args.keep_logs,
+            compile_only=args.compile_only,
+            profile=args.profile,
+            whole_program=args.whole_program,
+        )
         records.append(record)
         status = str(record["status"])
         statuses[status] = statuses.get(status, 0) + 1

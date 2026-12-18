@@ -74,10 +74,7 @@ pub const fn __ptx_asm_c<const N: usize>(value: &'static [u8; N]) -> &'static [u
 }
 
 // Rust has no variadic generics, so expose marker stubs for fixed arities.
-// Output markers take up to 320 arguments: 256 explicit inputs plus up to 64
-// hidden tied inputs generated for `inout` operands (OptiX cooperative-vector
-// calls pass up to 197 inputs and 64 outputs). Void markers take up to 256
-// arguments because `inout` always produces an output.
+// Output markers go up to 320 arguments, void markers up to 256.
 define_ptx_asm_out!(__ptx_asm_out_0;);
 define_ptx_asm_out!(__ptx_asm_out_1; a0: A0);
 define_ptx_asm_out!(__ptx_asm_out_2; a0: A0, a1: A1);

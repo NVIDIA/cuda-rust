@@ -1,5 +1,5 @@
-error: ptx_asm! supports at most 64 output operands across `out` and `inout`
-  --> tests/compile_fail/ptx_asm_output_limit.rs:75:13
-   |
-75 |             "nop;",
-   |             ^^^^^^
+error: ptx_asm! supports at most 128 output operands across `out` and `inout`
+   --> tests/compile_fail/ptx_asm_output_limit.rs:139:13
+    |
+139 |             "nop;",
+    |             ^^^^^^

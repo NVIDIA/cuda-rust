@@ -315,10 +315,36 @@ fn nine_sibling_range_loops_unroll_together() {
     }
     ret(&mut ctx, entry);
     assert_eq!(loop_count(&ctx, region), 9);
-    let warnings =
-        unroll_annotated_and_automatic_loops(module, &mut ctx, &mut AnalysisManager::default())
-            .unwrap();
+    let mut analyses = AnalysisManager::default();
+    // Seed a pre-unroll DomInfo entry on the shared manager so unrolling must
+    // invalidate it rather than leaving a stale block tree behind.
+    let _ = analyses.get_analysis_mut::<pliron::graph::dominance::DomInfo>(module, &ctx);
+    let warnings = unroll_annotated_and_automatic_loops(module, &mut ctx, &mut analyses).unwrap();
     assert!(warnings.is_empty());
+    assert_eq!(loop_count(&ctx, region), 0);
+    assert!(
+        analyses
+            .try_get_analysis::<pliron::graph::dominance::DomInfo>(module)
+            .is_none(),
+        "unrolling must invalidate cached dominance after mutating the CFG"
+    );
+    for block in region.deref(&ctx).iter(&ctx) {
+        for op in block.deref(&ctx).iter(&ctx) {
+            if Operation::get_op::<MirArrayElementAddrOp>(op, &ctx).is_some() {
+                let idx_def = op
+                    .deref(&ctx)
+                    .get_operand(1)
+                    .defining_op()
+                    .expect("unrolled array index must have a defining op");
+                assert!(
+                    Operation::get_op::<dialect_mir::ops::MirConstantOp>(idx_def, &ctx).is_some(),
+                    "every unrolled array projection index must fold to a constant"
+                );
+            }
+        }
+    }
+    let second = unroll_annotated_and_automatic_loops(module, &mut ctx, &mut analyses).unwrap();
+    assert!(second.is_empty());
     assert_eq!(loop_count(&ctx, region), 0);
 }
 

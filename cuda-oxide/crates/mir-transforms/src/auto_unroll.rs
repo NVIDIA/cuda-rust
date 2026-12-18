@@ -179,7 +179,7 @@ pub(crate) fn normalize_candidate_range_loops(
                 step_changed = true;
                 break;
             }
-            if fold_branches_to_unreachable(ctx, &info.loops()[loop_id].blocks) {
+            if fold_branches_to_unreachable(ctx, &info.ordered_blocks(loop_id)) {
                 step_changed = true;
                 break;
             }

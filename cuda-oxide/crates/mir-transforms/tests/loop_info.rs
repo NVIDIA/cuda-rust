@@ -39,9 +39,9 @@ fn finds_no_loop_in_a_straight_line_function() {
 fn loops_follow_header_order_in_the_region() {
     let mut ctx = mir_ctx();
     let lp = nested_counted_loop(&mut ctx, 4, 2);
-    for (first, second) in [
-        (lp.inner_header, lp.outer_header),
-        (lp.outer_header, lp.inner_header),
+    for (first, second, outer_idx, inner_idx) in [
+        (lp.inner_header, lp.outer_header, 1usize, 0usize),
+        (lp.outer_header, lp.inner_header, 0usize, 1usize),
     ] {
         first.unlink(&ctx);
         first.insert_before(&ctx, second);
@@ -49,6 +49,10 @@ fn loops_follow_header_order_in_the_region() {
         let info = LoopInfo::compute(&ctx, lp.region, dom.get_dom_tree(&ctx, lp.region));
         let headers: Vec<_> = info.loops().iter().map(|lp| lp.header).collect();
         assert_eq!(headers, [first, second]);
+        assert_eq!(info.top_level(), &[outer_idx]);
+        assert_eq!(info.loops()[outer_idx].parent, None);
+        assert_eq!(info.loops()[outer_idx].children, vec![inner_idx]);
+        assert_eq!(info.loops()[inner_idx].parent, Some(outer_idx));
     }
 }
 
@@ -91,6 +95,7 @@ fn finds_a_single_counted_loop() {
     assert_eq!(info.innermost_loop(lp.preheader), None);
 }
 
+/// Both `continue` edges targeting the same header are recorded as latches of one loop.
 #[test]
 fn finds_both_continue_back_edges_as_latches() {
     let mut ctx = mir_ctx();
@@ -112,6 +117,7 @@ fn finds_both_continue_back_edges_as_latches() {
     assert_eq!(info.exit_blocks(&ctx, lp.region, id), vec![lp.exit]);
 }
 
+/// Both the header guard and an internal `break` block are reported as exiting blocks.
 #[test]
 fn reports_header_and_early_break_as_exiting_blocks() {
     let mut ctx = mir_ctx();
@@ -134,11 +140,16 @@ fn reports_header_and_early_break_as_exiting_blocks() {
     assert_eq!(info.exit_blocks(&ctx, lp.region, id), vec![lp.exit]);
 }
 
+/// Exiting blocks inside the loop and exit targets outside the loop both
+/// follow their current region order rather than block allocation order.
 #[test]
 fn reports_all_early_exit_targets() {
     let mut ctx = mir_ctx();
     let lp = multiple_exit_counted_loop(&mut ctx, 4);
-    // The targets can appear in a different order from the branches to them.
+    // Relink both an exiting block inside the loop and an exit target outside
+    // the loop so neither matches its original arena allocation order.
+    lp.check_b.unlink(&ctx);
+    lp.check_b.insert_before(&ctx, lp.check_a);
     lp.exit_a.unlink(&ctx);
     lp.exit_a.insert_before(&ctx, lp.normal_exit);
 
@@ -154,7 +165,7 @@ fn reports_all_early_exit_targets() {
 
     assert_eq!(
         info.exiting_blocks(&ctx, lp.region, id),
-        [lp.header, lp.check_a, lp.check_b]
+        [lp.header, lp.check_b, lp.check_a]
     );
     assert_eq!(
         info.exit_blocks(&ctx, lp.region, id),

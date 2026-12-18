@@ -70,11 +70,19 @@ pub struct Loop {
 
 /// Every loop found in a region, plus how they nest (the loop-nesting forest)
 /// and, for each block, which loop most tightly encloses it.
+///
+/// This is a point-in-time snapshot of `region`; adding, deleting, or relinking
+/// blocks invalidates it and requires recomputing [`LoopInfo::compute`].
 #[derive(Debug, Default)]
 pub struct LoopInfo {
+    /// Natural loops in the order their headers appear in `region`.
     loops: Vec<Loop>,
+    /// Indices into `loops` for outermost loops (those with `parent == None`).
     top_level: Vec<LoopId>,
+    /// Map from each loop-member block to the smallest loop containing it.
     innermost: FxHashMap<Ptr<BasicBlock>, LoopId>,
+    /// Zero-based position of each block in `region` when [`LoopInfo::compute`] ran.
+    block_rank: FxHashMap<Ptr<BasicBlock>, usize>,
 }
 
 impl LoopInfo {
@@ -93,6 +101,12 @@ impl LoopInfo {
         let mut latches_by_header: FxHashMap<Ptr<BasicBlock>, Vec<Ptr<BasicBlock>>> =
             FxHashMap::default();
         let all_blocks: Vec<Ptr<BasicBlock>> = region.nodes(ctx).collect();
+        let block_rank: FxHashMap<Ptr<BasicBlock>, usize> = all_blocks
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(rank, block)| (block, rank))
+            .collect();
         for &block in &all_blocks {
             for succ in region.successors(ctx, &block) {
                 if dom.dominates(&succ, &block) {
@@ -176,6 +190,7 @@ impl LoopInfo {
             loops,
             top_level,
             innermost,
+            block_rank,
         }
     }
 
@@ -183,6 +198,13 @@ impl LoopInfo {
     /// in the region.
     pub fn loops(&self) -> &[Loop] {
         &self.loops
+    }
+
+    /// Every block belonging to loop `id`, ordered by its position in the region.
+    pub fn ordered_blocks(&self, id: LoopId) -> Vec<Ptr<BasicBlock>> {
+        let mut blocks: Vec<Ptr<BasicBlock>> = self.loops[id].blocks.iter().copied().collect();
+        blocks.sort_unstable_by_key(|b| self.block_rank.get(b).copied().unwrap_or(usize::MAX));
+        blocks
     }
 
     /// The outermost loops (the ones not nested inside any other loop).
@@ -241,16 +263,27 @@ impl LoopInfo {
         id: LoopId,
     ) -> Vec<Ptr<BasicBlock>> {
         let l = &self.loops[id];
-        region
-            .nodes(ctx)
-            .filter(|b| l.blocks.contains(b))
+        let mut exiting: Vec<Ptr<BasicBlock>> = l
+            .blocks
+            .iter()
+            .copied()
             .filter(|b| {
                 region
                     .successors(ctx, b)
                     .iter()
                     .any(|s| !l.blocks.contains(s))
             })
-            .collect()
+            .collect();
+        if exiting.iter().all(|b| self.block_rank.contains_key(b)) {
+            exiting.sort_unstable_by_key(|b| self.block_rank[b]);
+            exiting
+        } else {
+            let exiting_set: FxHashSet<Ptr<BasicBlock>> = exiting.into_iter().collect();
+            region
+                .nodes(ctx)
+                .filter(|b| exiting_set.contains(b))
+                .collect()
+        }
     }
 
     /// The **exit blocks**: blocks outside the loop that the loop branches to.
@@ -272,6 +305,12 @@ impl LoopInfo {
                 }
             }
         }
-        region.nodes(ctx).filter(|b| exits.contains(b)).collect()
+        if exits.iter().all(|b| self.block_rank.contains_key(b)) {
+            let mut ordered: Vec<Ptr<BasicBlock>> = exits.into_iter().collect();
+            ordered.sort_unstable_by_key(|b| self.block_rank[b]);
+            ordered
+        } else {
+            region.nodes(ctx).filter(|b| exits.contains(b)).collect()
+        }
     }
 }

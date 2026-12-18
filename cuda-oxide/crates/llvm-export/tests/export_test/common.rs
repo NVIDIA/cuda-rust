@@ -106,6 +106,13 @@ pub(super) fn src_location(ctx: &mut Context, file: &str, line: i32, column: i32
     }
 }
 
+/// Platform null output device for tools that take `-o <path>` and produce a
+/// throwaway artifact (`llvm-as`, `ptxas`). Passing Unix `/dev/null` on Windows
+/// makes the tool fail with "no such file or directory".
+pub(super) fn null_output_path() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
 pub(super) fn module_top_block(ctx: &mut Context, module: &ModuleOp) -> Ptr<BasicBlock> {
     let module_region = module.get_operation().deref(ctx).get_region(0);
     {

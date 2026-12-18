@@ -553,15 +553,24 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         )?;
                     }
                 }
-                // A constant-folded branch or bare block is emitted directly
-                // into this block. Do not emit code after its kernel return.
-                if module
-                    .block(block_id)
-                    .ops
-                    .last()
-                    .is_some_and(|id| module.op(*id).opcode == Opcode::Return)
-                {
-                    terminator_encountered = Some(BlockTerminator::Return);
+                // Stop after a `break`, a `continue` or a kernel return.
+                // The statement can be the exit itself, or a constant-folded
+                // branch or a bare block that wrote the exit into this
+                // block. Tile IR does not permit an operation after a
+                // terminator.
+                let ended =
+                    module
+                        .block(block_id)
+                        .ops
+                        .last()
+                        .and_then(|id| match module.op(*id).opcode {
+                            Opcode::Return => Some(BlockTerminator::Return),
+                            Opcode::Break => Some(BlockTerminator::Break),
+                            Opcode::Continue => Some(BlockTerminator::Continue),
+                            _ => None,
+                        });
+                if ended.is_some() {
+                    terminator_encountered = ended;
                     break;
                 }
             }

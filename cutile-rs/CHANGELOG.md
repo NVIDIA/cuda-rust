@@ -105,6 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with "Failed to parse literal".
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON
   validation and stack overflow on untrusted input.
+- End a block at its `break` or `continue`. A statement after one, and a
+  `break` or `continue` in a nested block, left operations behind the one that
+  ends the block, and the Tile IR assembler rejected the kernel.
 
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.

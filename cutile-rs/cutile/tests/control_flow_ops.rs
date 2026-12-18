@@ -163,6 +163,51 @@ mod control_flow_ops_module {
         output.store(sum);
     }
 
+    /// Doubles the tile twice. One statement follows the `break` and one
+    /// follows the `continue`. Both statements are unreachable.
+    #[cutile::entry()]
+    #[allow(unreachable_code, unused_assignments)]
+    fn statement_after_exit_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                continue;
+                i = 100i32;
+            }
+            if i >= 2i32 {
+                break;
+                i = 0i32;
+            }
+        }
+        output.store(sum);
+    }
+
+    /// Doubles the tile twice. The `continue` and the `break` are each in a
+    /// nested block.
+    #[cutile::entry()]
+    fn exit_in_block_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                {
+                    continue;
+                }
+            }
+            if i >= 2i32 {
+                {
+                    break;
+                }
+            }
+        }
+        output.store(sum);
+    }
+
     #[cutile::entry()]
     fn infinite_loop_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
         // Test infinite loop
@@ -744,6 +789,77 @@ fn compile_loop_test() {
         assert!(has_break, "Expected break operation for loop exit");
 
         println!("\n✓ loop expression compiled to cuda_tile.loop with break!");
+    });
+}
+
+/// A `break` or a `continue` ends its block. The compiler emits nothing
+/// for a statement after the exit, and nothing more for a block around a
+/// nested block that contains the exit. The assembler rejects a kernel
+/// with an operation after a terminator.
+#[test]
+fn compile_exit_ends_block_test() {
+    common::with_test_stack(|| {
+        for kernel in [
+            "statement_after_exit_test_kernel",
+            "exit_in_block_test_kernel",
+        ] {
+            let artifacts = cutile::compile_api::KernelCompiler::new(
+                __module_ast_self,
+                "control_flow_ops_module",
+                kernel,
+            )
+            .generics(vec!["128".into()])
+            .strides(&[("output", &[1])])
+            .target("sm_120")
+            .compile()
+            .expect("Failed.");
+            let module_op_str = artifacts.ir_text();
+            println!("\n=== {kernel} MLIR ===\n{}", module_op_str);
+            let lines: Vec<&str> = module_op_str.lines().map(str::trim).collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.starts_with("break") || line.starts_with("continue") {
+                    assert!(
+                        lines[index + 1].starts_with('}'),
+                        "Expected `{line}` to end its block in {kernel}"
+                    );
+                }
+            }
+            let cubin = cutile_compiler::cuda_tile_runtime_utils::compile_tile_ir_module(
+                artifacts.module(),
+                "sm_120",
+            )
+            .expect("Expected the kernel to assemble");
+            assert!(cubin.starts_with(b"\x7fELF"), "Expected a cubin");
+        }
+    });
+}
+
+/// The loops of `statement_after_exit_test_kernel` and of
+/// `exit_in_block_test_kernel` double the tile twice.
+#[test]
+fn execute_exit_ends_block_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::statement_after_exit_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 4.0).abs() < 1e-3),
+            "Expected 4.0 (two rounds of doubling), got {}",
+            host[0]
+        );
+
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::exit_in_block_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 4.0).abs() < 1e-3),
+            "Expected 4.0 (two rounds of doubling), got {}",
+            host[0]
+        );
     });
 }
 

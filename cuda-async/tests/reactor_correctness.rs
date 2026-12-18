@@ -24,12 +24,27 @@ use futures::task::ArcWake;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 fn on_fresh_thread<F: FnOnce() + Send + 'static>(f: F) {
     std::thread::spawn(f).join().expect("test thread panicked");
+}
+
+// All cases use device 0's primary context. A pinned-memory allocation or
+// free in one case can wait for a closed stream gate in another, blocking
+// the driver call that the gate's owner must finish before it can open it.
+static TEST_CONTEXT: RwLock<()> = RwLock::new(());
+
+fn with_shared_context(f: impl FnOnce() + Send + 'static) {
+    let _guard = TEST_CONTEXT.read().unwrap_or_else(|e| e.into_inner());
+    on_fresh_thread(f);
+}
+
+fn with_gated_context(f: impl FnOnce() + Send + 'static) {
+    let _guard = TEST_CONTEXT.write().unwrap_or_else(|e| e.into_inner());
+    on_fresh_thread(f);
 }
 
 #[path = "support/gate.rs"]
@@ -166,7 +181,7 @@ const BUF: usize = 64 << 20;
 /// before the data).
 #[test]
 fn notification_path_completes_and_data_is_visible() {
-    on_fresh_thread(|| {
+    with_shared_context(|| {
         init_device_contexts(0, 1).expect("init failed (requires GPU)");
         let dptr = alloc_device(BUF);
         for round in 0..8u8 {
@@ -189,7 +204,7 @@ fn notification_path_completes_and_data_is_visible() {
 /// polled again (the `Future` contract), so the loop stops there.
 #[test]
 fn spurious_wake_repolls_to_pending_then_completes() {
-    on_fresh_thread(|| {
+    with_gated_context(|| {
         init_device_contexts(0, 1).expect("init failed (requires GPU)");
         let dptr = alloc_device(BUF);
         let gate = Gate::closed();
@@ -216,7 +231,7 @@ fn spurious_wake_repolls_to_pending_then_completes() {
 /// wins — the AtomicWaker contract tokio's tests pin down).
 #[test]
 fn completion_wakes_the_latest_registered_waker() {
-    on_fresh_thread(|| {
+    with_gated_context(|| {
         init_device_contexts(0, 1).expect("init failed (requires GPU)");
         let dptr = alloc_device(BUF);
         let gate = Gate::closed();
@@ -257,7 +272,7 @@ fn completion_wakes_the_latest_registered_waker() {
 /// leaves completion-slot recycling to the slot-table unit/model tests.
 #[test]
 fn cancellation_does_not_corrupt_later_pipelines() {
-    on_fresh_thread(|| {
+    with_gated_context(|| {
         init_device_contexts(0, 1).expect("init failed (requires GPU)");
         let dptr = alloc_device(BUF);
 
@@ -299,7 +314,7 @@ fn cancellation_does_not_corrupt_later_pipelines() {
 /// a sleep in a GPU test cannot establish that the scanner has parked.
 #[test]
 fn sequential_submissions_complete() {
-    on_fresh_thread(|| {
+    with_shared_context(|| {
         init_device_contexts(0, 1).expect("init failed (requires GPU)");
         let small = 8 << 20;
         let dptr = alloc_device(small);
@@ -329,7 +344,7 @@ fn sequential_submissions_complete() {
 /// rather than a model.
 #[test]
 fn concurrent_submitters_share_one_reactor() {
-    on_fresh_thread(|| {
+    with_shared_context(|| {
         // Establish the device on the coordinating thread first so workers
         // retain an already-live primary context.
         init_device_contexts(0, 1).expect("init failed (requires GPU)");

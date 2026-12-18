@@ -1434,7 +1434,145 @@ pub(super) fn translate_constant_value_from_bytes(
     }
 }
 
+/// Synthesize one zero-sized operand per type in `field_types`, threading the
+/// insertion cursor forward so every synthesized op lands in program order.
+fn synthesize_zero_sized_fields(
+    ctx: &mut Context,
+    field_types: Vec<TypeHandle>,
+    block_ptr: Ptr<BasicBlock>,
+    mut cur_prev: Option<Ptr<Operation>>,
+    loc: &Location,
+) -> TranslationResult<(Vec<Value>, Option<Ptr<Operation>>)> {
+    let mut operands = Vec::with_capacity(field_types.len());
+
+    for field_ty in field_types {
+        let (val, next_prev) =
+            translate_zero_sized_constant_value(ctx, field_ty, block_ptr, cur_prev, loc.clone())?;
+        operands.push(val);
+        cur_prev = next_prev;
+    }
+
+    Ok((operands, cur_prev))
+}
+
+/// Synthesize operands for a zero-sized array of `size` elements of `element_ty`.
+///
+/// Empty arrays `[T; 0]` need zero operands even when `T` is sized. Non-empty
+/// ZST arrays `[Z; N]` synthesize one element value and reuse that pure SSA
+/// value across all `N` slots.
+fn synthesize_zero_sized_array_elements(
+    ctx: &mut Context,
+    element_ty: TypeHandle,
+    size: u64,
+    block_ptr: Ptr<BasicBlock>,
+    prev_op: Option<Ptr<Operation>>,
+    loc: &Location,
+) -> TranslationResult<(Vec<Value>, Option<Ptr<Operation>>)> {
+    let count = usize::try_from(size).map_err(|_| {
+        pliron::input_error!(
+            loc.clone(),
+            TranslationErr::unsupported(format!(
+                "Zero-sized array constant length {size} exceeds usize::MAX"
+            ))
+        )
+    })?;
+
+    if count == 0 {
+        return Ok((Vec::new(), prev_op));
+    }
+
+    let (elem_val, next_prev) =
+        translate_zero_sized_constant_value(ctx, element_ty, block_ptr, prev_op, loc.clone())?;
+    Ok((vec![elem_val; count], next_prev))
+}
+
+/// Classification of a MIR type that can be synthesized as a zero-sized constant.
+enum ZeroSizedKind {
+    Struct(Vec<TypeHandle>),
+    Tuple(Vec<TypeHandle>),
+    Array {
+        element_ty: TypeHandle,
+        size: u64,
+    },
+    SingleEnum {
+        variant_index: u32,
+        field_types: Vec<TypeHandle>,
+    },
+    Union,
+    Unsupported(String),
+}
+
+/// Extract `(variant_index, field_types)` when `enum_ty` is a zero-sized,
+/// inhabited `Single`-layout enum; return `None` otherwise so callers fail closed.
+fn single_variant_zst_enum_fields(
+    enum_ty: &dialect_mir::types::MirEnumType,
+) -> Option<(u32, Vec<TypeHandle>)> {
+    if enum_ty.total_size() != 0
+        || enum_ty.layout_kind != dialect_mir::types::EnumLayoutKind::Single
+    {
+        return None;
+    }
+
+    let single = enum_ty.single_variant as usize;
+    if enum_ty.variant_is_inhabited(single) != Some(true) {
+        return None;
+    }
+
+    let field_base: usize = enum_ty
+        .variant_field_counts
+        .iter()
+        .take(single)
+        .map(|&count| count as usize)
+        .sum();
+    let field_count = *enum_ty.variant_field_counts.get(single)? as usize;
+    let field_end = field_base.checked_add(field_count)?;
+    let field_types = enum_ty.all_field_types.get(field_base..field_end)?;
+
+    Some((enum_ty.single_variant, field_types.to_vec()))
+}
+
+/// Inspect `ty_ptr` and return how it can be synthesized as a zero-sized value.
+fn classify_zero_sized_type(ctx: &Context, ty_ptr: TypeHandle) -> ZeroSizedKind {
+    let ty_ref = ty_ptr.deref(ctx);
+
+    if let Some(struct_ty) = ty_ref.downcast_ref::<dialect_mir::types::MirStructType>() {
+        return ZeroSizedKind::Struct(struct_ty.field_types.clone());
+    }
+    if ty_ref.is::<dialect_mir::types::MirUnionType>() {
+        return ZeroSizedKind::Union;
+    }
+    if let Some(tuple_ty) = ty_ref.downcast_ref::<dialect_mir::types::MirTupleType>() {
+        return ZeroSizedKind::Tuple(tuple_ty.get_types().to_vec());
+    }
+
+    if let Some(array_ty) = ty_ref.downcast_ref::<dialect_mir::types::MirArrayType>() {
+        return ZeroSizedKind::Array {
+            element_ty: array_ty.element_type(),
+            size: array_ty.size(),
+        };
+    }
+
+    if let Some(enum_ty) = ty_ref.downcast_ref::<dialect_mir::types::MirEnumType>()
+        && let Some((variant_index, field_types)) = single_variant_zst_enum_fields(enum_ty)
+    {
+        return ZeroSizedKind::SingleEnum {
+            variant_index,
+            field_types,
+        };
+    }
+
+    ZeroSizedKind::Unsupported(format!(
+        "Zero-sized constant synthesis does not support type {:?}",
+        ty_ref
+    ))
+}
+
 /// Build a zero-sized value while preserving its exact translated type.
+///
+/// Recursively synthesizes zero-sized structs, tuples, arrays (both empty
+/// arrays `[T; 0]` and arrays of zero-sized elements `[Z; N]`), single-variant
+/// zero-sized enums, and zero-sized unions. Non-zero-sized types and
+/// uninhabited or multi-variant enums fail closed.
 pub(super) fn translate_zero_sized_constant_value(
     ctx: &mut Context,
     ty_ptr: TypeHandle,
@@ -1442,94 +1580,87 @@ pub(super) fn translate_zero_sized_constant_value(
     prev_op: Option<Ptr<Operation>>,
     loc: Location,
 ) -> TranslationResult<(Value, Option<Ptr<Operation>>)> {
-    enum ZeroSizedKind {
-        Struct,
-        EmptyTuple,
-        Union,
-        Unsupported(String),
-    }
+    let mut cur_prev = prev_op;
+    let op = match classify_zero_sized_type(ctx, ty_ptr) {
+        ZeroSizedKind::Struct(field_types) => {
+            let (operands, next_prev) =
+                synthesize_zero_sized_fields(ctx, field_types, block_ptr, cur_prev, &loc)?;
+            cur_prev = next_prev;
 
-    let zero_sized_kind = {
-        let ty_ref = ty_ptr.deref(ctx);
-        if ty_ref.is::<dialect_mir::types::MirStructType>() {
-            ZeroSizedKind::Struct
-        } else if ty_ref.is::<dialect_mir::types::MirUnionType>() {
-            ZeroSizedKind::Union
-        } else if let Some(tuple_ty) = ty_ref.downcast_ref::<dialect_mir::types::MirTupleType>() {
-            if tuple_ty.get_types().is_empty() {
-                ZeroSizedKind::EmptyTuple
-            } else {
-                ZeroSizedKind::Unsupported(
-                    "Only empty tuple constants can be synthesized as zero-sized values"
-                        .to_string(),
-                )
-            }
-        } else {
-            ZeroSizedKind::Unsupported(format!(
-                "Zero-sized constant synthesis does not support type {:?}",
-                ty_ref
-            ))
+            Operation::new(
+                ctx,
+                MirConstructStructOp::get_concrete_op_info(),
+                vec![ty_ptr],
+                operands,
+                vec![],
+                0,
+            )
         }
-    };
-
-    // A zero-sized struct can still carry (zero-sized) fields in its type, and
-    // `MirConstructStructOp` requires one operand per field. Recursively
-    // synthesize a ZST value for each field type (e.g. `TryFromIntError(())`,
-    // which surfaces when building `core` for nvptx via `-Zbuild-std`).
-    if matches!(zero_sized_kind, ZeroSizedKind::Struct) {
-        let field_types: Vec<TypeHandle> = {
-            let ty_ref = ty_ptr.deref(ctx);
-            ty_ref
-                .downcast_ref::<dialect_mir::types::MirStructType>()
-                .map(|st| st.field_types.clone())
-                .unwrap_or_default()
-        };
-        let mut operands = Vec::with_capacity(field_types.len());
-        let mut cur_prev = prev_op;
-        for fty in field_types {
-            let (v, np) =
-                translate_zero_sized_constant_value(ctx, fty, block_ptr, cur_prev, loc.clone())?;
-            operands.push(v);
-            cur_prev = np;
-        }
-        let op = Operation::new(
-            ctx,
-            MirConstructStructOp::get_concrete_op_info(),
-            vec![ty_ptr],
-            operands,
-            vec![],
-            0,
-        );
-        op.deref_mut(ctx).set_loc(loc);
-        if let Some(prev) = cur_prev {
-            op.insert_after(ctx, prev);
-        } else {
-            op.insert_at_front(block_ptr, ctx);
-        }
-        return Ok((op.deref(ctx).get_result(0), Some(op)));
-    }
-
-    let op = match zero_sized_kind {
-        ZeroSizedKind::Struct => unreachable!("handled above"),
-        ZeroSizedKind::EmptyTuple => {
+        ZeroSizedKind::Tuple(elem_types) => {
             use dialect_mir::ops::MirConstructTupleOp;
+
+            let (operands, next_prev) =
+                synthesize_zero_sized_fields(ctx, elem_types, block_ptr, cur_prev, &loc)?;
+            cur_prev = next_prev;
+
             Operation::new(
                 ctx,
                 MirConstructTupleOp::get_concrete_op_info(),
                 vec![ty_ptr],
-                vec![],
+                operands,
                 vec![],
                 0,
             )
+        }
+        ZeroSizedKind::Array { element_ty, size } => {
+            use dialect_mir::ops::MirConstructArrayOp;
+
+            let (operands, next_prev) = synthesize_zero_sized_array_elements(
+                ctx, element_ty, size, block_ptr, cur_prev, &loc,
+            )?;
+            cur_prev = next_prev;
+
+            Operation::new(
+                ctx,
+                MirConstructArrayOp::get_concrete_op_info(),
+                vec![ty_ptr],
+                operands,
+                vec![],
+                0,
+            )
+        }
+        ZeroSizedKind::SingleEnum {
+            variant_index,
+            field_types,
+        } => {
+            use dialect_mir::attributes::VariantIndexAttr;
+            use dialect_mir::ops::MirConstructEnumOp;
+
+            let (operands, next_prev) =
+                synthesize_zero_sized_fields(ctx, field_types, block_ptr, cur_prev, &loc)?;
+            cur_prev = next_prev;
+
+            let op = Operation::new(
+                ctx,
+                MirConstructEnumOp::get_concrete_op_info(),
+                vec![ty_ptr],
+                operands,
+                vec![],
+                0,
+            );
+            MirConstructEnumOp::new(op)
+                .set_attr_construct_enum_variant_index(ctx, VariantIndexAttr(variant_index));
+            op
         }
         ZeroSizedKind::Union => MirUndefOp::new(ctx, ty_ptr).get_operation(),
         ZeroSizedKind::Unsupported(message) => {
             return input_err!(loc, TranslationErr::unsupported(message));
         }
     };
+
     op.deref_mut(ctx).set_loc(loc);
 
-    if let Some(prev) = prev_op {
+    if let Some(prev) = cur_prev {
         op.insert_after(ctx, prev);
     } else {
         op.insert_at_front(block_ptr, ctx);
@@ -1654,6 +1785,7 @@ mod tuple_constant_byte_image_tests {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use pliron::r#type::Typed;
 
     #[test]
     fn struct_storage_size_reads_layout_presence_not_size() {
@@ -1675,5 +1807,227 @@ mod tests {
 
         // Same failure on a type whose size was recorded before the query failed.
         assert_eq!(struct_storage_size(1, 0, 8), None);
+    }
+
+    fn make_zst_test_block() -> (Context, Ptr<BasicBlock>) {
+        let mut ctx = Context::new();
+        dialect_mir::register(&mut ctx);
+        let block = BasicBlock::new(&mut ctx, None, vec![]);
+        (ctx, block)
+    }
+
+    #[test]
+    fn zero_sized_synthesis_handles_struct_with_zst_array_and_tuple() {
+        use dialect_mir::types::{MirArrayType, MirStructType, MirTupleType};
+
+        let (mut ctx, block) = make_zst_test_block();
+        let z_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Z".into(),
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            0,
+            1,
+        )
+        .into();
+        let arr_ty: TypeHandle = MirArrayType::get(&mut ctx, z_ty, 4).into();
+        let struct_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "S".into(),
+            vec!["a".into()],
+            vec![arr_ty],
+            vec![0],
+            vec![0],
+            0,
+            1,
+        )
+        .into();
+
+        let (val, last_op) = translate_zero_sized_constant_value(
+            &mut ctx,
+            struct_ty,
+            block,
+            None,
+            Location::Unknown,
+        )
+        .expect("struct holding [Z; 4] must synthesize");
+        assert_eq!(val.get_type(&ctx), struct_ty);
+
+        let tuple_ty: TypeHandle = MirTupleType::get_with_layout(
+            &mut ctx,
+            vec![arr_ty, z_ty],
+            vec![0, 1],
+            vec![0, 0],
+            0,
+            1,
+        )
+        .into();
+        let (tuple_val, _) = translate_zero_sized_constant_value(
+            &mut ctx,
+            tuple_ty,
+            block,
+            last_op,
+            Location::Unknown,
+        )
+        .expect("non-empty ZST tuple ([Z; 4], Z) must synthesize");
+        assert_eq!(tuple_val.get_type(&ctx), tuple_ty);
+    }
+
+    #[test]
+    fn zero_sized_synthesis_handles_empty_array_of_sized_elements() {
+        use dialect_mir::types::MirArrayType;
+        use pliron::builtin::types::{IntegerType, Signedness};
+
+        let (mut ctx, block) = make_zst_test_block();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let empty_arr_ty: TypeHandle = MirArrayType::get(&mut ctx, u32_ty, 0).into();
+
+        let (val, _) = translate_zero_sized_constant_value(
+            &mut ctx,
+            empty_arr_ty,
+            block,
+            None,
+            Location::Unknown,
+        )
+        .expect("[u32; 0] must synthesize with zero operands");
+        assert_eq!(val.get_type(&ctx), empty_arr_ty);
+    }
+
+    #[test]
+    fn zero_sized_synthesis_handles_single_variant_zst_enum() {
+        use dialect_mir::types::{
+            EnumEncoding, EnumLayoutKind, EnumVariant, MirEnumType, MirStructType, MirTupleType,
+        };
+        use pliron::builtin::types::{IntegerType, Signedness};
+
+        let (mut ctx, block) = make_zst_test_block();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let unit_ty: TypeHandle = MirTupleType::get(&mut ctx, vec![]).into();
+
+        let unit_enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "ZEnum".into(),
+            u8_ty,
+            vec![0],
+            vec![EnumVariant::unit("V0".into())],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 0,
+                abi_align: 1,
+                layout_kind: EnumLayoutKind::Single,
+                single_variant: 0,
+                variant_inhabited: vec![1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let wrapper_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "S1".into(),
+            vec!["f0".into()],
+            vec![unit_enum_ty],
+            vec![0],
+            vec![0],
+            0,
+            1,
+        )
+        .into();
+
+        let (val, last_op) = translate_zero_sized_constant_value(
+            &mut ctx,
+            wrapper_ty,
+            block,
+            None,
+            Location::Unknown,
+        )
+        .expect("struct holding single-variant ZST enum must synthesize");
+        assert_eq!(val.get_type(&ctx), wrapper_ty);
+
+        let payload_enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "ZPayloadEnum".into(),
+            u8_ty,
+            vec![0],
+            vec![EnumVariant::new_with_layout(
+                "V0".into(),
+                vec![unit_ty],
+                vec![0],
+                vec![0],
+            )],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 0,
+                abi_align: 1,
+                layout_kind: EnumLayoutKind::Single,
+                single_variant: 0,
+                variant_inhabited: vec![1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let (payload_val, _) = translate_zero_sized_constant_value(
+            &mut ctx,
+            payload_enum_ty,
+            block,
+            last_op,
+            Location::Unknown,
+        )
+        .expect("single-variant ZST enum with unit payload must synthesize");
+        assert_eq!(payload_val.get_type(&ctx), payload_enum_ty);
+    }
+
+    #[test]
+    fn zero_sized_synthesis_rejects_sized_and_uninhabited_types() {
+        use dialect_mir::types::{EnumEncoding, EnumLayoutKind, MirArrayType, MirEnumType};
+        use pliron::builtin::types::{IntegerType, Signedness};
+
+        let (mut ctx, block) = make_zst_test_block();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let sized_arr_ty: TypeHandle = MirArrayType::get(&mut ctx, u32_ty, 4).into();
+
+        assert!(
+            translate_zero_sized_constant_value(
+                &mut ctx,
+                sized_arr_ty,
+                block,
+                None,
+                Location::Unknown,
+            )
+            .is_err(),
+            "non-empty array of sized elements must fail closed"
+        );
+
+        let empty_enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "Uninhabited".into(),
+            u8_ty,
+            vec![],
+            vec![],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 0,
+                abi_align: 1,
+                layout_kind: EnumLayoutKind::Empty,
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        assert!(
+            translate_zero_sized_constant_value(
+                &mut ctx,
+                empty_enum_ty,
+                block,
+                None,
+                Location::Unknown,
+            )
+            .is_err(),
+            "uninhabited enum must fail closed"
+        );
     }
 }

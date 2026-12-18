@@ -2455,7 +2455,31 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         };
                         val
                     } else {
-                        self.compile_constant(module, block_id, generic_vars, 1)?
+                        // The step is 1 and has the type of the bounds.
+                        // Tile IR requires the bounds and the step of a
+                        // `for` to have the same type. A start from
+                        // `tile_to_scalar` keeps the type instance of its
+                        // tile. In that case, compile the step type from
+                        // the Rust type of the start. If no scalar type
+                        // results, the step is an `i32`.
+                        let unit_ty = match &start_val.ty.type_instance {
+                            TypeInstance::ElementType(_) => Some(start_val.ty.clone()),
+                            _ => self
+                                .compile_type(&start_val.ty.rust_ty, generic_vars, &HashMap::new())?
+                                .filter(|ty| {
+                                    matches!(ty.type_instance, TypeInstance::ElementType(_))
+                                }),
+                        };
+                        match unit_ty {
+                            Some(unit_ty) => self.compile_constant_from_exact_bounds(
+                                module,
+                                block_id,
+                                Bounds::exact(1),
+                                unit_ty,
+                                &proc_macro2::Span::call_site(),
+                            )?,
+                            None => self.compile_constant(module, block_id, generic_vars, 1)?,
+                        }
                     };
                     let step = step_value.value.ok_or_else(|| {
                         self.jit_error(

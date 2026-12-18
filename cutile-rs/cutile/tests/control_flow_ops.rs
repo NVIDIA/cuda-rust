@@ -102,6 +102,41 @@ mod control_flow_ops_module {
         output.store(sum);
     }
 
+    /// Doubles the tile once for each number in `0i64..rounds`.
+    #[cutile::entry()]
+    fn wide_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, rounds: i64) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        for _i in 0i64..rounds {
+            sum = sum + sum;
+        }
+        output.store(sum);
+    }
+
+    /// Doubles the tile once for each number in `0u8..3u8`.
+    #[cutile::entry()]
+    fn byte_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        for _i in 0u8..3u8 {
+            sum = sum + sum;
+        }
+        output.store(sum);
+    }
+
+    /// Adds the loaded tile to itself once for each number in `first..4`,
+    /// an `i64` range. `first` is the smallest element of `output`, read
+    /// from a tile as a scalar.
+    #[cutile::entry()]
+    fn wide_range_from_tile_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
+        let held: Tile<i64, S> = load_tile_mut(output);
+        let smallest: Tile<i64, { [] }> = reduce_min(held, 0i32);
+        let first: i64 = tile_to_scalar(smallest);
+        let mut acc: Tile<i64, S> = held;
+        for _i in first..4i64 {
+            acc = acc + held;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn assume_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
         // Test assume operation - provides optimization hints to compiler
@@ -451,6 +486,120 @@ fn compile_step_by_test() {
         assert!(
             module_op_str.contains(", step %"),
             "Expected step_by(10) to compile to a for-loop with step"
+        );
+    });
+}
+
+/// A `for` without `step_by` has a step with the type of its range: `i64`
+/// for `0i64..n`, `i8` for `0u8..3u8`. Tile IR requires the bounds and the
+/// step of a `for` to have the same type.
+#[test]
+fn compile_wide_range_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "wide_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== WIDE RANGE TEST MLIR ===\n{}", module_op_str);
+
+        assert!(
+            module_op_str.contains(") : tile<i64> iter_values("),
+            "Expected a for loop over i64 in MLIR output"
+        );
+        assert!(
+            module_op_str.contains("constant <i64: 1> : tile<i64>"),
+            "Expected the step of a range of i64 to be an i64"
+        );
+
+        let narrow = compile_ir(
+            "byte_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== BYTE RANGE TEST MLIR ===\n{}", narrow);
+        assert!(
+            narrow.contains("constant <i8: 1> : tile<i8>"),
+            "Expected the step of a range of u8 to be an i8"
+        );
+    });
+}
+
+/// The step is also an `i64` if the start of the range is a scalar from
+/// `tile_to_scalar`.
+#[test]
+fn compile_wide_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "wide_range_from_tile_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!(
+            "\n=== WIDE RANGE FROM TILE TEST MLIR ===\n{}",
+            module_op_str
+        );
+
+        assert!(
+            module_op_str.contains(") : tile<i64> iter_values("),
+            "Expected a for loop over i64 in MLIR output"
+        );
+        assert!(
+            module_op_str.contains("constant <i64: 1> : tile<i64>"),
+            "Expected the step of a range of i64 to be an i64"
+        );
+    });
+}
+
+/// Doubles the tile three times in a loop over `0i64..rounds`. The Tile IR
+/// assembler rejects the kernel if the step of the loop is not an `i64`.
+#[test]
+fn execute_wide_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::wide_range_test_kernel((&mut output).partition([128]), 3i64)
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 8.0).abs() < 1e-3),
+            "Expected 8.0 (three rounds of doubling), got {}",
+            host[0]
+        );
+    });
+}
+
+/// Doubles the tile three times in a loop over `0u8..3u8`. The step has
+/// the narrow type of the range.
+#[test]
+fn execute_byte_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::byte_range_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 8.0).abs() < 1e-3),
+            "Expected 8.0 (three rounds of doubling), got {}",
+            host[0]
+        );
+    });
+}
+
+/// Runs three rounds over `first..4`. `first` is read from a tile of ones.
+#[test]
+fn execute_wide_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::full(1i64, &[128]).sync().expect("alloc");
+        control_flow_ops_module::wide_range_from_tile_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<i64> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| *x == 4),
+            "Expected 4 (three rounds), got {}",
+            host[0]
         );
     });
 }

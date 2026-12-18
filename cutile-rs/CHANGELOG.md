@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Serialize `overflow::None` in explicit `addi`, `subi`, `muli`, `shli`, and
   `trunci` calls instead of reporting a missing overflow attribute (#1370).
+- Give a `for` loop without `step_by` a step of the type of its range. The
+  step was an `i32`, and the Tile IR assembler rejects a loop whose bounds and
+  step differ in type: a range of `i64`, `u64`, or an 8- or 16-bit integer.
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.

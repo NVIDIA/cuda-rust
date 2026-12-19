@@ -47,6 +47,16 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+python3 - <<'PY'
+import sys
+
+if sys.version_info < (3, 11):
+    sys.exit(
+        f"error: Python 3.11 or newer is required to verify the smoketest example contract; "
+        f"found {sys.version.split()[0]}"
+    )
+PY
+
 test -s "${SMOKETEST}"
 
 # The marker and skip patterns below duplicate verdict_standard's greps.  Pin

@@ -14,7 +14,7 @@ from a fresh checkout. If you just want to run an example, the
 | **CUDA Toolkit** | 13.0+ (with cuRAND headers)   | Driver API, `nvcc`, PTX assembler; `curand.h` for bindgen   |
 | **Clang**        | 21+ (`clang-21` pkg)          | `bindgen` in host `cuda-bindings` needs clang's headers     |
 | **Linux**        | Tested on Ubuntu 24.04        | Windows and macOS are not supported                         |
-| **GPU**          | sm_80, sm_90, sm_100a         | Hardware target                                             |
+| **GPU**          | `sm_75` through `sm_121`      | Hardware target                                             |
 
 ## Clone the repository
 

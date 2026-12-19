@@ -3067,7 +3067,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     let data = crate::compiler::compile_expression::encode_literal_bytes(
                         &lit_value,
                         &elem_ty_str,
-                    );
+                    )
+                    .map_err(|error| self.jit_error(&call_expr.args[i].span(), &error))?;
                     let value = crate::compiler::compile_expression::splat_dense_elements(
                         scalar,
                         data,

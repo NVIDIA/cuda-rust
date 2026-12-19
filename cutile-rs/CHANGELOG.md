@@ -76,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Preserve the exact bits of `bf16` and `f16` hexadecimal constants and reject
+  malformed or oversized bit patterns. In particular, `constant(bf16::ONE, shape)`
+  now produces 1.0 instead of 1.875.
+- Preserve `false` and the full `u8`/`u16`/`u32`/`u64` range when encoding
+  constants, scalar literals, and global initializers. Integer values outside
+  the Tile IR width now report a JIT error instead of becoming zero; scalar
+  literals outside the i32 range no longer panic during bounds tracking.
 - Serialize `overflow::None` in explicit `addi`, `subi`, `muli`, `shli`, and
   `trunci` calls instead of reporting a missing overflow attribute (#1370).
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening

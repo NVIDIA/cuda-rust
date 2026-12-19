@@ -27,7 +27,7 @@ use crate::types::*;
 use cutile_ir::builder::{append_op, build_block, OpBuilder};
 use cutile_ir::bytecode::Opcode;
 use cutile_ir::ir::{
-    Attribute, BlockId, Module, Region, ScalarType, TileElementType, TileType, Type, Value,
+    Attribute, BlockId, Module, Region, ScalarType, TileElementType, TileType, Type, Value, DYNAMIC,
 };
 
 use quote::ToTokens;
@@ -156,6 +156,173 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         } else {
             self.jit_error_result(span, "expected a statically shaped value")
         }
+    }
+
+    /// Rebase the entry tensor for nested reads. The launcher ensures every
+    /// CTA's slab starts inside the root tensor, including a partial tail.
+    pub(super) fn compile_cta_local_partition_source(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        mut tensor: TileRustValue,
+        generic_vars: &GenericVars,
+        span: &proc_macro2::Span,
+    ) -> Result<TileRustValue, JITError> {
+        let Some(param) = tensor.entry_parameter else {
+            return Ok(tensor);
+        };
+        if !self.param_is_mut_ref[param] {
+            return Ok(tensor);
+        }
+
+        let Some(cuda_async::device_context::ValidParamType::Tensor(param)) =
+            self.validator.params.get(param)
+        else {
+            return self.jit_error_result(span, "expected a mutable entry tensor parameter");
+        };
+        let slab = &param.shape;
+        let rank = slab.len();
+        let loc = self.ir_location(span);
+        let root = tensor
+            .value
+            .ok_or_else(|| self.jit_error(span, "expected a mutable entry tensor view"))?;
+        let view_ty = module.value_type(root).clone();
+        let Type::TensorView(view) = view_ty.without_pointer_attribute() else {
+            return self.jit_error_result(span, "expected a mutable entry tensor view");
+        };
+        if !(1..=3).contains(&rank)
+            || slab.iter().any(|&dim| dim <= 0)
+            || view.shape.len() != rank
+            || view.shape.iter().any(|&dim| dim != DYNAMIC)
+        {
+            return self.jit_error_result(span, "expected a rank-1 to rank-3 static CTA slab");
+        }
+
+        let missing_meta = || self.jit_error(span, "entry tensor is missing view metadata");
+        let base = tensor
+            .get_type_meta_field("base")
+            .cloned()
+            .ok_or_else(missing_meta)?;
+        let mut shape = tensor
+            .get_type_meta_field("shape")
+            .cloned()
+            .ok_or_else(missing_meta)?;
+        let dims = shape
+            .fields
+            .as_mut()
+            .and_then(|fields| fields.get_mut("dims"))
+            .and_then(|dims| dims.values.as_mut())
+            .filter(|dims| dims.len() == rank)
+            .ok_or_else(missing_meta)?;
+        let dynamic_strides = tensor
+            .get_type_meta_field("strides")
+            .and_then(|strides| strides.fields.as_ref())
+            .and_then(|fields| fields.get("dims"))
+            .and_then(|dims| dims.values.as_ref())
+            .ok_or_else(missing_meta)?;
+        let dynamic_strides = dynamic_strides
+            .iter()
+            .map(|v| v.value.ok_or_else(missing_meta))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut dynamic_stride = dynamic_strides.iter().copied();
+
+        let scalar = |element_type| {
+            Type::Tile(TileType {
+                shape: vec![],
+                element_type: TileElementType::Scalar(element_type),
+            })
+        };
+        let i32_ty = scalar(ScalarType::I32);
+        let i64_ty = scalar(ScalarType::I64);
+        let emit = |module: &mut Module, builder: OpBuilder| {
+            let (op, results) = builder.build(module);
+            append_op(module, block_id, op);
+            results
+        };
+        let binary = |module: &mut Module, opcode, lhs, rhs, ty: &Type| {
+            let mut op = OpBuilder::new(opcode, loc.clone())
+                .operand(lhs)
+                .operand(rhs)
+                .result(ty.clone());
+            if opcode == Opcode::MinI {
+                op = op.attr("signedness", Attribute::i32(1));
+            }
+            emit(module, op)[0]
+        };
+        let widen = |module: &mut Module, value| {
+            emit(
+                module,
+                OpBuilder::new(Opcode::ExtI, loc.clone())
+                    .operand(value)
+                    .attr("signedness", Attribute::i32(1))
+                    .result(i64_ty.clone()),
+            )[0]
+        };
+        let ids = emit(
+            module,
+            OpBuilder::new(Opcode::GetTileBlockId, loc.clone())
+                .result(i32_ty.clone())
+                .result(i32_ty.clone())
+                .result(i32_ty.clone()),
+        );
+        let mut offset = self
+            .compile_constant(module, block_id, generic_vars, 0i64)?
+            .value
+            .unwrap();
+        for (axis, dim) in dims.iter_mut().enumerate() {
+            let slab_extent = self.compile_constant(module, block_id, generic_vars, slab[axis])?;
+            let extent = slab_extent.value.unwrap();
+            // The logical origin fits i32. The strided element offset may be wider.
+            let start = binary(module, Opcode::MulI, ids[axis], extent, &i32_ty);
+            let remaining = binary(
+                module,
+                Opcode::SubI,
+                dim.value.ok_or_else(missing_meta)?,
+                start,
+                &i32_ty,
+            );
+            let size = binary(module, Opcode::MinI, extent, remaining, &i32_ty);
+            *dim = TileRustValue::new_primitive(
+                size,
+                dim.ty.clone(),
+                Some(Bounds::new(1, slab[axis] as i64)),
+            );
+            let stride = match view.strides[axis] {
+                DYNAMIC => widen(module, dynamic_stride.next().ok_or_else(missing_meta)?),
+                stride => self
+                    .compile_constant(module, block_id, generic_vars, stride)?
+                    .value
+                    .unwrap(),
+            };
+            let start = widen(module, start);
+            let axis_offset = binary(module, Opcode::MulI, start, stride, &i64_ty);
+            offset = binary(module, Opcode::AddI, offset, axis_offset, &i64_ty);
+        }
+
+        let old_base = base.value.ok_or_else(missing_meta)?;
+        let pointer_ty = module.value_type(old_base).clone();
+        let local_base = emit(
+            module,
+            OpBuilder::new(Opcode::Offset, loc.clone())
+                .operand(old_base)
+                .operand(offset)
+                .result(pointer_ty),
+        )[0];
+        let base = TileRustValue::new_value_kind_like(local_base, base.ty);
+        let segments = [1, rank, dynamic_strides.len()].map(|size| Attribute::i32(size as i64));
+        let local_view = OpBuilder::new(Opcode::MakeTensorView, loc)
+            .operand(local_base)
+            .operands(dims.iter().map(|dim| dim.value.unwrap()))
+            .operands(dynamic_strides)
+            .attr("operandSegmentSizes", Attribute::Array(segments.into()))
+            .result(view_ty);
+        tensor.value = Some(emit(module, local_view)[0]);
+        tensor.insert_type_meta_field("base", base)?;
+        tensor.insert_type_meta_field("shape", shape)?;
+        // Keep tensor_origin for token threading. Host predicates cannot
+        // describe the clipped extents of this device-local view.
+        tensor.entry_parameter = None;
+        Ok(tensor)
     }
 
     fn partition_tile_shape(
@@ -1297,7 +1464,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                 if let Some(tensor) = view
                     .tensor_origin
                     .as_ref()
-                    .filter(|tensor| self.root_framed_param(tensor).is_some())
+                    .filter(|_| self.root_framed_param(&view).is_some())
                 {
                     tr_value.partition_axis_origin = Some(PartitionAxisOrigin {
                         tensor: tensor.clone(),

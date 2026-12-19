@@ -12,9 +12,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use dialect_mir::attributes::CompilerResultBundleAttr;
 use dialect_mir::types::{
     MirArrayType, MirDisjointSliceType, MirEnumType, MirPointerKind, MirPtrType, MirSliceType,
-    MirStructType, MirTupleType,
+    MirStructType, MirTupleType, MirUnionType,
 };
 use dialect_nvvm::ops::{
     ClusterBarrierModeAttr, ClusterBarrierOp,
@@ -443,6 +444,563 @@ fn merge_local_tag(tags: &mut HashMap<Value, LocalTag>, dst: Value, incoming: Lo
     }
 }
 
+/// Sparse per-field entry tracked in Step 6: `(Lean var id, optional LocalTag)`.
+type SparseFieldEntry = Option<(usize, Option<LocalTag>)>;
+
+/// Remove trailing `None` entries from a canonical sparse field vector.
+fn trim_trailing_none<T>(fields: &mut Vec<Option<T>>) {
+    while matches!(fields.last(), Some(None)) {
+        fields.pop();
+    }
+}
+
+/// Extract the pointee type of a `MirPtrType`, or `None` for non-pointer types.
+fn ptr_pointee_type(ctx: &Context, ty: TypeHandle) -> Option<TypeHandle> {
+    ty.deref(ctx)
+        .downcast_ref::<MirPtrType>()
+        .map(|p| p.pointee)
+}
+
+/// Return the child field list of a disjoint product aggregate (`struct` or `tuple`), if any.
+fn product_fields(ctx: &Context, ty: TypeHandle) -> Option<Vec<TypeHandle>> {
+    let r = ty.deref(ctx);
+    r.downcast_ref::<MirStructType>()
+        .map(|s| s.field_types.clone())
+        .or_else(|| r.downcast_ref::<MirTupleType>().map(|t| t.types.clone()))
+}
+
+/// Return `true` when `ty` is a disjoint product aggregate (`struct` or `tuple`).
+fn is_disjoint_product_type(ctx: &Context, ty: TypeHandle) -> bool {
+    product_fields(ctx, ty).is_some()
+}
+
+/// Return `true` when `ty` is any composite aggregate (`struct`, `tuple`, `array`, `union`, `enum`).
+fn is_composite_aggregate(ctx: &Context, ty: TypeHandle) -> bool {
+    let r = ty.deref(ctx);
+    product_fields(ctx, ty).is_some()
+        || r.downcast_ref::<MirArrayType>().is_some()
+        || r.downcast_ref::<MirUnionType>().is_some()
+        || r.downcast_ref::<MirEnumType>().is_some()
+}
+
+/// Return `true` when `ty` is structurally zero-sized (e.g., `PhantomData`, `()`, `[T; 0]`).
+fn is_zero_sized(ctx: &Context, ty: TypeHandle) -> bool {
+    if let Some(fs) = product_fields(ctx, ty) {
+        fs.iter().all(|&f| is_zero_sized(ctx, f))
+    } else if let Some(at) = ty.deref(ctx).downcast_ref::<MirArrayType>() {
+        at.size == 0 || is_zero_sized(ctx, at.element_ty)
+    } else {
+        false
+    }
+}
+
+/// Return `true` unless `ty` has a single non-ZST scalar leaf at field 0 (or is non-aggregate).
+fn is_multi_field_aggregate(ctx: &Context, ty: TypeHandle) -> bool {
+    if let Some(fs) = product_fields(ctx, ty) {
+        fs.is_empty()
+            || is_zero_sized(ctx, fs[0])
+            || is_multi_field_aggregate(ctx, fs[0])
+            || fs[1..].iter().any(|&f| !is_zero_sized(ctx, f))
+    } else if let Some(at) = ty.deref(ctx).downcast_ref::<MirArrayType>() {
+        at.size != 1
+            || is_zero_sized(ctx, at.element_ty)
+            || is_multi_field_aggregate(ctx, at.element_ty)
+    } else {
+        let r = ty.deref(ctx);
+        r.downcast_ref::<MirUnionType>().is_some() || r.downcast_ref::<MirEnumType>().is_some()
+    }
+}
+
+/// Look up a single non-multi-field entry from `alloca_map` through a direct `mir.alloca` root or
+/// disjoint `mir.field_addr` pointer (skipping any `non_disjoint` slot).
+fn lookup_direct_stack_field<T: Copy>(
+    ctx: &Context,
+    ptr_v: Value,
+    stack_root_ptrs: &HashMap<Value, Value>,
+    stack_field_ptrs: &HashMap<Value, (Value, usize)>,
+    non_disjoint: &HashSet<Value>,
+    alloca_map: &HashMap<Value, Vec<Option<T>>>,
+) -> Option<T> {
+    let pt = ptr_pointee_type(ctx, ptr_v.get_type(ctx))?;
+    if is_multi_field_aggregate(ctx, pt) {
+        return None;
+    }
+    if let Some(&(a, fi)) = stack_field_ptrs.get(&ptr_v) {
+        (!non_disjoint.contains(&a))
+            .then(|| alloca_map.get(&a)?.get(fi).copied().flatten())
+            .flatten()
+    } else if let Some(&r) = stack_root_ptrs.get(&ptr_v) {
+        (!non_disjoint.contains(&r))
+            .then(|| alloca_map.get(&r)?.first().copied().flatten())
+            .flatten()
+    } else {
+        None
+    }
+}
+
+/// Return `true` when `op` carries `mir.compiler_result_bundle = true`.
+fn is_compiler_result_bundle(op: &Operation) -> bool {
+    op.attributes.0.iter().any(|(_, a)| {
+        matches!(
+            a.downcast_ref::<CompilerResultBundleAttr>(),
+            Some(CompilerResultBundleAttr(true))
+        )
+    })
+}
+
+/// Collect all CFG `(dest_block_arg, incoming_value)` edges across reachable blocks.
+fn collect_cfg_edges(ctx: &Context, graph: &BlockGraph, rpo_old: &[usize]) -> Vec<(Value, Value)> {
+    let mut edges = Vec::new();
+    for &ob in rpo_old {
+        for op_ptr in graph.blocks[ob].iter(ctx) {
+            let (on, op) = (op_name(ctx, op_ptr), op_ptr.deref(ctx));
+            if on == "mir.goto" && op.get_num_successors() == 1 {
+                let dst = op.get_successor(0).deref(ctx);
+                for (i, v) in op.operands().enumerate().take(dst.get_num_arguments()) {
+                    edges.push((dst.get_argument(i), v));
+                }
+            } else if on == "mir.cond_br" && op.get_num_successors() == 2 {
+                let (d0, d1) = (
+                    op.get_successor(0).deref(ctx),
+                    op.get_successor(1).deref(ctx),
+                );
+                let n0 = d0.get_num_arguments();
+                for i in 0..n0.min(op.get_num_operands().saturating_sub(1)) {
+                    edges.push((d0.get_argument(i), op.get_operand(1 + i)));
+                }
+                for i in 0..d1
+                    .get_num_arguments()
+                    .min(op.get_num_operands().saturating_sub(1 + n0))
+                {
+                    edges.push((d1.get_argument(i), op.get_operand(1 + n0 + i)));
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Insert all elements of `src` into `map[key]`; return `true` if `map[key]` grew.
+fn extend_tmem(
+    map: &mut HashMap<Value, BTreeSet<usize>>,
+    key: Value,
+    src: &BTreeSet<usize>,
+) -> bool {
+    if src.is_empty() {
+        return false;
+    }
+    let dst = map.entry(key).or_default();
+    let before = dst.len();
+    dst.extend(src.iter().copied());
+    dst.len() != before
+}
+
+/// Union MAY-taint `tcgen05_ld` IDs stored in stack slots aliased by `pv` into `out`.
+fn collect_slot_tmem_deps(
+    pv: Value,
+    stack_roots: &HashMap<Value, HashSet<Value>>,
+    slot_deps: &HashMap<Value, BTreeSet<usize>>,
+    unknown_slot_deps: &BTreeSet<usize>,
+    tags: &HashMap<Value, LocalTag>,
+    out: &mut BTreeSet<usize>,
+) {
+    if let Some(rs) = stack_roots.get(&pv) {
+        out.extend(unknown_slot_deps.iter().copied());
+        for r in rs {
+            if let Some(sd) = slot_deps.get(r) {
+                out.extend(sd.iter().copied());
+            }
+        }
+    } else if matches!(tags.get(&pv), Some(LocalTag::StackSlot)) {
+        out.extend(unknown_slot_deps.iter().copied());
+        for sd in slot_deps.values() {
+            out.extend(sd.iter().copied());
+        }
+    }
+}
+
+/// Monotone MAY-taint analysis for `nvvm.tcgen05_ld_*` register dependencies (`TmemLoadUse`).
+///
+/// Architectural separation between MUST and MAY domains:
+/// - **MUST domain** (`tags`, `struct_field_tags`, `enum_payload_tags`, stack value forwarding,
+///   and `tmem_st_must_deps` for `nvvm.tcgen05_st_*` retirement): requires agreement across all
+///   paths and invalidates mutable/escaped stack slots across block boundaries or escapes.
+/// - **MAY domain** (`TmemMayDeps`): over-approximates which `tcgen05_ld` results may reach a
+///   value by monotone set union (`∪`) across SSA ops, CFG block arguments, and stack-slot
+///   aliases (`mir.alloca` roots through projections, casts, offsets, enums, and aggregates),
+///   with **no** invalidation at block boundaries, `storage_live`/`storage_dead`, escapes, or
+///   cycles.
+/// - **Unidirectional barrier**: `TmemMayDeps` feeds only `MirCfgNote::TmemLoadUse` emission
+///   (and opaque-value guards on `from_bits`/`mir.extract_field`), never value forwarding and
+///   never `nvvm.tcgen05_st_*` load retirement (`pending_st_retired_lds`).
+struct TmemMayDeps {
+    /// Over-approximated `tcgen05_ld` IDs that may flow into each SSA value.
+    val_deps: HashMap<Value, BTreeSet<usize>>,
+    /// Over-approximated `tcgen05_ld` IDs residing in stack slots aliased by a `mir.call` operand.
+    call_slot_deps: HashMap<Value, BTreeSet<usize>>,
+    /// SSA values directly produced with `mir.compiler_result_bundle = true`.
+    bundle_vals: HashSet<Value>,
+    /// Transitive `mir.alloca` roots reachable from each SSA pointer/carrier value.
+    stack_roots: HashMap<Value, HashSet<Value>>,
+    /// `mir.alloca` roots whose address escaped to `expose_provenance`, `mir.call`, memory, or `nvvm.*`.
+    exposed_slots: HashSet<Value>,
+}
+
+impl TmemMayDeps {
+    /// Run the monotone MAY-taint fixed point over reachable blocks (no-op when no `tcgen05_ld`
+    /// is present).
+    fn compute(
+        ctx: &Context,
+        graph: &BlockGraph,
+        rpo_old: &[usize],
+        tmem_ld_id_map: &HashMap<(usize, usize), usize>,
+        tags: &HashMap<Value, LocalTag>,
+    ) -> Self {
+        if tmem_ld_id_map.is_empty() {
+            return Self {
+                val_deps: HashMap::new(),
+                call_slot_deps: HashMap::new(),
+                bundle_vals: HashSet::new(),
+                stack_roots: HashMap::new(),
+                exposed_slots: HashSet::new(),
+            };
+        }
+        let edges = collect_cfg_edges(ctx, graph, rpo_old);
+        let mut bundle_vals: HashSet<Value> = HashSet::new();
+        let mut stack_roots: HashMap<Value, HashSet<Value>> = HashMap::new();
+        let mut val_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        for &ob in rpo_old {
+            for (oi, op_ptr) in graph.blocks[ob].iter(ctx).enumerate() {
+                let (on, op) = (op_name(ctx, op_ptr), op_ptr.deref(ctx));
+                if is_compiler_result_bundle(&op) {
+                    bundle_vals.extend((0..op.get_num_results()).map(|r| op.get_result(r)));
+                }
+                if on == "mir.alloca" && op.get_num_results() == 1 {
+                    let r = op.get_result(0);
+                    stack_roots.entry(r).or_default().insert(r);
+                } else if on.starts_with("nvvm.tcgen05_ld_")
+                    && let Some(&ld_id) = tmem_ld_id_map.get(&(ob, oi))
+                {
+                    for r in 0..op.get_num_results() {
+                        val_deps.entry(op.get_result(r)).or_default().insert(ld_id);
+                    }
+                }
+            }
+        }
+        // Monotone union of `mir.alloca` roots through pointer projections, casts, enums,
+        // aggregates, and CFG block arguments (never invalidated).
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &ob in rpo_old {
+                for op_ptr in graph.blocks[ob].iter(ctx) {
+                    let (on, op) = (op_name(ctx, op_ptr), op_ptr.deref(ctx));
+                    if matches!(
+                        on.as_str(),
+                        "mir.field_addr"
+                            | "mir.array_element_addr"
+                            | "mir.ptr_offset"
+                            | "mir.cast"
+                            | "mir.construct_enum"
+                            | "mir.enum_payload"
+                            | "mir.construct_struct"
+                            | "mir.construct_tuple"
+                            | "mir.construct_array"
+                            | "mir.insert_field"
+                            | "mir.extract_field"
+                            | "mir.extract_array_element"
+                    ) && op.get_num_results() == 1
+                    {
+                        let mut union_roots: Vec<Value> = Vec::new();
+                        for ov in op.operands() {
+                            if let Some(rs) = stack_roots.get(&ov) {
+                                union_roots.extend(rs.iter().copied());
+                            }
+                        }
+                        if !union_roots.is_empty() {
+                            let dst = stack_roots.entry(op.get_result(0)).or_default();
+                            let before = dst.len();
+                            dst.extend(union_roots);
+                            changed |= dst.len() != before;
+                        }
+                    }
+                }
+            }
+            for &(darg, sv) in &edges {
+                if let Some(src_roots) = stack_roots.get(&sv).cloned() {
+                    let dst = stack_roots.entry(darg).or_default();
+                    let before = dst.len();
+                    dst.extend(src_roots);
+                    changed |= dst.len() != before;
+                }
+            }
+        }
+        // Monotone union of `tcgen05_ld` IDs through stack stores/loads, SSA ops, and CFG edges.
+        let mut slot_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        let mut unknown_slot_deps: BTreeSet<usize> = BTreeSet::new();
+        changed = true;
+        while changed {
+            changed = false;
+            for &ob in rpo_old {
+                for op_ptr in graph.blocks[ob].iter(ctx) {
+                    let (on, op) = (op_name(ctx, op_ptr), op_ptr.deref(ctx));
+                    if on == "mir.store" && op.get_num_operands() >= 2 {
+                        let (pv, vv) = (op.get_operand(0), op.get_operand(1));
+                        if (matches!(tags.get(&pv), Some(LocalTag::StackSlot))
+                            || stack_roots.contains_key(&pv))
+                            && let Some(ds) = val_deps.get(&vv).cloned()
+                        {
+                            if let Some(rs) = stack_roots.get(&pv) {
+                                for &r in rs {
+                                    changed |= extend_tmem(&mut slot_deps, r, &ds);
+                                }
+                            } else {
+                                let before = unknown_slot_deps.len();
+                                unknown_slot_deps.extend(ds);
+                                changed |= unknown_slot_deps.len() != before;
+                            }
+                        }
+                    } else if on == "mir.load"
+                        && op.get_num_operands() >= 1
+                        && op.get_num_results() == 1
+                    {
+                        let (pv, res) = (op.get_operand(0), op.get_result(0));
+                        let mut load_ds = BTreeSet::new();
+                        if let Some(ds) = val_deps.get(&pv) {
+                            load_ds.extend(ds.iter().copied());
+                        }
+                        collect_slot_tmem_deps(
+                            pv,
+                            &stack_roots,
+                            &slot_deps,
+                            &unknown_slot_deps,
+                            tags,
+                            &mut load_ds,
+                        );
+                        changed |= extend_tmem(&mut val_deps, res, &load_ds);
+                    } else if on.starts_with("mir.")
+                        && !matches!(on.as_str(), "mir.assert" | "mir.goto" | "mir.cond_br")
+                    {
+                        let mut op_ds = BTreeSet::new();
+                        for ov in op.operands() {
+                            if let Some(ds) = val_deps.get(&ov) {
+                                op_ds.extend(ds.iter().copied());
+                            }
+                            if on == "mir.call" {
+                                collect_slot_tmem_deps(
+                                    ov,
+                                    &stack_roots,
+                                    &slot_deps,
+                                    &unknown_slot_deps,
+                                    tags,
+                                    &mut op_ds,
+                                );
+                            }
+                        }
+                        for r in 0..op.get_num_results() {
+                            changed |= extend_tmem(&mut val_deps, op.get_result(r), &op_ds);
+                        }
+                    }
+                }
+            }
+            for &(darg, sv) in &edges {
+                if let Some(ds) = val_deps.get(&sv).cloned() {
+                    changed |= extend_tmem(&mut val_deps, darg, &ds);
+                }
+            }
+        }
+        let mut call_slot_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+        for &ob in rpo_old {
+            for op_ptr in graph.blocks[ob].iter(ctx) {
+                if op_name(ctx, op_ptr) == "mir.call" {
+                    for ov in op_ptr.deref(ctx).operands() {
+                        let mut ds = BTreeSet::new();
+                        collect_slot_tmem_deps(
+                            ov,
+                            &stack_roots,
+                            &slot_deps,
+                            &unknown_slot_deps,
+                            tags,
+                            &mut ds,
+                        );
+                        extend_tmem(&mut call_slot_deps, ov, &ds);
+                    }
+                }
+            }
+        }
+        let mut exposed_slots: HashSet<Value> = HashSet::new();
+        for &ob in rpo_old {
+            for op_ptr in graph.blocks[ob].iter(ctx) {
+                let (on, op) = (op_name(ctx, op_ptr), op_ptr.deref(ctx));
+                if on == "mir.cast"
+                    && op.get_num_operands() >= 1
+                    && op.get_num_results() == 1
+                    && ptr_pointee_type(ctx, op.get_result(0).get_type(ctx)).is_none()
+                    && let Some(rs) = stack_roots.get(&op.get_operand(0))
+                {
+                    exposed_slots.extend(rs.iter().copied());
+                } else if on == "mir.store"
+                    && op.get_num_operands() >= 2
+                    && let Some(rs) = stack_roots.get(&op.get_operand(1))
+                {
+                    exposed_slots.extend(rs.iter().copied());
+                } else if on == "mir.call" || on.starts_with("nvvm.") {
+                    for ov in op.operands() {
+                        if let Some(rs) = stack_roots.get(&ov) {
+                            exposed_slots.extend(rs.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            val_deps,
+            call_slot_deps,
+            bundle_vals,
+            stack_roots,
+            exposed_slots,
+        }
+    }
+
+    /// Return the MAY-taint set of `tcgen05_ld` IDs that may flow into `v`.
+    fn deps_of(&self, v: Value) -> Option<&BTreeSet<usize>> {
+        self.val_deps.get(&v)
+    }
+
+    /// Return MAY-taint IDs stored in stack slots aliased by a `mir.call` pointer operand.
+    fn call_slot_deps_of(&self, v: Value) -> Option<&BTreeSet<usize>> {
+        self.call_slot_deps.get(&v)
+    }
+
+    /// Return `true` when `v` may carry a `tcgen05_ld` result on some path.
+    fn is_tainted(&self, v: Value) -> bool {
+        self.val_deps.contains_key(&v)
+    }
+
+    /// Return `true` only when `op` is a `mir.store` of a `mir.compiler_result_bundle = true`
+    /// carrier into an unexposed, untainted verified `StackSlot` (deferring `TmemLoadUse` to
+    /// subsequent `mir.load` uses only when neither the slot address is tainted nor an untracked
+    /// alias to the slot exists).
+    fn is_bundle_store(&self, opid: &str, op: &Operation, tags: &HashMap<Value, LocalTag>) -> bool {
+        opid == "mir.store"
+            && op.get_num_operands() >= 2
+            && !self.is_tainted(op.get_operand(0))
+            && matches!(tags.get(&op.get_operand(0)), Some(LocalTag::StackSlot))
+            && self.bundle_vals.contains(&op.get_operand(1))
+            && self.stack_roots.get(&op.get_operand(0)).is_some_and(|rs| {
+                !rs.is_empty() && rs.iter().all(|r| !self.exposed_slots.contains(r))
+            })
+    }
+}
+
+/// Return `true` when `op` is a pure single-operand `core::...::from_bits` bit-reinterpretation
+/// call (Rust legacy/v0 mangled `4core` path or unmangled `core::` / `core__` prefix).
+fn is_core_from_bits_call(op: &Operation) -> bool {
+    let callee = get_string_attr(&op.attributes, "callee").unwrap_or_default();
+    op.get_num_operands() == 1
+        && callee.contains("from_bits")
+        && (callee.contains("4core")
+            || callee.starts_with("core__")
+            || callee.starts_with("core::"))
+}
+
+/// Propagate MUST-dependence `tcgen05_ld` IDs (`tmem_st_must_deps`) for `nvvm.tcgen05_st_*` load
+/// retirement across pure scalar value ops and single-field wrappers only.
+///
+/// Multi-field aggregates, multi-element arrays, enums, `mir.load`/`mir.store`, address ops, and
+/// arbitrary `mir.call`s are excluded so unrelated sibling fields can never falsely retire an
+/// unawaited `tcgen05_ld`; per-field `TmemLoadedReg` provenance is tracked separately.
+fn propagate_tmem_st_must_deps(
+    ctx: &Context,
+    opid: &str,
+    op: &Operation,
+    tags: &HashMap<Value, LocalTag>,
+    tmem_st_must_deps: &mut HashMap<Value, BTreeSet<usize>>,
+) {
+    if !opid.starts_with("mir.") || op.get_num_results() == 0 {
+        return;
+    }
+    let collect_from = |v: Value, out: &mut BTreeSet<usize>| {
+        if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&v).copied() {
+            out.insert(ld_id);
+        }
+        if let Some(ds) = tmem_st_must_deps.get(&v) {
+            out.extend(ds.iter().copied());
+        }
+    };
+    let mut dep_set = BTreeSet::new();
+    match opid {
+        "mir.construct_struct" | "mir.construct_tuple" | "mir.construct_array" => {
+            if op.get_num_results() == 1
+                && op.get_num_operands() >= 1
+                && !is_multi_field_aggregate(ctx, op.get_result(0).get_type(ctx))
+            {
+                collect_from(op.get_operand(0), &mut dep_set);
+            }
+        }
+        "mir.insert_field" => {
+            if op.get_num_results() == 1
+                && op.get_num_operands() == 2
+                && !is_multi_field_aggregate(ctx, op.get_result(0).get_type(ctx))
+            {
+                let idx_opt = attribute_field_index(&op.attributes, "insert_index")
+                    .or_else(|| attribute_field_index(&op.attributes, "index"))
+                    .or_else(|| attribute_field_index(&op.attributes, "field_index"));
+                if idx_opt == Some(0) {
+                    collect_from(op.get_operand(1), &mut dep_set);
+                } else if idx_opt.is_some() {
+                    collect_from(op.get_operand(0), &mut dep_set);
+                }
+            }
+        }
+        "mir.extract_field" => {
+            if op.get_num_results() == 1 && op.get_num_operands() == 1 {
+                let src = op.get_operand(0);
+                let fidx = attribute_field_index(&op.attributes, "index")
+                    .or_else(|| attribute_field_index(&op.attributes, "field_index"));
+                if fidx == Some(0) && !is_multi_field_aggregate(ctx, src.get_type(ctx)) {
+                    collect_from(src, &mut dep_set);
+                }
+            }
+        }
+        "mir.extract_array_element" => {
+            if op.get_num_results() == 1
+                && op.get_num_operands() >= 1
+                && !is_multi_field_aggregate(ctx, op.get_operand(0).get_type(ctx))
+            {
+                collect_from(op.get_operand(0), &mut dep_set);
+            }
+        }
+        "mir.call" => {
+            if is_core_from_bits_call(op) {
+                collect_from(op.get_operand(0), &mut dep_set);
+            }
+        }
+        "mir.cast" => {
+            if op.get_num_operands() == 1
+                && op.get_num_results() == 1
+                && ptr_pointee_type(ctx, op.get_operand(0).get_type(ctx)).is_none()
+                && ptr_pointee_type(ctx, op.get_result(0).get_type(ctx)).is_none()
+            {
+                collect_from(op.get_operand(0), &mut dep_set);
+            }
+        }
+        "mir.add" | "mir.sub" | "mir.mul" | "mir.div" | "mir.rem" | "mir.bitand" | "mir.bitor"
+        | "mir.bitxor" | "mir.shl" | "mir.shr" | "mir.neg" | "mir.not" | "mir.fma" | "mir.eq"
+        | "mir.ne" | "mir.lt" | "mir.le" | "mir.gt" | "mir.ge" => {
+            for operand in op.operands() {
+                collect_from(operand, &mut dep_set);
+            }
+        }
+        _ => {}
+    }
+    if !dep_set.is_empty() {
+        for r_idx in 0..op.get_num_results() {
+            tmem_st_must_deps.insert(op.get_result(r_idx), dep_set.clone());
+        }
+    }
+}
+
 /// Candidate `mir.assert` instruction awaiting pairing with the subsequent `mir.ptr_offset`
 /// on the checked slice parameter or `SharedArray` so Lean can prove it redundant via
 /// `MirAssertRedundant` and elide it before LLVM/PTX lowering.
@@ -680,7 +1238,9 @@ pub(super) fn translate_mir_program(
     let mut tmem_slot_sids: HashSet<usize> = HashSet::new();
     let mut struct_field_tags: HashMap<Value, Vec<Option<LocalTag>>> = HashMap::new();
     let mut alloca_field_tags: HashMap<Value, Vec<Option<LocalTag>>> = HashMap::new();
+    let mut stack_root_ptrs: HashMap<Value, Value> = HashMap::new();
     let mut stack_field_ptrs: HashMap<Value, (Value, usize)> = HashMap::new();
+    let mut non_disjoint_allocas: HashSet<Value> = HashSet::new();
     for _ in 0..8 {
         for &old_b in &rpo_old {
             let b_ptr = graph.blocks[old_b];
@@ -746,38 +1306,89 @@ pub(super) fn translate_mir_program(
                         tags.insert(res, LocalTag::SharedPtr(sid, sz));
                     }
                 } else if on == "mir.alloca" && op.get_num_results() == 1 {
-                    tags.insert(op.get_result(0), LocalTag::StackSlot);
+                    let r = op.get_result(0);
+                    tags.insert(r, LocalTag::StackSlot);
+                    stack_root_ptrs.insert(r, r);
                 } else if on == "mir.field_addr"
                     && op.get_num_operands() == 1
                     && op.get_num_results() == 1
                 {
-                    let base = op.get_operand(0);
+                    let (base, res) = (op.get_operand(0), op.get_result(0));
                     let fi_opt = attribute_field_index(&op.attributes, "field_index")
                         .or_else(|| attribute_field_index(&op.attributes, "index"));
+                    let pt = ptr_pointee_type(ctx, base.get_type(ctx));
+                    let disj = pt.is_some_and(|t| is_disjoint_product_type(ctx, t));
                     if let Some(&(root, outer_fi)) = stack_field_ptrs.get(&base) {
-                        if fi_opt == Some(0) {
-                            stack_field_ptrs.insert(op.get_result(0), (root, outer_fi));
+                        tags.insert(res, LocalTag::StackSlot);
+                        if fi_opt == Some(0)
+                            && disj
+                            && pt.is_some_and(|t| !is_multi_field_aggregate(ctx, t))
+                            && !non_disjoint_allocas.contains(&root)
+                        {
+                            stack_field_ptrs.insert(res, (root, outer_fi));
+                        } else {
+                            non_disjoint_allocas.insert(root);
+                            alloca_field_tags.remove(&root);
                         }
-                    } else if matches!(tags.get(&base), Some(LocalTag::StackSlot))
-                        && let Some(fi) = fi_opt
+                    } else if let Some(&root) = stack_root_ptrs.get(&base) {
+                        tags.insert(res, LocalTag::StackSlot);
+                        if let Some(fi) = fi_opt
+                            && disj
+                            && !non_disjoint_allocas.contains(&root)
+                        {
+                            stack_field_ptrs.insert(res, (root, fi as usize));
+                        } else {
+                            non_disjoint_allocas.insert(root);
+                            alloca_field_tags.remove(&root);
+                        }
+                    } else if let Some(t @ (LocalTag::StackSlot | LocalTag::BarrierPtr { .. })) =
+                        tags.get(&base).copied()
                     {
-                        stack_field_ptrs.insert(op.get_result(0), (base, fi as usize));
-                    } else if let Some(t @ LocalTag::BarrierPtr { .. }) = tags.get(&base).copied() {
-                        tags.insert(op.get_result(0), t);
+                        tags.insert(res, t);
                     }
                 } else if on == "mir.store" && op.get_num_operands() >= 2 {
                     let (pv, vv) = (op.get_operand(0), op.get_operand(1));
+                    let vty = vv.get_type(ctx);
+                    let vt = tags.get(&vv).copied();
+                    let is_wrap = matches!(
+                        vt,
+                        Some(LocalTag::ScalarWrapper(_) | LocalTag::SmemDescSource(_))
+                    );
+                    let allow_scalar = !is_multi_field_aggregate(ctx, vty)
+                        && (!is_composite_aggregate(ctx, vty) || is_wrap);
                     if let Some(&(alloca, fi)) = stack_field_ptrs.get(&pv) {
-                        let entry = alloca_field_tags.entry(alloca).or_default();
-                        if entry.len() <= fi {
-                            entry.resize(fi + 1, None);
+                        if !non_disjoint_allocas.contains(&alloca) {
+                            let val_t = allow_scalar.then_some(vt).flatten();
+                            if let Some(t) = val_t {
+                                let entry = alloca_field_tags.entry(alloca).or_default();
+                                if entry.len() <= fi {
+                                    entry.resize(fi + 1, None);
+                                }
+                                entry[fi] = Some(t);
+                            } else if let Some(entry) = alloca_field_tags.get_mut(&alloca) {
+                                if fi < entry.len() {
+                                    entry[fi] = None;
+                                }
+                                trim_trailing_none(entry);
+                                if entry.is_empty() {
+                                    alloca_field_tags.remove(&alloca);
+                                }
+                            }
                         }
-                        entry[fi] = tags.get(&vv).copied();
-                    } else if matches!(tags.get(&pv), Some(LocalTag::StackSlot)) {
-                        if let Some(sft) = struct_field_tags.get(&vv).cloned() {
-                            alloca_field_tags.insert(pv, sft);
-                        } else if let Some(vt) = tags.get(&vv).copied() {
-                            alloca_field_tags.insert(pv, vec![Some(vt)]);
+                    } else if let Some(&root) = stack_root_ptrs.get(&pv)
+                        && !non_disjoint_allocas.contains(&root)
+                    {
+                        if let Some(mut sft) = struct_field_tags.get(&vv).cloned() {
+                            trim_trailing_none(&mut sft);
+                            if sft.is_empty() {
+                                alloca_field_tags.remove(&root);
+                            } else {
+                                alloca_field_tags.insert(root, sft);
+                            }
+                        } else if allow_scalar && let Some(t) = vt {
+                            alloca_field_tags.insert(root, vec![Some(t)]);
+                        } else {
+                            alloca_field_tags.remove(&root);
                         }
                     }
                 } else if matches!(
@@ -786,46 +1397,76 @@ pub(super) fn translate_mir_program(
                 ) && op.get_num_results() == 1
                 {
                     let res = op.get_result(0);
-                    let fts: Vec<Option<LocalTag>> =
+                    let mut fts: Vec<Option<LocalTag>> =
                         op.operands().map(|v| tags.get(&v).copied()).collect();
-                    if let Some(Some(
-                        t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_)),
-                    )) = fts.first().copied()
+                    let multi = is_multi_field_aggregate(ctx, res.get_type(ctx));
+                    if !multi
+                        && let Some(Some(
+                            t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_)),
+                        )) = fts.first().copied()
                     {
                         tags.insert(res, t);
                     }
-                    struct_field_tags.insert(res, fts);
+                    trim_trailing_none(&mut fts);
+                    if !fts.is_empty() {
+                        struct_field_tags.insert(res, fts);
+                    }
                 } else if matches!(
                     on.as_str(),
                     "mir.extract_array_element" | "mir.array_element_addr"
                 ) && op.get_num_operands() >= 1
                     && op.get_num_results() == 1
                 {
-                    if let Some(t @ (LocalTag::TmemLoadedReg(_) | LocalTag::StackSlot)) =
-                        tags.get(&op.get_operand(0)).copied()
-                    {
-                        tags.insert(op.get_result(0), t);
+                    let src_arr = op.get_operand(0);
+                    match tags.get(&src_arr).copied() {
+                        Some(t @ LocalTag::TmemLoadedReg(_))
+                            if !is_multi_field_aggregate(ctx, src_arr.get_type(ctx)) =>
+                        {
+                            tags.insert(op.get_result(0), t);
+                        }
+                        Some(LocalTag::StackSlot) if on == "mir.array_element_addr" => {
+                            tags.insert(op.get_result(0), LocalTag::StackSlot);
+                        }
+                        _ => {}
                     }
                 } else if on == "mir.insert_field"
                     && op.get_num_operands() == 2
                     && op.get_num_results() == 1
                 {
                     let (bs, fv, res) = (op.get_operand(0), op.get_operand(1), op.get_result(0));
-                    let mut fts = struct_field_tags.get(&bs).cloned().unwrap_or_default();
-                    if let Some(fi) = attribute_field_index(&op.attributes, "insert_index")
+                    let fi_opt = attribute_field_index(&op.attributes, "insert_index")
                         .or_else(|| attribute_field_index(&op.attributes, "index"))
-                        .or_else(|| attribute_field_index(&op.attributes, "field_index"))
+                        .or_else(|| attribute_field_index(&op.attributes, "field_index"));
+                    if let Some(fi) = fi_opt
+                        && is_disjoint_product_type(ctx, res.get_type(ctx))
                     {
+                        let mut fts = struct_field_tags.get(&bs).cloned().unwrap_or_default();
                         let i = fi as usize;
                         if fts.len() <= i {
                             fts.resize(i + 1, None);
                         }
                         fts[i] = tags.get(&fv).copied();
+                        if !is_multi_field_aggregate(ctx, res.get_type(ctx))
+                            && let Some(Some(
+                                t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_)),
+                            )) = fts.first().copied()
+                        {
+                            tags.insert(res, t);
+                        } else if matches!(
+                            tags.get(&res),
+                            Some(LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_))
+                        ) {
+                            tags.remove(&res);
+                        }
+                        trim_trailing_none(&mut fts);
+                        if !fts.is_empty() {
+                            struct_field_tags.insert(res, fts);
+                        } else {
+                            struct_field_tags.remove(&res);
+                        }
+                    } else {
+                        struct_field_tags.remove(&res);
                     }
-                    if let Some(Some(t @ LocalTag::SmemDescSource(_))) = fts.first().copied() {
-                        tags.insert(res, t);
-                    }
-                    struct_field_tags.insert(res, fts);
                 } else if on == "mir.extract_field"
                     && op.get_num_operands() == 1
                     && op.get_num_results() == 1
@@ -849,6 +1490,7 @@ pub(super) fn translate_mir_program(
                     {
                         tags.insert(res, t);
                     } else if fi == Some(0)
+                        && !is_multi_field_aggregate(ctx, src.get_type(ctx))
                         && let Some(t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_))) =
                             tags.get(&src).copied()
                     {
@@ -910,8 +1552,17 @@ pub(super) fn translate_mir_program(
                         } else {
                             tags.insert(op.get_result(0), t);
                         }
-                        if let Some(&sf) = stack_field_ptrs.get(&op.get_operand(0)) {
-                            stack_field_ptrs.insert(op.get_result(0), sf);
+                        let (c_src, c_res) = (op.get_operand(0), op.get_result(0));
+                        let same_pt = ptr_pointee_type(ctx, c_src.get_type(ctx))
+                            .zip(ptr_pointee_type(ctx, c_res.get_type(ctx)))
+                            .is_some_and(|(a, b)| a == b);
+                        if same_pt {
+                            if let Some(&sf) = stack_field_ptrs.get(&c_src) {
+                                stack_field_ptrs.insert(c_res, sf);
+                            }
+                            if let Some(&sr) = stack_root_ptrs.get(&c_src) {
+                                stack_root_ptrs.insert(c_res, sr);
+                            }
                         }
                     } else if cstr.contains("IntToInt") {
                         if let Some(&c) = const_u128_vals.get(&op.get_operand(0)) {
@@ -1014,19 +1665,28 @@ pub(super) fn translate_mir_program(
                     {
                         tags.insert(res, LocalTag::TmemAddr);
                     } else if let Some(&(alloca, fi)) = stack_field_ptrs.get(&pv)
+                        && !non_disjoint_allocas.contains(&alloca)
+                        && ptr_pointee_type(ctx, pv.get_type(ctx))
+                            .is_some_and(|pt| !is_multi_field_aggregate(ctx, pt))
                         && let Some(Some(ft)) = alloca_field_tags
                             .get(&alloca)
                             .and_then(|fs| fs.get(fi))
                             .copied()
                     {
                         tags.insert(res, ft);
-                    } else if matches!(tags.get(&pv), Some(LocalTag::StackSlot))
-                        && let Some(fts) = alloca_field_tags.get(&pv).cloned()
+                    } else if let Some(&root) = stack_root_ptrs.get(&pv)
+                        && !non_disjoint_allocas.contains(&root)
+                        && let Some(mut fts) = alloca_field_tags.get(&root).cloned()
                     {
-                        if let Some(Some(t)) = fts.first().copied() {
+                        let single = ptr_pointee_type(ctx, pv.get_type(ctx))
+                            .is_some_and(|pt| !is_multi_field_aggregate(ctx, pt));
+                        if single && let Some(Some(t)) = fts.first().copied() {
                             tags.insert(res, t);
                         }
-                        struct_field_tags.insert(res, fts);
+                        trim_trailing_none(&mut fts);
+                        if is_composite_aggregate(ctx, res.get_type(ctx)) && !fts.is_empty() {
+                            struct_field_tags.insert(res, fts);
+                        }
                     }
                 } else if matches!(
                     on.as_str(),
@@ -1064,18 +1724,22 @@ pub(super) fn translate_mir_program(
                                     .insert(res, vec![Some(LocalTag::SmemDescSource(sid))]);
                                 break;
                             }
-                            if let Some(Some(ft @ LocalTag::SmemDescSource(_))) = alloca_field_tags
-                                .get(&ov)
-                                .and_then(|fs| fs.first())
-                                .copied()
+                            if let Some(ft @ LocalTag::SmemDescSource(_)) =
+                                lookup_direct_stack_field(
+                                    ctx,
+                                    ov,
+                                    &stack_root_ptrs,
+                                    &stack_field_ptrs,
+                                    &non_disjoint_allocas,
+                                    &alloca_field_tags,
+                                )
                             {
                                 tags.insert(res, ft);
                                 struct_field_tags.insert(res, vec![Some(ft)]);
                                 break;
                             }
                         }
-                    } else if callee.contains("from_bits")
-                        && op.get_num_operands() == 1
+                    } else if is_core_from_bits_call(&op)
                         && let Some(t @ LocalTag::TmemLoadedReg(_)) =
                             tags.get(&op.get_operand(0)).copied()
                     {
@@ -1333,8 +1997,8 @@ pub(super) fn translate_mir_program(
     let mut next_assert_id = 0usize;
     let mut ptr_assert_map: HashMap<Value, (usize, Ptr<Operation>)> = HashMap::new();
     let mut candidate_asserts: Vec<(usize, Ptr<Operation>)> = Vec::new();
-    let mut struct_fields: HashMap<Value, Vec<(usize, Option<LocalTag>)>> = HashMap::new();
-    let mut alloca_vars: HashMap<Value, Vec<(usize, Option<LocalTag>)>> = HashMap::new();
+    let mut struct_fields: HashMap<Value, Vec<SparseFieldEntry>> = HashMap::new();
+    let mut alloca_vars: HashMap<Value, Vec<SparseFieldEntry>> = HashMap::new();
     let mut smem_desc_ready: HashSet<usize> = HashSet::new();
     let mut opt_disc_param: HashMap<Value, usize> = HashMap::new();
     let mut disc_vals: HashSet<Value> = HashSet::new();
@@ -1359,7 +2023,11 @@ pub(super) fn translate_mir_program(
     let mut blk_after_named_bar: HashMap<usize, u64> = HashMap::new();
     let mut unawaited_tmem_lds: HashSet<usize> = HashSet::new();
     let mut pending_st_retired_lds: BTreeSet<usize> = BTreeSet::new();
-    let mut tmem_ld_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+    // MUST-dependence map for `nvvm.tcgen05_st_*` load retirement only (never populated by MAY
+    // union across discordant branches or invalidated stack slots).
+    let mut tmem_st_must_deps: HashMap<Value, BTreeSet<usize>> = HashMap::new();
+    // MAY-taint analysis for `MirCfgNote::TmemLoadUse` only (monotone union, never invalidated).
+    let tmem_may = TmemMayDeps::compute(ctx, &graph, &rpo_old, &tmem_ld_id_map, &tags);
 
     // Capture `opaque_ids` directly so every fallback oracle ID is allocated from the
     // monotonic `opaque_ids` map (strictly increasing in RPO definition order) and can
@@ -1410,30 +2078,10 @@ pub(super) fn translate_mir_program(
             let opid = op_name(ctx, op_ptr);
             let op = op_ptr.deref(ctx);
 
-            // Track transitive register dependencies on `tcgen05_ld_*` results so
-            // `tcgen05_st_*` + `tcgen05_store_wait` retire consumed loads while unconsumed
-            // registers still require `tcgen05_load_wait`.
-            let is_stack_bundle_store = opid == "mir.store"
-                && op
-                    .operands()
-                    .next()
-                    .is_some_and(|pv| matches!(tags.get(&pv), Some(LocalTag::StackSlot)));
-            if opid.starts_with("mir.") && !matches!(opid.as_str(), "mir.store" | "mir.assert") {
-                let mut dep_set = BTreeSet::new();
-                for operand in op.operands() {
-                    if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&operand).copied() {
-                        dep_set.insert(ld_id);
-                    }
-                    if let Some(ds) = tmem_ld_deps.get(&operand) {
-                        dep_set.extend(ds.iter().copied());
-                    }
-                }
-                if !dep_set.is_empty() {
-                    for r_idx in 0..op.get_num_results() {
-                        tmem_ld_deps.insert(op.get_result(r_idx), dep_set.clone());
-                    }
-                }
-            }
+            // MUST-dependence propagation (`tmem_st_must_deps`) feeds `nvvm.tcgen05_st_*` load
+            // retirement; MAY-taint (`tmem_may`) feeds `MirCfgNote::TmemLoadUse` over-approximation.
+            let is_stack_bundle_store = tmem_may.is_bundle_store(&opid, &op, &tags);
+            propagate_tmem_st_must_deps(ctx, &opid, &op, &tags, &mut tmem_st_must_deps);
             if !is_stack_bundle_store
                 && !opid.starts_with("nvvm.tcgen05_st_")
                 && (matches!(opid.as_str(), "mir.store" | "mir.assert")
@@ -1444,11 +2092,35 @@ pub(super) fn translate_mir_program(
                     if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&operand).copied() {
                         used_ids.insert(ld_id);
                     }
-                    if let Some(ds) = tmem_ld_deps.get(&operand) {
+                    if let Some(ds) = tmem_st_must_deps.get(&operand) {
+                        used_ids.extend(ds.iter().copied());
+                    }
+                    if let Some(ds) = tmem_may.deps_of(operand) {
                         used_ids.extend(ds.iter().copied());
                     }
                 }
                 for ld_id in used_ids {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
+                }
+            } else if opid == "mir.call" {
+                let is_from_bits = is_core_from_bits_call(&op);
+                let mut used_ids = BTreeSet::new();
+                for operand in op.operands() {
+                    if let Some(ds) = tmem_may.call_slot_deps_of(operand) {
+                        used_ids.extend(ds.iter().copied());
+                    }
+                    if !is_from_bits && let Some(ds) = tmem_may.deps_of(operand) {
+                        used_ids.extend(ds.iter().copied());
+                    }
+                }
+                for ld_id in used_ids {
+                    stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
+                }
+            } else if matches!(opid.as_str(), "mir.load" | "mir.cond_br")
+                && op.get_num_operands() >= 1
+                && let Some(ds) = tmem_may.deps_of(op.get_operand(0))
+            {
+                for &ld_id in ds {
                     stmts.push(MirStmt::CfgNote(MirCfgNote::TmemLoadUse(ld_id)));
                 }
             }
@@ -2533,7 +3205,7 @@ pub(super) fn translate_mir_program(
                         if let Some(LocalTag::TmemLoadedReg(ld_id)) = tags.get(&val_op).copied() {
                             consumed.insert(ld_id);
                         }
-                        if let Some(ds) = tmem_ld_deps.get(&val_op) {
+                        if let Some(ds) = tmem_st_must_deps.get(&val_op) {
                             consumed.extend(ds.iter().copied());
                         }
                     }
@@ -2639,18 +3311,50 @@ pub(super) fn translate_mir_program(
                             "verified slice, shared-memory, or mbarrier pointer cannot escape by being stored to memory",
                         ));
                     }
+                    let vty = val_v.get_type(ctx);
+                    let vtag = tags.get(&val_v).copied();
+                    let is_wrap = matches!(
+                        vtag,
+                        Some(
+                            LocalTag::Index1DWrapper(_)
+                                | LocalTag::ScalarWrapper(_)
+                                | LocalTag::SmemDescSource(_)
+                        )
+                    );
+                    let allow_scalar = !is_multi_field_aggregate(ctx, vty)
+                        && (!is_composite_aggregate(ctx, vty) || is_wrap);
                     if let Some(&(alloca, fi)) = stack_field_ptrs.get(&ptr_v) {
-                        let entry = alloca_vars.entry(alloca).or_default();
-                        if entry.len() <= fi {
-                            entry.resize(fi + 1, (val_ids[&val_v], None));
+                        if !non_disjoint_allocas.contains(&alloca) {
+                            if allow_scalar {
+                                let entry = alloca_vars.entry(alloca).or_default();
+                                if entry.len() <= fi {
+                                    entry.resize(fi + 1, None);
+                                }
+                                entry[fi] = Some((val_ids[&val_v], vtag));
+                            } else if let Some(entry) = alloca_vars.get_mut(&alloca) {
+                                if fi < entry.len() {
+                                    entry[fi] = None;
+                                }
+                                trim_trailing_none(entry);
+                                if entry.is_empty() {
+                                    alloca_vars.remove(&alloca);
+                                }
+                            }
                         }
-                        entry[fi] = (val_ids[&val_v], tags.get(&val_v).copied());
-                    } else if matches!(tags.get(&ptr_v), Some(LocalTag::StackSlot)) {
-                        if let Some(flds) = struct_fields.get(&val_v).cloned() {
-                            alloca_vars.insert(ptr_v, flds);
+                    } else if let Some(&root) = stack_root_ptrs.get(&ptr_v)
+                        && !non_disjoint_allocas.contains(&root)
+                    {
+                        if let Some(mut flds) = struct_fields.get(&val_v).cloned() {
+                            trim_trailing_none(&mut flds);
+                            if flds.is_empty() {
+                                alloca_vars.remove(&root);
+                            } else {
+                                alloca_vars.insert(root, flds);
+                            }
+                        } else if allow_scalar {
+                            alloca_vars.insert(root, vec![Some((val_ids[&val_v], vtag))]);
                         } else {
-                            alloca_vars
-                                .insert(ptr_v, vec![(val_ids[&val_v], tags.get(&val_v).copied())]);
+                            alloca_vars.remove(&root);
                         }
                     }
                     match tags.get(&ptr_v).copied() {
@@ -2784,21 +3488,23 @@ pub(super) fn translate_mir_program(
                             ));
                         }
                     }
-                    let flds: Vec<(usize, Option<LocalTag>)> = op
+                    let flds: Vec<SparseFieldEntry> = op
                         .operands()
-                        .map(|v| (val_ids[&v], tags.get(&v).copied()))
+                        .map(|v| Some((val_ids[&v], tags.get(&v).copied())))
                         .collect();
-                    if flds.iter().any(|(_, t)| {
+                    let multi = is_multi_field_aggregate(ctx, res.get_type(ctx));
+                    if flds.iter().flatten().any(|(_, t)| {
                         matches!(
                             t,
                             Some(LocalTag::UnverifiedPtr | LocalTag::SliceParam(_, false))
                         )
                     }) {
                         tags.insert(res, LocalTag::UnverifiedPtr);
-                    } else if let Some(&(
-                        _,
-                        Some(t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_))),
-                    )) = flds.first()
+                    } else if !multi
+                        && let Some(Some((
+                            _,
+                            Some(t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_))),
+                        ))) = flds.first().copied()
                     {
                         tags.insert(res, t);
                     }
@@ -2809,13 +3515,19 @@ pub(super) fn translate_mir_program(
                     if op.get_num_operands() >= 1 && op.get_num_results() == 1 =>
                 {
                     let (src, res) = (op.get_operand(0), op.get_result(0));
-                    if let Some(
-                        t @ (LocalTag::TmemLoadedReg(_)
-                        | LocalTag::StackSlot
-                        | LocalTag::UnverifiedPtr),
-                    ) = tags.get(&src).copied()
-                    {
-                        tags.insert(res, t);
+                    match tags.get(&src).copied() {
+                        Some(t @ LocalTag::TmemLoadedReg(_))
+                            if !is_multi_field_aggregate(ctx, src.get_type(ctx)) =>
+                        {
+                            tags.insert(res, t);
+                        }
+                        Some(LocalTag::UnverifiedPtr) => {
+                            tags.insert(res, LocalTag::UnverifiedPtr);
+                        }
+                        Some(LocalTag::StackSlot) if opid == "mir.array_element_addr" => {
+                            tags.insert(res, LocalTag::StackSlot);
+                        }
+                        _ => {}
                     }
                     if op.get_num_operands() >= 2 {
                         let idx_v = op.get_operand(1);
@@ -2830,18 +3542,38 @@ pub(super) fn translate_mir_program(
                 "mir.insert_field" if op.get_num_operands() == 2 && op.get_num_results() == 1 => {
                     let (base_s, fv, res) =
                         (op.get_operand(0), op.get_operand(1), op.get_result(0));
-                    let mut flds = struct_fields.get(&base_s).cloned().unwrap_or_default();
-                    if let Some(idx) = attribute_field_index(&op.attributes, "insert_index")
+                    let idx_opt = attribute_field_index(&op.attributes, "insert_index")
                         .or_else(|| attribute_field_index(&op.attributes, "index"))
-                        .or_else(|| attribute_field_index(&op.attributes, "field_index"))
+                        .or_else(|| attribute_field_index(&op.attributes, "field_index"));
+                    if let Some(idx) = idx_opt
+                        && is_disjoint_product_type(ctx, res.get_type(ctx))
                     {
+                        let mut flds = struct_fields.get(&base_s).cloned().unwrap_or_default();
                         let i = idx as usize;
                         if flds.len() <= i {
-                            flds.resize(i + 1, (val_ids[&res], None));
+                            flds.resize(i + 1, None);
                         }
-                        flds[i] = (val_ids[&fv], tags.get(&fv).copied());
+                        flds[i] = Some((val_ids[&fv], tags.get(&fv).copied()));
+                        if !is_multi_field_aggregate(ctx, res.get_type(ctx))
+                            && let Some(Some((
+                                _,
+                                Some(
+                                    t @ (LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_)),
+                                ),
+                            ))) = flds.first().copied()
+                        {
+                            tags.insert(res, t);
+                        } else if matches!(
+                            tags.get(&res),
+                            Some(LocalTag::SmemDescSource(_) | LocalTag::TmemLoadedReg(_))
+                        ) {
+                            tags.remove(&res);
+                        }
+                        trim_trailing_none(&mut flds);
+                        struct_fields.insert(res, flds);
+                    } else {
+                        struct_fields.remove(&res);
                     }
-                    struct_fields.insert(res, flds);
                     stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::OpaqueVal));
                 }
                 "mir.construct_enum" if op.get_num_results() == 1 => {
@@ -3031,7 +3763,7 @@ pub(super) fn translate_mir_program(
                             stmts.push(MirStmt::Assign(res_vid, MirRhs::Index1D));
                         } else if is_cuda_dev && callee.contains("coord_2d_u32") {
                             stmts.push(MirStmt::Assign(res_vid, MirRhs::Coord2DU32));
-                            struct_fields.insert(res, vec![(res_vid, None)]);
+                            struct_fields.insert(res, vec![Some((res_vid, None))]);
                         } else if is_cuda_dev && callee.contains("lane_id") {
                             stmts.push(MirStmt::Assign(res_vid, MirRhs::Sreg("laneId")));
                         } else if is_cuda_dev
@@ -3039,15 +3771,24 @@ pub(super) fn translate_mir_program(
                             && let Some((src_vid, sid)) = op.operands().find_map(|ov| {
                                 if let Some(LocalTag::SmemDescSource(s)) = tags.get(&ov).copied() {
                                     if let Some(flds) = struct_fields.get(&ov)
-                                        && let Some(&(f_vid, Some(LocalTag::SmemDescSource(fs)))) =
-                                            flds.first()
+                                        && let Some(Some((
+                                            f_vid,
+                                            Some(LocalTag::SmemDescSource(fs)),
+                                        ))) = flds.first().copied()
                                     {
                                         return Some((f_vid, fs));
                                     }
                                     return Some((val_ids[&ov], s));
                                 }
-                                if let Some(&(f_vid, Some(LocalTag::SmemDescSource(fs)))) =
-                                    alloca_vars.get(&ov).and_then(|fs| fs.first())
+                                if let Some((f_vid, Some(LocalTag::SmemDescSource(fs)))) =
+                                    lookup_direct_stack_field(
+                                        ctx,
+                                        ov,
+                                        &stack_root_ptrs,
+                                        &stack_field_ptrs,
+                                        &non_disjoint_allocas,
+                                        &alloca_vars,
+                                    )
                                 {
                                     return Some((f_vid, fs));
                                 }
@@ -3067,8 +3808,10 @@ pub(super) fn translate_mir_program(
                             }
                             smem_desc_ready.insert(res_vid);
                             tags.insert(res, LocalTag::SmemDescSource(sid));
-                            struct_fields
-                                .insert(res, vec![(res_vid, Some(LocalTag::SmemDescSource(sid)))]);
+                            struct_fields.insert(
+                                res,
+                                vec![Some((res_vid, Some(LocalTag::SmemDescSource(sid))))],
+                            );
                         } else if is_cuda_dev
                             && (callee.contains("ThreadIndex") || callee.contains("Uniform"))
                             && callee.contains("3get")
@@ -3081,8 +3824,16 @@ pub(super) fn translate_mir_program(
                                 {
                                     return Some((sv, t));
                                 }
-                                alloca_vars.get(&ov).and_then(|fs| fs.first()).and_then(
-                                    |&(sv, t_opt)| match t_opt {
+                                lookup_direct_stack_field(
+                                    ctx,
+                                    ov,
+                                    &stack_root_ptrs,
+                                    &stack_field_ptrs,
+                                    &non_disjoint_allocas,
+                                    &alloca_vars,
+                                )
+                                .and_then(
+                                    |(sv, t_opt)| match t_opt {
                                         Some(
                                             t @ (LocalTag::Index1DWrapper(_)
                                             | LocalTag::ScalarWrapper(_)),
@@ -3103,7 +3854,9 @@ pub(super) fn translate_mir_program(
                             ));
                             stmts.push(MirStmt::Assign(pid, MirRhs::OpaqueVal));
                         } else {
-                            if !matches!(tags.get(&res), Some(LocalTag::TmemLoadedReg(_))) {
+                            if !matches!(tags.get(&res), Some(LocalTag::TmemLoadedReg(_)))
+                                && !(is_core_from_bits_call(&op) && tmem_may.is_tainted(res))
+                            {
                                 tags.insert(res, LocalTag::UnverifiedPtr);
                             }
                             stmts.push(MirStmt::Assign(res_vid, fallback_rhs_for(res)));
@@ -3136,7 +3889,7 @@ pub(super) fn translate_mir_program(
                         }
                         _ => {
                             if let (Some(flds), Some(idx)) = (struct_fields.get(&src), fidx)
-                                && let Some(&(f_vid, f_tag)) = flds.get(idx as usize)
+                                && let Some(Some((f_vid, f_tag))) = flds.get(idx as usize).copied()
                             {
                                 if let Some(t) = f_tag {
                                     tags.insert(res, t);
@@ -3148,15 +3901,18 @@ pub(super) fn translate_mir_program(
                             } else {
                                 if matches!(tags.get(&src), Some(LocalTag::UnverifiedPtr)) {
                                     tags.insert(res, LocalTag::UnverifiedPtr);
-                                } else if let Some(t @ LocalTag::TmemLoadedReg(_)) =
-                                    tags.get(&src).copied()
+                                } else if fidx == Some(0)
+                                    && !is_multi_field_aggregate(ctx, src.get_type(ctx))
+                                    && let Some(t @ LocalTag::TmemLoadedReg(_)) =
+                                        tags.get(&src).copied()
                                 {
                                     tags.insert(res, t);
                                 }
                                 let rhs = if matches!(
                                     tags.get(&src),
                                     Some(LocalTag::UnverifiedPtr | LocalTag::TmemLoadedReg(_))
-                                ) {
+                                ) || tmem_may.is_tainted(src)
+                                {
                                     fallback_rhs_for(res)
                                 } else {
                                     let w = mir_uint_width(ctx, res.get_type(ctx));
@@ -3297,9 +4053,7 @@ pub(super) fn translate_mir_program(
                             if let Some(&t) = tags.get(&src) {
                                 tags.insert(res, t);
                             }
-                            if let Some(av) = alloca_vars.get(&src).cloned() {
-                                alloca_vars.insert(res, av);
-                            }
+
                             if let Some(&sv) = bar_slot_vars.get(&src) {
                                 bar_slot_vars.insert(res, sv);
                             }
@@ -3546,55 +4300,60 @@ pub(super) fn translate_mir_program(
                             }
                         }
                         _ => {
-                            if let (Some(&sf), Some(sv_pair)) = (
-                                stack_field_ptrs.get(&ptr_v),
-                                stack_field_ptrs
-                                    .get(&ptr_v)
-                                    .and_then(|&(a, fi)| alloca_vars.get(&a)?.get(fi).copied()),
-                            ) {
-                                let _ = sf;
-                                let (sv_id, s_tag) = sv_pair;
+                            let field_hit = lookup_direct_stack_field(
+                                ctx,
+                                ptr_v,
+                                &stack_root_ptrs,
+                                &stack_field_ptrs,
+                                &non_disjoint_allocas,
+                                &alloca_vars,
+                            );
+                            let whole_hit = is_composite_aggregate(ctx, res.get_type(ctx))
+                                .then(|| {
+                                    let &r = stack_root_ptrs.get(&ptr_v)?;
+                                    (!non_disjoint_allocas.contains(&r))
+                                        .then(|| alloca_vars.get(&r).cloned())
+                                        .flatten()
+                                })
+                                .flatten();
+                            if let Some((sv_id, s_tag)) = field_hit {
                                 if let Some(t) = s_tag {
                                     tags.insert(res, t);
+                                } else {
+                                    tags.remove(&res);
                                 }
                                 if smem_desc_ready.contains(&sv_id) {
                                     smem_desc_ready.insert(val_ids[&res]);
                                 }
-                                stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::Copy(sv_id)));
-                            } else if matches!(tags.get(&ptr_v), Some(LocalTag::StackSlot))
-                                && let Some(flds) = alloca_vars.get(&ptr_v).cloned()
-                            {
-                                if let Some(&(sv_id, s_tag)) = flds.first() {
-                                    if let Some(t) = s_tag {
-                                        tags.insert(res, t);
-                                    }
-                                    if smem_desc_ready.contains(&sv_id) {
-                                        smem_desc_ready.insert(val_ids[&res]);
-                                    }
-                                    if flds.len() == 1 {
-                                        stmts.push(MirStmt::Assign(
-                                            val_ids[&res],
-                                            MirRhs::Copy(sv_id),
-                                        ));
-                                    } else {
-                                        stmts.push(MirStmt::Assign(
-                                            val_ids[&res],
-                                            MirRhs::OpaqueVal,
-                                        ));
-                                    }
+                                if let Some(flds) = whole_hit {
+                                    struct_fields.insert(res, flds);
                                 } else {
-                                    stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::OpaqueVal));
+                                    struct_fields.remove(&res);
+                                }
+                                stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::Copy(sv_id)));
+                            } else if let Some(flds) = whole_hit {
+                                if !is_multi_field_aggregate(ctx, res.get_type(ctx))
+                                    && let Some(Some((_, Some(t @ LocalTag::TmemLoadedReg(_))))) =
+                                        flds.first().copied()
+                                {
+                                    tags.insert(res, t);
+                                } else {
+                                    tags.remove(&res);
                                 }
                                 struct_fields.insert(res, flds);
+                                stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                             } else if matches!(
                                 tags.get(&ptr_v),
                                 Some(LocalTag::StackSlot | LocalTag::UnverifiedPtr)
                             ) {
-                                if matches!(tags.get(&ptr_v), Some(LocalTag::UnverifiedPtr)) {
+                                if tags.get(&ptr_v) == Some(&LocalTag::UnverifiedPtr) {
                                     stmts
                                         .push(MirStmt::CfgNote(MirCfgNote::UnverifiedGlobalAccess));
+                                    tags.insert(res, LocalTag::UnverifiedPtr);
+                                } else {
+                                    tags.remove(&res);
                                 }
-                                tags.insert(res, LocalTag::UnverifiedPtr);
+                                struct_fields.remove(&res);
                                 stmts.push(MirStmt::Assign(val_ids[&res], fallback_rhs_for(res)));
                             } else {
                                 return Err(reject(
@@ -3631,7 +4390,8 @@ pub(super) fn translate_mir_program(
                             ovf_vid,
                             MirRhs::CheckedOvf(lean_op, lw, val_ids[&l], val_ids[&r]),
                         ));
-                        struct_fields.insert(res, vec![(sum_vid, None), (ovf_vid, None)]);
+                        struct_fields
+                            .insert(res, vec![Some((sum_vid, None)), Some((ovf_vid, None))]);
                         stmts.push(MirStmt::Assign(val_ids[&res], MirRhs::OpaqueVal));
                     } else {
                         return Err(reject(&opid, format!("unsupported `{opid}` operand types")));

@@ -52,9 +52,10 @@
 //! another aggregate participates, its already-physical LLVM bytes are copied
 //! through an exactly-sized, explicitly aligned stack slot.
 
+use crate::convert::target_stable_storage::coerce_target_stable_value;
 use crate::convert::types::{
-    convert_type, llvm_type_contains_pointer_in_address_space, llvm_type_is_byte_faithful,
-    llvm_type_size_align,
+    convert_type, llvm_byte_faithful_twin, llvm_type_contains_i1,
+    llvm_type_contains_pointer_in_address_space, llvm_type_is_byte_faithful, llvm_type_size_align,
 };
 use crate::helpers;
 use dialect_mir::attributes::MirCastKindAttr;
@@ -75,6 +76,28 @@ use pliron::operation::Operation;
 use pliron::printable::Printable;
 use pliron::result::Result;
 use pliron::r#type::{Typed, type_cast};
+
+/// Lowered result produced by a cast helper.
+///
+/// Most cast helpers construct a single uninserted LLVM operation for `convert`
+/// to insert and bind to the replaced `mir.cast`. Aggregate transmutes whose
+/// destination contains `i1` (`bool`) leaves instead insert a load followed by
+/// recursive SSA coercion, yielding an already-inserted value.
+enum CastOutput {
+    /// A newly constructed LLVM operation not yet inserted into the rewriter.
+    NewOp(Ptr<Operation>),
+    /// A freshly materialized SSA value whose defining operations are already inserted.
+    ExistingValue(pliron::value::Value),
+}
+
+/// Maximum number of array-expanded `i1` (`bool`) leaves one aggregate
+/// transmute may normalize in SSA before failing closed.
+///
+/// Struct and tuple nesting stays proportional to source text, whereas a fixed
+/// array `[bool; N]` expands into `N` extract/extend/insert steps. Capping
+/// array-expanded bool leaves prevents unbounded IR growth while covering
+/// warp- and tile-width boolean masks.
+const MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES: u64 = 64;
 
 /// Convert a MIR cast operation to the appropriate LLVM cast instruction.
 ///
@@ -133,7 +156,7 @@ pub fn convert(
         return Ok(());
     }
 
-    let llvm_op = match &cast_kind {
+    let output = match &cast_kind {
         MirCastKindAttr::Transmute => emit_transmute(ctx, rewriter, val, val_ty, llvm_ty)?,
 
         MirCastKindAttr::IntToInt => {
@@ -149,19 +172,26 @@ pub fn convert(
                 .ok_or_else(|| {
                     pliron::input_error_noloc!("IntToInt: destination is not an integer")
                 })?;
-            convert_int_to_int(ctx, rewriter, val, llvm_ty, src_w, dst_w, mir_opd_ty)?
+            CastOutput::NewOp(convert_int_to_int(
+                ctx, rewriter, val, llvm_ty, src_w, dst_w, mir_opd_ty,
+            )?)
         }
 
-        MirCastKindAttr::IntToFloat => {
-            convert_int_to_float(ctx, rewriter, op, val, val_ty, llvm_ty, mir_opd_ty)?
-        }
+        MirCastKindAttr::IntToFloat => CastOutput::NewOp(convert_int_to_float(
+            ctx, rewriter, op, val, val_ty, llvm_ty, mir_opd_ty,
+        )?),
 
-        MirCastKindAttr::FloatToInt => {
-            convert_float_to_int(ctx, rewriter, op, val, llvm_ty, mir_result_ty)?
-        }
+        MirCastKindAttr::FloatToInt => CastOutput::NewOp(convert_float_to_int(
+            ctx,
+            rewriter,
+            op,
+            val,
+            llvm_ty,
+            mir_result_ty,
+        )?),
 
         MirCastKindAttr::FloatToFloat => {
-            convert_float_to_float(ctx, rewriter, val, llvm_ty, val_ty)?
+            CastOutput::NewOp(convert_float_to_float(ctx, rewriter, val, llvm_ty, val_ty)?)
         }
 
         MirCastKindAttr::PointerCoercionUnsize => {
@@ -178,16 +208,26 @@ pub fn convert(
         | MirCastKindAttr::Subtype => emit_pointer_cast(ctx, rewriter, op, val, val_ty, llvm_ty)?,
 
         MirCastKindAttr::PointerExposeAddress => {
-            emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty)
+            CastOutput::NewOp(emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty))
         }
 
         MirCastKindAttr::PointerWithExposedProvenance => {
-            emit_int_to_ptr(ctx, rewriter, val, llvm_ty)
+            CastOutput::NewOp(emit_int_to_ptr(ctx, rewriter, val, llvm_ty))
         }
     };
 
-    rewriter.insert_operation(ctx, llvm_op);
-    rewriter.replace_operation(ctx, op, llvm_op);
+    match output {
+        CastOutput::NewOp(llvm_op) => {
+            rewriter.insert_operation(ctx, llvm_op);
+            rewriter.replace_operation(ctx, op, llvm_op);
+        }
+        CastOutput::ExistingValue(value) => {
+            if let Some(def_op) = value.defining_op() {
+                crate::convert::preserve_location(ctx, op, def_op);
+            }
+            rewriter.replace_operation_with_values(ctx, op, vec![value]);
+        }
+    }
 
     Ok(())
 }
@@ -472,7 +512,7 @@ fn emit_unsize_cast(
     val_ty: pliron::r#type::TypeHandle,
     llvm_ty: pliron::r#type::TypeHandle,
     mir_opd_ty: pliron::r#type::TypeHandle,
-) -> Result<Ptr<Operation>> {
+) -> Result<CastOutput> {
     let array_len = {
         let mir_ref = mir_opd_ty.deref(ctx);
         mir_ref
@@ -534,7 +574,9 @@ fn emit_unsize_cast(
             rewriter.insert_operation(ctx, len_const.get_operation());
             let len_val = len_const.get_operation().deref(ctx).get_result(0);
 
-            return Ok(llvm::InsertValueOp::new(ctx, with_ptr, len_val, vec![1]).get_operation());
+            return Ok(CastOutput::NewOp(
+                llvm::InsertValueOp::new(ctx, with_ptr, len_val, vec![1]).get_operation(),
+            ));
         }
     }
 
@@ -663,7 +705,7 @@ fn emit_pointer_cast(
     val: pliron::value::Value,
     val_ty: pliron::r#type::TypeHandle,
     llvm_ty: pliron::r#type::TypeHandle,
-) -> Result<Ptr<Operation>> {
+) -> Result<CastOutput> {
     let src_is_struct = val_ty.deref(ctx).is::<llvm_export::types::StructType>();
     let dst_is_struct = llvm_ty.deref(ctx).is::<llvm_export::types::StructType>();
     let src_as = val_ty
@@ -681,21 +723,29 @@ fn emit_pointer_cast(
     let dst_is_array = llvm_ty.deref(ctx).is::<llvm_export::types::ArrayType>();
 
     if src_is_struct && dst_is_ptr {
-        Ok(llvm::ExtractValueOp::new(ctx, val, vec![0])
-            .map_err(|e| pliron::input_error_noloc!("pointer cast ExtractValueOp: {e}"))?
-            .get_operation())
+        Ok(CastOutput::NewOp(
+            llvm::ExtractValueOp::new(ctx, val, vec![0])
+                .map_err(|e| pliron::input_error_noloc!("pointer cast ExtractValueOp: {e}"))?
+                .get_operation(),
+        ))
     } else if src_is_ptr && dst_is_struct {
         let undef = llvm::UndefOp::new(ctx, llvm_ty);
         rewriter.insert_operation(ctx, undef.get_operation());
         let undef_val = undef.get_operation().deref(ctx).get_result(0);
-        Ok(llvm::InsertValueOp::new(ctx, undef_val, val, vec![0]).get_operation())
+        Ok(CastOutput::NewOp(
+            llvm::InsertValueOp::new(ctx, undef_val, val, vec![0]).get_operation(),
+        ))
     } else if src_is_ptr && llvm_ty.deref(ctx).is::<IntegerType>() {
-        Ok(emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty))
+        Ok(CastOutput::NewOp(emit_ptr_to_int(
+            ctx, rewriter, val, val_ty, llvm_ty,
+        )))
     } else if src_is_int && dst_is_ptr {
-        Ok(emit_int_to_ptr(ctx, rewriter, val, llvm_ty))
+        Ok(CastOutput::NewOp(emit_int_to_ptr(
+            ctx, rewriter, val, llvm_ty,
+        )))
     } else if src_is_struct && dst_is_struct {
         if let Some(cast) = try_emit_slice_fat_pointer_cast(ctx, rewriter, val, val_ty, llvm_ty)? {
-            Ok(cast)
+            Ok(CastOutput::NewOp(cast))
         } else {
             emit_transmute_via_memory(ctx, rewriter, val, val_ty, llvm_ty)
         }
@@ -706,7 +756,9 @@ fn emit_pointer_cast(
         } else {
             llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation()
         };
-        Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
+        Ok(CastOutput::NewOp(propagate_pointer_address_alignment(
+            ctx, val, cast_op,
+        )))
     } else if (src_is_int && dst_is_struct)
         || (src_is_struct && llvm_ty.deref(ctx).is::<IntegerType>())
         || src_is_array
@@ -718,7 +770,9 @@ fn emit_pointer_cast(
         // first-class types, so an aggregate must go through memory.
         emit_transmute_via_memory(ctx, rewriter, val, val_ty, llvm_ty)
     } else {
-        Ok(llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation())
+        Ok(CastOutput::NewOp(
+            llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation(),
+        ))
     }
 }
 
@@ -733,7 +787,7 @@ fn emit_transmute(
     val: pliron::value::Value,
     val_ty: pliron::r#type::TypeHandle,
     llvm_ty: pliron::r#type::TypeHandle,
-) -> Result<Ptr<Operation>> {
+) -> Result<CastOutput> {
     let src_ptr_as = val_ty
         .deref(ctx)
         .downcast_ref::<PointerType>()
@@ -753,7 +807,9 @@ fn emit_transmute(
     // the integer value. This also gives modern NVVM's 32-bit shared pointer
     // the 64-bit Rust `usize` representation expected by the MIR.
     if src_ptr_as.is_some() && dst_is_int {
-        return Ok(emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty));
+        return Ok(CastOutput::NewOp(emit_ptr_to_int(
+            ctx, rewriter, val, val_ty, llvm_ty,
+        )));
     }
 
     // A scalar transmute involving a shared-memory pointer bridges through
@@ -831,10 +887,14 @@ fn emit_transmute(
             .downcast_ref::<IntegerType>()
             .map(IntegerType::width);
         if src_integer_width == Some(1) && dst_integer_width == Some(8) {
-            return Ok(llvm::ZExtOp::new_with_nneg(ctx, val, llvm_ty, false).get_operation());
+            return Ok(CastOutput::NewOp(
+                llvm::ZExtOp::new_with_nneg(ctx, val, llvm_ty, false).get_operation(),
+            ));
         }
         if src_integer_width == Some(8) && dst_integer_width == Some(1) {
-            return Ok(llvm::TruncOp::new(ctx, val, llvm_ty).get_operation());
+            return Ok(CastOutput::NewOp(
+                llvm::TruncOp::new(ctx, val, llvm_ty).get_operation(),
+            ));
         }
         if involves_shared_pointer {
             return reject_shared_pointer_memory_transmute(ctx, val_ty, llvm_ty);
@@ -845,14 +905,22 @@ fn emit_transmute(
     match (src_ptr_as, dst_ptr_as) {
         (Some(source), Some(destination)) if source != destination => {
             let cast_op = llvm::AddrSpaceCastOp::new(ctx, val, llvm_ty).get_operation();
-            Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
+            Ok(CastOutput::NewOp(propagate_pointer_address_alignment(
+                ctx, val, cast_op,
+            )))
         }
         (Some(_), Some(_)) => {
             let cast_op = llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation();
-            Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
+            Ok(CastOutput::NewOp(propagate_pointer_address_alignment(
+                ctx, val, cast_op,
+            )))
         }
-        (Some(_), None) if dst_is_int => Ok(emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty)),
-        (None, Some(_)) if src_is_int => Ok(emit_int_to_ptr(ctx, rewriter, val, llvm_ty)),
+        (Some(_), None) if dst_is_int => Ok(CastOutput::NewOp(emit_ptr_to_int(
+            ctx, rewriter, val, val_ty, llvm_ty,
+        ))),
+        (None, Some(_)) if src_is_int => Ok(CastOutput::NewOp(emit_int_to_ptr(
+            ctx, rewriter, val, llvm_ty,
+        ))),
         (Some(_), None) => {
             let integer_ty: pliron::r#type::TypeHandle =
                 IntegerType::get(ctx, src_bits, Signedness::Signless).into();
@@ -861,7 +929,9 @@ fn emit_transmute(
             let ptr_to_int = emit_ptr_to_int(ctx, rewriter, val, val_ty, integer_ty);
             rewriter.insert_operation(ctx, ptr_to_int);
             let integer = ptr_to_int.deref(ctx).get_result(0);
-            Ok(llvm::BitcastOp::new(ctx, integer, llvm_ty).get_operation())
+            Ok(CastOutput::NewOp(
+                llvm::BitcastOp::new(ctx, integer, llvm_ty).get_operation(),
+            ))
         }
         (None, Some(_)) => {
             let integer_ty: pliron::r#type::TypeHandle =
@@ -869,9 +939,13 @@ fn emit_transmute(
             let bitcast = llvm::BitcastOp::new(ctx, val, integer_ty);
             rewriter.insert_operation(ctx, bitcast.get_operation());
             let integer = bitcast.get_operation().deref(ctx).get_result(0);
-            Ok(emit_int_to_ptr(ctx, rewriter, integer, llvm_ty))
+            Ok(CastOutput::NewOp(emit_int_to_ptr(
+                ctx, rewriter, integer, llvm_ty,
+            )))
         }
-        (None, None) => Ok(llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation()),
+        (None, None) => Ok(CastOutput::NewOp(
+            llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation(),
+        )),
     }
 }
 
@@ -889,7 +963,7 @@ fn reject_shared_pointer_memory_transmute(
     ctx: &Context,
     val_ty: pliron::r#type::TypeHandle,
     llvm_ty: pliron::r#type::TypeHandle,
-) -> Result<Ptr<Operation>> {
+) -> Result<CastOutput> {
     pliron::input_err_noloc!(
         "Transmute from {} to {} would round-trip shared-memory (addrspace(3)) pointer bytes \
          through memory. Aggregate transmutes containing shared-memory pointers are \
@@ -1002,6 +1076,94 @@ fn const_i64(
     c.get_operation().deref(ctx).get_result(0)
 }
 
+/// Count total `i1` (`bool`) leaves reachable through structs and fixed arrays.
+///
+/// Used alongside [`count_array_i1_leaves`] to enforce the bounded SSA rewrite
+/// limit before recursively rebuilding a bool-bearing aggregate in memory
+/// transmutes. Returns `None` on checked arithmetic overflow.
+fn count_i1_leaves(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Option<u64> {
+    let ty_ref = ty.deref(ctx);
+    if ty_ref
+        .downcast_ref::<IntegerType>()
+        .is_some_and(|integer| integer.width() == 1)
+    {
+        return Some(1);
+    }
+    if let Some(array) = ty_ref.downcast_ref::<llvm_export::types::ArrayType>() {
+        return count_i1_leaves(ctx, array.elem_type())?.checked_mul(array.size());
+    }
+    if let Some(struct_ty) = ty_ref.downcast_ref::<llvm_export::types::StructType>() {
+        let fields: Vec<_> = struct_ty.fields().collect();
+        let mut total = 0u64;
+        for field in fields {
+            total = total.checked_add(count_i1_leaves(ctx, field)?)?;
+        }
+        return Some(total);
+    }
+    Some(0)
+}
+
+/// Count `i1` (`bool`) leaves expanded by fixed arrays inside `ty`.
+///
+/// Struct and tuple fields outside arrays stay unbounded because their leaf
+/// count is proportional to source text; fixed arrays can expand compact syntax
+/// like `[bool; 1024]` into unbounded SSA rebuild chains, so they are bounded
+/// against [`MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES`].
+fn count_array_i1_leaves(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Option<u64> {
+    let ty_ref = ty.deref(ctx);
+    if let Some(array) = ty_ref.downcast_ref::<llvm_export::types::ArrayType>() {
+        return count_i1_leaves(ctx, array.elem_type())?.checked_mul(array.size());
+    }
+    if let Some(struct_ty) = ty_ref.downcast_ref::<llvm_export::types::StructType>() {
+        let fields: Vec<_> = struct_ty.fields().collect();
+        let mut total = 0u64;
+        for field in fields {
+            total = total.checked_add(count_array_i1_leaves(ctx, field)?)?;
+        }
+        return Some(total);
+    }
+    Some(0)
+}
+
+/// Compute the byte-faithful `i8`-leaf storage twin for a transmute operand or
+/// result containing `i1` (`bool`) leaves.
+///
+/// Returns `Ok(None)` when `ty` contains no `i1` leaves. Fails closed when
+/// array-expanded bool leaves exceed [`MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES`]
+/// or when `ty` uses a bit-packed shape (such as `<N x i1>` vectors) that has
+/// no byte-faithful twin.
+fn transmute_bool_storage_twin(
+    ctx: &mut Context,
+    ty: pliron::r#type::TypeHandle,
+    role: &str,
+) -> Result<Option<pliron::r#type::TypeHandle>> {
+    if !llvm_type_contains_i1(ctx, ty) {
+        return Ok(None);
+    }
+    let Some(array_leaves) = count_array_i1_leaves(ctx, ty) else {
+        return pliron::input_err_noloc!(
+            "Transmute via memory round-trip: {role} type {} overflows bool-array rewrite count.",
+            ty.disp(ctx)
+        );
+    };
+    if array_leaves > MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES {
+        return pliron::input_err_noloc!(
+            "Transmute via memory round-trip: {role} type {} requires {array_leaves} \
+             array-expanded bool conversions, exceeding the bounded rewrite limit of \
+             {MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES}.",
+            ty.disp(ctx)
+        );
+    }
+    let Some(twin) = llvm_byte_faithful_twin(ctx, ty) else {
+        return pliron::input_err_noloc!(
+            "Transmute via memory round-trip: {role} type {} contains i1 storage with no \
+             byte-faithful twin (for example, a bit-packed i1 vector).",
+            ty.disp(ctx)
+        );
+    };
+    Ok(Some(twin))
+}
+
 /// Equal-size Transmute through memory: `alloca` a stack slot, `store` the
 /// source value into it, then `load` it back as the destination type.
 ///
@@ -1015,6 +1177,12 @@ fn const_i64(
 /// transmute fails loudly at compile time instead of silently truncating
 /// the source or loading bytes that were never stored.
 ///
+/// Any `i1` (`bool`) leaves on either side cross the memory boundary as their
+/// canonical `i8` storage twin (recursively zero-extended before the store and
+/// truncated after the load), so upper seven bits of Rust's one-byte `bool`
+/// storage are never left unspecified. Sources that still contain implicit
+/// padding after `i1 -> i8` normalization remain rejected.
+///
 /// The stack slot is aligned to the larger of the two types' ABI
 /// alignments. For `[u8; 4]` → `u32` the byte array alone would give the
 /// slot align 1, making the 4-byte integer load under-aligned; raising
@@ -1027,7 +1195,7 @@ fn emit_transmute_via_memory(
     val: pliron::value::Value,
     val_ty: pliron::r#type::TypeHandle,
     llvm_ty: pliron::r#type::TypeHandle,
-) -> Result<Ptr<Operation>> {
+) -> Result<CastOutput> {
     let Some((src_bytes, src_align)) = llvm_type_size_align(ctx, val_ty) else {
         return pliron::input_err_noloc!(
             "Transmute via memory round-trip: cannot compute the total size of source type {}. \
@@ -1054,54 +1222,45 @@ fn emit_transmute_via_memory(
         );
     }
 
-    // A memory round-trip can expose every stored byte through a different
-    // destination type. Refuse a non-byte-faithful aggregate source: the
-    // important example is `{ i1 }`, where LLVM may leave the upper seven
-    // bits of Rust's one-byte `bool` storage undefined. The scalar-bool path
-    // above explicitly zero-extends to i8, but recursively normalizing bools
-    // and implicit padding inside arbitrary aggregates is not implemented.
-    // A representation-identical aggregate-to-aggregate transmute remains
-    // safe because the destination observes the same typed fields rather
-    // than reinterpreting those unspecified bits.
+    // Zero-sized transmutes (such as `read_unaligned::<()>` or `[u8; 0]`)
+    // carry no bytes; avoid emitting empty allocas that NVPTX rejects.
+    if src_bytes == 0 {
+        return Ok(CastOutput::NewOp(
+            llvm::UndefOp::new(ctx, llvm_ty).get_operation(),
+        ));
+    }
+
+    // Canonicalize `i1` (`bool`) leaves to `i8` bytes recursively through
+    // structs and arrays so Rust's `0`/`1` physical byte contract holds across
+    // the stack slot (needed by `core::ptr::read_unaligned` of `bool` and
+    // bool-bearing aggregates, issue #1899). Still refuse any aggregate source
+    // that remains non-byte-faithful after `i1 -> i8` normalization (for
+    // example, implicit LLVM struct padding not backed by an SSA field).
+    let src_twin = transmute_bool_storage_twin(ctx, val_ty, "source")?;
+    let storage_ty = src_twin.unwrap_or(val_ty);
     let source_is_aggregate = {
         let source = val_ty.deref(ctx);
         source.is::<llvm_export::types::StructType>()
             || source.is::<llvm_export::types::ArrayType>()
     };
-    if source_is_aggregate && val_ty != llvm_ty && !llvm_type_is_byte_faithful(ctx, val_ty) {
+    if source_is_aggregate && val_ty != llvm_ty && !llvm_type_is_byte_faithful(ctx, storage_ty) {
         return pliron::input_err_noloc!(
-            "Transmute via memory round-trip: source aggregate {} is not byte-faithful (for example, it may contain bool/i1 or implicit padding). Refusing to expose unspecified storage bits through destination {}.",
+            "Transmute via memory round-trip: source aggregate {} is not byte-faithful (for example, it may contain implicit padding). Refusing to expose unspecified storage bits through destination {}.",
             val_ty.disp(ctx),
             llvm_ty.disp(ctx)
         );
     }
+
+    let dst_twin = transmute_bool_storage_twin(ctx, llvm_ty, "destination")?;
+    let loaded_ty = dst_twin.unwrap_or(llvm_ty);
 
     // The slot must satisfy whichever side needs the stricter alignment.
     let align = u32::try_from(src_align.max(dst_align)).map_err(|_| {
         pliron::input_error_noloc!("Transmute alignment does not fit LLVM alignment metadata")
     })?;
 
-    let is_i1 = |ty: pliron::r#type::TypeHandle, ctx: &Context| {
-        ty.deref(ctx)
-            .downcast_ref::<IntegerType>()
-            .is_some_and(|integer| integer.width() == 1)
-    };
-    let source_is_i1 = is_i1(val_ty, ctx);
-    let destination_is_i1 = is_i1(llvm_ty, ctx);
-
-    let byte_ty: pliron::r#type::TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
-
-    // An SSA i1 has one byte of Rust storage, whose valid physical values are
-    // exactly 0 and 1. Always cross that memory boundary as i8. This also
-    // covers bool <-> one-byte aggregate transmutes.
-    let stored_value = if source_is_i1 {
-        let zext = llvm::ZExtOp::new_with_nneg(ctx, val, byte_ty, false);
-        rewriter.insert_operation(ctx, zext.get_operation());
-        zext.get_operation().deref(ctx).get_result(0)
-    } else {
-        val
-    };
-    let storage_ty = if source_is_i1 { byte_ty } else { val_ty };
+    let stored_value =
+        coerce_target_stable_value(ctx, rewriter, val, storage_ty, "transmute memory store")?;
 
     let one = const_i64(ctx, rewriter, 1);
     let alloca = llvm::AllocaOp::new(ctx, storage_ty, one, 0);
@@ -1113,15 +1272,21 @@ fn emit_transmute_via_memory(
     llvm_export::ops::set_op_alignment(ctx, store.get_operation(), align);
     rewriter.insert_operation(ctx, store.get_operation());
 
-    let loaded_ty = if destination_is_i1 { byte_ty } else { llvm_ty };
     let load = llvm::LoadOp::new(ctx, ptr, loaded_ty);
     llvm_export::ops::set_op_alignment(ctx, load.get_operation(), align);
-    if destination_is_i1 {
+    if loaded_ty != llvm_ty {
         rewriter.insert_operation(ctx, load.get_operation());
-        let byte = load.get_operation().deref(ctx).get_result(0);
-        Ok(llvm::TruncOp::new(ctx, byte, llvm_ty).get_operation())
+        let loaded_val = load.get_operation().deref(ctx).get_result(0);
+        let coerced = coerce_target_stable_value(
+            ctx,
+            rewriter,
+            loaded_val,
+            llvm_ty,
+            "transmute memory load",
+        )?;
+        Ok(CastOutput::ExistingValue(coerced))
     } else {
-        Ok(load.get_operation())
+        Ok(CastOutput::NewOp(load.get_operation()))
     }
 }
 
@@ -1171,7 +1336,9 @@ fn float_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Result<usiz
 // Tests build kinded fixture types directly; production minting lives in mir-importer's facts.rs.
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use super::MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES;
     use crate::convert::ops::test_util::*;
+    use crate::convert::types::llvm_type_contains_i1;
     use dialect_mir::attributes::{MirCastKindAttr, MirPointerKindAuthorityAttr};
     use dialect_mir::ops as mir;
     use dialect_mir::types::{
@@ -1550,7 +1717,7 @@ mod tests {
     }
 
     #[test]
-    fn transmute_from_bool_wrapper_rejects_unspecified_upper_byte_bits() {
+    fn transmute_from_bool_wrapper_canonicalizes_bool_leaves_to_bytes() {
         let mut ctx = make_ctx();
         let boolean = int_ty(&mut ctx, 1, Signedness::Signless);
         let wrapper: TypeHandle = MirStructType::get_with_full_layout(
@@ -1565,12 +1732,172 @@ mod tests {
         )
         .into();
         let byte = int_ty(&mut ctx, 8, Signedness::Unsigned);
-        let module = build_single_cast(&mut ctx, wrapper, byte, MirCastKindAttr::Transmute);
+        let module = lower_single_cast(&mut ctx, wrapper, byte, MirCastKindAttr::Transmute);
+        let body = kernel_blocks(&ctx, module);
 
-        let error = crate::lower_mir_to_llvm(&mut ctx, module)
-            .expect_err("aggregate bool storage must not be exposed as raw bytes");
+        assert_eq!(count_ops::<llvm::AllocaOp>(&ctx, &body), 1);
+        assert_eq!(count_ops::<llvm::StoreOp>(&ctx, &body), 1);
+        assert_eq!(count_ops::<llvm::LoadOp>(&ctx, &body), 1);
+        assert_eq!(
+            count_ops::<llvm::ZExtOp>(&ctx, &body),
+            1,
+            "bool leaf inside wrapper must be zero-extended to i8 before storing"
+        );
+        let stores = find_all::<llvm::StoreOp>(&ctx, &body);
         assert!(
-            error.to_string().contains("not byte-faithful"),
+            !llvm_type_contains_i1(&ctx, stores[0].get_operand_value(&ctx).get_type(&ctx)),
+            "stored aggregate must use canonical i8 bytes, never raw i1"
+        );
+    }
+
+    #[test]
+    fn transmute_unaligned_bool_and_bool_aggregates_normalize_both_sides() {
+        // Case 1: Unaligned<bool> ({ i1 }) -> bool (i1), modeling `ptr::read_unaligned::<bool>`.
+        {
+            let mut ctx = make_ctx();
+            let boolean = int_ty(&mut ctx, 1, Signedness::Signless);
+            let unaligned_bool: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "UnalignedBool".into(),
+                vec!["value".into()],
+                vec![boolean],
+                vec![0],
+                vec![0],
+                1,
+                1,
+            )
+            .into();
+            let module = lower_single_cast(
+                &mut ctx,
+                unaligned_bool,
+                boolean,
+                MirCastKindAttr::Transmute,
+            );
+            let body = kernel_blocks(&ctx, module);
+            assert_eq!(count_ops::<llvm::AllocaOp>(&ctx, &body), 1);
+            assert_eq!(count_ops::<llvm::ZExtOp>(&ctx, &body), 1);
+            assert_eq!(count_ops::<llvm::TruncOp>(&ctx, &body), 1);
+            let stores = find_all::<llvm::StoreOp>(&ctx, &body);
+            assert!(!llvm_type_contains_i1(
+                &ctx,
+                stores[0].get_operand_value(&ctx).get_type(&ctx)
+            ));
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert!(!llvm_type_contains_i1(
+                &ctx,
+                loads[0]
+                    .get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+            ));
+        }
+
+        // Case 2: Unaligned<WithBoolAndPad> -> WithBoolAndPad ({ i32, i1, [3 x i8] }).
+        {
+            let mut ctx = make_ctx();
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let boolean = int_ty(&mut ctx, 1, Signedness::Signless);
+            let with_bool: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "WithBoolAndPad".into(),
+                vec!["a".into(), "b".into()],
+                vec![u32_ty, boolean],
+                vec![0, 1],
+                vec![0, 4],
+                8,
+                4,
+            )
+            .into();
+            let unaligned: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "UnalignedWithBoolAndPad".into(),
+                vec!["inner".into()],
+                vec![with_bool],
+                vec![0],
+                vec![0],
+                8,
+                1,
+            )
+            .into();
+            let module =
+                lower_single_cast(&mut ctx, unaligned, with_bool, MirCastKindAttr::Transmute);
+            let body = kernel_blocks(&ctx, module);
+            assert_eq!(count_ops::<llvm::ZExtOp>(&ctx, &body), 1);
+            assert_eq!(count_ops::<llvm::TruncOp>(&ctx, &body), 1);
+        }
+
+        // Case 3: [bool; 4] <-> [u8; 4].
+        for bool_to_bytes in [true, false] {
+            let mut ctx = make_ctx();
+            let boolean = int_ty(&mut ctx, 1, Signedness::Signless);
+            let byte = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let bools: TypeHandle =
+                dialect_mir::types::MirArrayType::get(&mut ctx, boolean, 4).into();
+            let bytes: TypeHandle = dialect_mir::types::MirArrayType::get(&mut ctx, byte, 4).into();
+            let (src, dst) = if bool_to_bytes {
+                (bools, bytes)
+            } else {
+                (bytes, bools)
+            };
+            let module = lower_single_cast(&mut ctx, src, dst, MirCastKindAttr::Transmute);
+            let body = kernel_blocks(&ctx, module);
+            assert_eq!(
+                count_ops::<llvm::ZExtOp>(&ctx, &body),
+                if bool_to_bytes { 4 } else { 0 }
+            );
+            assert_eq!(
+                count_ops::<llvm::TruncOp>(&ctx, &body),
+                if bool_to_bytes { 0 } else { 4 }
+            );
+        }
+    }
+
+    #[test]
+    fn transmute_from_aggregate_with_implicit_padding_still_fails_closed() {
+        for first_is_bool in [false, true] {
+            let mut ctx = make_ctx();
+            let first = if first_is_bool {
+                int_ty(&mut ctx, 1, Signedness::Signless)
+            } else {
+                int_ty(&mut ctx, 8, Signedness::Unsigned)
+            };
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            // Layout-less tuple lowers to unpacked `{ i8/i1, i32 }` with 3 bytes
+            // of implicit padding not backed by any SSA field.
+            let implicit_pad_tuple: TypeHandle =
+                dialect_mir::types::MirTupleType::get(&mut ctx, vec![first, u32_ty]).into();
+            let u64_ty = int_ty(&mut ctx, 64, Signedness::Unsigned);
+            let module = build_single_cast(
+                &mut ctx,
+                implicit_pad_tuple,
+                u64_ty,
+                MirCastKindAttr::Transmute,
+            );
+            let error = crate::lower_mir_to_llvm(&mut ctx, module)
+                .expect_err("implicit padding bytes must never be exposed by aggregate transmute");
+            assert!(
+                error.to_string().contains("not byte-faithful"),
+                "unexpected diagnostic: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn transmute_oversized_bool_array_fails_closed() {
+        let mut ctx = make_ctx();
+        let boolean = int_ty(&mut ctx, 1, Signedness::Signless);
+        let byte = int_ty(&mut ctx, 8, Signedness::Unsigned);
+        let over_cap = MAX_TRANSMUTE_BOOL_ARRAY_REWRITE_LEAVES + 1;
+        let bools: TypeHandle =
+            dialect_mir::types::MirArrayType::get(&mut ctx, boolean, over_cap).into();
+        let bytes: TypeHandle =
+            dialect_mir::types::MirArrayType::get(&mut ctx, byte, over_cap).into();
+        let module = build_single_cast(&mut ctx, bools, bytes, MirCastKindAttr::Transmute);
+        let error = crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect_err("oversized bool-array transmute must respect the bounded rewrite limit");
+        assert!(
+            error.to_string().contains("bounded rewrite limit"),
             "unexpected diagnostic: {error}"
         );
     }

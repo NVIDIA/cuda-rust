@@ -1,0 +1,256 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+// Captured at PostMem2Reg with `cargo oxide lean-export safe_2d_red_black --function red_black_test_fixed_vec_dim_div2_other`
+mir.func @red_black_test_fixed_vec_dim_div2_other: builtin.function <(mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>, mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>, builtin.integer ui64, builtin.integer ui64, builtin.integer ui64) -> ()>
+  [cuda_oxide_debug_function_name: builtin.string "red_black_test_fixed_vec_dim_div2_other", reference_param_validity_0: mir.reference_param_validity {pointee_alignment=8,no_alias=true,dereferenceable_bytes=0}, reference_param_validity_1: mir.reference_param_validity {pointee_alignment=8,no_alias=true,dereferenceable_bytes=0}, gpu_kernel: builtin.string "true", maxntid: builtin.integer <512: ui32>, reqntid_x: builtin.integer <32: ui32>, reqntid_y: builtin.integer <16: ui32>, reqntid_z: builtin.integer <1: ui32>, launch_contract_domain: builtin.integer <2: ui32>, contract_requires: builtin.string "s0==s1,p2<=2*p4,2*p4<p2+2,p4*p3<=s0", verify_no_oob_idx: builtin.string "0,1", verify_disjoint_writes: builtin.string "0,1"] 
+{
+  ^block32v1(v137: mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>, v138: mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>, v139: builtin.integer ui64, v140: builtin.integer ui64, v141: builtin.integer ui64):
+    mir.goto () [^block33v1] []: <() -> ()>
+
+  ^block33v1():
+    v176 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block34v1] []: <() -> ()>
+
+  ^block34v1():
+    v177 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block35v1] []: <() -> ()>
+
+  ^block35v1():
+    v178 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block36v1] []: <() -> ()>
+
+  ^block36v1():
+    v179 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block37v1] []: <() -> ()>
+
+  ^block37v1():
+    v180 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block38v1] []: <() -> ()>
+
+  ^block38v1():
+    v181 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block39v1] []: <() -> ()>
+
+  ^block39v1():
+    v182 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block40v1] []: <() -> ()>
+
+  ^block40v1():
+    v183 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block41v1] []: <() -> ()>
+
+  ^block41v1():
+    v184 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block42v1] []: <() -> ()>
+
+  ^block42v1():
+    v185 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block43v1] []: <() -> ()>
+
+  ^block43v1():
+    v186 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block44v1] []: <() -> ()>
+
+  ^block44v1():
+    v187 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block45v1] []: <() -> ()>
+
+  ^block45v1():
+    v188 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block46v1] []: <() -> ()>
+
+  ^block46v1():
+    v189 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block47v1] []: <() -> ()>
+
+  ^block47v1():
+    v190 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block48v1] []: <() -> ()>
+
+  ^block48v1():
+    v191 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block49v1] []: <() -> ()>
+
+  ^block49v1():
+    v192 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block50v1] []: <() -> ()>
+
+  ^block50v1():
+    v193 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block51v1] []: <() -> ()>
+
+  ^block51v1():
+    v194 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block52v1] []: <() -> ()>
+
+  ^block52v1():
+    v195 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block53v1] []: <() -> ()>
+
+  ^block53v1():
+    v196 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block54v1] []: <() -> ()>
+
+  ^block54v1():
+    v197 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block55v1] []: <() -> ()>
+
+  ^block55v1():
+    v198 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block56v1] []: <() -> ()>
+
+  ^block56v1():
+    v199 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block57v1] []: <() -> ()>
+
+  ^block57v1():
+    v200 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block58v1] []: <() -> ()>
+
+  ^block58v1():
+    v201 = mir.constant () [] [value: builtin.integer <0: i1>]: <() -> (builtin.integer i1)>;
+    mir.goto () [^block59v1] []: <() -> ()>
+
+  ^block59v1():
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v202 = nvvm.read_ptx_sreg_ctaid_y () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0006"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block68v1] []: <() -> ()>
+
+  ^block60v1():
+    mir.storage_live () [] []: <() -> ()>;
+    v254 = mir.lt (v231, v140) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    v256 = mir.not (v254) [] []: <(builtin.integer i1) -> (builtin.integer i1)>;
+    mir.cond_br (v256) [^block67v1, ^block61v1] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+  ^block61v1():
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v259 = mir.add (v216, v231) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    v261 = mir.constant () [] [value: builtin.integer <2: ui64>]: <() -> (builtin.integer ui64)>;
+    v262 = mir.rem (v259, v261) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v264 = mir.constant () [] [value: builtin.integer <0: ui64>]: <() -> (builtin.integer ui64)>;
+    v265 = mir.eq (v262, v264) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    mir.cond_br (v265) [^block62v1, ^block64v1] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+
+  ^block62v1():
+    mir.storage_dead () [] []: <() -> ()>;
+    v278 = mir.extract_field (v137) [] [index: mir.field_index 1]: <(mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>) -> (builtin.integer ui64)>;
+    v281 = mir.lt (v246, v278) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    mir.assert (v281) [] []: <(builtin.integer i1) -> ()>;
+    mir.goto () [^block63v1] []: <() -> ()>
+
+  ^block63v1():
+    v283 = mir.float_constant () [] [float_value_f64: builtin.double 0]: <() -> (builtin.fp64 )>;
+    v285 = mir.extract_field (v137) [] [index: mir.field_index 0]: <(mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>) -> (mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>)>;
+    v287 = mir.ptr_offset (v285, v246) [] []: <(mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>)>;
+    mir.store (v287, v283) [] []: <(mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>, builtin.fp64 ) -> ()>;
+    mir.goto () [^block66v1] []: <() -> ()>
+
+  ^block64v1():
+    mir.storage_dead () [] []: <() -> ()>;
+    v267 = mir.extract_field (v138) [] [index: mir.field_index 1]: <(mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>) -> (builtin.integer ui64)>;
+    v270 = mir.lt (v246, v267) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    mir.assert (v270) [] []: <(builtin.integer i1) -> ()>;
+    mir.goto () [^block65v1] []: <() -> ()>
+
+  ^block65v1():
+    v272 = mir.float_constant () [] [float_value_f64: builtin.double 0]: <() -> (builtin.fp64 )>;
+    v274 = mir.extract_field (v138) [] [index: mir.field_index 0]: <(mir.slice <builtin.fp64 ,mutable:true,kind:UniqueRef>) -> (mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>)>;
+    v276 = mir.ptr_offset (v274, v246) [] []: <(mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>, builtin.integer ui64) -> (mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>)>;
+    mir.store (v276, v272) [] []: <(mir.ptr <builtin.fp64 ,mutable:true,addrspace:0,kind:Erased>, builtin.fp64 ) -> ()>;
+    mir.goto () [^block66v1] []: <() -> ()>
+
+  ^block66v1():
+    mir.goto () [^block67v1] []: <() -> ()>
+
+  ^block67v1():
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.return () [] []: <() -> ()>
+
+  ^block68v1():
+    v204 = mir.cast (v202) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v205 = nvvm.read_ptx_sreg_ntid_y () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0007"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block69v1] []: <() -> ()>
+
+  ^block69v1():
+    v207 = mir.cast (v205) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v210 = mir.mul (v204, v207) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v211 = nvvm.read_ptx_sreg_tid_y () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0005"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block70v1] []: <() -> ()>
+
+  ^block70v1():
+    v213 = mir.cast (v211) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v216 = mir.add (v210, v213) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v217 = nvvm.read_ptx_sreg_ctaid_x () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0002"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block71v1] []: <() -> ()>
+
+  ^block71v1():
+    v219 = mir.cast (v217) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v220 = nvvm.read_ptx_sreg_ntid_x () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0003"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block72v1] []: <() -> ()>
+
+  ^block72v1():
+    v222 = mir.cast (v220) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v225 = mir.mul (v219, v222) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v226 = nvvm.read_ptx_sreg_tid_x () [] [cuda_oxide_intrinsic_marker: builtin.string "v1:i0001"]: <() -> (builtin.integer ui32)>;
+    mir.goto () [^block73v1] []: <() -> ()>
+
+  ^block73v1():
+    v228 = mir.cast (v226) [] [cast_kind: mir.cast_kind IntToInt]: <(builtin.integer ui32) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v231 = mir.add (v225, v228) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v233 = mir.constant () [] [value: builtin.integer <2: ui64>]: <() -> (builtin.integer ui64)>;
+    v234 = mir.div (v216, v233) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v236 = mir.constant () [] [value: builtin.integer <1: ui64>]: <() -> (builtin.integer ui64)>;
+    v237 = mir.add (v139, v236) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    v239 = mir.constant () [] [value: builtin.integer <2: ui64>]: <() -> (builtin.integer ui64)>;
+    v240 = mir.div (v237, v239) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v243 = mir.mul (v231, v240) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    v246 = mir.add (v243, v234) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;
+    mir.storage_dead () [] []: <() -> ()>;
+    mir.storage_live () [] []: <() -> ()>;
+    v249 = mir.lt (v216, v139) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer i1)>;
+    v251 = mir.not (v249) [] []: <(builtin.integer i1) -> (builtin.integer i1)>;
+    mir.cond_br (v251) [^block67v1, ^block60v1] [builtin_operand_segment_sizes: builtin.operand_segment_sizes [1, 0, 0]]: <(builtin.integer i1) -> ()>
+}

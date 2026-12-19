@@ -28,6 +28,9 @@ const TCGEN05_MATMUL_FIXTURE: &str = include_str!("../fixtures/tcgen05_matmul.mi
 const WARP_RING_FIXTURE: &str = include_str!("../fixtures/warp_ring_stage.mir");
 const CLUSTER_CLC_FIXTURE: &str = include_str!("../fixtures/cluster_clc_stage.mir");
 const DIVERGENT_UNIFORMITY_FIXTURE: &str = include_str!("../fixtures/divergent_uniformity.mir");
+const RUNTIME_STRIDE_2D_FIXTURE: &str =
+    include_str!("../fixtures/2d_runtime_stride.mir");
+const RED_BLACK_2D_FIXTURE: &str = include_str!("../fixtures/2d_red_black.mir");
 
 fn export(source: &str) -> String {
     export_named_source(source, "global_index").expect("valid scalar MIR")
@@ -3898,6 +3901,67 @@ fn all_mir_program_fixtures_preserve_cross_block_register_disjointness() {
     }
     let scalar_lean = export(FIXTURE);
     assert!(scalar_lean.contains("CudaOxide.Mir.Scalar.Expr"));
+}
+
+#[test]
+fn verifies_2d_runtime_stride_and_rejects_insufficient_extent() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    let sufficient = export_named_source(RUNTIME_STRIDE_2D_FIXTURE, "row_major_2d")
+        .expect("exports row-major 2D runtime-stride MIR");
+    assert!(sufficient.contains("theorem verify_no_oob_idx_param0"));
+    assert!(sufficient.contains("theorem verify_disjoint_writes_param0"));
+
+    // Keep this regression focused on bounds; the fixture's disjoint-write theorem is separate.
+    lean_exporter::runner::check_generated_lean(&sufficient, &lean_dir)
+    .expect("Lean must prove row-major 2D runtime-stride bounds with a sufficient extent");
+
+    let insufficient_fixture = RUNTIME_STRIDE_2D_FIXTURE.replace("p1*p2<=s0", "p1*p2<=2*s0");
+    let insufficient = export_named_source(&insufficient_fixture, "row_major_2d")
+        .expect("exports row-major 2D runtime-stride MIR");
+    lean_exporter::runner::check_generated_lean(&insufficient, &lean_dir)
+         .expect_err("Lean must reject a 2D index with only half the required buffer length");
+}
+#[test]
+fn verifies_2d_red_black() {
+    let Some(lean_dir) = lean_package_dir_if_available() else {
+        return;
+    };
+
+    let red_black_fixture = export_named_source(RED_BLACK_2D_FIXTURE, "red_black_test_fixed_vec_dim_div2_other")
+        .expect("exports 2D red-black MIR");
+
+    // Keep this regression focused on bounds; the fixture's disjoint-write theorem is separate.
+    lean_exporter::runner::check_generated_lean(&red_black_fixture, &lean_dir)
+        .expect("Lean must prove 2D red-black bounds with a sufficient extent");
+
+    let red_black_invalid_div2_requires = RED_BLACK_2D_FIXTURE.replace("p2<=2*p4,2*p4<p2+2", "p2<=2*p4+1,2*p4<p2+2");
+    assert!(red_black_invalid_div2_requires != RED_BLACK_2D_FIXTURE, "test fixture must be modified");
+    let red_black_invalid_div2_requires_fixture = export_named_source(&red_black_invalid_div2_requires, "red_black_test_fixed_vec_dim_div2_other")
+        .expect("exports 2D red-black MIR with invalid requires");
+    lean_exporter::runner::check_generated_lean(&red_black_invalid_div2_requires_fixture, &lean_dir)
+         .expect_err("Lean must reject a 2D red-black requires with an invlide `div2` length");
+    
+    // let idx = j * (dim_x / 2) + half_i; instead of idx = j * ((dim_x + 1) / 2) + half_i;
+    let red_black_invalid_div2_index = RED_BLACK_2D_FIXTURE.replace("v240 = mir.div (v237, v239)", "v240 = mir.div (v139, v239)");
+    assert!(red_black_invalid_div2_index != RED_BLACK_2D_FIXTURE, "test fixture must be modified");
+    let red_black_invalid_div2_index_fixture = export_named_source(&red_black_invalid_div2_index, "red_black_test_fixed_vec_dim_div2_other")
+        .expect("exports 2D red-black MIR with invalid index");
+    lean_exporter::runner::check_generated_lean(&red_black_invalid_div2_index_fixture, &lean_dir)
+         .expect_err("Lean must reject a 2D red-black index with rounding down after /2 instead of rounding up");
+    
+
+    // let idx = j * (dim_x + 1) / 2 + half_i; instead of idx = j * ((dim_x + 1) / 2) + half_i;
+    let before = "v240 = mir.div (v237, v239) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n    mir.storage_dead () [] []: <() -> ()>;\n    v243 = mir.mul (v231, v240) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;";
+    let after = "v240 = mir.mul (v231, v237) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;\n    mir.storage_dead () [] []: <() -> ()>;\n    v243 = mir.div (v240, v239) [] []: <(builtin.integer ui64, builtin.integer ui64) -> (builtin.integer ui64)>;";
+    let red_black_missing_brackets = RED_BLACK_2D_FIXTURE.replace(before, after);
+    assert!(red_black_missing_brackets != RED_BLACK_2D_FIXTURE, "test fixture must be modified");
+    let red_black_missing_brackets_fixture = export_named_source(&red_black_missing_brackets, "red_black_test_fixed_vec_dim_div2_other")
+        .expect("exports 2D red-black MIR with missing brackets");
+    lean_exporter::runner::check_generated_lean(&red_black_missing_brackets_fixture, &lean_dir)
+         .expect_err("Lean must reject a 2D red-black index with missing brackets");
 }
 
 #[test]

@@ -161,6 +161,19 @@ def evalCheckedOvf (op : BinOp) (width a b : Nat) : Bool :=
     | .mul => decide (m ≤ (a % m) * (b % m))
     | _ => true
 
+/-- Multiplication by one cannot overflow the result's unsigned width. -/
+theorem evalCheckedOvf_mul_one (width a : Nat) :
+    evalCheckedOvf .mul (width + 1) a 1 = false := by
+  have hmod : a % 2 ^ (width + 1) < 2 ^ (width + 1) :=
+    Nat.mod_lt _ (Nat.pow_pos (by decide))
+  have hone : 1 % 2 ^ (width + 1) = 1 :=
+    Nat.mod_eq_of_lt (by
+      have hpow : 0 < 2 ^ width := Nat.pow_pos (by decide)
+      simp only [Nat.pow_succ]
+      omega)
+  simp only [evalCheckedOvf, hone, Nat.mul_one]
+  exact decide_eq_false_iff_not.mpr (by omega)
+
 /-- Evaluate one `Rhs` expression in `(f, env, t, regs)`. -/
 def evalRhs (f : MirFunc) (env : InputEnv) (t : ThreadCtx) (regs : RegFile) : Rhs → Val
   | .copy src => regs src

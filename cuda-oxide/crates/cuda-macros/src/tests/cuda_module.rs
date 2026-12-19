@@ -1719,3 +1719,31 @@ fn an_explicit_constant_export_name_survives_the_module_rewrite() {
         "{duplicate}"
     );
 }
+
+#[test]
+fn raw_slice_pointer_parameter_is_rejected() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            pub fn k(p: *const [f32], mut out: DisjointSlice<u64>) {}
+        }
+    };
+    let error = expand_cuda_module(module).expect_err("raw slice pointer must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("does not support raw slice or str pointers"),
+        "unexpected error message: {error}"
+    );
+}
+
+#[test]
+fn thin_raw_pointer_parameter_is_still_allowed() {
+    let module: ItemMod = parse_quote! {
+        mod kernels {
+            #[kernel]
+            pub fn k(p: *mut f32, mut out: DisjointSlice<u64>) {}
+        }
+    };
+    assert!(expand_cuda_module(module).is_ok());
+}

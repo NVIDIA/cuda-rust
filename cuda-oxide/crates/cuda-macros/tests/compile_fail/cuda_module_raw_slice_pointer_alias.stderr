@@ -1,0 +1,14 @@
+error[E0277]: the size for values of type `[f32]` cannot be known at compilation time
+  --> tests/compile_fail/cuda_module_raw_slice_pointer_alias.rs:13:16
+   |
+13 |     fn invalid(p: *const Row, out: *mut u64) {
+   |                ^  ---------- required by a bound introduced by this call
+   |                |
+   |                doesn't have a size known at compile-time
+   |
+   = help: the trait `Sized` is not implemented for `[f32]`
+note: required by an implicit `Sized` bound in `cuda_host::launch::__assert_thin_pointer`
+  --> $WORKSPACE/crates/cuda-host/src/launch.rs
+   |
+   | pub fn __assert_thin_pointer<T>(_: *const T) {}
+   |                              ^ required by the implicit `Sized` requirement on this type parameter in `__assert_thin_pointer`

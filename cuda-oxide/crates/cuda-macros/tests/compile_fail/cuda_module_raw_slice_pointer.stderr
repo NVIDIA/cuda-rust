@@ -1,0 +1,5 @@
+error: cuda_module does not support raw slice or str pointers as kernel parameters; use &[T], &mut [T] or DisjointSlice<T>
+  --> tests/compile_fail/cuda_module_raw_slice_pointer.rs:11:19
+   |
+11 |     fn invalid(p: *const [f32], out: *mut u64) {
+   |                   ^^^^^^^^^^^^

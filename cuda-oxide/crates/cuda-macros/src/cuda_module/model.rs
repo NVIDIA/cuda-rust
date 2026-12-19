@@ -242,7 +242,20 @@ fn cuda_module_host_type(
     if matches!(ty, Type::Reference(_)) {
         return Err(syn::Error::new_spanned(
             ty,
-            "cuda_module only supports slice references; use &[T], &mut [T], DisjointSlice<T>, a raw pointer, or a by-value KernelScalar",
+            "cuda_module only supports slice references; use &[T], &mut [T], DisjointSlice<T>, a thin raw pointer (e.g. *mut T), or a by-value KernelScalar",
+        ));
+    }
+
+    // `*const [T]` / `*mut [T]` / `*const str` are fat pointers (ptr + len).
+    // The device side lowers them as slices (two kernel params), so marshalling
+    // them as one scalar would shift every later argument.
+    if let Type::Ptr(ptr) = ty
+        && (matches!(&*ptr.elem, Type::Slice(_))
+            || matches!(&*ptr.elem, Type::Path(p) if p.path.is_ident("str")))
+    {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "cuda_module does not support raw slice or str pointers as kernel parameters; use &[T], &mut [T] or DisjointSlice<T>",
         ));
     }
 

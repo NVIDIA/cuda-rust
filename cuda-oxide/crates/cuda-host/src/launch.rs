@@ -190,6 +190,17 @@ pub trait KernelScalar: Copy {}
 
 impl<T: Copy> KernelScalar for T {}
 
+/// Compile-time check that a raw-pointer kernel parameter points at a sized
+/// value.
+///
+/// `*const [T]`, `*mut [T]` and `*const str` are fat pointers: the device side
+/// lowers them to a pointer and a length, two kernel parameters, while a scalar
+/// is pushed as one. Passing the value here makes rustc reject an unsized
+/// pointee, including one reached through a type alias.
+#[inline(always)]
+#[doc(hidden)]
+pub fn __assert_thin_pointer<T>(_: *const T) {}
+
 /// Pushes a by-value scalar kernel argument into a CUDA driver argument list.
 ///
 /// The pointed-to value must remain alive until the launch submission call has

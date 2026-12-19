@@ -9,9 +9,15 @@ use super::enum_layout::{
     enum_carrier_bits_for_variant,
 };
 use crate::convert::enum_payload_storage::enum_payload_storage_type;
-use crate::convert::types::{EnumSlotMap, build_enum_slot_map, convert_type, is_zero_sized_type};
+use crate::convert::types::{
+    EnumSlotMap, build_enum_slot_map, convert_type, is_zero_sized_type, llvm_type_size_align,
+    mir_type_abi_align,
+};
 use dialect_mir::ops::{MirConstructEnumOp, MirEnumPayloadOp, MirSetDiscriminantOp};
-use dialect_mir::types::{EnumCarrierKind, EnumLayoutKind, MirEnumType};
+use dialect_mir::types::{
+    EnumCarrierKind, EnumLayoutKind, MirArrayType, MirEnumType, MirStructType, MirTupleType,
+    MirUnionType,
+};
 use llvm_export::attributes::{ICmpPredicateAttr, IntegerOverflowFlagsAttr};
 use llvm_export::op_interfaces::{
     CastOpInterface, CastOpWithNNegInterface, IntBinArithOpWithOverflowFlag,
@@ -204,6 +210,8 @@ pub(crate) fn convert_construct_enum(
         let stored_operand =
             coerce_enum_payload_storage(ctx, rewriter, canonical_operand, storage_ty)?;
         let store_op = llvm::StoreOp::new(ctx, stored_operand, field_ptr);
+        let alignment = enum_payload_access_alignment(ctx, &enum_ty, &slot_map, flat, storage_ty);
+        llvm_export::ops::set_op_alignment(ctx, store_op.get_operation(), alignment);
         rewriter.insert_operation(ctx, store_op.get_operation());
     }
     let load_op = llvm::LoadOp::new(ctx, slot_ptr, llvm_struct_ty);
@@ -216,17 +224,84 @@ pub(crate) fn convert_construct_enum(
     Ok(())
 }
 
+/// Determine whether an aggregate is missing rustc alignment metadata.
+///
+/// Arrays inherit their element's alignment, so inspect their element
+/// recursively before deciding whether an LLVM fallback is safe.
+fn mir_type_has_unknown_aggregate_alignment(ctx: &Context, mir_ty: TypeHandle) -> bool {
+    let array_element = {
+        let ty_ref = mir_ty.deref(ctx);
+        ty_ref
+            .downcast_ref::<MirArrayType>()
+            .map(MirArrayType::element_type)
+    };
+    if let Some(element_ty) = array_element {
+        return mir_type_has_unknown_aggregate_alignment(ctx, element_ty);
+    }
+
+    let ty_ref = mir_ty.deref(ctx);
+    ty_ref.is::<MirStructType>()
+        || ty_ref.is::<MirTupleType>()
+        || ty_ref.is::<MirEnumType>()
+        || ty_ref.is::<MirUnionType>()
+}
+
+/// Compute the strongest alignment guaranteed for one slotless payload access.
+///
+/// The enum's base alignment is narrowed by the field's byte offset, then by
+/// rustc's payload alignment. Unknown aggregate layouts conservatively use 1.
+fn enum_payload_access_alignment(
+    ctx: &Context,
+    enum_ty: &MirEnumType,
+    slot_map: &EnumSlotMap,
+    flat: usize,
+    storage_ty: TypeHandle,
+) -> u32 {
+    let Some(&offset) = slot_map.field_offsets.get(flat) else {
+        return 1;
+    };
+    let Some(&payload_ty) = enum_ty.all_field_types.get(flat) else {
+        return 1;
+    };
+
+    let enum_align = enum_ty.abi_align();
+    let base_align = if enum_align.is_power_of_two() {
+        enum_align
+    } else {
+        1
+    };
+    let offset_align = if offset == 0 {
+        base_align
+    } else {
+        base_align.min(1_u64 << offset.trailing_zeros())
+    };
+
+    let payload_align = mir_type_abi_align(ctx, payload_ty)
+        .or_else(|| {
+            if mir_type_has_unknown_aggregate_alignment(ctx, payload_ty) {
+                None
+            } else {
+                llvm_type_size_align(ctx, storage_ty).map(|(_, align)| align)
+            }
+        })
+        .filter(|align| align.is_power_of_two())
+        .unwrap_or(1);
+
+    u32::try_from(offset_align.min(payload_align)).unwrap_or(1)
+}
+
 /// Get the slot map for an enum operand.
 ///
 /// By the time an op is converted, its operand's type has already been
 /// rewritten to the LLVM struct, so we look up the ORIGINAL `MirEnumType`
 /// the framework recorded for it and rebuild the map from that. Also
-/// returns the enum's rustc alignment, which spill slots need.
+/// returns the original type metadata so payload accesses retain rustc's
+/// per-field ABI alignment.
 fn enum_slot_map_of_operand(
     ctx: &mut Context,
     operands_info: &OperandsInfo,
     enum_val: Value,
-) -> Result<(EnumSlotMap, u64)> {
+) -> Result<(EnumSlotMap, MirEnumType)> {
     // Clone the type data out so the `Ref` borrow of `ctx` ends before
     // re-interning (types are hash-consed: registering an equal instance
     // returns the existing pointer).
@@ -238,10 +313,9 @@ fn enum_slot_map_of_operand(
             }
         }
     };
-    let abi_align = enum_ty.abi_align();
-    let mir_ty: TypeHandle = pliron::r#type::Type::instantiate(enum_ty, ctx).into();
+    let mir_ty: TypeHandle = pliron::r#type::Type::instantiate(enum_ty.clone(), ctx).into();
     let map = build_enum_slot_map(ctx, mir_ty).map_err(anyhow_to_pliron)?;
-    Ok((map, abi_align))
+    Ok((map, enum_ty))
 }
 
 /// Convert `mir.set_discriminant` to the one physical carrier write rustc's
@@ -516,19 +590,11 @@ pub(crate) fn convert_enum_payload(
         .map(|attr| attr.0 as usize)
         .unwrap_or(0);
 
-    let variant_field_counts = {
-        match operands_info.lookup_most_recent_of_type::<MirEnumType>(ctx, enum_val) {
-            Some(r) => r.variant_field_counts.clone(),
-            None => {
-                return pliron::input_err_noloc!(
-                    "Expected MirEnumType for enum payload extraction"
-                );
-            }
-        }
-    };
-    let (slot_map, abi_align) = enum_slot_map_of_operand(ctx, operands_info, enum_val)?;
+    let (slot_map, enum_ty) = enum_slot_map_of_operand(ctx, operands_info, enum_val)?;
+    let abi_align = enum_ty.abi_align();
 
-    let field_base: usize = variant_field_counts
+    let field_base: usize = enum_ty
+        .variant_field_counts
         .iter()
         .take(variant_index)
         .map(|&c| c as usize)
@@ -595,7 +661,10 @@ pub(crate) fn convert_enum_payload(
             let semantic_ty = slot_map.field_llvm_types[flat];
             let storage_ty =
                 enum_payload_storage_type(ctx, semantic_ty).map_err(anyhow_to_pliron)?;
+            let alignment =
+                enum_payload_access_alignment(ctx, &enum_ty, &slot_map, flat, storage_ty);
             let load_op = llvm::LoadOp::new(ctx, field_ptr, storage_ty);
+            llvm_export::ops::set_op_alignment(ctx, load_op.get_operation(), alignment);
             rewriter.insert_operation(ctx, load_op.get_operation());
             let stored = load_op.get_operation().deref(ctx).get_result(0);
             let semantic = coerce_enum_payload_storage(ctx, rewriter, stored, semantic_ty)?;
@@ -2201,5 +2270,217 @@ mod tests {
             );
             assert_eq!(count_ops::<llvm::SExtOp>(&ctx, &body) == 1, expects_sext);
         }
+    }
+
+    /// A packed payload containing a naturally aligned enum must not inherit
+    /// that enum's LLVM alignment when it is stored in or loaded from an Option.
+    ///
+    /// This mirrors the reported `Option<P>` layout: the inner enum is 16-byte,
+    /// 8-aligned storage, while its packed wrapper and outer niche enum align to 1.
+    #[test]
+    fn slotless_packed_enum_payload_store_and_load_use_proven_alignment() {
+        let mut ctx = make_ctx();
+        let byte_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let word_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+
+        let inner_enum_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "PackedInner".into(),
+            byte_ty,
+            vec![0, 1, 2],
+            vec![
+                EnumVariant::new_with_layout("V0".into(), vec![word_ty], vec![8], vec![8]),
+                EnumVariant::unit("V1".into()),
+                EnumVariant::unit("V2".into()),
+            ],
+            0,
+            16,
+            8,
+        )
+        .into();
+
+        let packed_payload_ty: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "PackedPayload".into(),
+            vec!["f0".into()],
+            vec![inner_enum_ty],
+            vec![0],
+            vec![0],
+            16,
+            1,
+        )
+        .into();
+
+        let option_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "OptionPackedPayload".into(),
+            byte_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::new_with_layout(
+                    "Some".into(),
+                    vec![packed_payload_ty],
+                    vec![0],
+                    vec![16],
+                ),
+                EnumVariant::unit("None".into()),
+            ],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 16,
+                abi_align: 1,
+                layout_kind: EnumLayoutKind::Niche,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 8,
+                niche_start: 3,
+                niche_variant_start: 1,
+                niche_variant_end: 1,
+                untagged_variant: 0,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let slot_map = build_enum_slot_map(&mut ctx, option_ty).unwrap();
+        assert_eq!(
+            slot_map.field_slots,
+            vec![None],
+            "the payload must use the slotless memory path"
+        );
+        let payload_storage_ty =
+            enum_payload_storage_type(&mut ctx, slot_map.field_llvm_types[0]).unwrap();
+        assert_eq!(
+            llvm_type_size_align(&ctx, payload_storage_ty),
+            Some((16, 8)),
+            "the payload's natural LLVM alignment must exceed its Rust alignment"
+        );
+        assert_eq!(
+            llvm_type_size_align(&ctx, slot_map.llvm_struct_ty),
+            Some((16, 1)),
+            "the outer enum storage must retain its packed alignment"
+        );
+
+        let (module, block) = build_kernel(&mut ctx, vec![word_ty], vec![]);
+        let word = block.deref(&ctx).get_argument(0);
+
+        let inner_construct = Operation::new(
+            &mut ctx,
+            mir::MirConstructEnumOp::get_concrete_op_info(),
+            vec![inner_enum_ty],
+            vec![word],
+            vec![],
+            0,
+        );
+        mir::MirConstructEnumOp::new(inner_construct)
+            .set_attr_construct_enum_variant_index(&ctx, VariantIndexAttr(0));
+        inner_construct.insert_at_back(block, &ctx);
+        let inner_value = inner_construct.deref(&ctx).get_result(0);
+
+        let packed_construct = Operation::new(
+            &mut ctx,
+            mir::MirConstructStructOp::get_concrete_op_info(),
+            vec![packed_payload_ty],
+            vec![inner_value],
+            vec![],
+            0,
+        );
+        packed_construct.insert_at_back(block, &ctx);
+        let packed_value = packed_construct.deref(&ctx).get_result(0);
+
+        let option_construct = Operation::new(
+            &mut ctx,
+            mir::MirConstructEnumOp::get_concrete_op_info(),
+            vec![option_ty],
+            vec![packed_value],
+            vec![],
+            0,
+        );
+        mir::MirConstructEnumOp::new(option_construct)
+            .set_attr_construct_enum_variant_index(&ctx, VariantIndexAttr(0));
+        option_construct.insert_at_back(block, &ctx);
+        let option_value = option_construct.deref(&ctx).get_result(0);
+
+        let payload_read = Operation::new(
+            &mut ctx,
+            mir::MirEnumPayloadOp::get_concrete_op_info(),
+            vec![packed_payload_ty],
+            vec![option_value],
+            vec![],
+            0,
+        );
+        mir::MirEnumPayloadOp::new(payload_read)
+            .set_attr_payload_variant_index(&ctx, VariantIndexAttr(0));
+        mir::MirEnumPayloadOp::new(payload_read)
+            .set_attr_payload_field_index(&ctx, FieldIndexAttr(0));
+        payload_read.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module).expect("lowering failed");
+        let body = kernel_blocks(&ctx, module);
+
+        let payload_stores = find_all::<llvm::StoreOp>(&ctx, &body)
+            .into_iter()
+            .filter(|store| store.get_operand_value(&ctx).get_type(&ctx) == payload_storage_ty)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            payload_stores.len(),
+            1,
+            "one whole-payload store is expected"
+        );
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, payload_stores[0].get_operation()),
+            Some(1),
+            "a packed payload must not claim its natural LLVM alignment"
+        );
+
+        let payload_loads = find_all::<llvm::LoadOp>(&ctx, &body)
+            .into_iter()
+            .filter(|load| {
+                load.get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+                    == payload_storage_ty
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(payload_loads.len(), 1, "one whole-payload load is expected");
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, payload_loads[0].get_operation()),
+            Some(1),
+            "a packed payload load must use the same proven alignment"
+        );
+    }
+
+    /// Control: a naturally aligned payload at a non-zero offset keeps its
+    /// natural alignment, so the fix does not weaken accesses that were
+    /// already correctly aligned.
+    #[test]
+    fn payload_access_alignment_natural_payload_keeps_natural_alignment() {
+        let mut ctx = make_ctx();
+        let byte_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let word_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let enum_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "NaturalPayload".into(),
+            byte_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::new_with_layout("V0".into(), vec![word_ty], vec![8], vec![8]),
+                EnumVariant::unit("V1".into()),
+            ],
+            0,
+            16,
+            8,
+        )
+        .into();
+        let slot_map = build_enum_slot_map(&mut ctx, enum_ty).unwrap();
+        let storage_ty = enum_payload_storage_type(&mut ctx, slot_map.field_llvm_types[0]).unwrap();
+        let enum_ref = enum_ty.deref(&ctx);
+        let mir_enum = enum_ref.downcast_ref::<MirEnumType>().unwrap();
+        assert_eq!(
+            enum_payload_access_alignment(&ctx, mir_enum, &slot_map, 0, storage_ty),
+            8
+        );
     }
 }

@@ -23,9 +23,8 @@ Use the provider's installation instructions to obtain a `.tilelib` and its
 dependencies for your toolkit. Its interface determines the function names,
 constant arguments, shapes, types, and architectures you can use. Then declare
 the functions as below and pass the installed paths to
-[`TileLibrarySpec`](#configuring-tile-libraries). The provider list describes
-Tile IR support; cuTile Rust's [current operand limitations](#limitations)
-also apply, including the lack of pointer operands in foreign calls.
+[`TileLibrarySpec`](#configuring-tile-libraries). cuTile Rust's
+[operand and result types](#limitations) also apply.
 
 The `solver.tilelib`, `fft_path`, and provider-library paths in this chapter
 are illustrative configuration examples. They are not bundled downloads or
@@ -216,6 +215,35 @@ the call's result, and the caller's tile is unchanged, as with any value.
 
 Two modules can each declare a foreign function with the same Rust name;
 each call reaches the one it names.
+
+### Sorting a tile with CUB
+
+The [block radix sort example](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/block_radix_sort.rs)
+calls `cub::BlockRadixSort` inside a cuTile Rust kernel. Each block sorts its
+own tile of `N` signed keys, one per thread. The same const generic sets the
+input and output shape.
+
+```rust
+#[cutile::foreign]
+pub unsafe fn block_radix_sort_i32<const N: i32>(
+    #[inout] keys: Tile<i32, { [N] }>,
+) -> Tile<i32, { [N] }>;
+
+// Inside an entry taking keys: &mut Tensor<i32, { [N] }>
+keys.store(unsafe { block_radix_sort_i32::<N>(keys.load()) });
+```
+
+The host chooses `n` at launch time. A tensor partitioned with
+`.partition([n])` binds the entry's `N`, and
+`.num_worker_warps_per_cta((n / 32) as i32)` requests the matching worker
+warps. The same static tile library supplies CUB specializations for 32,
+64, 128, 256, 512, and 1024 keys per block.
+
+The CUDA 13.5 preview
+officially supports NVIDIA-provided tile libraries. This example builds its
+own experimental provider from the toolkit's CUB headers. See the
+[run instructions](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/README.md#block-radix-sort)
+and [NVIDIA's preview support policy](https://docs.nvidia.com/cuda/tile-ir/latest/sections/prog_model.html#simt-interoperability).
 
 ## Pointer operands
 

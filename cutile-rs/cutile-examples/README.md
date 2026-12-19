@@ -22,6 +22,7 @@ runners show synchronous launches of reusable kernels.
 - Run `cargo run --release -p cutile-examples --example fused_qkv` to check fused QKV projection, Q/K RMSNorm, FP8 conversion and paged KV stores. On B200 or DGX Spark with CUDA 13.5, add `-- --bench --profile ctk13.5` to measure the schedule for each token count. See the [QKV guide](fused_qkv.md) for layouts and tuning options.
 - Run `cargo run -p cutile-examples --example pdl` for a CUDA 13.4 programmatic dependent launch example: a producer/consumer kernel pair with output checking and a stream-order vs PDL timing comparison (sm_90 or newer).
 - Use the [narrow and split-K GEMM example](#narrow-and-split-k-gemm) to choose an implementation as the number of input rows changes.
+- Run the [block radix sort example](#block-radix-sort) to call CUB inside a cuTile Rust kernel.
 - Run `cargo run --release -p cutile-examples --example autotune --features experimental-tune` for RMSNorm tuning with CPU compilation overlapped with GPU evaluation. It checks correctness and prepared-binary reuse; `-- --workers 4` increases preparation concurrency and `-- --serial` disables overlap for comparison. See the [autotuning guide](../cutile-book/guide/autotuning.md) for deadlines and finalist-confirmation requirements.
 
 ## Narrow and split-K GEMM
@@ -55,6 +56,26 @@ including every output of the last partial tile and an output guard row. See the
 `scripts/run_examples.sh` uses correctness mode for split-K GEMM and NVFP4 MoE.
 Run the examples directly to collect timings.
 
+## Block radix sort
+
+Run this command from `cutile-rs/` with CUDA Toolkit 13.5, including `nvcc` and the CUB headers.
+Install the matching [`cuda-tile-translate`](../cuda-tile-rs/README.md#install-cuda-tile-translate)
+on `PATH` or set `CUTILE_TILE_TRANSLATE` to its executable.
+
+```sh
+cargo run -p cutile-examples --example block_radix_sort -- 128 256
+```
+
+The [Rust caller](examples/block_radix_sort.rs) builds the
+[example tile library](examples/block_radix_sort/) for the selected GPU.
+Each argument selects the number of signed 32-bit keys per block for one
+launch. Supported sizes are 32, 64, 128, 256, 512, and 1024. The default
+runs 128 and 256. The host pads the last tile with `i32::MAX` and checks
+each tile against a CPU sort, including the partial final tile.
+For a single ordering across the entire buffer, CUB provides the separate
+`DeviceRadixSort` API. The example builds a custom provider as a demonstration
+of the [CUDA 13.5 SIMT interoperability preview](https://docs.nvidia.com/cuda/tile-ir/latest/sections/prog_model.html#simt-interoperability).
+
 ## Toolkit and GPU requirements
 
 Every example checks the selected `tileiras` and device before allocating
@@ -69,6 +90,7 @@ Tool discovery, compilation, execution and validation errors still fail.
 | `fused_qkv` | FP8-capable SM90+; SM90 requires Tile IR 13.3, while SM100/120 support 13.2 |
 | `gemm_split_k` | Tile IR 13.4+ for explicit in-bounds tile loads and stores |
 | `pdl` | Tile IR 13.4 and SM90+; the driver must support the extended launch API |
+| `block_radix_sort` | Tile IR 13.5, matching `nvcc` with CUB headers, and `cuda-tile-translate` with 13.5 SIMT preview support |
 
 The compiler's target rules also apply: SM90 requires Tile IR 13.3 and SM107
 requires 13.4. These checks live in `src/requirements.rs`; they are not Cargo

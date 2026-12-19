@@ -71,6 +71,7 @@ which needs `sm_90+`. Each function's rustdoc states its own requirement.
 | `f16x2`      | Packed `f16x2` arithmetic; two values per `u32`, the first in the low 16 bits    |
 | `f32x2`      | Native SM100 two-lane `f32` arithmetic, each pair carried in a `u64`            |
 | `float`      | Scalar floating-point intrinsics                                                |
+| `fp8`        | Typed FP8 values `E4m3`/`E5m2` and pairs `E4m3x2`/`E5m2x2`, with conversions     |
 | `i16x2`      | Packed 16-bit integer min/max; two values per `u32`, the first in the low bits   |
 | `iket`       | Semantic annotations for In-Kernel Event Tracing; compiler markers behind macros |
 | `int`        | Scalar integer intrinsics, including the `sm_90+` `min.relu.s32`/`max.relu.s32`  |

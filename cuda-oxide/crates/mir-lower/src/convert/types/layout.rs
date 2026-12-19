@@ -564,6 +564,24 @@ pub(super) fn natural_layout_walk(
     Some((offsets, end, align))
 }
 
+/// Sequential packed LLVM struct placement over `fields` (alignment 1, zero
+/// implicit padding).
+///
+/// Returns `(offsets, total_size)` where each field starts immediately after
+/// the previous one.
+pub(super) fn packed_layout_walk(ctx: &Context, fields: &[TypeHandle]) -> Option<(Vec<u64>, u64)> {
+    let mut offsets = Vec::with_capacity(fields.len());
+    let mut end = 0u64;
+
+    for &field in fields {
+        offsets.push(end);
+        let (field_size, _) = llvm_type_size_align(ctx, field)?;
+        end = end.checked_add(field_size)?;
+    }
+
+    Some((offsets, end))
+}
+
 /// Natural (non-packed) LLVM struct layout over `fields`.
 ///
 /// Returns `(end, size, align)` where `end` is the unrounded offset just past

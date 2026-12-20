@@ -42,13 +42,39 @@
 //!   variant, so rebuilding the same variant keeps the discriminant.
 //! - In a variant with several fields, the untouched ones are read out of the
 //!   loaded value and passed back in unchanged.
+//!
+//! A write can also reach below the payload, into a field of a struct or
+//! tuple payload:
+//!
+//! ```rust,ignore
+//! if let Some(p) = &mut pair_opt { p.x += 1 }    // Pair { x: i64, flag: bool }
+//! ```
+//!
+//! After reference propagation the destination is `((_e as Some).0).0`. The
+//! payload `Pair` contains a bool, so it uses canonical storage as a whole,
+//! even though the field written is an `i64`. The same rebuild applies, with
+//! one more step: the old payload is read out of the loaded enum, the new
+//! value is inserted along the remaining field path, and the updated payload
+//! goes into `construct_enum`:
+//!
+//! ```text
+//!   ((_e as Some).0).0 = v   ->   _e  = load _e
+//!                                 _p  = extract payload 0 of Some from _e
+//!                                 _p' = insert_field _p[0] = v
+//!                                 _e' = construct_enum Some(_p')
+//!                                 store _e' -> _e
+//! ```
+//!
+//! Only struct and tuple fields are followed below the payload. Any other
+//! projection (a deref, an index, a nested downcast, a union field) keeps the
+//! address path and its fail-closed refusal.
 
 use pliron::basic_block::BasicBlock;
 use pliron::context::{Context, Ptr};
 use pliron::location::Location;
 use pliron::op::Op;
 use pliron::operation::Operation;
-use pliron::r#type::TypeHandle;
+use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use rustc_public::CrateDefType;
 use rustc_public::mir;
@@ -60,9 +86,10 @@ use crate::translator::types;
 use crate::translator::values::ValueMap;
 
 /// The enum place, variant and field an assignment destination names, when it
-/// ends in a payload whose bytes use canonical storage.
+/// writes into a payload whose bytes use canonical storage.
 pub(crate) struct CanonicalPayloadStore {
-    /// The enum place: the destination without its `Downcast` and `Field`.
+    /// The enum place: the destination without its `Downcast` and the
+    /// projections after it.
     pub(crate) enum_place: mir::Place,
     /// The enum's Rust type.
     pub(crate) enum_rust_ty: rustc_public::ty::Ty,
@@ -70,6 +97,10 @@ pub(crate) struct CanonicalPayloadStore {
     pub(crate) variant: usize,
     /// Field within that variant.
     pub(crate) field: usize,
+    /// Struct or tuple fields below the payload field, outermost first, each
+    /// with the translated type of the field it names. Empty when the
+    /// destination is the payload field itself.
+    pub(crate) inner_path: Vec<(usize, TypeHandle)>,
 }
 
 /// A canonical enum-payload destination whose enclosing enum address was
@@ -90,19 +121,33 @@ pub(crate) fn classify(
     place: &mir::Place,
 ) -> TranslationResult<Option<CanonicalPayloadStore>> {
     let projection = &place.projection;
-    if projection.len() < 2 {
-        return Ok(None);
-    }
-    let (mir::ProjectionElem::Downcast(variant), mir::ProjectionElem::Field(field, field_ty)) = (
-        &projection[projection.len() - 2],
-        &projection[projection.len() - 1],
-    ) else {
+    // The destination is `enum_place`, a `Downcast`, the payload `Field`, and
+    // then nothing but struct or tuple `Field`s. The last `Downcast` is the
+    // only candidate: an earlier one is followed by a second `Downcast`.
+    let Some(downcast_at) = projection
+        .iter()
+        .rposition(|elem| matches!(elem, mir::ProjectionElem::Downcast(_)))
+    else {
         return Ok(None);
     };
+    let (
+        Some(mir::ProjectionElem::Downcast(variant)),
+        Some(mir::ProjectionElem::Field(field, field_ty)),
+    ) = (projection.get(downcast_at), projection.get(downcast_at + 1))
+    else {
+        return Ok(None);
+    };
+    let mut inner_rust_path = Vec::with_capacity(projection.len() - downcast_at - 2);
+    for elem in &projection[downcast_at + 2..] {
+        let mir::ProjectionElem::Field(index, ty) = elem else {
+            return Ok(None);
+        };
+        inner_rust_path.push((*index, *ty));
+    }
 
     let enum_place = mir::Place {
         local: place.local,
-        projection: projection[..projection.len() - 2].to_vec(),
+        projection: projection[..downcast_at].to_vec(),
     };
     let Ok(enum_rust_ty) = enum_place.ty(body.locals()) else {
         return Ok(None);
@@ -117,12 +162,30 @@ pub(crate) fn classify(
         return Ok(None);
     }
 
+    // Every step below the payload must be a struct or tuple field, which
+    // `insert_field` can replace by value.
+    let mut inner_path = Vec::with_capacity(inner_rust_path.len());
+    let mut aggregate_ty = field_type;
+    for (index, inner_rust_ty) in &inner_rust_path {
+        if !is_struct_or_tuple(ctx, aggregate_ty) {
+            return Ok(None);
+        }
+        aggregate_ty = types::translate_type(ctx, inner_rust_ty)?;
+        inner_path.push((*index, aggregate_ty));
+    }
+
     Ok(Some(CanonicalPayloadStore {
         enum_place,
         enum_rust_ty,
         variant: IndexedVal::to_index(variant),
         field: *field,
+        inner_path,
     }))
+}
+
+fn is_struct_or_tuple(ctx: &Context, ty: TypeHandle) -> bool {
+    let ty = ty.deref(ctx);
+    ty.is::<dialect_mir::types::MirStructType>() || ty.is::<dialect_mir::types::MirTupleType>()
 }
 
 /// Materialize the enclosing enum address for a canonical payload call
@@ -253,11 +316,11 @@ fn rebuild_and_store_at_ptr(
 
     let mut payload_values = Vec::with_capacity(field_count);
     for field in 0..field_count {
-        if field == store.field {
+        let field_rust_ty = payload_field_type(&store.enum_rust_ty, store.variant, field, &loc)?;
+        if field == store.field && store.inner_path.is_empty() {
             payload_values.push(new_value);
             continue;
         }
-        let field_rust_ty = payload_field_type(&store.enum_rust_ty, store.variant, field, &loc)?;
         let (value, next) = rvalue::apply_enum_field_projection_pub(
             ctx,
             enum_value,
@@ -269,8 +332,22 @@ fn rebuild_and_store_at_ptr(
             prev,
             loc.clone(),
         )?;
-        payload_values.push(value);
         prev = next;
+        if field == store.field {
+            let (updated, next) = insert_along_path(
+                ctx,
+                value,
+                &store.inner_path,
+                new_value,
+                block_ptr,
+                prev,
+                loc.clone(),
+            );
+            payload_values.push(updated);
+            prev = next;
+            continue;
+        }
+        payload_values.push(value);
     }
 
     let construct = Operation::new(
@@ -336,6 +413,79 @@ fn payload_field_type(
     Ok(field_def.ty_with_args(&args))
 }
 
+/// Replace the field `path` names inside `aggregate` with `new_value`.
+///
+/// Reads each enclosing aggregate on the way down with `extract_field`, then
+/// writes back up with `insert_field`, innermost first. With an empty path the
+/// result is `new_value` itself.
+fn insert_along_path(
+    ctx: &mut Context,
+    aggregate: Value,
+    path: &[(usize, TypeHandle)],
+    new_value: Value,
+    block_ptr: Ptr<BasicBlock>,
+    prev_op: Option<Ptr<Operation>>,
+    loc: Location,
+) -> (Value, Option<Ptr<Operation>>) {
+    if path.is_empty() {
+        return (new_value, prev_op);
+    }
+    let mut prev = prev_op;
+
+    // enclosing[k] is the aggregate that path[k] indexes into.
+    let mut enclosing = Vec::with_capacity(path.len());
+    enclosing.push(aggregate);
+    for &(field, field_ty) in &path[..path.len() - 1] {
+        let base = *enclosing.last().expect("starts with the payload");
+        let op = Operation::new(
+            ctx,
+            dialect_mir::ops::MirExtractFieldOp::get_concrete_op_info(),
+            vec![field_ty],
+            vec![base],
+            vec![],
+            0,
+        );
+        op.deref_mut(ctx).set_loc(loc.clone());
+        dialect_mir::ops::MirExtractFieldOp::new(op)
+            .set_attr_index(ctx, dialect_mir::attributes::FieldIndexAttr(field as u32));
+        insert_op(ctx, op, block_ptr, prev);
+        prev = Some(op);
+        enclosing.push(op.deref(ctx).get_result(0));
+    }
+
+    let mut current = new_value;
+    for ((field, _), base) in path.iter().zip(enclosing).rev() {
+        let base_ty = base.get_type(ctx);
+        let op = Operation::new(
+            ctx,
+            dialect_mir::ops::MirInsertFieldOp::get_concrete_op_info(),
+            vec![base_ty],
+            vec![base, current],
+            vec![],
+            0,
+        );
+        op.deref_mut(ctx).set_loc(loc.clone());
+        dialect_mir::ops::MirInsertFieldOp::new(op)
+            .set_attr_insert_index(ctx, dialect_mir::attributes::FieldIndexAttr(*field as u32));
+        insert_op(ctx, op, block_ptr, prev);
+        prev = Some(op);
+        current = op.deref(ctx).get_result(0);
+    }
+    (current, prev)
+}
+
+fn insert_op(
+    ctx: &mut Context,
+    op: Ptr<Operation>,
+    block_ptr: Ptr<BasicBlock>,
+    prev_op: Option<Ptr<Operation>>,
+) {
+    match prev_op {
+        Some(p) => op.insert_after(ctx, p),
+        None => op.insert_at_front(block_ptr, ctx),
+    }
+}
+
 fn emit_store(
     ctx: &mut Context,
     value: Value,
@@ -383,4 +533,148 @@ fn emit_load(
     }
     let value = op.deref(ctx).get_result(0);
     (op, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dialect_mir::ops::{MirExtractFieldOp, MirInsertFieldOp};
+    use dialect_mir::types::{MirStructType, MirTupleType};
+    use pliron::builtin::types::{FP32Type, IntegerType, Signedness};
+    use pliron::common_traits::Verify;
+
+    /// `Nested { inner: (f32, bool), tag: u8 }`, the shape of the
+    /// `mutate_deep_payload_field` kernel in the `enum_payload_addr` example.
+    struct Fixture {
+        ctx: Context,
+        block: Ptr<BasicBlock>,
+        nested: Value,
+        f32_ty: TypeHandle,
+        u8_ty: TypeHandle,
+        tuple_ty: TypeHandle,
+    }
+
+    fn fixture() -> Fixture {
+        let mut ctx = Context::new();
+        crate::translator::register_dialects(&mut ctx);
+        let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
+        let bool_ty: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let tuple_ty: TypeHandle = MirTupleType::get(&mut ctx, vec![f32_ty, bool_ty]).into();
+        let nested_ty: TypeHandle = MirStructType::get(
+            &mut ctx,
+            "Nested".into(),
+            vec!["inner".into(), "tag".into()],
+            vec![tuple_ty, u8_ty],
+        )
+        .into();
+        let block = BasicBlock::new(&mut ctx, None, vec![nested_ty, f32_ty, u8_ty]);
+        let nested = block.deref(&ctx).get_argument(0);
+        Fixture {
+            ctx,
+            block,
+            nested,
+            f32_ty,
+            u8_ty,
+            tuple_ty,
+        }
+    }
+
+    /// The ops in the block, as (kind, field index), each one verified.
+    fn emitted(ctx: &Context, block: Ptr<BasicBlock>) -> Vec<(&'static str, u32)> {
+        block
+            .iter(ctx)
+            .map(|op| {
+                if Operation::get_opid(op, ctx) == MirExtractFieldOp::get_opid_static() {
+                    let extract = MirExtractFieldOp::new(op);
+                    assert!(extract.verify(ctx).is_ok(), "extract_field verifies");
+                    ("extract", extract.get_attr_index(ctx).unwrap().0)
+                } else if Operation::get_opid(op, ctx) == MirInsertFieldOp::get_opid_static() {
+                    let insert = MirInsertFieldOp::new(op);
+                    assert!(insert.verify(ctx).is_ok(), "insert_field verifies");
+                    ("insert", insert.get_attr_insert_index(ctx).unwrap().0)
+                } else {
+                    panic!("unexpected op in the rebuild path");
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_path_returns_the_new_value_and_emits_nothing() {
+        let Fixture {
+            mut ctx,
+            block,
+            nested,
+            ..
+        } = fixture();
+        let (result, prev) = insert_along_path(
+            &mut ctx,
+            nested,
+            &[],
+            nested,
+            block,
+            None,
+            Location::Unknown,
+        );
+        assert_eq!(result, nested);
+        assert!(prev.is_none());
+        assert!(emitted(&ctx, block).is_empty());
+    }
+
+    #[test]
+    fn one_level_path_inserts_into_the_payload() {
+        let Fixture {
+            mut ctx,
+            block,
+            nested,
+            u8_ty,
+            ..
+        } = fixture();
+        let new_tag = block.deref(&ctx).get_argument(2);
+        let (result, prev) = insert_along_path(
+            &mut ctx,
+            nested,
+            &[(1, u8_ty)],
+            new_tag,
+            block,
+            None,
+            Location::Unknown,
+        );
+        assert_eq!(emitted(&ctx, block), vec![("insert", 1)]);
+        assert_eq!(result.get_type(&ctx), nested.get_type(&ctx));
+        assert_eq!(prev.map(|op| op.deref(&ctx).get_result(0)), Some(result));
+    }
+
+    /// `n.inner.0 = v`: read `inner` out, put `v` into it, put it back.
+    #[test]
+    fn two_level_path_extracts_down_and_inserts_back_up() {
+        let Fixture {
+            mut ctx,
+            block,
+            nested,
+            f32_ty,
+            tuple_ty,
+            ..
+        } = fixture();
+        let new_value = block.deref(&ctx).get_argument(1);
+        let (result, prev) = insert_along_path(
+            &mut ctx,
+            nested,
+            &[(0, tuple_ty), (0, f32_ty)],
+            new_value,
+            block,
+            None,
+            Location::Unknown,
+        );
+        assert_eq!(
+            emitted(&ctx, block),
+            vec![("extract", 0), ("insert", 0), ("insert", 0)]
+        );
+        assert_eq!(result.get_type(&ctx), nested.get_type(&ctx));
+        // The outer insert takes the payload and the updated tuple.
+        let outer = prev.expect("the outer insert is the last op");
+        assert_eq!(outer.deref(&ctx).get_operand(0), nested);
+        assert_eq!(outer.deref(&ctx).get_operand(1).get_type(&ctx), tuple_ty);
+    }
 }

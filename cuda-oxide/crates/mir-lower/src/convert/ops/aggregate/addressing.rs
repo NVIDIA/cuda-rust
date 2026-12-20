@@ -9,6 +9,7 @@ use crate::convert::types::{
     StructLayoutInfo, build_enum_slot_map, build_struct_slot_map, convert_type,
     llvm_type_size_align, mir_element_stride, mir_type_abi_align, union_field_storage_type,
 };
+use crate::enum_payload_leaf_addresses::proven_leaf_projection_storage_type;
 use dialect_mir::ops::{MirConstantOp, MirFieldAddrOp};
 use dialect_mir::types::{MirEnumType, MirPtrType, MirStructType, MirTupleType, MirUnionType};
 use llvm_export::attributes::GepNoWrapFlags;
@@ -172,9 +173,18 @@ pub(crate) fn convert_field_addr(
         // bytes every other reader interprets (and, on modern NVVM, sizes) as
         // a generic pointer. Fail closed instead, the same way the slot map
         // already rejects bool bytes hidden behind unions.
+        //
+        // The one exception is proven before conversion by
+        // `enum_payload_leaf_addresses`: a payload that differs from its
+        // storage only in bool leaves, whose address is only ever projected
+        // down to fields with byte-identical storage (`&mut p.count` for a
+        // `u64` beside a bool). No load or store then uses the payload's
+        // semantic type, and the field offsets agree.
         let semantic_ty = map.field_llvm_types[field_index];
         let storage_ty = enum_payload_storage_type(ctx, semantic_ty).map_err(anyhow_to_pliron)?;
-        if storage_ty != semantic_ty {
+        let proven_leaf_projection =
+            proven_leaf_projection_storage_type(ctx, op) == Some(storage_ty);
+        if storage_ty != semantic_ty && !proven_leaf_projection {
             return pliron::input_err_noloc!(
                 "field_addr: cannot hand out the in-place address of payload field {} of enum `{}`: its bytes use canonical storage type {} while its semantic type is {}, and loads or stores made through an escaped payload address are typed with the semantic type, which the canonical bytes cannot honor; shared reads of such payloads are compiled through a value copy automatically, and a write that stays inside its function is compiled by rebuilding the enum around the new payload; a borrow that escapes into a call keeps no such rewrite and is refused here",
                 field_index,

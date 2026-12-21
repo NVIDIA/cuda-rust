@@ -1793,7 +1793,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         self.join_ffi_token_into_views(module, loop_block_id, &mut for_variables, &for_expr.span());
         for_variables.carry_vars = Some(loop_carry_vars.clone());
         for_variables.default_terminator = Some(BlockTerminator::Continue);
-        for_variables.innermost_loop = Some(LoopKind::For);
+        for_variables.enter_loop(LoopKind::For, &for_expr.label);
         for_variables.inside_for = true;
         // Persistent tile-id loop: the step is the physical grid size, so
         // induction-substitution hoisting stays off (unit_step = false), but
@@ -2270,7 +2270,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
         for_variables.carry_vars = Some(loop_carry_vars.clone());
         for_variables.default_terminator = Some(BlockTerminator::Continue);
-        for_variables.innermost_loop = Some(LoopKind::For);
+        for_variables.enter_loop(LoopKind::For, &for_expr.label);
         for_variables.inside_for = true;
 
         self.compile_block(
@@ -2434,8 +2434,52 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             "failed to compile range end expression",
                         );
                     };
+                    // `start..=end` includes `end`, so the upper bound of
+                    // the loop is `end + 1`. Known limit: if `end` is the
+                    // maximum value of its type, `end + 1` wraps and the
+                    // loop does not run.
+                    let end_val = if matches!(range_expr.limits, syn::RangeLimits::Closed(_)) {
+                        // The `1` has the type of `end`. A value from
+                        // `tile_to_scalar` keeps the type instance of its
+                        // tile, and a constant needs the type instance of a
+                        // scalar. In that case, compile the type from the
+                        // Rust type of `end`.
+                        let one_ty = match &end_val.ty.type_instance {
+                            TypeInstance::ElementType(_) => end_val.ty.clone(),
+                            _ => self
+                                .compile_type(&end_val.ty.rust_ty, generic_vars, &HashMap::new())?
+                                .unwrap_or_else(|| end_val.ty.clone()),
+                        };
+                        let one = self.compile_constant_from_exact_bounds(
+                            module,
+                            block_id,
+                            Bounds::exact(1),
+                            one_ty,
+                            &end_expr.span(),
+                        )?;
+                        self.compile_binary_op_from_values(
+                            module,
+                            block_id,
+                            end_val,
+                            one,
+                            &TileBinaryOp::Add,
+                            generic_vars,
+                            ctx,
+                            None,
+                            &end_expr.span(),
+                        )?
+                    } else {
+                        end_val
+                    };
                     let iterand_lower_const = start_val.bounds;
                     let iterand_upper_const = end_val.bounds;
+                    // True if the range has an unsigned integer type.
+                    let counts_unsigned = start_val
+                        .ty
+                        .get_instantiated_rust_element_type(self.modules.primitives())
+                        .is_some_and(|element| {
+                            super::utils::rust_int_signedness(&element) == "unsigned"
+                        });
                     let lower_bound = start_val.value.unwrap();
                     let upper_bound = end_val.value.unwrap();
                     let step_value = if let Some(step_expr) = maybe_step_expr {
@@ -2455,7 +2499,31 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         };
                         val
                     } else {
-                        self.compile_constant(module, block_id, generic_vars, 1)?
+                        // The step is 1 and has the type of the bounds.
+                        // Tile IR requires the bounds and the step of a
+                        // `for` to have the same type. A start from
+                        // `tile_to_scalar` keeps the type instance of its
+                        // tile. In that case, compile the step type from
+                        // the Rust type of the start. If no scalar type
+                        // results, the step is an `i32`.
+                        let unit_ty = match &start_val.ty.type_instance {
+                            TypeInstance::ElementType(_) => Some(start_val.ty.clone()),
+                            _ => self
+                                .compile_type(&start_val.ty.rust_ty, generic_vars, &HashMap::new())?
+                                .filter(|ty| {
+                                    matches!(ty.type_instance, TypeInstance::ElementType(_))
+                                }),
+                        };
+                        match unit_ty {
+                            Some(unit_ty) => self.compile_constant_from_exact_bounds(
+                                module,
+                                block_id,
+                                Bounds::exact(1),
+                                unit_ty,
+                                &proc_macro2::Span::call_site(),
+                            )?,
+                            None => self.compile_constant(module, block_id, generic_vars, 1)?,
+                        }
                     };
                     let step = step_value.value.ok_or_else(|| {
                         self.jit_error(
@@ -2521,6 +2589,29 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         let iterand_ty = start_val.ty.clone();
                         // If the loop bounds are const, then we can put a bound on the iterand.
                         // Subtract upper bound by 1, since it is the open end of the interval [start, end).
+                        //
+                        // The assumption holds `i32` numbers, and Tile IR
+                        // compares them with the counter as a signed integer
+                        // of the counter width. Emit the assumption only if:
+                        // - each number fits the counter width as a signed
+                        //   integer (`0u8..200u8` gets no assumption,
+                        //   because 199 does not fit an `i8`),
+                        // - the range is not empty, and
+                        // - the counter is signed, for a lower bound alone.
+                        // The compiler keeps its own interval for the
+                        // counter in each case, unless the range is empty.
+                        let counter_bits = start_val
+                            .ty
+                            .get_cuda_tile_element_type(self.modules.primitives())?
+                            .and_then(|name| super::_type::scalar_from_name(&name))
+                            .map_or(32, |scalar| (scalar.byte_width() * 8).min(32));
+                        let stated = |number: i64| {
+                            let limit = 1i64 << (counter_bits - 1);
+                            (-limit..limit).contains(&number).then_some(number as i32)
+                        };
+                        let unassumed = || {
+                            TileRustValue::new_value_kind_like(iterand_val, start_val.ty.clone())
+                        };
                         let mut iterand_val = match (iterand_lower_const, iterand_upper_const) {
                             (Some(iterand_lower_const), Some(iterand_upper_const)) => {
                                 // `[lower, upper - 1]` over-approximates what a stepped
@@ -2554,40 +2645,54 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                     _ => None,
                                 };
                                 let assumed = attained.unwrap_or(over_approx);
-                                let mut iterand_val = self.compile_value_assumption(
-                                    module,
-                                    loop_block_id,
-                                    iterand_val,
-                                    "assume_bounds",
-                                    &[assumed.start as i32, assumed.end as i32],
-                                    iterand_ty,
-                                    &for_expr.span(),
-                                )?;
-                                iterand_val.bounds = attained;
+                                let mut iterand_val =
+                                    match (stated(assumed.start), stated(assumed.end)) {
+                                        (Some(first), Some(last)) if first <= last => self
+                                            .compile_value_assumption(
+                                                module,
+                                                loop_block_id,
+                                                iterand_val,
+                                                "assume_bounds",
+                                                &[first, last],
+                                                iterand_ty,
+                                                &for_expr.span(),
+                                            )?,
+                                        _ => unassumed(),
+                                    };
+                                iterand_val.bounds =
+                                    attained.filter(|range| range.start <= range.end);
                                 iterand_val
                             }
-                            (Some(iterand_lower_const), None) => self.compile_value_assumption(
-                                module,
-                                loop_block_id,
-                                iterand_val,
-                                "assume_bounds_lower",
-                                &[iterand_lower_const.start as i32],
-                                iterand_ty,
-                                &for_expr.span(),
-                            )?,
-                            (None, Some(iterand_upper_const)) => self.compile_value_assumption(
-                                module,
-                                loop_block_id,
-                                iterand_val,
-                                "assume_bounds_upper",
-                                &[iterand_upper_const.end as i32 - 1],
-                                iterand_ty,
-                                &for_expr.span(),
-                            )?,
-                            (None, None) => TileRustValue::new_value_kind_like(
-                                iterand_val,
-                                start_val.ty.clone(),
-                            ),
+                            (Some(iterand_lower_const), None) => {
+                                match stated(iterand_lower_const.start) {
+                                    Some(first) if !counts_unsigned => self
+                                        .compile_value_assumption(
+                                            module,
+                                            loop_block_id,
+                                            iterand_val,
+                                            "assume_bounds_lower",
+                                            &[first],
+                                            iterand_ty,
+                                            &for_expr.span(),
+                                        )?,
+                                    _ => unassumed(),
+                                }
+                            }
+                            (None, Some(iterand_upper_const)) => {
+                                match iterand_upper_const.end.checked_sub(1).and_then(stated) {
+                                    Some(last) => self.compile_value_assumption(
+                                        module,
+                                        loop_block_id,
+                                        iterand_val,
+                                        "assume_bounds_upper",
+                                        &[last],
+                                        iterand_ty,
+                                        &for_expr.span(),
+                                    )?,
+                                    None => unassumed(),
+                                }
+                            }
+                            (None, None) => unassumed(),
                         };
                         // A loop from exactly 0 up to a partition-axis count
                         // ranges over precisely that axis's tiles, so the
@@ -2659,7 +2764,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     }
                     for_variables.carry_vars = Some(loop_carry_vars.clone());
                     for_variables.default_terminator = Some(BlockTerminator::Continue);
-                    for_variables.innermost_loop = Some(LoopKind::For);
+                    for_variables.enter_loop(LoopKind::For, &for_expr.label);
                     for_variables.inside_for = true;
                     // `return` inside the body is rejected by `compile_block`
                     // (it cannot be lowered); `break` too, since `cuda_tile.for`
@@ -2677,13 +2782,19 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         blocks: vec![loop_block_id],
                     });
 
-                    let (for_op_id, result_values) =
+                    let mut for_builder =
                         OpBuilder::new(Opcode::For, self.ir_location(&for_expr.span()))
                             .operands([lower_bound, upper_bound, step].iter().copied())
                             .operands(loop_carry_args.iter().copied())
                             .results(loop_carry_arg_tys.iter().cloned())
-                            .region(region_id)
-                            .build(module);
+                            .region(region_id);
+                    // Tile IR compares the counter with the upper bound as
+                    // signed integers by default. With a signed comparison,
+                    // an unsigned range that reaches 2^31 does not run.
+                    if counts_unsigned {
+                        for_builder = for_builder.attr("unsigned_cmp", Attribute::Bool(true));
+                    }
+                    let (for_op_id, result_values) = for_builder.build(module);
                     append_op(module, block_id, for_op_id);
 
                     // TODO (hme): This fails with "operand #0 does not dominate this use"
@@ -2733,7 +2844,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     );
                     loop_variables.carry_vars = Some(loop_carry_vars.clone());
                     loop_variables.default_terminator = Some(BlockTerminator::Continue);
-                    loop_variables.innermost_loop = Some(LoopKind::Loop);
+                    loop_variables.enter_loop(LoopKind::Loop, &while_expr.label);
 
                     // Evaluate condition
                     let Some(TileRustValue {
@@ -2851,7 +2962,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                     );
                     loop_variables.carry_vars = Some(loop_carry_vars.clone());
                     loop_variables.default_terminator = Some(BlockTerminator::Continue);
-                    loop_variables.innermost_loop = Some(LoopKind::Loop);
+                    loop_variables.enter_loop(LoopKind::Loop, &loop_expr.label);
 
                     // Execute loop body (must contain break to exit)
                     // The body should handle its own terminator (break/continue)
@@ -3999,11 +4110,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                 }
                                 Lit::Int(int_lit) => {
                                     let str = format!("-{}", int_lit.base10_digits());
-                                    let val = -int_lit
-                                        .base10_parse::<i32>()
-                                        .unwrap_or_else(|_| panic!("Failed to parse literal {str}"))
-                                        as i64;
-                                    (str, Some(Bounds::exact(val)))
+                                    let bounds = int_literal_bounds(&str);
+                                    (str, bounds)
                                 }
                                 _ => {
                                     return self.jit_error_result(
@@ -4101,6 +4209,19 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             src_expr.bounds = None;
                         }
                     }
+                    // Give the value the type that the cast names. Tile IR
+                    // has one type for the signed and the unsigned integer
+                    // of a width, so the cast emits no operation. The type
+                    // of the operands selects the signed or the unsigned
+                    // form of a division, a shift and a comparison. A
+                    // binary operation requires operands of the same type.
+                    if matches!(dst_elem_ty.as_str(), "u32" | "u64") {
+                        if let Some(dst_ty) =
+                            self.compile_type(&cast_expr.ty, generic_vars, &HashMap::new())?
+                        {
+                            src_expr.ty = dst_ty;
+                        }
+                    }
                     Ok(Some(src_expr))
                 }
                 Expr::Lit(lit_expr) => {
@@ -4139,11 +4260,8 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         Lit::Float(float_lit) => (float_lit.base10_digits().to_string(), None),
                         Lit::Int(int_lit) => {
                             let str = int_lit.base10_digits().to_string();
-                            let val = int_lit
-                                .base10_parse::<i32>()
-                                .unwrap_or_else(|_| panic!("Failed to parse literal {str}"))
-                                as i64;
-                            (str, Some(Bounds::exact(val)))
+                            let bounds = int_literal_bounds(&str);
+                            (str, bounds)
                         }
                         Lit::Bool(bool_lit) => (
                             format!("{}", bool_lit.value as i32),
@@ -4324,7 +4442,15 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                 "index must be a compile-time constant with exact bounds",
                             );
                         }
-                        index_bounds.start as i32
+                        // An index that does not fit an `i32` is out of
+                        // bounds. Do not truncate it.
+                        let Ok(idx) = i32::try_from(index_bounds.start) else {
+                            return self.jit_error_result(
+                                &index_expr.index.span(),
+                                &format!("index {} is out of bounds", index_bounds.start),
+                            );
+                        };
+                        idx
                     };
                     if idx < 0 {
                         return self.jit_error_result(
@@ -4452,32 +4578,34 @@ pub(crate) fn splat_dense_elements(
     })
 }
 
+/// Returns the exact bounds of the integer literal `text` (decimal digits
+/// with an optional leading `-`). Returns `None` if the value does not fit
+/// an `i64`, such as a `u64` above `i64::MAX`. The constant still holds all
+/// bits of the value.
+fn int_literal_bounds(text: &str) -> Option<Bounds<i64>> {
+    text.parse::<i64>().ok().map(Bounds::exact)
+}
+
+/// Returns the low `width` bytes of the integer in `lit_string`, least
+/// significant byte first. A Tile IR integer has no sign: a constant stores
+/// `200u8` and `-56i8` as the same byte. If `lit_string` is not an integer,
+/// the bytes are zero.
+fn int_literal_bytes(lit_string: &str, width: usize) -> Vec<u8> {
+    let value: i128 = lit_string.parse().unwrap_or(0);
+    value.to_le_bytes()[..width].to_vec()
+}
+
 /// Encode a literal value string into bytes for a DenseElements attribute.
 pub fn encode_literal_bytes(lit_string: &str, cuda_tile_ty: &str) -> Vec<u8> {
     use cutile_ir::ir::ScalarType;
     let scalar = super::_type::scalar_from_name(cuda_tile_ty).unwrap_or(ScalarType::I32);
     match scalar {
         ScalarType::I1 => vec![if lit_string != "0" { 0xFF } else { 0x00 }],
-        ScalarType::I4 => {
-            let v: i8 = lit_string.parse().unwrap_or(0);
-            vec![(v as u8) & 0x0F]
-        }
-        ScalarType::I8 => {
-            let v: i8 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I16 => {
-            let v: i16 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I32 => {
-            let v: i32 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
-        ScalarType::I64 => {
-            let v: i64 = lit_string.parse().unwrap_or(0);
-            v.to_le_bytes().to_vec()
-        }
+        ScalarType::I4 => vec![int_literal_bytes(lit_string, 1)[0] & 0x0F],
+        ScalarType::I8 => int_literal_bytes(lit_string, 1),
+        ScalarType::I16 => int_literal_bytes(lit_string, 2),
+        ScalarType::I32 => int_literal_bytes(lit_string, 4),
+        ScalarType::I64 => int_literal_bytes(lit_string, 8),
         ScalarType::F16 => {
             let v = parse_float_or_hex(lit_string);
             half::f16::from_f64(v).to_le_bytes().to_vec()

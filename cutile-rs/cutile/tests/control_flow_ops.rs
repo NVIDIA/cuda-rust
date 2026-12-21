@@ -50,6 +50,60 @@ mod control_flow_ops_module {
         output.store(sum);
     }
 
+    /// Doubles the tile twice. The `continue` and the `break` have the
+    /// label of their own loop.
+    #[cutile::entry()]
+    fn labeled_exit_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                continue 'rounds;
+            }
+            break 'rounds;
+        }
+        output.store(sum);
+    }
+
+    /// The `break` has the label of the outer loop. The compiler rejects it.
+    #[cutile::entry()]
+    fn outer_break_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: loop {
+            loop {
+                sum = sum + sum;
+                i = i + 1i32;
+                if i >= 2i32 {
+                    break 'rounds;
+                }
+            }
+        }
+        output.store(sum);
+    }
+
+    /// The `continue` has the label of the outer loop. The compiler rejects
+    /// it.
+    #[cutile::entry()]
+    fn outer_continue_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        'rounds: while i < 4i32 {
+            i = i + 1i32;
+            let mut j: i32 = 0;
+            while j < 4i32 {
+                j = j + 1i32;
+                if j >= 2i32 {
+                    continue 'rounds;
+                }
+                sum = sum + sum;
+            }
+        }
+        output.store(sum);
+    }
+
     #[cutile::entry()]
     fn if_return_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>, conditional: bool) {
         let mut val: Tile<i64, S> = output.load();
@@ -64,6 +118,37 @@ mod control_flow_ops_module {
         output.store(val);
     }
 
+    /// Adds one in each round of two loops over inclusive ranges. The loops
+    /// run `last + 1` rounds and four rounds.
+    #[cutile::entry()]
+    fn inclusive_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, last: i32) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 0i32..=last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        for _i in 1i32..=4i32 {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number in `0..=last`. `last` is the largest element
+    /// of `output`, read from a tile as a scalar.
+    #[cutile::entry()]
+    fn inclusive_range_from_tile_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i32, S>) {
+        let held: Tile<i32, S> = load_tile_mut(output);
+        let largest: Tile<i32, { [] }> = reduce_max(held, 0i32);
+        let last: i32 = tile_to_scalar(largest);
+        let mut acc: Tile<i32, S> = constant(0i32, output.shape());
+        for _i in 0i32..=last {
+            let ones: Tile<i32, S> = constant(1i32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn while_loop_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
         // Test while loop
@@ -75,6 +160,51 @@ mod control_flow_ops_module {
             counter = counter + 1i32;
         }
 
+        output.store(sum);
+    }
+
+    /// Doubles the tile twice. One statement follows the `break` and one
+    /// follows the `continue`. Both statements are unreachable.
+    #[cutile::entry()]
+    #[allow(unreachable_code, unused_assignments)]
+    fn statement_after_exit_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                continue;
+                i = 100i32;
+            }
+            if i >= 2i32 {
+                break;
+                i = 0i32;
+            }
+        }
+        output.store(sum);
+    }
+
+    /// Doubles the tile twice. The `continue` and the `break` are each in a
+    /// nested block.
+    #[cutile::entry()]
+    fn exit_in_block_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        let mut i: i32 = 0;
+        loop {
+            sum = sum + sum;
+            i = i + 1i32;
+            if i < 2i32 {
+                {
+                    continue;
+                }
+            }
+            if i >= 2i32 {
+                {
+                    break;
+                }
+            }
+        }
         output.store(sum);
     }
 
@@ -102,6 +232,41 @@ mod control_flow_ops_module {
         output.store(sum);
     }
 
+    /// Doubles the tile once for each number in `0i64..rounds`.
+    #[cutile::entry()]
+    fn wide_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, rounds: i64) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        for _i in 0i64..rounds {
+            sum = sum + sum;
+        }
+        output.store(sum);
+    }
+
+    /// Doubles the tile once for each number in `0u8..3u8`.
+    #[cutile::entry()]
+    fn byte_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut sum: Tile<f32, S> = load_tile_mut(output);
+        for _i in 0u8..3u8 {
+            sum = sum + sum;
+        }
+        output.store(sum);
+    }
+
+    /// Adds the loaded tile to itself once for each number in `first..4`,
+    /// an `i64` range. `first` is the smallest element of `output`, read
+    /// from a tile as a scalar.
+    #[cutile::entry()]
+    fn wide_range_from_tile_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
+        let held: Tile<i64, S> = load_tile_mut(output);
+        let smallest: Tile<i64, { [] }> = reduce_min(held, 0i32);
+        let first: i64 = tile_to_scalar(smallest);
+        let mut acc: Tile<i64, S> = held;
+        for _i in first..4i64 {
+            acc = acc + held;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn assume_test_kernel<const S: [i32; 1]>(output: &mut Tensor<i64, S>) {
         // Test assume operation - provides optimization hints to compiler
@@ -117,6 +282,62 @@ mod control_flow_ops_module {
         let result: Tile<i64, S> = assumed_tile + constant(1i64, output.shape());
 
         output.store(result);
+    }
+
+    /// Adds one for each number in `first..last`, a range of unsigned
+    /// integers.
+    #[cutile::entry()]
+    fn unsigned_range_test_kernel<const S: [i32; 1]>(
+        output: &mut Tensor<f32, S>,
+        first: u32,
+        last: u32,
+    ) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in first..last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number in `0u32..last`.
+    #[cutile::entry()]
+    fn unsigned_counter_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>, last: u32) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 0u32..last {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number in `0u8..200u8` from 128 up. The range is
+    /// constant, and its last number is above `i8::MAX`.
+    #[cutile::entry()]
+    fn narrow_unsigned_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for i in 0u8..200u8 {
+            if i >= 128u8 {
+                let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+                acc = acc + ones;
+            }
+        }
+        output.store(acc);
+    }
+
+    /// Adds one for each number from 2000000000 up among `0`, `1000000000`,
+    /// `2000000000` and `3000000000`. The range is constant, and its end,
+    /// 4000000000, is above `i32::MAX`.
+    #[cutile::entry()]
+    fn high_unsigned_range_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for i in (0u32..(2000000000u32 + 2000000000u32)).step_by(1000000000) {
+            if i >= 2000000000u32 {
+                let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+                acc = acc + ones;
+            }
+        }
+        output.store(acc);
     }
 
     #[cutile::entry()]
@@ -377,6 +598,51 @@ fn execute_break_test() {
     });
 }
 
+/// The compiler accepts a `break` or `continue` with the label of its own
+/// loop. The compiler rejects a `break` or `continue` with the label of an
+/// outer loop, because a Tile IR `break` or `continue` applies only to the
+/// loop that contains it.
+#[test]
+fn compile_labeled_exit_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "labeled_exit_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== LABELED EXIT TEST MLIR ===\n{}", module_op_str);
+        assert!(
+            module_op_str.contains("break") && module_op_str.contains("continue"),
+            "Expected break and continue in MLIR output"
+        );
+
+        for (kernel, exit) in [
+            ("outer_break_test_kernel", "break"),
+            ("outer_continue_test_kernel", "continue"),
+        ] {
+            let error = common::compile_to_ir(
+                __module_ast_self,
+                "control_flow_ops_module",
+                kernel,
+                &[128.to_string()],
+                &[("output", &[1])],
+                &[],
+                &[],
+                None,
+                &CompileOptions::default(),
+            )
+            .expect_err("Expected the label of an outer loop to be rejected");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "`{exit} 'rounds` names a loop that is not the innermost one"
+                )),
+                "Unexpected error for {kernel}: {message}"
+            );
+        }
+    });
+}
+
 #[test]
 fn compile_break_test() {
     common::with_test_stack(|| {
@@ -414,6 +680,98 @@ fn compile_while_loop_test() {
     });
 }
 
+/// A `for` over `start..=end` includes `end`. The upper bound of the Tile
+/// IR loop is `end + 1`, which is a constant if `end` is a constant.
+#[test]
+fn compile_inclusive_range_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "inclusive_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== INCLUSIVE RANGE TEST MLIR ===\n{}", module_op_str);
+
+        let sum = module_op_str
+            .lines()
+            .find(|line| line.contains(" = addi "))
+            .expect("Expected `last + 1` in MLIR output");
+        let upper = sum.trim().split(' ').next().unwrap();
+        assert!(
+            module_op_str.contains(&format!(" to {upper}, step ")),
+            "Expected the first loop to run up to `last + 1`"
+        );
+        assert!(
+            module_op_str.contains("constant <i32: 5> : tile<i32>"),
+            "Expected the second loop to run up to 5"
+        );
+    });
+}
+
+/// The loops of `inclusive_range_test_kernel` run `last + 1` and four times.
+#[test]
+fn execute_inclusive_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::inclusive_range_test_kernel((&mut output).partition([128]), 2i32)
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 7.0).abs() < 1e-3),
+            "Expected 7.0 (three rounds and four), got {}",
+            host[0]
+        );
+    });
+}
+
+/// The end of a `for` over `start..=end` can be a scalar from
+/// `tile_to_scalar`. The upper bound of the Tile IR loop is `end + 1`.
+#[test]
+fn compile_inclusive_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "inclusive_range_from_tile_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!(
+            "\n=== INCLUSIVE RANGE FROM TILE TEST MLIR ===\n{}",
+            module_op_str
+        );
+
+        let sum = module_op_str
+            .lines()
+            .find(|line| line.contains(" = addi "))
+            .expect("Expected `last + 1` in MLIR output");
+        let upper = sum.trim().split(' ').next().unwrap();
+        assert!(
+            module_op_str.contains(&format!(" to {upper}, step ")),
+            "Expected the loop to run up to `last + 1`"
+        );
+    });
+}
+
+/// The loop of `inclusive_range_from_tile_test_kernel` runs `last + 1`
+/// times.
+#[test]
+fn execute_inclusive_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::full(2i32, &[128]).sync().expect("alloc");
+        control_flow_ops_module::inclusive_range_from_tile_test_kernel(
+            (&mut output).partition([128]),
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<i32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| *x == 3),
+            "Expected 3 (three rounds), got {}",
+            host[0]
+        );
+    });
+}
+
 #[test]
 fn compile_loop_test() {
     common::with_test_stack(|| {
@@ -434,6 +792,77 @@ fn compile_loop_test() {
     });
 }
 
+/// A `break` or a `continue` ends its block. The compiler emits nothing
+/// for a statement after the exit, and nothing more for a block around a
+/// nested block that contains the exit. The assembler rejects a kernel
+/// with an operation after a terminator.
+#[test]
+fn compile_exit_ends_block_test() {
+    common::with_test_stack(|| {
+        for kernel in [
+            "statement_after_exit_test_kernel",
+            "exit_in_block_test_kernel",
+        ] {
+            let artifacts = cutile::compile_api::KernelCompiler::new(
+                __module_ast_self,
+                "control_flow_ops_module",
+                kernel,
+            )
+            .generics(vec!["128".into()])
+            .strides(&[("output", &[1])])
+            .target("sm_120")
+            .compile()
+            .expect("Failed.");
+            let module_op_str = artifacts.ir_text();
+            println!("\n=== {kernel} MLIR ===\n{}", module_op_str);
+            let lines: Vec<&str> = module_op_str.lines().map(str::trim).collect();
+            for (index, line) in lines.iter().enumerate() {
+                if line.starts_with("break") || line.starts_with("continue") {
+                    assert!(
+                        lines[index + 1].starts_with('}'),
+                        "Expected `{line}` to end its block in {kernel}"
+                    );
+                }
+            }
+            let cubin = cutile_compiler::cuda_tile_runtime_utils::compile_tile_ir_module(
+                artifacts.module(),
+                "sm_120",
+            )
+            .expect("Expected the kernel to assemble");
+            assert!(cubin.starts_with(b"\x7fELF"), "Expected a cubin");
+        }
+    });
+}
+
+/// The loops of `statement_after_exit_test_kernel` and of
+/// `exit_in_block_test_kernel` double the tile twice.
+#[test]
+fn execute_exit_ends_block_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::statement_after_exit_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 4.0).abs() < 1e-3),
+            "Expected 4.0 (two rounds of doubling), got {}",
+            host[0]
+        );
+
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::exit_in_block_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 4.0).abs() < 1e-3),
+            "Expected 4.0 (two rounds of doubling), got {}",
+            host[0]
+        );
+    });
+}
+
 #[test]
 fn compile_step_by_test() {
     common::with_test_stack(|| {
@@ -451,6 +880,120 @@ fn compile_step_by_test() {
         assert!(
             module_op_str.contains(", step %"),
             "Expected step_by(10) to compile to a for-loop with step"
+        );
+    });
+}
+
+/// A `for` without `step_by` has a step with the type of its range: `i64`
+/// for `0i64..n`, `i8` for `0u8..3u8`. Tile IR requires the bounds and the
+/// step of a `for` to have the same type.
+#[test]
+fn compile_wide_range_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "wide_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== WIDE RANGE TEST MLIR ===\n{}", module_op_str);
+
+        assert!(
+            module_op_str.contains(") : tile<i64> iter_values("),
+            "Expected a for loop over i64 in MLIR output"
+        );
+        assert!(
+            module_op_str.contains("constant <i64: 1> : tile<i64>"),
+            "Expected the step of a range of i64 to be an i64"
+        );
+
+        let narrow = compile_ir(
+            "byte_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!("\n=== BYTE RANGE TEST MLIR ===\n{}", narrow);
+        assert!(
+            narrow.contains("constant <i8: 1> : tile<i8>"),
+            "Expected the step of a range of u8 to be an i8"
+        );
+    });
+}
+
+/// The step is also an `i64` if the start of the range is a scalar from
+/// `tile_to_scalar`.
+#[test]
+fn compile_wide_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "wide_range_from_tile_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        println!(
+            "\n=== WIDE RANGE FROM TILE TEST MLIR ===\n{}",
+            module_op_str
+        );
+
+        assert!(
+            module_op_str.contains(") : tile<i64> iter_values("),
+            "Expected a for loop over i64 in MLIR output"
+        );
+        assert!(
+            module_op_str.contains("constant <i64: 1> : tile<i64>"),
+            "Expected the step of a range of i64 to be an i64"
+        );
+    });
+}
+
+/// Doubles the tile three times in a loop over `0i64..rounds`. The Tile IR
+/// assembler rejects the kernel if the step of the loop is not an `i64`.
+#[test]
+fn execute_wide_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::wide_range_test_kernel((&mut output).partition([128]), 3i64)
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 8.0).abs() < 1e-3),
+            "Expected 8.0 (three rounds of doubling), got {}",
+            host[0]
+        );
+    });
+}
+
+/// Doubles the tile three times in a loop over `0u8..3u8`. The step has
+/// the narrow type of the range.
+#[test]
+fn execute_byte_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::ones::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::byte_range_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 8.0).abs() < 1e-3),
+            "Expected 8.0 (three rounds of doubling), got {}",
+            host[0]
+        );
+    });
+}
+
+/// Runs three rounds over `first..4`. `first` is read from a tile of ones.
+#[test]
+fn execute_wide_range_from_tile_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::full(1i64, &[128]).sync().expect("alloc");
+        control_flow_ops_module::wide_range_from_tile_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<i64> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| *x == 4),
+            "Expected 4 (three rounds), got {}",
+            host[0]
         );
     });
 }
@@ -479,6 +1022,199 @@ fn compile_assume_test() {
 
         println!(
             "\n✓ assume operation verified (compiler optimization hint with bounded predicate)"
+        );
+    });
+}
+
+/// Returns, for each `for` of the kernel `function_name` in source order,
+/// whether the loop has the `unsigned_cmp` attribute. The Tile IR text does
+/// not print this attribute.
+fn loops_compare_unsigned(function_name: &str) -> Vec<bool> {
+    use cutile_ir::bytecode::Opcode;
+    use cutile_ir::ir::{Attribute, Module, OpId};
+    fn visit(module: &Module, ids: &[OpId], found: &mut Vec<bool>) {
+        for &id in ids {
+            let op = module.op(id);
+            if op.opcode == Opcode::For {
+                found.push(op.attributes.iter().any(|(name, value)| {
+                    name == "unsigned_cmp" && matches!(value, Attribute::Bool(true))
+                }));
+            }
+            for &region in &op.regions {
+                for &block in &module.region(region).blocks {
+                    visit(module, &module.block(block).ops, found);
+                }
+            }
+        }
+    }
+    let artifacts = cutile::compile_api::KernelCompiler::new(
+        __module_ast_self,
+        "control_flow_ops_module",
+        function_name,
+    )
+    .generics(vec!["128".into()])
+    .strides(&[("output", &[1])])
+    .target("sm_120")
+    .compile()
+    .expect("Failed.");
+    let mut found = Vec::new();
+    visit(
+        artifacts.module(),
+        &artifacts.module().functions,
+        &mut found,
+    );
+    found
+}
+
+/// A `for` over unsigned integers has an unsigned comparison. A `for` over
+/// signed integers has a signed comparison.
+#[test]
+fn compile_unsigned_range_test() {
+    common::with_test_stack(|| {
+        assert_eq!(loops_compare_unsigned("unsigned_range_test_kernel"), [true]);
+        assert_eq!(loops_compare_unsigned("step_by_test_kernel"), [false]);
+    });
+}
+
+/// The compiler states the known bounds of a `for` as an assumption about
+/// the counter. Tile IR compares the `i32` numbers of the assumption with
+/// the counter as a signed integer. An unsigned counter with an unknown end
+/// can reach 2^31, which is negative as a signed integer, so the compiler
+/// emits no assumption for it. A signed counter keeps its assumption.
+#[test]
+fn compile_unsigned_counter_assumption_test() {
+    common::with_test_stack(|| {
+        let unsigned = compile_ir(
+            "unsigned_counter_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        let counter = unsigned
+            .split(" for ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .expect("Expected for loop in MLIR output");
+        let about_counter = format!(", {counter} :");
+        assert!(
+            !unsigned
+                .lines()
+                .any(|line| line.contains(" assume ") && line.contains(&about_counter)),
+            "{unsigned}"
+        );
+
+        let signed = compile_ir(
+            "step_by_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        assert!(signed.contains("assume bounded<0, 90>"), "{signed}");
+    });
+}
+
+/// Compiles the kernel `function_name` with the generic arguments `generics`
+/// for each supported bytecode version and serializes the module. The
+/// compilation validates the module for the target.
+fn compile_for_each_version(function_name: &str, generics: &[&str]) {
+    for version in cutile_ir::bytecode::BytecodeVersion::SUPPORTED {
+        let artifacts = cutile::compile_api::KernelCompiler::new(
+            __module_ast_self,
+            "control_flow_ops_module",
+            function_name,
+        )
+        .generics(generics.iter().map(|generic| generic.to_string()).collect())
+        .strides(&[("output", &[1])])
+        .target("sm_120")
+        .bytecode_version(version)
+        .compile()
+        .unwrap_or_else(|error| panic!("{function_name} does not compile: {error}"));
+        let bytecode = artifacts
+            .bytecode()
+            .expect("Expected the kernel to serialize");
+        assert!(!bytecode.is_empty());
+    }
+}
+
+/// A constant range of unsigned integers with a last number above
+/// `i32::MAX` compiles for each supported bytecode version. An assumption
+/// with these bounds cast to `i32` has an upper end below its lower end,
+/// and the target validation rejects it.
+#[test]
+fn compile_high_unsigned_range_test() {
+    common::with_test_stack(|| {
+        compile_for_each_version("high_unsigned_range_test_kernel", &["128"]);
+    });
+}
+
+/// The assumption about a counter passes the target validation: the numbers
+/// fit the signed integer type of the counter width, and the lower end is
+/// not above the upper end. `0u8..200u8` ends above `i8::MAX`, and `0..N`
+/// is empty for `N = 0`. Both loops get no assumption.
+#[test]
+fn compile_counter_assumption_fits_test() {
+    common::with_test_stack(|| {
+        compile_for_each_version("narrow_unsigned_range_test_kernel", &["128"]);
+        compile_for_each_version("if_for_carry_const_kernel", &["128", "1", "0"]);
+    });
+}
+
+/// A `for` over `0..N` compiles and does not run for `N = 0`.
+#[test]
+fn execute_empty_const_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        if_for_carry_const_kernel((&mut output).partition([128]))
+            .generics(vec![
+                "128".to_string(), // S
+                "1".to_string(),   // FLAG
+                "0".to_string(),   // N
+            ])
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| x.abs() < 1e-3),
+            "Expected 0.0 (no round), got {}",
+            host[0]
+        );
+    });
+}
+
+/// The loop of `high_unsigned_range_test_kernel` reaches 2000000000 and
+/// 3000000000.
+#[test]
+fn execute_high_unsigned_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::high_unsigned_range_test_kernel((&mut output).partition([128]))
+            .sync()
+            .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 2.0).abs() < 1e-3),
+            "Expected 2.0 (2000000000 and 3000000000), got {}",
+            host[0]
+        );
+    });
+}
+
+/// A range of unsigned integers that reaches 2^31 runs five rounds. With a
+/// signed comparison, the end of the range is below its start.
+#[test]
+fn execute_unsigned_range_test() {
+    common::with_test_stack(|| {
+        let mut output = cutile::api::zeros::<f32>(&[128]).sync().expect("alloc");
+        control_flow_ops_module::unsigned_range_test_kernel(
+            (&mut output).partition([128]),
+            2_147_483_645u32,
+            2_147_483_650u32,
+        )
+        .sync()
+        .expect("kernel");
+        let host: Vec<f32> = output.dup().to_host_vec().sync().expect("to_host");
+        assert!(
+            host.iter().all(|x| (*x - 5.0).abs() < 1e-3),
+            "Expected 5.0 (five rounds across 2^31), got {}",
+            host[0]
         );
     });
 }

@@ -78,24 +78,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Serialize `overflow::None` in explicit `addi`, `subi`, `muli`, `shli`, and
   `trunci` calls instead of reporting a missing overflow attribute (#1370).
+- Give a `for` loop without `step_by` a step of the type of its range. The
+  step was an `i32`, and the Tile IR assembler rejects a loop whose bounds and
+  step differ in type: a range of `i64`, `u64`, or an 8- or 16-bit integer.
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
+- Run a `for` loop over `start..=end` through `end`. The range was compiled as
+  `start..end`, so the loop stopped one round early.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
+- Compare the counter of a `for` loop over unsigned integers as unsigned. It
+  was compared as signed, so a range that reaches 2^31 did not run.
+- State what is known about the counter of a `for` loop as an assumption only
+  where it holds: Tile IR reads the assumption's numbers against the counter
+  as a signed integer of its width. A constant range of unsigned integers
+  whose last number is above the largest signed one of the counter's width
+  (`0u8..200u8`), and a range known to be empty (`0..N` for `N = 0`), were
+  rejected with `cuda_tile.assume: bounded endpoints must be ordered`, and an
+  unsigned counter was assumed to be non-negative as a signed integer.
 - Preserve rank-zero tile types when folding constant arithmetic across helper
   calls.
+- Store an unsigned integer literal above the largest value of the signed type
+  of its width (`200u8`, `constant(150u8, shape)`). Such a literal was stored
+  as zero.
+- Compile an integer literal that an `i32` does not hold (`5000000000i64`,
+  `3000000000u32`, `0xFFFF_FFFFu32`, `-2147483648i32`). The compiler panicked
+  with "Failed to parse literal".
 - Require `serde_json` 1.0.157 or later to pick up the fixes for raw JSON
   validation and stack overflow on untrusted input.
+- End a block at its `break` or `continue`. A statement after one, and a
+  `break` or `continue` in a nested block, left operations behind the one that
+  ends the block, and the Tile IR assembler rejected the kernel.
 
 - Keep masked QKV tail-row slot pointers in bounds, retaining the original
   M=67 fixture and numerical checks under compiler-instrumented memcheck.
+- Reject `break` and `continue` with the label of an outer loop. The label was
+  ignored, so `break 'outer` left only the inner loop and `continue 'outer`
+  continued it.
 - Update the optional `cuda-tile-rs` bindings and `cuda-tile-translate` build
   from CUDA Tile IR 13.2 to the public 13.5 release, including SIMT preview
   support and translator round-trip tests.
+- Give a value cast with `as u32` or `as u64` the unsigned type. It kept its
+  signed type, so a division, a remainder, a right shift and a comparison of
+  two such values were signed, and one beside a `u32` value was rejected with
+  "requires operands of the same type".
 - A kernel's in-memory cache key no longer holds the tile-library list as
   written, only the digest of the resolved, de-duplicated libraries. A launch
   that names a default library again, or names a library through another
   path, used to compile the kernel a second time and load a second module,
   with its own copy of every `Global` (#1749).
+- Give the result of `scalar_to_tile` and `tile_to_scalar` the element type
+  the call names. It kept the operand's type: for an `i32` named a `u32`, a
+  division, a remainder, a right shift and a comparison of two such results
+  were signed, and one beside a `u32` value was rejected. Another named type,
+  such as `f32` for an `i32`, gave Tile IR that the assembler rejects and is
+  now an error at the call.
 
 ## [0.5.0] - 2026-11-04
 

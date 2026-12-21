@@ -13,7 +13,7 @@ use crate::generics::{
     GenericVars, TypInstancePrimitiveType, TypeInstance, TypeInstanceStructuredType,
 };
 use crate::syn_utils::{
-    get_ident_from_path_expr, get_ident_generic_args, get_meta_list, get_type_ident,
+    get_attribute, get_ident_from_path_expr, get_ident_generic_args, get_meta_list, get_type_ident,
     maybe_generic_args, strip_generic_args_lifetimes, SingleMetaList,
 };
 use quote::ToTokens;
@@ -518,7 +518,13 @@ pub fn is_element_type(
     rust_primitive: &str,
     primitives: &HashMap<(String, String), ItemImpl>,
 ) -> bool {
-    get_primitives_attrs("ElementType", rust_primitive, primitives).is_some()
+    // Test only if the impl has the attribute. This test is much cheaper
+    // than the parse in `get_primitives_attrs`.
+    primitives
+        .get(&("ElementType".to_string(), rust_primitive.to_string()))
+        .is_some_and(|item_impl| {
+            get_attribute("cuda_tile :: ty", &item_impl.attrs, false).is_some()
+        })
 }
 
 /// Returns `true` if the Rust type string is a pointer to a registered element type.
@@ -535,7 +541,7 @@ pub fn is_element_type_ptr(
         ""
     };
     // println!("is_element_type_ptr? {rust_primitive}");
-    get_primitives_attrs("ElementType", rust_primitive, primitives).is_some()
+    is_element_type(rust_primitive, primitives)
 }
 
 /// Parses a pointer type string, returning `(is_mutable, pointee_type)`.
@@ -649,7 +655,7 @@ pub fn get_element_type_structured(
             match type_param {
                 syn::Type::Path(type_path) => {
                     let ident_str = type_path.path.segments.last().unwrap().ident.to_string();
-                    if get_primitives_attrs("ElementType", &ident_str, primitives).is_some() {
+                    if is_element_type(&ident_str, primitives) {
                         element_type = Some(ident_str);
                         break;
                     }
@@ -659,7 +665,7 @@ pub fn get_element_type_structured(
                         Some(ident) => ident.to_string(),
                         None => panic!("Unable to extract ident from pointer {type_ptr:#?}"),
                     };
-                    if get_primitives_attrs("ElementType", &ident_str, primitives).is_some() {
+                    if is_element_type(&ident_str, primitives) {
                         element_type = Some(ident_str);
                         break;
                     }

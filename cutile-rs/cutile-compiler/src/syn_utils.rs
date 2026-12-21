@@ -24,7 +24,7 @@ use syn::{
 const CUTILE_INTERNAL_NODE_ID_ATTR: &str = "__cutile_node_id";
 
 /// A parsed attribute meta list (e.g. `#[cuda_tile::ty(name = "f32")]`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SingleMetaList {
     name: Option<String>,
     meta_list: Option<MetaList>,

@@ -400,6 +400,12 @@ pub struct NameResolver {
     /// Per-module memo of [`Self::consts_visible_from`]: type normalization
     /// asks for it on every compiled type.
     visible_consts: RefCell<HashMap<String, Rc<HashMap<String, ItemConst>>>>,
+    /// Memo of [`Self::get_type_attrs`], keyed by struct name. The compiler
+    /// requests the attribute at each use of the type. The memo prevents a
+    /// new parse of the attribute tokens for each request.
+    type_attrs: RefCell<HashMap<String, Option<SingleMetaList>>>,
+    /// Memo of [`Self::get_primitive_attrs`], keyed by trait and type.
+    primitive_attrs: RefCell<HashMap<(String, String), Option<SingleMetaList>>>,
     /// All static items across all modules: name → ItemStatic.
     cached_statics: HashMap<String, ItemStatic>,
     /// All struct impls across all modules: struct_name → [(module_name, ItemImpl)].
@@ -687,6 +693,8 @@ impl NameResolver {
             cached_struct_impls,
             cached_trait_impls,
             visible_consts: RefCell::new(HashMap::new()),
+            type_attrs: RefCell::new(HashMap::new()),
+            primitive_attrs: RefCell::new(HashMap::new()),
         };
 
         // Phase 2: Process `use` statements to build import maps. Walks
@@ -1019,8 +1027,15 @@ impl NameResolver {
 
     /// Get `#[cuda_tile::ty]` attrs on a primitive type.
     pub fn get_primitive_attrs(&self, trait_name: &str, rust_type: &str) -> Option<SingleMetaList> {
-        let impl_item = self.get_primitive(trait_name, rust_type)?;
-        get_meta_list("cuda_tile :: ty", &impl_item.attrs)
+        let key = (trait_name.to_string(), rust_type.to_string());
+        if let Some(found) = self.primitive_attrs.borrow().get(&key) {
+            return found.clone();
+        }
+        let found = self
+            .get_primitive(trait_name, rust_type)
+            .and_then(|impl_item| get_meta_list("cuda_tile :: ty", &impl_item.attrs));
+        self.primitive_attrs.borrow_mut().insert(key, found.clone());
+        found
     }
 
     /// Get a trait impl by (trait_name, self_type).
@@ -1039,12 +1054,18 @@ impl NameResolver {
 
     /// Get `#[cuda_tile::ty]` attrs on a struct.
     pub fn get_type_attrs(&self, struct_name: &str) -> Option<SingleMetaList> {
-        for mi in self.items.values() {
-            if let Some(s) = mi.structs.get(struct_name) {
-                return get_meta_list("cuda_tile :: ty", &s.attrs);
-            }
+        if let Some(found) = self.type_attrs.borrow().get(struct_name) {
+            return found.clone();
         }
-        None
+        let found = self
+            .items
+            .values()
+            .find_map(|mi| mi.structs.get(struct_name))
+            .and_then(|s| get_meta_list("cuda_tile :: ty", &s.attrs));
+        self.type_attrs
+            .borrow_mut()
+            .insert(struct_name.to_string(), found.clone());
+        found
     }
 
     /// Get struct field type by struct and field name.

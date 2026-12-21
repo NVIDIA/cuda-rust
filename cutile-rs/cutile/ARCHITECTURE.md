@@ -1,6 +1,7 @@
 # Architecture: cuda_tile Macro System
 
-Developer reference for the `#[cuda_tile::*]` attributes in `cutile/src/_core.rs`.
+Developer reference for the `#[cuda_tile::*]` attributes on [Tile IR instructions](src/_tileir.rs)
+and [cuTile types and helpers](src/_core.rs).
 These macros bridge the Rust DSL surface with the JIT compiler and Tile IR backend.
 
 ## Overview

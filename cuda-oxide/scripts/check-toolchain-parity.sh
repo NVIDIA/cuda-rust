@@ -58,8 +58,11 @@ export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 ROOT_PIN=rust-toolchain.toml
+LEAN_PIN=oxide-proofs-preview/lean-toolchain
 SCAFFOLD=crates/cargo-oxide/src/commands/scaffold.rs
 DEVCONTAINER=.devcontainer/devcontainer.json
+DEVCONTAINER_DOCKERFILE=.devcontainer/Dockerfile
+FLAKE_NIX=flake.nix
 FLAKE_LOCK=flake.lock
 
 if ! command -v python3 >/dev/null 2>&1; then
@@ -78,12 +81,15 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 
 test -s "${ROOT_PIN}"
+test -s "${LEAN_PIN}"
 test -s "${SCAFFOLD}"
 test -s "${DEVCONTAINER}"
+test -s "${DEVCONTAINER_DOCKERFILE}"
+test -s "${FLAKE_NIX}"
 test -s "${FLAKE_LOCK}"
 
 GIT_ROOT="$(git rev-parse --show-toplevel)"
-python3 - "${ROOT_PIN}" "${SCAFFOLD}" "${DEVCONTAINER}" "${FLAKE_LOCK}" "${GIT_ROOT}" <<'PY'
+python3 - "${ROOT_PIN}" "${LEAN_PIN}" "${SCAFFOLD}" "${DEVCONTAINER}" "${DEVCONTAINER_DOCKERFILE}" "${FLAKE_NIX}" "${FLAKE_LOCK}" "${GIT_ROOT}" <<'PY'
 import glob
 import json
 import os
@@ -93,7 +99,16 @@ import sys
 import urllib.error
 import urllib.request
 
-root_path, scaffold_path, devcontainer_path, flake_lock_path, git_root = sys.argv[1:6]
+(
+    root_path,
+    lean_pin_path,
+    scaffold_path,
+    devcontainer_path,
+    devcontainer_dockerfile_path,
+    flake_nix_path,
+    flake_lock_path,
+    git_root,
+) = sys.argv[1:9]
 
 CHANNEL = re.compile(r'^\s*channel\s*=\s*"([^"]+)"', re.M)
 # Match the whole bracketed span and pull the quoted names out of it so
@@ -356,13 +371,79 @@ except urllib.error.URLError as err:
         file=sys.stderr,
     )
 
+# Verify every copy of `oxide-proofs-preview/lean-toolchain` agrees across
+# `.devcontainer/Dockerfile`, `cuda-oxide/flake.nix`, and tracked markdown.
+lean_spec = read(lean_pin_path).strip()
+lean_match = re.fullmatch(r"leanprover/lean4:v(\d+\.\d+\.\d+)", lean_spec)
+if not lean_match:
+    sys.exit(
+        f"parse self-test failed: {lean_pin_path} contains {lean_spec!r}, "
+        "expected 'leanprover/lean4:vX.Y.Z'"
+    )
+lean_version = lean_match.group(1)
+
+dockerfile_lean = re.findall(
+    r"^\s*ARG\s+LEAN_TOOLCHAIN=(\S+)\s*$", read(devcontainer_dockerfile_path), re.M
+)
+if len(dockerfile_lean) != 1:
+    sys.exit(
+        "parse self-test failed: expected one `ARG LEAN_TOOLCHAIN=...` in "
+        f"{devcontainer_dockerfile_path}, found {len(dockerfile_lean)}"
+    )
+if dockerfile_lean[0] != lean_spec:
+    failures.append(
+        f"{devcontainer_dockerfile_path} installs {dockerfile_lean[0]!r}, "
+        f"{lean_pin_path} pins {lean_spec!r}"
+    )
+
+FLAKE_LEAN_ARCHIVES = re.compile(
+    r"leanArchives\s*=\s*\{(.*?)\n\s*\};", re.S
+)
+flake_archives_match = FLAKE_LEAN_ARCHIVES.search(read(flake_nix_path))
+if not flake_archives_match:
+    sys.exit(
+        f"parse self-test failed: no `leanArchives = {{ ... }};` block found in {flake_nix_path}"
+    )
+flake_lean_versions = re.findall(
+    r'"(\d+\.\d+\.\d+)"\s*=\s*\{', flake_archives_match.group(1)
+)
+if not flake_lean_versions:
+    sys.exit(
+        f"parse self-test failed: no version entries found in `leanArchives` in {flake_nix_path}"
+    )
+if lean_version not in flake_lean_versions:
+    failures.append(
+        f"{flake_nix_path} `leanArchives` defines {flake_lean_versions!r}, "
+        f"missing {lean_version!r} from {lean_pin_path}"
+    )
+
+LEAN_DOC_PIN = re.compile(
+    r"(?:leanprover/lean4:v|Lean(?:\s+4)?\s+`v)(\d+\.\d+\.\d+)"
+)
+lean_pinned_refs = 0
+for path in markdown:
+    for number, line in enumerate(read(os.path.join(git_root, path)).splitlines(), start=1):
+        for version in LEAN_DOC_PIN.findall(line):
+            lean_pinned_refs += 1
+            if version != lean_version:
+                failures.append(
+                    f"{path}:{number} spells Lean v{version}, "
+                    f"{lean_pin_path} pins v{lean_version}"
+                )
+
+if not lean_pinned_refs:
+    sys.exit(
+        "parse self-test failed: no Lean version reference found in any tracked markdown"
+    )
+
 if failures:
     print("error: the toolchain pin is not consistent across its copies", file=sys.stderr)
     for failure in failures:
         print(f"  {failure}", file=sys.stderr)
     print(file=sys.stderr)
     print(
-        f"Every copy must state the same channel and components as {root_path}. "
+        f"Every copy must state the same channel and components as {root_path} "
+        f"(and the same Lean version as {lean_pin_path}). "
         "The `cargo oxide new` scaffold must match exactly "
         "(rustc_private dylibs);\nthe book's blocks are presented to readers as "
         "the repo's real file, and the\nexplicit toolchain commands run where no "
@@ -372,9 +453,10 @@ if failures:
     sys.exit(1)
 
 print(
-    f"OK: {root_path} pins {root_channel} with {len(root_components)} components; "
-    "the `cargo oxide new` scaffold, the devcontainer, all "
-    f"{quoted} block(s) quoted in the book, and all {pinned_refs} toolchain reference(s) "
-    "in tracked markdown agree."
+    f"OK: {root_path} pins {root_channel} with {len(root_components)} components "
+    f"and {lean_pin_path} pins Lean v{lean_version}; "
+    "the `cargo oxide new` scaffold, the devcontainer, flake.nix, all "
+    f"{quoted} block(s) quoted in the book, all {pinned_refs} Rust reference(s), "
+    f"and all {lean_pinned_refs} Lean reference(s) in tracked markdown agree."
 )
 PY

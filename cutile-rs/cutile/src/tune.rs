@@ -18,6 +18,12 @@
 //! runs through [`crate::bench::do_bench`] (CUDA events, warmup, L2
 //! clearing, medians).
 //!
+//! For bounded CPU preparation overlapped with serialized GPU evaluation, use
+//! [`pipeline`]. That API has separate interruption/infrastructure outcomes and
+//! supports Bayesian, random or declared-order selection. Its `run` returns
+//! provisional observations; `run_confirmed` validates replacements with fresh
+//! paired measurements. It does not use the synchronous resume log.
+//!
 //! Principles, in order:
 //! - **Explicit opt-in, no magic.** Nothing tunes behind the programmer's
 //!   back; the search space is declared, the objective is programmer-written,
@@ -41,6 +47,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub mod pipeline;
 
 // ── Config ──────────────────────────────────────────────────────────────────
 
@@ -256,7 +264,7 @@ pub trait Objective {
 ///
 /// Implementations must treat the objective's budget as authoritative and must
 /// tolerate [`TrialState::Invalid`] trials. The library ships [`GridSearch`]
-/// (the default); a TPE searcher is planned as an explicit opt-in.
+/// (the default). Additional strategies remain explicit opt-ins.
 pub trait Searcher {
     /// Runs the search, returning every trial visited (in visit order).
     fn search(&mut self, objective: &mut dyn Objective) -> Vec<Trial>;
@@ -2386,6 +2394,32 @@ mod tests {
 
     fn silent_log() -> TrialLog {
         TrialLog::open(None, "t", "s", &LogProvenance::default()).unwrap()
+    }
+
+    #[test]
+    fn paired_runoff_can_reverse_search_ranking() {
+        let (a, b) = (cfg(32, 2), cfg(64, 4));
+        for (paired_a, paired_b, expected) in [
+            (3.0, 2.0, &b), // The sequential leader loses the paired measurement.
+            (2.0, 3.0, &a),
+            (2.0, 2.0, &a), // A tie keeps the sequential leader.
+        ] {
+            let mut trials = vec![
+                Trial::measured(a.id.clone(), 1.0, 1.0, 3),
+                Trial::measured(b.id.clone(), 4.0, 4.0, 3),
+            ];
+            let winner = runoff_verdict(
+                a.clone(),
+                b.clone(),
+                Ok((meas(&[paired_a; 3]), meas(&[paired_b; 3]))),
+                &mut trials,
+                &mut silent_log(),
+            );
+            assert_eq!(winner, *expected);
+            assert_eq!(trials.len(), 4, "search trials and paired measurements");
+            assert_eq!(trials[2].median_ms(), Some(paired_a));
+            assert_eq!(trials[3].median_ms(), Some(paired_b));
+        }
     }
 
     #[test]

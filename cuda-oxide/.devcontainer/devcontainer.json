@@ -32,6 +32,7 @@
     "CUDA_PATH": "/usr/local/cuda",
     "CUDA_TOOLKIT_PATH": "/usr/local/cuda",
     "CUDA_OXIDE_LLC": "/usr/bin/llc-21",
+    "ELAN_HOME": "/usr/local/elan",
     "LIBCLANG_PATH": "/usr/lib/llvm-21/lib",
     "LLVM_CONFIG_PATH": "/usr/bin/llvm-config-21"
   },

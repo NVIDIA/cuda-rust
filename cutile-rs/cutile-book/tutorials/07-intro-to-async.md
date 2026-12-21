@@ -58,59 +58,23 @@ In cutile, a `DeviceOp` can be executed with either sync or async APIs. Given a 
 
 ## Async Vector Addition
 
+The [async add example](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-examples/examples/async_add.rs)
+uses the shared vector-add kernel to compute `(x + y) + y`. The second launch
+consumes the first sum on the same stream. A single `.await` obtains the result.
+
 ```rust
-use cutile::api::{ones, zeros};
-use cutile::tensor::{Tensor, ToHostVec, Unpartition};
-use cutile::tile_kernel::{PartitionOp, TileKernel, ToHostVecOp};
-use cuda_async::device_operation::*;
-use cuda_async::error::DeviceError;
-use std::sync::Arc;
+use cutile::prelude::*;
+use cutile_kernels::cutile::pointwise::vector_ops::add;
 
-#[cutile::module]
-mod async_add_module {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn add<const S: [i32; 2]>(
-        z: &mut Tensor<f32, S>,
-        x: &Tensor<f32, {[-1, -1]}>,
-        y: &Tensor<f32, {[-1, -1]}>
-    ) {
-        let tile_x = x.load_like(z);
-        let tile_y = y.load_like(z);
-        z.store(tile_x + tile_y);
-    }
-}
-
-use async_add_module::add;
-
-#[tokio::main]
-async fn main() -> Result<(), DeviceError> {
-    let x: Arc<Tensor<f32>> = ones(&[32, 32]).map(Into::into).await?;
-    let y: Arc<Tensor<f32>> = ones(&[32, 32]).map(Into::into).await?;
-
-    // Unified launcher: pass output partition and inputs directly.
-    let z_host: Vec<f32> = add(
-        zeros(&[32, 32]).partition([4, 4]),  // Output, partitioned into tiles
-        x,                                    // Input x (Arc<Tensor> via IntoDeviceOp)
-        y,                                    // Input y
-    )
+let values = add(api::zeros(&[len]).partition([32]), api::arange(len), api::ones(&[len]))
+    .then(move |(sum, _, y)| add(api::zeros(&[len]).partition([32]), sum.unpartition(), y))
     .first()
     .unpartition()
     .to_host_vec()
     .await?;
-    println!("z[0] = {} (expected 2.0)", z_host[0]);
-    Ok(())
-}
 ```
 
-**Output:**
-
-```text
-z[0] = 2 (expected 2.0)
-```
-
----
+Run it from `cutile-rs/` with `cargo run -p cutile-examples --example async_add`.
 
 ## Overlapping Work with Spawn
 

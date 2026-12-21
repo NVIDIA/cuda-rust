@@ -17,32 +17,35 @@ use crate::cuda_module::model::{
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
-    Expr, FnArg, GenericParam, Ident, ItemFn, Pat, Path, Stmt, Token,
+    Expr, FnArg, Ident, ItemFn, Pat, Stmt, Token,
     parse::{Parse, ParseStream},
     parse_macro_input, parse_quote,
     punctuated::Punctuated,
     spanned::Spanned,
-    visit::{self, Visit},
     visit_mut::{self, VisitMut},
 };
 
+/// Expand `#[launch_bounds(...)]` on a kernel item by rejecting duplicate
+/// `launch_bounds` attributes and prepending [`launch_bounds_marker`].
 pub(crate) fn launch_bounds_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args: LaunchBoundsArgs = parse_macro_input!(attr as LaunchBoundsArgs);
     let mut input = parse_macro_input!(item as ItemFn);
 
-    let max_threads = &args.max_threads.expr;
-    let min_blocks = &args.min_blocks.expr;
-
-    add_const_evaluatable_bound(&mut input.sig.generics, &args.max_threads);
-    add_const_evaluatable_bound(&mut input.sig.generics, &args.min_blocks);
-
-    // Inject the launch bounds config marker at the start of the function body
-    let marker_call: syn::Stmt = syn::parse_quote! {
-        ::cuda_device::thread::__launch_bounds_config::<{ #max_threads }, { #min_blocks }>();
-    };
+    // This attribute has already been removed from `input.attrs`, so any
+    // `launch_bounds` left there is a second one. Checking here as well as in
+    // `#[kernel]` catches it whichever attribute expands first.
+    if let Some(duplicate) = input
+        .attrs
+        .iter()
+        .find(|attr| attr_path_ends_with(attr, "launch_bounds"))
+    {
+        return duplicate_launch_bounds_error(duplicate)
+            .to_compile_error()
+            .into();
+    }
 
     // Prepend the marker to the function body
-    input.block.stmts.insert(0, marker_call);
+    input.block.stmts.insert(0, launch_bounds_marker(&args));
 
     quote! {
         #input
@@ -50,6 +53,54 @@ pub(crate) fn launch_bounds_entry(attr: TokenStream, item: TokenStream) -> Token
     .into()
 }
 
+/// Returns the only `#[launch_bounds]` attribute in `attrs`, if there is one.
+///
+/// A kernel has one launch-bounds pair. Two attributes would each inject a
+/// marker, and the device importer would report the conflict only much later
+/// (or accept two identical copies), so a second attribute is an error at
+/// that attribute.
+pub(crate) fn single_launch_bounds_attr(
+    attrs: &[syn::Attribute],
+) -> syn::Result<Option<&syn::Attribute>> {
+    let mut matching = attrs
+        .iter()
+        .filter(|attr| attr_path_ends_with(attr, "launch_bounds"));
+    let first = matching.next();
+    if let Some(duplicate) = matching.next() {
+        return Err(duplicate_launch_bounds_error(duplicate));
+    }
+    Ok(first)
+}
+
+/// The error for a second `#[launch_bounds]` attribute on one kernel,
+/// spanned at that attribute. Shared by every place that checks for one, so
+/// they all report the same message.
+fn duplicate_launch_bounds_error(duplicate: &syn::Attribute) -> syn::Error {
+    syn::Error::new_spanned(
+        duplicate,
+        "a kernel may have only one launch_bounds attribute",
+    )
+}
+
+/// The launch-bounds config marker `#[launch_bounds]` injects at the start of
+/// the function body.
+///
+/// The bounds are ordinary arguments computed in inline `const` blocks. rustc
+/// evaluates them, and validates the maximum, for each monomorphized kernel,
+/// so the bounds may be expressions over the kernel's generic parameters.
+pub(crate) fn launch_bounds_marker(args: &LaunchBoundsArgs) -> Stmt {
+    let max_threads = &args.max_threads.expr;
+    let min_blocks = &args.min_blocks.expr;
+    parse_quote! {
+        ::cuda_device::thread::__launch_bounds_config(
+            const { ::cuda_device::thread::__launch_bounds_max_threads(#max_threads) },
+            const { #min_blocks },
+        );
+    }
+}
+
+/// Expand `#[launch_contract(...)]` on a kernel item, validating parameter
+/// `requires` clauses and injecting device contract markers.
 pub(crate) fn launch_contract_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(attr as LaunchContractArgs);
     let mut input = parse_macro_input!(item as ItemFn);
@@ -92,7 +143,7 @@ pub(crate) fn standalone_requires_params(item_fn: &ItemFn) -> Option<Vec<CudaMod
 /// Shared core of [`standalone_requires_params`], usable with a saved copy
 /// of a kernel's original inputs before scope parameters are appended or
 /// wrapper signatures are synthesized.
-fn requires_params_from_inputs(
+pub(crate) fn requires_params_from_inputs(
     inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
 ) -> Option<Vec<CudaModuleParam>> {
     let mut params = Vec::new();
@@ -129,7 +180,8 @@ fn requires_params_from_inputs(
 
 /// Validate the `requires` relations of any `#[launch_contract]` attribute
 /// that `#[kernel]` is about to route onto a generated generic entry
-/// wrapper.
+/// wrapper, and return `__launch_contract_requires_step_config` markers
+/// resolved against the original parameter names.
 ///
 /// The wrapper's parameters carry synthetic `__cuda_oxide_arg_*` names, so
 /// when the attribute macro finally expands there it cannot resolve
@@ -141,7 +193,8 @@ fn requires_params_from_inputs(
 pub(crate) fn validate_routed_launch_contract_requires(
     attrs: &[syn::Attribute],
     source_inputs: &syn::punctuated::Punctuated<FnArg, syn::token::Comma>,
-) -> syn::Result<()> {
+) -> syn::Result<Vec<syn::Stmt>> {
+    let mut markers = Vec::new();
     for attr in attrs {
         if !attr_path_ends_with(attr, "launch_contract") {
             continue;
@@ -154,11 +207,18 @@ pub(crate) fn validate_routed_launch_contract_requires(
         }
         if let Some(params) = requires_params_from_inputs(source_inputs) {
             validate_requires_relations(&args.requires, &params)?;
+            for (tag, val) in crate::verify::encode_requires_step_markers(&args.requires, &params) {
+                markers.push(parse_quote! {
+                    ::cuda_device::thread::__launch_contract_requires_step_config::<#tag, #val>();
+                });
+            }
         }
     }
-    Ok(())
+    Ok(markers)
 }
 
+/// Inject the `#[launch_contract]` configuration markers at the start of
+/// `input`'s function body.
 pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &mut ItemFn) {
     let domain = args.domain;
     let u32_coordinates = args.u32_coordinates;
@@ -187,13 +247,26 @@ pub(crate) fn inject_launch_contract_markers(args: &LaunchContractArgs, input: &
             ::cuda_device::shared::__dynamic_shared_alignment::<#alignment>();
         };
         input.block.stmts.insert(next, alignment_marker);
+        next += 1;
+    }
+
+    if let Some(params) = standalone_requires_params(input) {
+        for (tag, val) in crate::verify::encode_requires_step_markers(&args.requires, &params) {
+            let req_marker: syn::Stmt = parse_quote! {
+                ::cuda_device::thread::__launch_contract_requires_step_config::<#tag, #val>();
+            };
+            input.block.stmts.insert(next, req_marker);
+            next += 1;
+        }
     }
 }
 
 /// Arguments for `#[launch_bounds(...)]` attribute.
 #[derive(Clone)]
 pub(crate) struct LaunchBoundsArgs {
+    /// Maximum threads per block (`.maxntid` in PTX).
     pub(crate) max_threads: ConstU32Expr,
+    /// Minimum blocks per SM (`.minnctapersm` in PTX), defaulting to `0`.
     pub(crate) min_blocks: ConstU32Expr,
 }
 
@@ -240,11 +313,16 @@ impl Parse for LaunchBoundsArgs {
 /// each monomorphized host launch contract.
 #[derive(Clone)]
 pub(crate) struct ConstU32Expr {
+    /// Original Rust expression forwarded into the inline `const` block.
     pub(crate) expr: Expr,
+    /// Parsed `u32` value when `expr` is an integer literal, or `None` for
+    /// symbolic expressions evaluated later by `rustc`.
     pub(crate) literal_value: Option<u32>,
 }
 
 impl ConstU32Expr {
+    /// Wrap `expr` as a `u32` constant expression, parsing integer literals
+    /// eagerly so out-of-range literals fail at macro expansion.
     pub(crate) fn new(expr: Expr) -> syn::Result<Self> {
         let literal_value = match &expr {
             Expr::Lit(expr_lit) => match &expr_lit.lit {
@@ -259,6 +337,7 @@ impl ConstU32Expr {
         })
     }
 
+    /// Construct a [`ConstU32Expr`] from a known `u32` literal value.
     pub(crate) fn literal(value: u32) -> Self {
         Self {
             expr: parse_quote! { #value },
@@ -267,6 +346,9 @@ impl ConstU32Expr {
     }
 }
 
+/// Reject a literal `0` maximum thread count at macro expansion; symbolic
+/// expressions are validated per monomorphized instance by
+/// `__launch_bounds_max_threads`.
 fn validate_literal_max_threads(value: &ConstU32Expr) -> syn::Result<()> {
     if value.literal_value == Some(0) {
         Err(syn::Error::new_spanned(
@@ -278,97 +360,13 @@ fn validate_literal_max_threads(value: &ConstU32Expr) -> syn::Result<()> {
     }
 }
 
-/// Returns whether an expression names one of the function's type or const
-/// parameters and therefore needs a signature-level evaluatability witness.
-///
-/// Non-generic paths deliberately return false. In particular, a const item
-/// declared inside the function body is in scope at the generated marker but
-/// is not in scope in the function signature.
-fn const_expr_depends_on_generics(expr: &Expr, generics: &syn::Generics) -> bool {
-    let generic_names: Vec<&Ident> = generics
-        .params
-        .iter()
-        .filter_map(|parameter| match parameter {
-            GenericParam::Type(parameter) => Some(&parameter.ident),
-            GenericParam::Const(parameter) => Some(&parameter.ident),
-            GenericParam::Lifetime(_) => None,
-        })
-        .collect();
-    if generic_names.is_empty() {
-        return false;
-    }
-
-    struct GenericReference<'a> {
-        generic_names: &'a [&'a Ident],
-        found: bool,
-    }
-
-    impl<'ast> Visit<'ast> for GenericReference<'_> {
-        fn visit_path(&mut self, path: &'ast Path) {
-            if path.segments.iter().any(|segment| {
-                self.generic_names
-                    .iter()
-                    .any(|generic| segment.ident == **generic)
-            }) {
-                self.found = true;
-                return;
-            }
-            visit::visit_path(self, path);
-        }
-    }
-
-    let mut visitor = GenericReference {
-        generic_names: &generic_names,
-        found: false,
-    };
-    visitor.visit_expr(expr);
-    visitor.found
-}
-
-/// Make a generic constant expression evaluatable at each monomorphization.
-///
-/// rustc requires this bound for expressions such as `P::MAX_THREADS`. The
-/// marker itself supplies the expected `u32` type; the array length is only an
-/// evaluatability witness and never reaches device code.
-pub(crate) fn add_const_evaluatable_bound(generics: &mut syn::Generics, value: &ConstU32Expr) {
-    if value.literal_value.is_some() || !const_expr_depends_on_generics(&value.expr, generics) {
-        return;
-    }
-    let expr = &value.expr;
-    let predicate: syn::WherePredicate = parse_quote! {
-        [(); (#expr) as usize]:
-    };
-    generics.make_where_clause().predicates.push(predicate);
-}
-
-pub(crate) fn add_launch_bounds_evaluatability_from_attrs(input: &mut ItemFn) -> syn::Result<()> {
-    let matching: Vec<_> = input
-        .attrs
-        .iter()
-        .filter(|attr| attr_path_ends_with(attr, "launch_bounds"))
-        .collect();
-    if matching.len() > 1 {
-        return Err(syn::Error::new_spanned(
-            matching[1],
-            "a kernel may have only one launch_bounds attribute",
-        ));
-    }
-    let Some(attr) = matching.first() else {
-        return Ok(());
-    };
-    let bounds = attr.parse_args::<LaunchBoundsArgs>()?;
-    let max_threads = bounds.max_threads.clone();
-    let min_blocks = bounds.min_blocks.clone();
-    add_const_evaluatable_bound(&mut input.sig.generics, &max_threads);
-    add_const_evaluatable_bound(&mut input.sig.generics, &min_blocks);
-    Ok(())
-}
-
 /// Arguments for the `#[unroll]` / `#[unroll(N)]` attribute.
 ///
 /// Bare `#[unroll]` parses to factor `0` (full unroll); `#[unroll(N)]` requires
 /// `N >= 2`.
 pub(crate) struct UnrollArgs {
+    /// Requested unroll factor (`0` = full, `2..=1024` = partial,
+    /// `u32::MAX - 1` = `#[unroll(never)]`).
     pub(crate) factor: ConstU32Expr,
 }
 
@@ -402,7 +400,11 @@ impl Parse for UnrollArgs {
             1 => {
                 let factor = values.pop().unwrap();
                 match factor.literal_value {
-                    Some(0 | 1) => Err(syn::Error::new_spanned(
+                    Some(1) => Err(syn::Error::new_spanned(
+                        &factor.expr,
+                        "an unroll factor of 1 does not unroll; use #[nounroll] to keep the loop rolled",
+                    )),
+                    Some(0) => Err(syn::Error::new_spanned(
                         &factor.expr,
                         "partial unroll factor must be at least 2; use #[unroll] for full unrolling",
                     )),
@@ -421,8 +423,9 @@ impl Parse for UnrollArgs {
     }
 }
 
-/// `VisitMut` pass that consumes `#[unroll]` / `#[unroll(N)]` attributes written
-/// directly on loops inside a `#[kernel]` (or `#[device]`) function body.
+/// `VisitMut` pass that consumes `#[unroll]` / `#[unroll(N)]` and `#[nounroll]`
+/// attributes written directly on loops inside a `#[kernel]` (or `#[device]`)
+/// function body.
 ///
 /// This mirrors how CubeCL's `#[cube]` macro handles per-loop `#[unroll]`: the
 /// enclosing function macro owns the whole body AST, so it can strip the inner
@@ -434,23 +437,24 @@ impl Parse for UnrollArgs {
 /// attribute, the visitor:
 ///
 /// 1. removes the `unroll` attribute from the loop expr's `attrs`, and
-/// 2. inserts `cuda_device::thread::__unroll_config::<FACTOR>();` as the FIRST
-///    statement of that loop's body block.
+/// 2. inserts `::cuda_device::thread::__unroll_config(const { .. FACTOR .. });`
+///    as the FIRST statement of that loop's body block.
 ///
 /// `FACTOR` follows [`UnrollArgs`]: bare `#[unroll]` => `0` (full unroll),
-/// `#[unroll(N)]` => `N`. The importer reads the marker from the block it lands
-/// in, so the request applies to that loop only.
+/// `#[unroll(N)]` => `N`. `#[nounroll]` inserts
+/// `::cuda_device::thread::__nounroll_config();` instead. The importer reads the
+/// marker from the block it lands in, so the request applies to that loop only.
+/// A loop may carry one of the two requests, not both.
 ///
 /// The visitor recurses through nested blocks/loops/ifs via the default
 /// `visit_mut` traversal, so an annotated loop anywhere in the function is
-/// handled. Loops without an `#[unroll]` attribute are left untouched, so a
+/// handled. Loops without either attribute are left untouched, so a
 /// kernel with no per-loop annotations expands byte-identically to before.
 #[derive(Default)]
 pub(crate) struct LoopUnrollAttrVisitor {
     /// First parse error encountered (e.g. a malformed `#[unroll(...)]`). The
     /// caller surfaces this as a compile error.
     pub(crate) error: Option<syn::Error>,
-    pub(crate) const_expressions: Vec<ConstU32Expr>,
 }
 
 impl LoopUnrollAttrVisitor {
@@ -489,55 +493,92 @@ impl LoopUnrollAttrVisitor {
                 return None;
             }
         };
-        if factor.literal_value.is_none() {
-            self.const_expressions.push(factor.clone());
-        }
         Some((factor, attr.span()))
     }
 
-    /// Build the `__unroll_config::<FACTOR>()` marker statement. The call
-    /// carries `span`, the `#[unroll]` attribute's, so diagnostics about the
-    /// loop point at the attribute. The braces around the factor keep the
-    /// macro's own span. On the attribute's span rustc treats them as written
-    /// by the user, and its `unused_braces` lint then reports every literal
-    /// factor with a fix-it that deletes the attribute.
+    /// If `attrs` contains an outer `#[nounroll]`, remove it and return its
+    /// span. Records an error and returns `None` if it carries arguments.
+    fn take_nounroll(&mut self, attrs: &mut Vec<syn::Attribute>) -> Option<proc_macro2::Span> {
+        let idx = attrs
+            .iter()
+            .position(|attr| attr.path().is_ident("nounroll"))?;
+        let attr = attrs.remove(idx);
+        if !matches!(attr.meta, syn::Meta::Path(_)) {
+            if self.error.is_none() {
+                self.error = Some(syn::Error::new_spanned(
+                    &attr,
+                    "nounroll takes no arguments: #[nounroll]",
+                ));
+            }
+            return None;
+        }
+        Some(attr.span())
+    }
+
+    /// Take this loop's `#[unroll]` / `#[nounroll]` request and build the
+    /// marker statement for it. Both on one loop contradict each other, so
+    /// that records an error instead of picking one.
+    fn take_loop_marker(&mut self, attrs: &mut Vec<syn::Attribute>) -> Option<Stmt> {
+        let unroll = self.take_unroll_factor(attrs);
+        let nounroll = self.take_nounroll(attrs);
+        match (unroll, nounroll) {
+            (Some(_), Some(span)) => {
+                if self.error.is_none() {
+                    self.error = Some(syn::Error::new(
+                        span,
+                        "a loop cannot carry both #[unroll] and #[nounroll]",
+                    ));
+                }
+                None
+            }
+            (Some((factor, span)), None) if factor.literal_value == Some(u32::MAX - 1) => {
+                Some(syn::parse_quote_spanned! {span=>
+                    ::cuda_device::thread::__nounroll_config();
+                })
+            }
+            (Some((factor, span)), None) => Some(Self::marker_stmt(&factor, span)),
+            (None, Some(span)) => Some(syn::parse_quote_spanned! {span=>
+                ::cuda_device::thread::__nounroll_config();
+            }),
+            (None, None) => None,
+        }
+    }
+
+    /// Build the `__unroll_config(const { __unroll_factor(FACTOR) })` marker
+    /// statement. rustc evaluates and validates the factor in the inline
+    /// `const` block for each monomorphized function, so the factor may be an
+    /// expression over the function's generic parameters. The call carries
+    /// `span`, the `#[unroll]` attribute's, so diagnostics about the loop
+    /// point at the attribute.
     fn marker_stmt(factor: &ConstU32Expr, span: proc_macro2::Span) -> Stmt {
         let expr = &factor.expr;
-        let factor_arg = quote! { { #expr } };
         syn::parse_quote_spanned! {span=>
-            cuda_device::thread::__unroll_config::<#factor_arg>();
+            ::cuda_device::thread::__unroll_config(
+                const { ::cuda_device::thread::__unroll_factor(#expr) }
+            );
         }
     }
 }
 
 impl VisitMut for LoopUnrollAttrVisitor {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        // Pull the unroll factor (if any) off this loop expr and inject the
+        // Pull the unroll request (if any) off this loop expr and inject the
         // marker into its body. We act only on loop expressions; everything
         // else falls through to the default recursion below.
         match expr {
             Expr::ForLoop(for_loop) => {
-                if let Some((factor, span)) = self.take_unroll_factor(&mut for_loop.attrs) {
-                    for_loop
-                        .body
-                        .stmts
-                        .insert(0, Self::marker_stmt(&factor, span));
+                if let Some(marker) = self.take_loop_marker(&mut for_loop.attrs) {
+                    for_loop.body.stmts.insert(0, marker);
                 }
             }
             Expr::While(while_loop) => {
-                if let Some((factor, span)) = self.take_unroll_factor(&mut while_loop.attrs) {
-                    while_loop
-                        .body
-                        .stmts
-                        .insert(0, Self::marker_stmt(&factor, span));
+                if let Some(marker) = self.take_loop_marker(&mut while_loop.attrs) {
+                    while_loop.body.stmts.insert(0, marker);
                 }
             }
             Expr::Loop(loop_expr) => {
-                if let Some((factor, span)) = self.take_unroll_factor(&mut loop_expr.attrs) {
-                    loop_expr
-                        .body
-                        .stmts
-                        .insert(0, Self::marker_stmt(&factor, span));
+                if let Some(marker) = self.take_loop_marker(&mut loop_expr.attrs) {
+                    loop_expr.body.stmts.insert(0, marker);
                 }
             }
             _ => {}
@@ -549,20 +590,20 @@ impl VisitMut for LoopUnrollAttrVisitor {
     }
 }
 
-/// Consume per-loop unroll annotations in a kernel or device function and
-/// replace them with the marker calls understood by the MIR importer.
+/// Consume per-loop `#[unroll]` / `#[nounroll]` annotations in a kernel or
+/// device function and replace them with the marker calls understood by the
+/// MIR importer.
 pub(crate) fn rewrite_loop_unroll_attrs(input: &mut ItemFn) -> syn::Result<()> {
     let mut visitor = LoopUnrollAttrVisitor::default();
     visitor.visit_block_mut(&mut input.block);
     if let Some(err) = visitor.error {
         return Err(err);
     }
-    for expression in &visitor.const_expressions {
-        add_const_evaluatable_bound(&mut input.sig.generics, expression);
-    }
     Ok(())
 }
 
+/// Expand `#[cluster_launch(x, y, z)]` by prepending the cluster dimension
+/// marker call to the kernel body.
 pub(crate) fn cluster_launch_entry(attr: TokenStream, item: TokenStream) -> TokenStream {
     let args: ClusterArgs = parse_macro_input!(attr as ClusterArgs);
     let mut input = parse_macro_input!(item as ItemFn);
@@ -586,6 +627,7 @@ pub(crate) fn cluster_launch_entry(attr: TokenStream, item: TokenStream) -> Toke
 }
 
 /// Arguments for `#[cluster_launch(...)]` attribute.
+#[derive(Debug)]
 pub(crate) struct ClusterArgs {
     pub(crate) x: u32,
     pub(crate) y: u32,
@@ -599,6 +641,13 @@ impl Parse for ClusterArgs {
             .iter()
             .map(|lit| lit.base10_parse::<u32>())
             .collect::<Result<Vec<_>, _>>()?;
+
+        if let Some((index, _)) = values.iter().enumerate().find(|(_, value)| **value == 0) {
+            return Err(syn::Error::new_spanned(
+                &args[index],
+                "cluster dimensions must be greater than zero",
+            ));
+        }
 
         match values.len() {
             1 => Ok(ClusterArgs {
@@ -616,9 +665,9 @@ impl Parse for ClusterArgs {
                 y: values[1],
                 z: values[2],
             }),
-            _ => Err(syn::Error::new_spanned(
-                args.first().unwrap(),
-                "cluster expects 1, 2, or 3 dimensions: #[cluster(x)], #[cluster(x, y)], or #[cluster(x, y, z)]",
+            _ => Err(syn::Error::new(
+                input.span(),
+                "cluster_launch expects 1, 2, or 3 dimensions: #[cluster_launch(x)], #[cluster_launch(x, y)], or #[cluster_launch(x, y, z)]",
             )),
         }
     }
@@ -637,6 +686,26 @@ pub(crate) fn cooperative_launch_entry(attr: TokenStream, item: TokenStream) -> 
     // Launch-time only: the marker is consumed by #[cuda_module]; the kernel
     // body and PTX are unchanged. Parse as a function so misuse on other
     // items is rejected with a clear error.
+    let input = parse_macro_input!(item as ItemFn);
+    quote! {
+        #input
+    }
+    .into()
+}
+
+pub(crate) fn programmatic_dependent_launch_entry(
+    attr: TokenStream,
+    item: TokenStream,
+) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
+        )
+        .to_compile_error()
+        .into();
+    }
+
     let input = parse_macro_input!(item as ItemFn);
     quote! {
         #input

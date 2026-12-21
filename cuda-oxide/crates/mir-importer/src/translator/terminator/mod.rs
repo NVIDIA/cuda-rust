@@ -62,14 +62,15 @@ use super::types;
 use crate::error::{TranslationErr, TranslationResult};
 use crate::translator::facts::{
     eval_usize_const, is_cuda_device_fn, is_std_precondition_check, self_ty_is_shared_array,
+    u32_const_operand,
 };
 use crate::translator::location::span_to_location;
 use crate::translator::rvalue;
 use crate::translator::values::{ValueMap, maybe_ptr_coerce};
 use dialect_mir::attributes::{MirCastKindAttr, MirPointerKindAuthorityAttr};
 use dialect_mir::ops::{
-    MirAssertOp, MirCondBranchOp, MirConstantOp, MirEqOp, MirGotoOp, MirNotOp, MirReturnOp,
-    MirUnrollHintOp,
+    MirAssertOp, MirCondBranchOp, MirConstantOp, MirEqOp, MirGotoOp, MirNoUnrollHintOp, MirNotOp,
+    MirReturnOp, MirUnrollHintOp,
 };
 use pliron::basic_block::BasicBlock;
 use pliron::builtin::op_interfaces::OperandSegmentInterface;
@@ -199,6 +200,35 @@ pub fn translate_terminator(
                 op.insert_at_front(block_ptr, ctx);
             }
             Ok(op)
+        }
+
+        mir::TerminatorKind::InlineAsm {
+            template,
+            operands,
+            destination,
+            ..
+        } => {
+            if let Some(op) = intrinsics::float_math::try_translate_libm_inline_asm(
+                ctx,
+                body,
+                template,
+                operands,
+                destination,
+                block_ptr,
+                prev_op,
+                value_map,
+                block_map,
+                loc.clone(),
+            )? {
+                return Ok(op);
+            }
+            input_err!(
+                loc.clone(),
+                TranslationErr::unsupported(format!(
+                    "Terminator kind {:?} not yet implemented",
+                    term.kind
+                ))
+            )
         }
 
         _ => input_err!(
@@ -362,7 +392,8 @@ fn translate_goto(
 /// When the body's unchecked-indexing policy is set (per-kernel
 /// `#[kernel(unchecked_indexing)]` marker or the whole-build
 /// `CUDA_OXIDE_UNCHECKED_INDEXING=1` switch), asserts whose message is
-/// `AssertMessage::BoundsCheck` are elided: control flows unconditionally to
+/// `AssertMessage::BoundsCheck` are elided (along with `SharedArray` index
+/// bounds checks in `emit_shared_array_index`): control flows unconditionally to
 /// the success target and the condition is never materialized. This is legal
 /// because the success edge carries no block arguments. An out-of-bounds
 /// index then is undefined behavior, exactly like `get_unchecked`. Every
@@ -1081,19 +1112,16 @@ fn translate_call(
     // body, so we plant a `mir.unroll_hint` op right here, inside that loop
     // body. The loop-unroll pass later maps the hint back to its enclosing loop
     // (via LoopInfo) and consumes it, so it never reaches lowering. The factor
-    // is the call's const generic (`0` = full unroll). Then branch to the
-    // target as usual.
+    // is the call's constant argument (`0` = full unroll). Then branch to the
+    // target. The hint keeps the attribute's location for the warnings that
+    // cite it; the branch is generated and, like the edges that replace the
+    // kernel metadata markers, stays off the attribute line.
     // Match both the full path (`cuda_device::thread::__unroll_config`) and the
-    // re-exported short path (`cuda_device::__unroll_config`), mirroring the
-    // robust suffix match in `body::detect_unroll_config`.
+    // re-exported short path (`cuda_device::__unroll_config`).
     if is_cuda_device_const_marker(func, "__unroll_config") {
-        let Some(factor) = extract_unroll_factor(func) else {
-            return input_err!(
-                loc,
-                TranslationErr::invalid_op(
-                    "could not read the const-generic factor from an unroll marker",
-                )
-            );
+        let factor = match extract_unroll_factor(args) {
+            Ok(factor) => factor,
+            Err(error) => return input_err!(loc, TranslationErr::invalid_op(error)),
         };
         if factor == 1 || (factor > 1024 && factor != u32::MAX - 1) {
             return input_err!(
@@ -1109,13 +1137,50 @@ fn translate_call(
                 TranslationErr::invalid_op("an unroll marker call has no return target")
             );
         };
-        let hint = MirUnrollHintOp::new(ctx, factor).get_operation();
-        hint.deref_mut(ctx).set_loc(loc.clone());
+        let hint = if factor == u32::MAX - 1 {
+            MirNoUnrollHintOp::new(ctx).get_operation()
+        } else {
+            MirUnrollHintOp::new(ctx, factor).get_operation()
+        };
+        hint.deref_mut(ctx).set_loc(loc);
         match prev_op {
             Some(prev) => hint.insert_after(ctx, prev),
             None => hint.insert_at_front(block_ptr, ctx),
         }
-        return Ok(helpers::emit_goto(ctx, target, hint, block_map, loc));
+        return Ok(helpers::emit_goto(
+            ctx,
+            target,
+            hint,
+            block_map,
+            llvm_export::artificial_debug_location(),
+        ));
+    }
+
+    // Per-loop `#[nounroll]` marker. Like the unroll marker above, plant the
+    // hint where the call sits, inside the annotated loop's body, so a later
+    // pass can map it back to that loop. It survives MIR preparation and is
+    // turned into latch metadata just before lowering. Its branch stays off
+    // the attribute line too.
+    if is_cuda_device_const_marker(func, "__nounroll_config") {
+        let Some(target) = target_usize else {
+            return input_err!(
+                loc,
+                TranslationErr::invalid_op("a nounroll marker call has no return target")
+            );
+        };
+        let hint = MirNoUnrollHintOp::new(ctx).get_operation();
+        hint.deref_mut(ctx).set_loc(loc);
+        match prev_op {
+            Some(prev) => hint.insert_after(ctx, prev),
+            None => hint.insert_at_front(block_ptr, ctx),
+        }
+        return Ok(helpers::emit_goto(
+            ctx,
+            target,
+            hint,
+            block_map,
+            llvm_export::artificial_debug_location(),
+        ));
     }
 
     // Handle DynamicSharedArray specially to extract the ALIGN const generic.
@@ -1349,7 +1414,7 @@ fn translate_call(
             loc,
             TranslationErr::unsupported(format!(
                 "libm function `{name}` is not yet mapped to a libdevice intrinsic; \
-                 add it to `from_libm_path` in the mir-importer float-math dispatch"
+                 add a row to `intrinsics/overlay/libdevice_math.toml` and regenerate"
             ))
         );
     }
@@ -1508,7 +1573,9 @@ const KERNEL_METADATA_MARKERS: &[&str] = &[
 /// diagnostic span and runtime line table serve those different purposes.
 fn call_debug_location(pattern_name: Option<&str>, loc: Location) -> Location {
     if pattern_name.is_some_and(|name| {
-        KERNEL_SCOPE_CONSTRUCTORS.contains(&name) || KERNEL_METADATA_MARKERS.contains(&name)
+        KERNEL_SCOPE_CONSTRUCTORS.contains(&name)
+            || KERNEL_METADATA_MARKERS.contains(&name)
+            || super::verification::VERIFICATION_METADATA_MARKERS.contains(&name)
     }) {
         llvm_export::artificial_debug_location()
     } else {
@@ -2253,47 +2320,27 @@ fn extract_closure_body_target(
     })
 }
 
-/// Read the const-generic `FACTOR` from a `__unroll_config::<FACTOR>()` callee
-/// (`0` = full unroll).
+/// Read the factor from an `__unroll_config(FACTOR)` call (`0` = full
+/// unroll).
 ///
-/// Returns `None` when the callee is malformed instead of silently turning the
-/// request into a full unroll.
-fn extract_unroll_factor(func: &mir::Operand) -> Option<u32> {
-    use rustc_public::ty::{RigidTy, TyConstKind, TyKind};
-    let mir::Operand::Constant(constant) = func else {
-        return None;
+/// The macros compute the argument in an inline `const` block, so in a
+/// monomorphized body it is an evaluated constant. Anything else is an error
+/// rather than silently turning the request into a full unroll.
+fn extract_unroll_factor(args: &[mir::Operand]) -> Result<u32, String> {
+    let [factor] = args else {
+        return Err(format!(
+            "an unroll marker has {} arguments; expected exactly 1",
+            args.len()
+        ));
     };
-    let TyKind::RigidTy(RigidTy::FnDef(definition, args)) = constant.const_.ty().kind() else {
-        return None;
-    };
-    let definition_name = definition.name();
-    if definition.krate().name.as_str() != "cuda_device"
-        || (definition_name != "__unroll_config" && !definition_name.ends_with("::__unroll_config"))
-        || args.0.len() != 1
-    {
-        return None;
-    }
-    if let Some(arg) = args.0.first()
-        && let rustc_public::ty::GenericArgKind::Const(c) = arg
-    {
-        return match c.kind() {
-            TyConstKind::Value(_, alloc) => {
-                alloc.read_uint().ok().and_then(|v| u32::try_from(v).ok())
-            }
-            _ => c
-                .eval_target_usize()
-                .ok()
-                .and_then(|v| u32::try_from(v).ok()),
-        };
-    }
-    None
+    u32_const_operand(factor, "unroll factor")
 }
 
 /// Match a compiler marker by its resolved definition, not by a debug string.
 ///
 /// A user function with the same spelling must remain an ordinary call. The
-/// `FnDef` identity also guarantees that generic arguments were type-checked by
-/// rustc before the importer reads them.
+/// `FnDef` identity also guarantees that the marker's arguments were
+/// type-checked by rustc before the importer reads them.
 fn is_cuda_device_const_marker(func: &mir::Operand, expected_name: &str) -> bool {
     use rustc_public::CrateDef;
     use rustc_public::ty::{RigidTy, TyKind};
@@ -2857,6 +2904,25 @@ fn try_dispatch_intrinsic(
         )?));
     }
 
+    if let Some(intrinsic) = intrinsics::float_to_int::RustFloatToIntIntrinsic::from_core_path(name)
+    {
+        return Ok(Some(
+            intrinsics::float_to_int::emit_rust_float_to_int_intrinsic(
+                ctx,
+                body,
+                intrinsic,
+                args,
+                destination,
+                target,
+                block_ptr,
+                prev_op,
+                value_map,
+                block_map,
+                loc,
+            )?,
+        ));
+    }
+
     if let Some(intrinsic) = intrinsics::bigint::RustBigIntIntrinsic::from_core_path(name) {
         return Ok(Some(intrinsics::bigint::emit_rust_bigint_intrinsic(
             ctx,
@@ -2890,11 +2956,8 @@ fn try_dispatch_intrinsic(
     }
 
     if let Some(intrinsic) =
-        intrinsics::float_math::RustFloatMathIntrinsic::from_core_path_with_substs(
-            name,
-            type_substs,
-        )
-        .map_err(|error| input_error!(loc.clone(), TranslationErr::unsupported(error)))?
+        intrinsics::float_math::from_core_path_with_substs(name, type_substs)
+            .map_err(|error| input_error!(loc.clone(), TranslationErr::unsupported(error)))?
     {
         return Ok(Some(
             intrinsics::float_math::emit_rust_float_math_intrinsic(
@@ -2930,6 +2993,26 @@ fn try_dispatch_intrinsic(
                 block_map,
                 loc,
                 name,
+            )?))
+        }
+        // `false` is a valid answer for any argument. libcore calls this from
+        // integer `checked_pow`/`overflowing_pow` and `checked_ilog`, so
+        // rejecting it also rejects integer `pow` and `ilog`, which call them.
+        "core::intrinsics::is_val_statically_known"
+        | "std::intrinsics::is_val_statically_known"
+        | "cuda_device::warp::__target_has_integer_redux_sync" => {
+            Ok(Some(helpers::emit_bool_constant_intrinsic(
+                ctx,
+                body,
+                destination,
+                target,
+                block_ptr,
+                prev_op,
+                value_map,
+                block_map,
+                loc,
+                name,
+                false,
             )?))
         }
         "core::intrinsics::copy" | "std::intrinsics::copy" => Ok(Some(emit_ptr_memmove(
@@ -3133,6 +3216,24 @@ fn try_dispatch_intrinsic(
         | "cuda_device::thread::__launch_contract_config"
         | "cuda_device::__launch_contract_block_config"
         | "cuda_device::thread::__launch_contract_block_config"
+        | "cuda_device::__launch_contract_requires_step_config"
+        | "cuda_device::thread::__launch_contract_requires_step_config"
+        | "cuda_device::__verify_no_oob_idx_config"
+        | "cuda_device::thread::__verify_no_oob_idx_config"
+        | "cuda_device::__verify_disjoint_writes_config"
+        | "cuda_device::thread::__verify_disjoint_writes_config"
+        | "cuda_device::__verify_writes_all_elems_config"
+        | "cuda_device::thread::__verify_writes_all_elems_config"
+        | "cuda_device::__verify_no_oob_shared_config"
+        | "cuda_device::thread::__verify_no_oob_shared_config"
+        | "cuda_device::__verify_no_data_race_config"
+        | "cuda_device::thread::__verify_no_data_race_config"
+        | "cuda_device::__verify_no_global_race_config"
+        | "cuda_device::thread::__verify_no_global_race_config"
+        | "cuda_device::__verify_uniform_barriers_config"
+        | "cuda_device::thread::__verify_uniform_barriers_config"
+        | "cuda_device::__verify_tmem_lifecycle_config"
+        | "cuda_device::thread::__verify_tmem_lifecycle_config"
         | "cuda_device::__grid_constant_config"
         | "cuda_device::thread::__grid_constant_config"
         | "cuda_device::__unchecked_indexing_config"
@@ -3152,7 +3253,8 @@ fn try_dispatch_intrinsic(
                 | "cuda_device::thread::__unchecked_indexing_config" => {
                     "__unchecked_indexing_config"
                 }
-                _ => unreachable!("launch metadata arm matched an unknown marker"),
+                other => super::verification::verification_marker_leaf(other)
+                    .expect("launch metadata arm matched an unknown marker"),
             };
             if !is_cuda_device_const_marker(func, expected_marker) {
                 return Ok(None);
@@ -3259,6 +3361,11 @@ fn try_dispatch_intrinsic(
                 ctx, body, args, target, block_ptr, prev_op, value_map, block_map, loc,
             )?))
         }
+        "cuda_device::wgmma::wgmma_mma_m64n128k16_f32_f16" => {
+            Ok(Some(intrinsics::wgmma::emit_wgmma_mma_m64n128k16_f32_f16(
+                ctx, body, args, target, block_ptr, prev_op, value_map, block_map, loc,
+            )?))
+        }
         "cuda_device::wgmma::wgmma_mma_m64n64k16_f32_f16" => {
             Ok(Some(intrinsics::wgmma::emit_wgmma_mma_m64n64k16_f32_f16(
                 ctx, body, args, target, block_ptr, prev_op, value_map, block_map, loc,
@@ -3345,6 +3452,23 @@ fn try_dispatch_intrinsic(
             } else {
                 Ok(None)
             }
+        }
+
+        // tcgen05 shared-memory descriptor packing. The callee has a real body
+        // for host code and constant evaluation, device code gets the operation.
+        "cuda_device::tcgen05::tcgen05_smem_descriptor" => {
+            Ok(Some(intrinsics::memory::emit_tcgen05_smem_descriptor(
+                ctx,
+                body,
+                args,
+                destination,
+                target,
+                block_ptr,
+                prev_op,
+                value_map,
+                block_map,
+                loc,
+            )?))
         }
 
         // Explicit generic-to-shared address conversion for hardware SMEM
@@ -3445,6 +3569,32 @@ fn try_dispatch_intrinsic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unroll marker carries exactly one factor, computed in an inline
+    /// `const` block. A marker with another argument count, or with a runtime
+    /// factor, is an error rather than a silent full unroll.
+    #[test]
+    fn unroll_marker_requires_one_constant_factor() {
+        let runtime = || {
+            mir::Operand::Copy(mir::Place {
+                local: 1,
+                projection: vec![],
+            })
+        };
+
+        assert_eq!(
+            extract_unroll_factor(&[]),
+            Err("an unroll marker has 0 arguments; expected exactly 1".to_string())
+        );
+        assert_eq!(
+            extract_unroll_factor(&[runtime(), runtime()]),
+            Err("an unroll marker has 2 arguments; expected exactly 1".to_string())
+        );
+        assert_eq!(
+            extract_unroll_factor(&[runtime()]),
+            Err("unroll factor is not a constant operand".to_string())
+        );
+    }
 
     #[test]
     fn foreign_signature_rejects_c_variadic_before_claiming_an_exact_abi() {

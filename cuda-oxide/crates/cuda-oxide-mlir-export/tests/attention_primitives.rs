@@ -218,5 +218,6 @@ fn full_cute_attention_numeric_pack_keeps_precise_intrinsics() {
         assert!(text.contains(name), "{text}");
     }
     assert!(text.contains("192 : i32"), "{text}");
+    assert!(text.contains("#nvvm<load_cache_modifier ca>"), "{text}");
     assert!(!text.contains("cuda_oxide_intrinsic_marker"));
 }

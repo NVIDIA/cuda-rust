@@ -34,6 +34,7 @@ cargo oxide test                    # cargo test with cuda-oxide defaults
 cargo oxide test -- -p my_app       # arbitrary cargo test through cuda-oxide
 cargo oxide pipeline vecadd         # verbose pipeline dump
                                     # (MIR -> dialect-mir -> LLVM dialect -> LLVM IR -> PTX)
+cargo oxide lean-export             # inspect scalar MIR and its Lean translation
 cargo oxide inspect vecadd          # build + print generated PTX
 cargo oxide sanitize vecadd         # build + run under NVIDIA Compute Sanitizer
 cargo oxide debug vecadd --tui      # build + launch cuda-gdb
@@ -61,6 +62,7 @@ cargo oxide update --force          # inside the workspace, run setup via update
 | `--tool <T>`                 | sanitize                         | Compute Sanitizer tool: `memcheck`, `racecheck`, `initcheck`, or `synccheck` |
 | `-o, --output <P>`           | emit-ltoir, tilelib              | Output path for the `.ltoir` or `.tilelib` artifact |
 | `--library-optional`         | tilelib                          | Succeed when the installed tileiras cannot build the `.tilelib`; the descriptions and LTOIR are still written |
+| `--provider`                 | tilelib                          | Build the library as a linkage provider shared object, which serves exports without `tile_shape` at any extent |
 | `--print`                    | tilelib                          | Print the readable form of the interface and implementation modules |
 | `--cargo-target-dir <PATH>`  | build/test passthrough           | Cargo target directory                          |
 | `--device-codegen-crate <LIST>` | build/test passthrough        | Comma-separated device owner crate filter       |
@@ -130,6 +132,19 @@ request one independently finalized cubin per declared device crate with
 final-output mode, so it cannot be combined with `--emit-nvvm-ir`,
 `emit-ltoir` or `tilelib`.
 
+`CUDA_OXIDE_LINKER=wild` (or `[env] CUDA_OXIDE_LINKER = "wild"` in
+`.cargo/cuda-oxide.toml`) links host crates with the
+[wild](https://github.com/wild-linker/wild) linker instead of rustc's
+default. cargo-oxide passes `-Clinker=clang -Clink-arg=--ld-path=<wild>`, so
+`clang` and `wild` must both be on `PATH`; install wild with
+`cargo install wild-linker`. These flags come after any user `RUSTFLAGS`, so
+they take precedence over an existing `-Clinker`. Unset, empty, or `default`
+keeps rustc's default linker, and any other value is an error. Device code is
+unaffected: device payloads are still finalized by libNVVM and nvJitLink, and
+only host ELF links change. `cargo oxide doctor` reports whether `wild` is
+installed and fails if `CUDA_OXIDE_LINKER=wild` is set without it or if
+`CUDA_OXIDE_LINKER` is set to an unsupported value.
+
 ## Commands
 
 ### `cargo oxide list [--json]`
@@ -137,7 +152,8 @@ final-output mode, so it cannot be combined with `--emit-nvvm-ir`,
 Lists every example and model bundled with the cuda-oxide workspace, including
 its short description and any hardware or toolkit requirements documented in
 its README. Discovery includes `crates/rustc-codegen-cuda/examples/`,
-`cute-rs-preview/examples/`, and `cute-rs-preview/models/` within the cuda-oxide component.
+`examples/`, `models/`, `cute-rs-preview/examples/`, and
+`cute-rs-preview/models/` within the cuda-oxide component.
 Names must be unique across these directories; `run` and `build` accept model
 names in the same way as example names.
 
@@ -416,6 +432,23 @@ cargo oxide pipeline vecadd
 cargo oxide pipeline device_ffi_test --emit-nvvm-ir --arch sm_120
 ```
 
+### `cargo oxide lean-export [input.mir --function name]`
+
+Shows the input MIR and generated Lean together. With no arguments, it uses the
+bundled, hand-authored scalar indexing demo:
+
+```bash
+cargo oxide lean-export
+cargo oxide lean-export path/to/helper.mir --function helper
+```
+
+Run from the `cuda-oxide/` workspace directory in a source checkout. The command builds and runs the Rust
+`lean-exporter`; it does not build the CUDA backend, require a GPU, or run Lean.
+The current subset supports unsigned scalar constants and wrapping arithmetic.
+Unsupported input fails with an error. This is translation inspection, not a
+kernel verification result. See the [exporter README](../lean-exporter/README.md)
+and [Lean workflow](../../lean/README.md).
+
 ### `cargo oxide inspect [example]`
 
 Builds the example or project and prints the generated PTX to stdout. Where `pipeline` shows every stage verbosely, this prints just the finished device code, which makes it the quick way to diff codegen across a change. Takes `--arch`, `--features`, `--no-fmad`, `--lineinfo`, `--device-debug`, `--unchecked-indexing` and `-v`. The example name is required inside the workspace and optional for a standalone project.
@@ -470,6 +503,10 @@ anyway).
 
 Explicitly builds (or rebuilds) the codegen backend. Normally this happens automatically on every `run`/`build`/`pipeline` command, but `setup` is useful after pulling new changes or for CI.
 
+Inside the cuda-oxide workspace, `setup` builds the local backend source and publishes it to the shared cache (`~/.cargo/cuda-oxide/`).
+
+In a project outside the workspace, `setup` does the same as `cargo oxide update`: it rebuilds the backend from the commit the project's cuda-oxide dependency resolves to. A path dependency builds in place and leaves the shared cache alone; otherwise `setup` clears the shared cache and rebuilds it, from a `main` clone when the project has no cuda-oxide dependency (see [Backend Discovery](#backend-discovery)). Like `update`, it refuses while `CUDA_OXIDE_BACKEND` or a `.cargo/cuda-oxide.toml` `backend` entry pins the backend, because the pin outranks the cache it would rebuild.
+
 ### `cargo oxide update [--force]`
 
 Rebuilds the shared codegen backend cache used by projects outside this
@@ -478,7 +515,8 @@ dependency resolves to (see [Backend Discovery](#backend-discovery)). You
 rarely need it: a changed dependency rebuilds the cache on the next build by
 itself. Inside the cuda-oxide workspace the local source tree is
 authoritative, so the default path prints how to run `cargo oxide setup`;
-pass `--force` to run setup from this command.
+pass `--force` to run setup from this command. Outside the workspace,
+`cargo oxide setup` performs the same refresh.
 
 ```bash
 cargo oxide update
@@ -525,14 +563,56 @@ and child-process environment:
 backend = "/path/to/librustc_codegen_cuda.so"
 default-arch = "sm_86"
 extra-rustflags = ["--cfg", "my_device_cfg"]
+short-pointers = false   # OptiX programs; see below
 
 [env]
 MY_BUILD_FLAG = "1"
 ```
 
+A `[target.<triple>]` table adds an `extra-rustflags` list for one target
+triple, for flags such as `-C target-cpu` that only suit one kind of machine:
+
+```toml
+extra-rustflags = ["--cfg", "my_device_cfg"]   # every triple
+
+[target.x86_64-unknown-linux-gnu]
+extra-rustflags = ["-C", "target-cpu=znver3"]
+
+[target.aarch64-unknown-linux-gnu]
+extra-rustflags = ["-C", "target-cpu=native"]
+```
+
+A build gets the top-level list, then the list of the triple it builds for; a
+triple with no table gets the top-level list alone. The table's flags come
+after the top-level ones, and rustc keeps the last of repeated `-C` options,
+so a table's `-C target-cpu` replaces a top-level one. The triple is found in
+this order:
+
+1. a `--target <triple>` or `--target=<triple>` among the Cargo arguments
+   passed after `cargo oxide`'s `--` (`cargo oxide build -- --target
+   aarch64-unknown-linux-gnu`), before any later `--` for test or program
+   arguments;
+2. else `CARGO_BUILD_TARGET` (including for subcommands like
+   `cargo oxide run <example>` that take no Cargo arguments);
+3. else the `host:` line of `rustc -vV`, run as the build would run it: the
+   compiler is `RUSTC`, else `CARGO_BUILD_RUSTC`, else `rustc`, in the
+   command's directory.
+
+`host-tuple` in steps 1 and 2 means the host triple from step 3. A
+`--target path/to/spec.json` selects the table named after the file stem
+(`[target.spec]`), as Cargo does. A config without target tables never runs
+the extra `rustc -vV`. Cargo's `[build] target` and `[build] rustc` config
+keys and `RUSTC_WRAPPER` are not consulted, so a cross build passes
+`--target`. A build stops with an error when the config has target tables and
+the command names two different targets, or the host triple is needed but
+`rustc -vV` fails. A table may hold only `extra-rustflags`; `cfg(...)` keys,
+a `host-tuple` key, other fields (Cargo's `rustflags`, `linker`, ...) and
+wrong types are config errors.
+
 `cargo oxide doctor` validates this file when present: malformed TOML,
-wrong-shaped fields, or a `default-arch` the CUDA arch parser rejects fail
-the check (doctor exits non-zero but still completes the full scan), while
+wrong-shaped fields or `[target.<triple>]` tables, or a `default-arch` the
+CUDA arch parser rejects fail the check (doctor exits non-zero but still
+completes the full scan), while
 ignored `[env]` keys such as `RUSTFLAGS` / `CARGO_ENCODED_RUSTFLAGS` and
 non-`sm_XX` `default-arch` spellings (`compute_90`, bare `90`) are reported
 as warnings. Build commands remain strict and refuse to run with an invalid
@@ -541,6 +621,29 @@ Relative backend paths are resolved from the `.cargo` directory containing the
 config file. Each `extra-rustflags` array element remains one rustc argument,
 including values that contain spaces.
 
+### 64-bit pointers in every address space (OptiX)
+
+By default `llc` runs with `--nvptx-short-ptr`: shared, constant and local
+pointers are 32-bit, and a function's `.local` depot is addressed through
+32-bit registers (`cvt.u32.u64 %r, %SPL; st.local [%r]`). OptiX programs fault
+(`CUDA_ERROR_ILLEGAL_ADDRESS`) on that addressing, and nvcc never emits it for
+OptiX code. A project that builds OptiX programs opts out with
+
+```toml
+short-pointers = false
+```
+
+(or the presence switch `CUDA_OXIDE_NO_SHORT_PTR=1` in the environment).
+`llc` then runs without `--nvptx-short-ptr` and the exported module declares
+the matching data layout (`e-p:64:64:64-...`, no `p3:32`), so every address
+space uses 64-bit pointers. `short-pointers = true` states the default; setting
+it and `[env] CUDA_OXIDE_NO_SHORT_PTR` together is a config error.
+
+The setting exists only on the `llc` PTX route. NVVM IR/LTOIR output
+(`--emit-nvvm-ir`, `emit-ltoir`, `--materialize-cubin`), a libdevice module
+that falls back to libNVVM, and the CUTLASS backend fail with an error naming
+`CUDA_OXIDE_NO_SHORT_PTR` instead of compiling short pointers.
+
 Configuration values are defaults. Precedence is:
 
 1. explicit `cargo oxide` flags and internal artifact paths;
@@ -548,7 +651,8 @@ Configuration values are defaults. Precedence is:
 3. `.cargo/cuda-oxide.toml` defaults.
 
 Do not put `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` in the `[env]` table; use
-`extra-rustflags` for project defaults. cargo-oxide combines configured flags,
+`extra-rustflags` (and `[target.<triple>]` tables) for project defaults.
+cargo-oxide combines configured flags,
 inherited user flags, explicit `--device-cfg` values, and its required compiler
 flags in boundary-preserving `CARGO_ENCODED_RUSTFLAGS`. Required compiler flags
 are applied last so inherited settings cannot replace the cuda-oxide backend or

@@ -44,11 +44,14 @@ pub fn register_nvvm_numeric_pack(
 
 /// Preserve each architecture's validated CUTLASS math lowering while sharing
 /// the remaining arithmetic and asynchronous-copy control registrations.
+///
+/// Both SM12x targets (`sm_120a` and `sm_121a`) use the SM12x attention math
+/// and shuffle pack rather than the SM100 numeric pack.
 pub(crate) fn register_nvvm_profile_numeric_pack(
     registry: &mut TranslationRegistry,
     gpu_arch: &str,
 ) -> Result<(), TranslationError> {
-    if gpu_arch == "sm_120a" {
+    if crate::profile::is_sm12x(gpu_arch) {
         register_nvvm_numeric_common_pack(registry)?;
         crate::register_nvvm_attention_pack(registry)
     } else {
@@ -62,6 +65,7 @@ fn register_nvvm_numeric_common_pack(
     registry: &mut TranslationRegistry,
 ) -> Result<(), TranslationError> {
     registry.register_operation::<CvtF16x2F32Op>(PackTranslation)?;
+    registry.register_operation::<CvtRnSatfiniteE4m3x2F32Op>(PackE4m3x2Translation)?;
     registry.register_attribute::<ScalarArithmeticFormatAttr>(DropAttribute)?;
     registry.register_attribute::<ScalarArithmeticOperationAttr>(DropAttribute)?;
     registry.register_attribute::<ScalarArithmeticRoundingAttr>(DropAttribute)?;
@@ -137,7 +141,131 @@ fn register_nvvm_numeric_common_pack(
     );
     registry.register_operation::<SetMaxNRegIncOp>(RegisterTranslation(true))?;
     registry.register_operation::<SetMaxNRegDecOp>(RegisterTranslation(false))?;
+    registry.register_attribute::<PackedAtomicFormatAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicStateSpaceAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicOrderingAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicScopeAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicRoundingAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicSubnormalAttr>(DropAttribute)?;
+    registry.register_attribute::<PackedAtomicAtomicityAttr>(DropAttribute)?;
+    registry.register_operation::<PackedAtomicAddOp>(PackedAtomicAddTranslation)?;
+    registry.register_operation::<NvvmAtomAddF16x2Op>(CompatPackedAtomicAddTranslation(false))?;
+    registry.register_operation::<NvvmAtomAddBf16x2Op>(CompatPackedAtomicAddTranslation(true))?;
     Ok(())
+}
+
+/// Register diagnostic-only `cuda_device` async-copy operations (`nvvm.cp_async_cg_16`).
+pub(crate) fn register_diag_numeric_ops(
+    registry: &mut TranslationRegistry,
+) -> Result<(), TranslationError> {
+    registry.register_operation::<CpAsyncCg16Op>(SyncTranslation(5))?;
+    Ok(())
+}
+
+/// Lower `nvvm.packed_atomic_add` (`v1:i0014` / `v1:i0015`) to side-effecting inline PTX
+/// `atom.global.add.noftz.{f16x2,bf16x2}`, matching `mir-lower`'s `convert_packed_atom_add`.
+struct PackedAtomicAddTranslation;
+impl OperationTranslation for PackedAtomicAddTranslation {
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        mut input: OperationInput,
+        _session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        let op = PackedAtomicAddOp::new(source);
+        op.verify(ctx).map_err(|e| e.to_string())?;
+        let format = op.get_attr_nvvm_packed_atomic_format(ctx);
+        let state_space = op.get_attr_nvvm_packed_atomic_state_space(ctx);
+        let ordering = op.get_attr_nvvm_packed_atomic_ordering(ctx);
+        let scope = op.get_attr_nvvm_packed_atomic_scope(ctx);
+        let rounding = op.get_attr_nvvm_packed_atomic_rounding(ctx);
+        let subnormal = op.get_attr_nvvm_packed_atomic_subnormal(ctx);
+        let atomicity = op.get_attr_nvvm_packed_atomic_atomicity(ctx);
+        let (marker, instruction) = match (
+            format.as_deref(),
+            state_space.as_deref(),
+            ordering.as_deref(),
+            scope.as_deref(),
+            rounding.as_deref(),
+            subnormal.as_deref(),
+            atomicity.as_deref(),
+        ) {
+            (
+                Some(&PackedAtomicFormatAttr::F16x2),
+                Some(&PackedAtomicStateSpaceAttr::Global),
+                Some(&PackedAtomicOrderingAttr::Relaxed),
+                Some(&PackedAtomicScopeAttr::Gpu),
+                Some(&PackedAtomicRoundingAttr::Rn),
+                Some(&PackedAtomicSubnormalAttr::NoFtz),
+                Some(&PackedAtomicAtomicityAttr::PerElement),
+            ) => ("v1:i0014", "atom.global.add.noftz.f16x2 $0, [$1], $2;"),
+            (
+                Some(&PackedAtomicFormatAttr::Bf16x2),
+                Some(&PackedAtomicStateSpaceAttr::Global),
+                Some(&PackedAtomicOrderingAttr::Relaxed),
+                Some(&PackedAtomicScopeAttr::Gpu),
+                Some(&PackedAtomicRoundingAttr::Rn),
+                Some(&PackedAtomicSubnormalAttr::NoFtz),
+                Some(&PackedAtomicAtomicityAttr::PerElement),
+            ) => ("v1:i0015", "atom.global.add.noftz.bf16x2 $0, [$1], $2;"),
+            _ => return Err("unsupported nvvm.packed_atomic_add selector combination".into()),
+        };
+        require_input(&mut input, marker, 2, 1)?;
+        emit_packed_atomic_asm(input, instruction)
+    }
+}
+
+/// Lower compatibility `nvvm.atom_add_{f16x2,bf16x2}` (`v1:i0014` / `v1:i0015`) operations.
+struct CompatPackedAtomicAddTranslation(
+    #[doc = "True selects `bf16x2` (`v1:i0015`); false selects `f16x2` (`v1:i0014`)."] bool,
+);
+impl OperationTranslation for CompatPackedAtomicAddTranslation {
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        mut input: OperationInput,
+        _session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        let (marker, instruction) = if self.0 {
+            NvvmAtomAddBf16x2Op::new(source)
+                .verify(ctx)
+                .map_err(|e| e.to_string())?;
+            ("v1:i0015", "atom.global.add.noftz.bf16x2 $0, [$1], $2;")
+        } else {
+            NvvmAtomAddF16x2Op::new(source)
+                .verify(ctx)
+                .map_err(|e| e.to_string())?;
+            ("v1:i0014", "atom.global.add.noftz.f16x2 $0, [$1], $2;")
+        };
+        require_input(&mut input, marker, 2, 1)?;
+        emit_packed_atomic_asm(input, instruction)
+    }
+}
+
+/// Build the side-effecting `llvm.inline_asm` operation for `atom.global.add.noftz.{f16x2,bf16x2}`.
+fn emit_packed_atomic_asm(
+    input: OperationInput,
+    instruction: &'static str,
+) -> Result<Vec<MlirOperation>, String> {
+    let mut op = operation(
+        "llvm.inline_asm",
+        input.operands,
+        input.results,
+        &input.location,
+    )?;
+    op.properties.insert(
+        "asm_string".into(),
+        MlirAttribute::String(instruction.into()),
+    );
+    op.properties.insert(
+        "constraints".into(),
+        MlirAttribute::String("=r,l,r,~{memory}".into()),
+    );
+    op.properties
+        .insert("has_side_effects".into(), MlirAttribute::Unit);
+    Ok(vec![op])
 }
 
 /// Build an LLVM intrinsic call retaining translated operands/results and an empty bundle list.
@@ -452,10 +580,30 @@ impl OperationTranslation for PackTranslation {
     }
 }
 
+/// Convert low-first FP32 operands into packed FP8 E4M3 (`e4m3x2`) with nearest-even finite saturation.
+struct PackE4m3x2Translation;
+impl OperationTranslation for PackE4m3x2Translation {
+    fn translate(
+        &self,
+        ctx: &Context,
+        source: Ptr<Operation>,
+        mut input: OperationInput,
+        _session: &mut TranslationSession<'_>,
+    ) -> Result<Vec<MlirOperation>, String> {
+        CvtRnSatfiniteE4m3x2F32Op::new(source)
+            .verify(ctx)
+            .map_err(|e| e.to_string())?;
+        require_input(&mut input, "v1:i0259", 2, 1)?;
+        // Canonical Rust API is (low, high); LLVM's intrinsic is (high, low).
+        input.operands.reverse();
+        Ok(vec![intrinsic(input, "llvm.nvvm.ff.to.e4m3x2.rn")?])
+    }
+}
+
 /// Native MLIR operations retain the compiler's PTX lowering for these instructions.
 struct SyncTranslation(
-    #[doc = "Reviewed selector: 0 reduction, 1 copy, 2 barrier arrival, 3 vote, or 4 warp sync."]
-    u8,
+    #[doc = "Reviewed selector: 0 reduction, 1 four-byte copy, 2 barrier arrival, 3 vote, 4 warp sync, or 5 sixteen-byte copy."]
+     u8,
 );
 impl OperationTranslation for SyncTranslation {
     fn translate(
@@ -496,6 +644,12 @@ impl OperationTranslation for SyncTranslation {
                     .map_err(|e| e.to_string())?;
                 ("v1:i0049", 1, 0)
             }
+            5 => {
+                CpAsyncCg16Op::new(source)
+                    .verify(ctx)
+                    .map_err(|e| e.to_string())?;
+                ("v1:i0092", 2, 0)
+            }
             _ => unreachable!(),
         };
         require_input(&mut input, marker, args, results)?;
@@ -509,7 +663,7 @@ impl OperationTranslation for SyncTranslation {
                 "nvvm.redux.sync",
                 vec![input.operands[1].clone(), input.operands[0].clone()],
             ),
-            1 => {
+            1 | 5 => {
                 let dst = e.llvm_ptr(input.operands[0].clone(), 3)?;
                 let src = e.llvm_ptr(input.operands[1].clone(), 1)?;
                 ("nvvm.cp.async.shared.global", vec![dst, src])
@@ -531,6 +685,10 @@ impl OperationTranslation for SyncTranslation {
             1 => {
                 crate::cute::integer_property(&mut op, "size", 32, 4);
                 crate::cute::property(&mut op, "modifier", "#nvvm<load_cache_modifier ca>")?;
+            }
+            5 => {
+                crate::cute::integer_property(&mut op, "size", 32, 16);
+                crate::cute::property(&mut op, "modifier", "#nvvm<load_cache_modifier cg>")?;
             }
             2 => {
                 op.properties

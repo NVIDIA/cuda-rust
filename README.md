@@ -39,7 +39,7 @@ shape its direction by sharing feedback on your experience.
 |  | cuda-oxide (SIMT) | cutile-rs (Tile) |
 | --- | --- | --- |
 | Feels familiar to | CUDA C++ programmers: threads, blocks, shared memory | NumPy or PyTorch programmers: ndarray / tensor operations on multi-dimensional tiles |
-| Safety | Data-race freedom for disjoint slice accesses; you control thread synchronization and shared memory | Data-race freedom by construction within a kernel: no explicit thread indexing, shared memory, or synchronization |
+| Safety | Data-race freedom for disjoint slice accesses via Rust types, plus optional compile-time Lean 4 verification (`#[verify]`, preview) for shared memory, barriers, and async ops | Data-race freedom by construction within a kernel: no explicit thread indexing, shared memory, or synchronization |
 | Indexing | Explicit thread/block indices | Implicit via partitions |
 | Compiles | Ahead of time, Rust → PTX | JIT at first launch, Rust → Tile IR → cubin |
 | Toolchain | Pinned stable Rust (`1.99.1`), managed by `cargo oxide` | Stable Rust 1.89 or newer |
@@ -67,6 +67,7 @@ cuda-rust/
 ├── cuda-bindings/      runtime — CUDA driver API bindings
 ├── cuda-core/          runtime — contexts, streams, memory, modules, events, launch
 ├── cuda-core-derive/   runtime — derive macros for cuda-core
+├── cuda-repr/          shared no_std host/device representation contracts
 ├── cuda-async/         runtime — lazy ops, futures, streams, graphs
 ├── cuda-oxide/         SIMT model — compiler, device crates, cuda-oxide-book
 └── cutile-rs/          Tile model — compiler, tile crates, cutile-book
@@ -78,6 +79,10 @@ Start with the [CUDA Rust docs](https://nvidia.github.io/cuda-rust/). cutile-rs
 and cuda-oxide each have a book with installation instructions, guides, and
 reference material. The runtime crates (cuda-bindings, cuda-core, cuda-async)
 are documented in the cutile-rs book.
+
+For reusable Tile kernels, including fused QKV and NVFP4 MoE, see the
+[`cutile-kernels` catalog](cutile-rs/cutile-kernels/README.md) and
+[runnable examples](cutile-rs/cutile-examples/README.md).
 
 ## Contributing
 
@@ -91,3 +96,5 @@ host crates. Every published crate declares `license = "Apache-2.0"`.
 
 Third-party attributions are listed in
 [`cuda-oxide/THIRD_PARTY_NOTICES`](./cuda-oxide/THIRD_PARTY_NOTICES).
+The TileGym-derived [fused QKV kernel](cutile-rs/cutile-kernels/tileir/qkv.rs)
+retains its MIT license and notice in the source.

@@ -13,6 +13,7 @@ This section walks through everything you need to get `cargo oxide run vecadd` w
 | **CUDA Toolkit** | 13.0+               | `nvcc`, `cuda.h` and `curand.h` must be available             |
 | **LLVM**         | 21+                 | Must include the NVPTX backend                                |
 | **Clang**        | 21+                 | `clang-21` — needed by `bindgen` for host `cuda-bindings`     |
+| **Rust**         | 1.99.1 (pinned)     | Pinned in `cuda-oxide/rust-toolchain.toml`                    |
 
 The host runtime does not link `libcuda` at build time. The shared
 `cuda-bindings` crate loads it at the first driver call, so a binary starts
@@ -20,10 +21,9 @@ without a driver and fails on that call with `CUDA_ERROR_NOT_INITIALIZED`; the
 error message names the library files the loader tried. A driver whose CUDA
 major version is older than the toolkit's (a 12.x driver with a 13.x build)
 fails the same way with a "driver too old" message.
-| **Rust**         | 1.99.1 (pinned)     | Pinned in `cuda-oxide/rust-toolchain.toml`                    |
 
 :::{note}
-cuda-oxide currently targets **Linux only**. Windows is not supported.
+This page covers **Linux** setup. For native **Windows (`x86_64-pc-windows-msvc`)** setup, see [Windows Setup](windows.md).
 :::
 
 ---
@@ -32,7 +32,7 @@ cuda-oxide currently targets **Linux only**. Windows is not supported.
 
 The repository includes a cuda-oxide devcontainer in `cuda-oxide/.devcontainer/`.
 Using it is the quickest way to get a reproducible development environment with
-CUDA Toolkit 13.0, LLVM 21, Clang 21, and the pinned Rust toolchain already
+CUDA Toolkit 13.0, LLVM 21, Clang 21, Lean 4, and the pinned Rust toolchain already
 installed.
 
 The host does not need the CUDA Toolkit installed. It does need:
@@ -68,15 +68,15 @@ If the host driver is too old, GPU commands such as `nvidia-smi`,
 container. Update the host NVIDIA driver rather than installing a different
 CUDA Toolkit in the container.
 
-If you use the devcontainer, you can skip the manual CUDA, LLVM, Clang, and
-Rust setup sections below.
+If you use the devcontainer, you can skip the manual CUDA, LLVM, Clang, Rust,
+and Lean 4 setup sections below.
 
 ---
 
 ## Nix / flake.nix
 
 The repository also ships `cuda-oxide/flake.nix`, providing a reproducible dev shell
-(CUDA 13, Clang/libclang, and the pinned Rust toolchain with LLVM 23 `llvm-tools`). Requires
+(CUDA 13, Clang/libclang, Lean 4, and the pinned Rust toolchain with LLVM 23 `llvm-tools`). Requires
 [Nix](https://nixos.org/download/) with flakes enabled, an NVIDIA driver on
 the host, and Linux (x86\_64 or aarch64).
 
@@ -108,8 +108,8 @@ nix flake init -t 'github:NVIDIA/cuda-rust?dir=cuda-oxide'
 nix develop
 ```
 
-If you use the Nix flake, you can skip the manual CUDA, LLVM, Clang, and
-Rust setup sections below.
+If you use the Nix flake, you can skip the manual CUDA, LLVM, Clang, Rust, and
+Lean 4 setup sections below.
 
 ---
 
@@ -180,8 +180,9 @@ for the supported driver ranges and PTX limitation.
 
 ## Official CUTLASS compiler (optional)
 
-The high-level CuTe translation backend uses NVIDIA's official CUTLASS 4.7
-compiler library. Install the repository-pinned archive with:
+The high-level CuTe translation backend uses NVIDIA's official CUTLASS 4.8.1
+compiler library (`x86_64` and `aarch64` Linux with CUDA 13). Install the
+repository-pinned archive with:
 
 ```bash
 cargo oxide toolchain install cutlass
@@ -198,7 +199,32 @@ CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir \
 Set `CUDA_OXIDE_CUTLASS_COMPILER` to an absolute
 `libCutlassCompiler.so` path only when intentionally overriding the managed
 installation. The CuTe chapter's [Build with the CUTLASS Compiler](../cute/build-with-cutlass.md)
-page lists the two supported targets, the options and the failure rules.
+page lists the four validated targets (`sm_100a`, `sm_103a`, `sm_107a`, and
+`sm_120a`), the options, and the failure rules.
+
+---
+
+(installation-lean-verifier)=
+
+## Lean 4 verifier (optional)
+
+Kernels annotated with `#[verify(...)]` (preview; see [Provably Safe Kernels](../gpu-safety/verified-kernels.md)) run compile-time safety proofs in Lean 4 against `cuda-oxide/oxide-proofs-preview/`, which pins `leanprover/lean4:v4.33.1` in `cuda-oxide/oxide-proofs-preview/lean-toolchain`. Kernels without `#[verify(...)]` do not need Lean 4.
+
+Both the Dev Container and `nix develop` shell preinstall this toolchain. On a manual host setup, install [Elan](https://github.com/leanprover/elan) (Lean's toolchain manager) with the pinned version:
+
+```bash
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain leanprover/lean4:v4.33.1
+export PATH="$HOME/.elan/bin:$PATH"
+```
+
+Verify that `lake` resolves the toolchain:
+
+```bash
+lake --version
+```
+
+`cargo-oxide` and `lean-exporter` check `PATH` first and fall back to `$ELAN_HOME/bin/lake` or `~/.elan/bin/lake`, and automatically build `cuda-oxide/oxide-proofs-preview/` via `lake build` on first use (or during `cargo oxide setup` / `cargo oxide update`).
 
 ---
 
@@ -358,9 +384,11 @@ The full set, as `cargo oxide --help` reports it:
 | `sanitize` | Build and run an example or project under NVIDIA Compute Sanitizer |
 | `build` | Build an example or project (compile only, don't run) |
 | `fuzz-schedule` | Find schedule-sensitive failures by perturbing an example's generated PTX |
+| `tilelib` | Package a crate's `#[tile_export]` functions as a cuTile tile library |
 | `test` | Run Cargo tests through the cuda-oxide backend |
 | `emit-ltoir` | Compile a crate's device code to a binary LTOIR artifact in one step |
 | `pipeline` | Show the full compilation pipeline (MIR -> PTX/NVVM IR) with verbose output |
+| `lean-export` | Export a kernel's MIR and generated Lean 4 safety proofs |
 | `debug` | Build with debug info and launch `cuda-gdb` |
 | `list` | List the examples bundled with the cuda-oxide workspace |
 | `inspect` | Build an example or project and print the generated PTX |
@@ -398,6 +426,17 @@ cargo oxide emit-ltoir my_kernels --arch sm_90
 
 Every command takes `--help`, which lists the flags each one accepts.
 
+### Optional host linker (`CUDA_OXIDE_LINKER=wild`)
+
+To link host ELF binaries with the [Wild linker](https://github.com/wild-linker/wild) instead of `rustc`'s default linker (`rust-lld`), install `wild` and set `CUDA_OXIDE_LINKER=wild`:
+
+```bash
+cargo install wild-linker
+CUDA_OXIDE_LINKER=wild cargo oxide run vecadd
+```
+
+You can also set `[env] CUDA_OXIDE_LINKER = "wild"` in `.cargo/cuda-oxide.toml`. `cargo-oxide` resolves `wild` on `PATH` and appends `-Clinker=clang -Clink-arg=--ld-path=<wild>` after user `RUSTFLAGS`. Device code generation and `.oxart` payload finalization (`libNVVM` / `nvJitLink`) are unaffected. Unset, empty, or `default` keeps `rustc`'s default linker, and any other value is an error.
+
 ---
 
 ## Verifying your installation
@@ -410,7 +449,8 @@ cargo oxide doctor
 
 `cargo oxide doctor` validates your Rust toolchain, CUDA headers (`cuda.h`),
 CUDA toolkit (including libNVVM / nvJitLink / libdevice for kernels that use
-math intrinsics), LLVM installation, NVIDIA driver / GPU, and codegen backend
+math intrinsics), LLVM installation, NVIDIA driver / GPU, codegen backend, and
+optional tools (`cuda-gdb`, `compute-sanitizer`, and the `wild` host linker)
 in one shot.
 
 `cargo-oxide` itself does not need the CUDA toolkit or an NVIDIA driver to
@@ -434,4 +474,5 @@ If everything is configured correctly, this compiles a Rust kernel to PTX, launc
 - `'stddef.h' file not found` when building host `cuda-bindings` -- install clang dev headers: `sudo apt install clang-21` (or `libclang-common-21-dev`).
 - `cuda.h not found` -- Set `CUDA_TOOLKIT_PATH` to your CUDA install root, or ensure `/usr/local/cuda/include/cuda.h` exists.
 - `rust-src` / `llvm-tools` component missing -- Run `rustup component add rust-src llvm-tools --toolchain 1.99.1`.
+- `could not locate \`lake\` on PATH or at ~/.elan/bin/lake` -- compiling a `#[verify(...)]` kernel requires Lean 4; install it via Elan (see {ref}`Lean 4 verifier <installation-lean-verifier>`), or use `nix develop` / the Dev Container.
 :::

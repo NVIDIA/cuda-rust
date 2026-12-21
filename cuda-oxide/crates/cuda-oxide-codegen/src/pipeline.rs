@@ -14,10 +14,10 @@ use crate::cutlass_backend::{
 };
 use crate::error::PipelineError;
 use crate::export::{
-    DebugExport, DeviceExternDecl, export_llvm_ir, function_local_static_placement_for_llc,
-    module_uses_libdevice, render_llvm_ir, resolve_nvvm_target_with_generated,
-    unresolved_external_symbols, unresolved_libdevice_ptx_declarations,
-    validate_nvvm_debug_support,
+    DebugExport, DeviceExternDecl, ExportTarget, export_llvm_ir,
+    function_local_static_placement_for_llc, module_uses_libdevice, render_llvm_ir,
+    resolve_nvvm_target_with_generated, unresolved_external_symbols,
+    unresolved_libdevice_ptx_declarations, validate_nvvm_debug_support,
 };
 use crate::generated::{
     GeneratedMarkerPolicy, collect_generated_intrinsic_requirements_for_backend,
@@ -26,7 +26,7 @@ use crate::generated_intrinsic_targets::GeneratedIntrinsicBackend;
 use crate::iket::{has_iket_operations, materialize as materialize_iket, strip as strip_iket};
 use crate::llvm_tools::LlvmToolchain;
 use crate::lower::{add_device_extern_declarations, lower_to_llvm};
-use crate::options::{BackendOptions, IketInstrumentation};
+use crate::options::{BackendOptions, IketInstrumentation, PtxPointerWidth};
 use crate::prep::{MirPreparation, prepare_mir_module};
 use crate::ptx::{
     PtxModule, discover_llvm_toolchain, generate_ptx_discovered, generate_ptx_with_toolchain,
@@ -153,6 +153,7 @@ pub struct ModulePipelineRequest<'a> {
     trace: PipelineTrace,
     generated_marker_policy: GeneratedMarkerPolicy,
     cutlass_backend: Option<&'a CutlassBackendConfig>,
+    mlir_profile: Option<&'a str>,
     expected_kernels: &'a [String],
 }
 
@@ -180,8 +181,17 @@ impl<'a> ModulePipelineRequest<'a> {
             trace,
             generated_marker_policy: GeneratedMarkerPolicy::Required,
             cutlass_backend,
+            mlir_profile: None,
             expected_kernels,
         }
+    }
+
+    /// Attach an explicit MLIR export profile (`CUDA_OXIDE_MLIR_PROFILE`) to the pipeline request.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_mlir_profile(mut self, mlir_profile: Option<&'a str>) -> Self {
+        self.mlir_profile = mlir_profile;
+        self
     }
 
     pub(crate) fn for_standalone_ptx(
@@ -201,6 +211,7 @@ impl<'a> ModulePipelineRequest<'a> {
             trace: PipelineTrace::default(),
             generated_marker_policy: GeneratedMarkerPolicy::Optional,
             cutlass_backend: None,
+            mlir_profile: None,
             expected_kernels: &[],
         }
     }
@@ -228,6 +239,9 @@ pub struct ModulePipelineOutput {
     pub target: String,
     /// Messages retained for the legacy CLI to print.
     pub diagnostics: Vec<String>,
+    /// Loop annotations that could not be honoured, for the frontend to report
+    /// through its own diagnostics.
+    pub warnings: Vec<mir_transforms::unroll::HintWarning>,
 }
 
 /// Compile a `dialect-mir` module to PTX, NVVM IR, or a CUTLASS cubin.
@@ -275,17 +289,45 @@ pub fn compile_translated_module(
         && validated.device_arch.is_some()
         && has_iket_operations(ctx, module)
     {
-        validated.options.target_arch = validated.device_arch.map(|arch| arch.as_ref().sm());
+        let requested_nvvm_ir = matches!(
+            request.output_policy,
+            OutputPolicy::ExternalLinkAllowed {
+                request_nvvm_ir: true
+            }
+        );
+        validated.options.target_arch = validated.device_arch.map(|arch| {
+            let arch = arch.as_ref();
+            if !requested_nvvm_ir
+                && cuda_target_spec::recorded_ptx_floor(arch).is_err()
+                && arch.capability() == 107
+            {
+                match arch.suffix() {
+                    Some('a') => "sm_100a".to_string(),
+                    Some('f') => "sm_100f".to_string(),
+                    _ => "sm_100".to_string(),
+                }
+            } else {
+                arch.sm()
+            }
+        });
         validated.options.target_arch_source = "the detected GPU, pinned by IKET materialization";
     }
     let backend = validated.options();
 
-    // Primitives must reject semantic source objects before preparation can
-    // fold away their operations or erase their pointee types.
-    if let Some(config) = request.cutlass_backend {
-        validate_cutlass_profile_name(&config.profile)?;
-        if config.profile == CutlassPrimitivesMlir22::NAME {
-            verify_source_for_backend(ctx, module, Some(config))?;
+    // Primitives and diagnostic profiles must reject semantic source objects before
+    // preparation can fold away their operations or erase their pointee types.
+    let precheck_profile = match (request.cutlass_backend, request.mlir_profile) {
+        (Some(c), _) => Some(c.profile.as_str()),
+        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
+        _ => None,
+    };
+    if let Some(profile) = precheck_profile {
+        validate_cutlass_profile_name(profile)?;
+        if matches!(
+            profile,
+            CutlassPrimitivesMlir22::NAME | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME
+        ) {
+            verify_source_for_backend(ctx, module, Some(profile))?;
         }
     }
     let promote_and_unroll = !request.debug_kind.variables_enabled();
@@ -306,11 +348,12 @@ pub fn compile_translated_module(
                 .emit("\n=== Skipping mem2reg (full debug keeps locals in memory) ===");
         }
     }
-    prepare_mir_module(
+    let mut warnings = prepare_mir_module(
         ctx,
         module,
         MirPreparation {
             promote_and_unroll,
+            no_auto_unroll: backend.no_auto_unroll,
             verbose: request.trace.verbose,
             mir_pass_pipeline: backend.mir_pass_pipeline.as_deref(),
         },
@@ -329,23 +372,33 @@ pub fn compile_translated_module(
 
     // Check tensor origins, pipeline state, and operation ordering before
     // either backend lowers the CuTe operations.
-    verify_source_for_backend(ctx, module, request.cutlass_backend)?;
+    let effective_mlir_profile = match (request.cutlass_backend, request.mlir_profile) {
+        (Some(c), Some(explicit)) if explicit != c.profile => {
+            return Err(PipelineError::Export(format!(
+                "conflicting CUTLASS MLIR profiles `{explicit}` and `{}`",
+                c.profile
+            )));
+        }
+        (Some(c), _) => Some(c.profile.as_str()),
+        (None, Some(explicit)) if request.files.mlir.is_some() => Some(explicit),
+        (None, _) if request.files.mlir.is_some() => Some(CUTLASS_FULL_CUTE_MLIR22_PROFILE),
+        (None, _) => None,
+    };
+    verify_source_for_backend(ctx, module, effective_mlir_profile)?;
 
-    // After the pinning above, `backend.target_arch` is exactly the target
+    // After the pinning above, `backend.target_arch` is the target
     // the rest of the pipeline will compile for (or `None`, in which case
     // materialization fails with its explicit-target requirement).
     materialize_iket(ctx, module, backend.target_arch.as_deref(), &backend.iket)?;
 
     // Export or compile the prepared module while CuTe operations are intact.
     // Skip MLIR translation unless a dump or the CUTLASS backend was requested.
-    let cutlass_rendered = if request.files.mlir.is_some() || request.cutlass_backend.is_some() {
+    let cutlass_rendered = if let Some(profile_name) = effective_mlir_profile {
         Some(render_live_cutlass_mlir(
             ctx,
             module,
             &validated,
-            request
-                .cutlass_backend
-                .map_or(CUTLASS_FULL_CUTE_MLIR22_PROFILE, |c| c.profile.as_str()),
+            profile_name,
         )?)
     } else {
         None
@@ -403,6 +456,7 @@ pub fn compile_translated_module(
             artifact_kind: ModuleArtifactKind::Cubin,
             target: rendered.target.clone(),
             diagnostics: generated.diagnostics,
+            warnings,
         });
     }
     if let (Some(path), Some(rendered)) = (request.files.mlir, cutlass_rendered.as_ref()) {
@@ -458,6 +512,16 @@ pub fn compile_translated_module(
     // discovering NVVM mode only after lowering is too late.
     let backend_selection =
         select_pre_lowering_backend(ctx, module, request.output_policy, can_ir_link_libdevice);
+    refuse_wide_pointers_off_llc(
+        backend.ptx_pointer_width,
+        backend_selection.emit_nvvm_ir,
+        matches!(
+            request.output_policy,
+            OutputPolicy::ExternalLinkAllowed {
+                request_nvvm_ir: true
+            }
+        ),
+    )?;
     let generated_requirements = collect_generated_intrinsic_requirements_for_backend(
         ctx,
         module,
@@ -473,13 +537,13 @@ pub fn compile_translated_module(
             .trace
             .emit("\n=== Lowering dialect-mir → LLVM dialect ===");
     }
-    lower_to_llvm(
+    warnings.extend(lower_to_llvm(
         ctx,
         module,
         !backend.no_fma,
         backend_selection.intrinsic_backend,
         backend.module_disambiguator,
-    )?;
+    )?);
 
     let lowered_module_uses_libdevice = module_uses_libdevice(ctx, module);
     if lowered_module_uses_libdevice != backend_selection.needs_libdevice {
@@ -525,8 +589,7 @@ pub fn compile_translated_module(
             ctx,
             module,
             request.device_externs,
-            false,
-            None,
+            ExportTarget::Ptx(backend.ptx_pointer_width),
             DebugExport {
                 kind: request.debug_kind,
                 function_local_static_placement: FunctionLocalStaticPlacement::CompileUnitGlobals,
@@ -631,13 +694,17 @@ pub fn compile_translated_module(
     );
 
     remove_stale_files(request.files.stale_before_export)?;
+    // `nvvm_dialect` is resolved exactly when `emit_nvvm_ir` holds.
+    let export_target = nvvm_dialect.map_or(
+        ExportTarget::Ptx(backend.ptx_pointer_width),
+        ExportTarget::Nvvm,
+    );
     let exported = export_llvm_ir(
         ctx,
         module,
         request.device_externs,
         request.files.llvm_ir,
-        emit_nvvm_ir,
-        nvvm_dialect,
+        export_target,
         DebugExport {
             kind: request.debug_kind,
             function_local_static_placement,
@@ -667,6 +734,7 @@ pub fn compile_translated_module(
                 .expect("NVVM target was resolved before export")
                 .sm(),
             diagnostics: Vec::new(),
+            warnings,
         });
     }
 
@@ -743,7 +811,35 @@ pub fn compile_translated_module(
         artifact_kind: ModuleArtifactKind::Ptx,
         target: generated.target,
         diagnostics: generated.diagnostics,
+        warnings,
     })
+}
+
+/// The refusal for [`PtxPointerWidth::Wide`] on a route other than `llc`.
+fn wide_pointers_need_llc(route: &str) -> String {
+    format!(
+        "{} (64-bit pointers in every address space) needs the llc PTX route, but this module goes through {route}; unset it or build PTX without NVVM IR/LTOIR output",
+        reserved_oxide_symbols::NO_SHORT_PTR_ENV
+    )
+}
+
+/// Wide pointers exist only on the `llc` route: refuse them before lowering
+/// when the module goes to libNVVM, rather than hand libNVVM a module it
+/// would compile with its own (short) layout.
+fn refuse_wide_pointers_off_llc(
+    pointer_width: PtxPointerWidth,
+    emit_nvvm_ir: bool,
+    requested_nvvm_ir: bool,
+) -> Result<(), PipelineError> {
+    if pointer_width == PtxPointerWidth::Short || !emit_nvvm_ir {
+        return Ok(());
+    }
+    let route = if requested_nvvm_ir {
+        "requested NVVM IR/LTOIR output"
+    } else {
+        "libNVVM, chosen because the module calls libdevice and no same-major llvm-link can link libdevice.10.bc at IR level"
+    };
+    Err(PipelineError::Lowering(wide_pointers_need_llc(route)))
 }
 
 fn validate_cutlass_compile_policy(
@@ -761,6 +857,11 @@ fn validate_cutlass_compile_policy(
             "unoptimized device code is not implemented by the pinned CUTLASS backend; refusing to silently use its fixed optimized pipeline"
                 .to_owned(),
         ));
+    }
+    if backend.ptx_pointer_width == PtxPointerWidth::Wide {
+        return Err(PipelineError::BackendB(wide_pointers_need_llc(
+            "the pinned CUTLASS backend",
+        )));
     }
     if debug_kind != DebugKind::Off {
         return Err(PipelineError::BackendB(
@@ -893,7 +994,9 @@ struct RenderedCutlassMlir {
 
 fn validate_cutlass_profile_name(name: &str) -> Result<(), PipelineError> {
     match name {
-        CUTLASS_FULL_CUTE_MLIR22_PROFILE | CutlassPrimitivesMlir22::NAME => Ok(()),
+        CUTLASS_FULL_CUTE_MLIR22_PROFILE
+        | CutlassPrimitivesMlir22::NAME
+        | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME => Ok(()),
         _ => Err(PipelineError::Export(format!(
             "unsupported CUTLASS MLIR profile `{name}`"
         ))),
@@ -903,11 +1006,14 @@ fn validate_cutlass_profile_name(name: &str) -> Result<(), PipelineError> {
 fn verify_source_for_backend(
     ctx: &Context,
     module: Ptr<Operation>,
-    cutlass: Option<&CutlassBackendConfig>,
+    profile_name: Option<&str>,
 ) -> Result<(), PipelineError> {
-    if let Some(config) = cutlass {
-        validate_cutlass_profile_name(&config.profile)?;
-        if config.profile == CutlassPrimitivesMlir22::NAME {
+    if let Some(profile) = profile_name {
+        validate_cutlass_profile_name(profile)?;
+        if matches!(
+            profile,
+            CutlassPrimitivesMlir22::NAME | cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME
+        ) {
             let source = Operation::get_op::<ModuleOp>(module, ctx).ok_or_else(|| {
                 PipelineError::Export("primitives source must be builtin.module".into())
             })?;
@@ -951,6 +1057,10 @@ fn render_live_cutlass_mlir(
     let profile: Result<Box<dyn MlirConsumerProfile>, _> = match profile_name {
         CutlassPrimitivesMlir22::NAME => CutlassPrimitivesMlir22::new(gpu_arch.clone())
             .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>),
+        cuda_oxide_mlir_export::CudaDeviceDiagMlir22::NAME => {
+            cuda_oxide_mlir_export::CudaDeviceDiagMlir22::new(gpu_arch.clone())
+                .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>)
+        }
         _ => CutlassFullCuteMlir22::new(gpu_arch.clone())
             .map(|p| Box::new(p) as Box<dyn MlirConsumerProfile>),
     };
@@ -1038,8 +1148,9 @@ fn select_pre_lowering_backend(
     // Only strict use participates in the emit-NVVM-IR decision; otherwise a
     // kernel using only rounding or sign ops would drag in the libNVVM
     // dependency it no longer needs.
-    let uses_strict_libdevice =
-        typed_mir_uses_libdevice(ctx, module) || module_uses_libdevice(ctx, module);
+    let uses_strict_libdevice = typed_mir_uses_libdevice(ctx, module)
+        || typed_mir_has_float_rem(ctx, module)
+        || module_uses_libdevice(ctx, module);
     let uses_backend_dependent_libdevice = typed_mir_calls_match(
         ctx,
         module,
@@ -1073,6 +1184,37 @@ fn typed_mir_uses_libdevice(ctx: &Context, module: Ptr<Operation>) -> bool {
         callee.starts_with("__nv_")
             || dialect_mir::rust_intrinsics::is_libdevice_backed_placeholder(callee)
     })
+}
+
+/// Whether `module` contains a float `mir.rem`.
+///
+/// Float remainder lowers to libdevice `__nv_fmod` / `__nv_fmodf` under
+/// every intrinsic backend (see `mir_lower::convert::ops::arithmetic`), so
+/// it is strict libdevice use that carries no `mir.call` to inspect.
+fn typed_mir_has_float_rem(ctx: &Context, op: Ptr<Operation>) -> bool {
+    use pliron::builtin::type_interfaces::FloatTypeInterface;
+    use pliron::r#type::{Typed, type_cast};
+
+    if Operation::get_op::<dialect_mir::ops::MirRemOp>(op, ctx).is_some() {
+        let lhs_ty = op.deref(ctx).get_operand(0).get_type(ctx);
+        if type_cast::<dyn FloatTypeInterface>(&*lhs_ty.deref(ctx)).is_some() {
+            return true;
+        }
+    }
+
+    let op_ref = op.deref(ctx);
+    for region in op_ref.regions() {
+        let region_ref = region.deref(ctx);
+        for block in region_ref.iter(ctx) {
+            let block_ref = block.deref(ctx);
+            for child_op in block_ref.iter(ctx) {
+                if typed_mir_has_float_rem(ctx, child_op) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Walk `op` and its regions and return whether any `mir.call` callee
@@ -1256,14 +1398,22 @@ mod tests {
             .deref_mut(&ctx)
             .attributes
             .set("ghost".try_into().unwrap(), TypeAttr::new(ptr.into()));
-        let mut config = CutlassBackendConfig::new("/unopened/compiler.so".into());
-        config.profile = "cutlass-primitives-mlir22".into();
-        let error =
-            verify_source_for_backend(&ctx, module.get_operation(), Some(&config)).unwrap_err();
+        let error = verify_source_for_backend(
+            &ctx,
+            module.get_operation(),
+            Some("cutlass-primitives-mlir22"),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("cute.work_tile"), "{error}");
         assert!(verify_source_for_backend(&ctx, module.get_operation(), None).is_err());
-        config.profile = "cutlass-full-cute-mlir22".into();
-        assert!(verify_source_for_backend(&ctx, module.get_operation(), Some(&config)).is_err());
+        assert!(
+            verify_source_for_backend(
+                &ctx,
+                module.get_operation(),
+                Some("cutlass-full-cute-mlir22")
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1283,6 +1433,33 @@ mod tests {
         backend.no_opt = false;
         let error = validate_cutlass_compile_policy(&backend, DebugKind::LineTables).unwrap_err();
         assert!(error.to_string().contains("debug information"), "{error}");
+
+        backend.ptx_pointer_width = PtxPointerWidth::Wide;
+        let error = validate_cutlass_compile_policy(&backend, DebugKind::Off).unwrap_err();
+        assert!(
+            error.to_string().contains("CUDA_OXIDE_NO_SHORT_PTR"),
+            "{error}"
+        );
+    }
+
+    /// Wide pointers pass on the `llc` route and are refused, naming the
+    /// variable and the reason, whenever the module goes to libNVVM.
+    #[test]
+    fn wide_pointers_are_refused_off_the_llc_route() {
+        for emit_nvvm_ir in [false, true] {
+            assert!(
+                refuse_wide_pointers_off_llc(PtxPointerWidth::Short, emit_nvvm_ir, emit_nvvm_ir)
+                    .is_ok()
+            );
+        }
+        assert!(refuse_wide_pointers_off_llc(PtxPointerWidth::Wide, false, false).is_ok());
+        for (requested, reason) in [(true, "requested NVVM IR"), (false, "libdevice")] {
+            let error = refuse_wide_pointers_off_llc(PtxPointerWidth::Wide, true, requested)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("CUDA_OXIDE_NO_SHORT_PTR"), "{error}");
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -1774,6 +1951,95 @@ mod tests {
                 mir_lower::IntrinsicBackend::LlvmNvptx
             );
         }
+    }
+
+    /// Build a typed MIR module whose kernel takes two `f32` arguments and
+    /// one `i32` argument and applies `mir.rem` to the pair `rem_float`
+    /// selects: the float pair or the integer argument with itself.
+    fn typed_mir_rem_module(ctx: &mut Context, rem_float: bool) -> Ptr<Operation> {
+        use pliron::basic_block::BasicBlock;
+        use pliron::builtin::attributes::TypeAttr;
+        use pliron::builtin::op_interfaces::SymbolOpInterface;
+        use pliron::builtin::types::{FP32Type, FunctionType, IntegerType, Signedness};
+        use pliron::op::Op;
+        use pliron::r#type::TypeHandle;
+
+        dialect_mir::register(ctx);
+        dialect_nvvm::register(ctx);
+        let module = pliron::builtin::ops::ModuleOp::new(ctx, "test".try_into().unwrap());
+        let module_op = module.get_operation();
+
+        let f32_ty: TypeHandle = FP32Type::get(ctx).into();
+        let i32_ty: TypeHandle = IntegerType::get(ctx, 32, Signedness::Signed).into();
+        let arg_tys = vec![f32_ty, f32_ty, i32_ty];
+        let function_type = FunctionType::get(ctx, arg_tys.clone(), vec![]);
+        let function_op = Operation::new(
+            ctx,
+            dialect_mir::ops::MirFuncOp::get_concrete_op_info(),
+            vec![],
+            vec![],
+            vec![],
+            1,
+        );
+        let function =
+            dialect_mir::ops::MirFuncOp::new(ctx, function_op, TypeAttr::new(function_type.into()));
+        function.set_symbol_name(ctx, "kernel".try_into().unwrap());
+
+        let body = function_op.deref(ctx).get_region(0);
+        let block = BasicBlock::new(ctx, None, arg_tys);
+        block.insert_at_back(body, ctx);
+        let (lhs, rhs, result_ty) = if rem_float {
+            (
+                block.deref(ctx).get_argument(0),
+                block.deref(ctx).get_argument(1),
+                f32_ty,
+            )
+        } else {
+            (
+                block.deref(ctx).get_argument(2),
+                block.deref(ctx).get_argument(2),
+                i32_ty,
+            )
+        };
+        let rem = Operation::new(
+            ctx,
+            dialect_mir::ops::MirRemOp::get_concrete_op_info(),
+            vec![result_ty],
+            vec![lhs, rhs],
+            vec![],
+            0,
+        );
+        rem.insert_at_back(block, ctx);
+
+        let module_body = module_op.deref(ctx).get_region(0);
+        let module_block = module_body.deref(ctx).iter(ctx).next().unwrap();
+        function_op.insert_at_back(module_block, ctx);
+        module_op
+    }
+
+    /// Float `mir.rem` lowers to `__nv_fmodf` under every backend, so the
+    /// prediction must flag libdevice before lowering or the post-lowering
+    /// consistency check would abort the build. Integer `mir.rem` lowers to
+    /// `srem`/`urem` and contributes nothing.
+    #[test]
+    fn float_rem_module_is_predicted_as_strict_libdevice_use() {
+        let mut ctx = Context::new();
+        let automatic = OutputPolicy::ExternalLinkAllowed {
+            request_nvvm_ir: false,
+        };
+
+        let float_module = typed_mir_rem_module(&mut ctx, true);
+        let no_link = select_pre_lowering_backend(&ctx, float_module, automatic, false);
+        assert!(no_link.needs_libdevice);
+        assert!(no_link.emit_nvvm_ir);
+        let ir_link = select_pre_lowering_backend(&ctx, float_module, automatic, true);
+        assert!(ir_link.needs_libdevice);
+        assert!(!ir_link.emit_nvvm_ir);
+
+        let int_module = typed_mir_rem_module(&mut ctx, false);
+        let int = select_pre_lowering_backend(&ctx, int_module, automatic, false);
+        assert!(!int.needs_libdevice);
+        assert!(!int.emit_nvvm_ir);
     }
 
     /// Under an explicit NVVM IR request the sign placeholders fall back to

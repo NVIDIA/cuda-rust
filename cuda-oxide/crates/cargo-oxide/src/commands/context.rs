@@ -4,6 +4,8 @@
  */
 
 use crate::backend;
+use reserved_oxide_symbols::NO_SHORT_PTR_ENV;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -17,6 +19,10 @@ pub struct OxideConfig {
     pub default_arch: Option<String>,
     /// Additional rustflags appended after cuda-oxide's required flags.
     pub extra_rustflags: Vec<String>,
+    /// `[target.<triple>]` `extra-rustflags`, keyed by triple. A build adds
+    /// the list of the triple it builds for after `extra_rustflags` (see
+    /// `target_rustflags`). Empty means every build gets the top-level list.
+    pub target_rustflags: BTreeMap<String, Vec<String>>,
     /// Environment variables applied to child Cargo invocations.
     pub env: Vec<(String, String)>,
 }
@@ -28,7 +34,10 @@ pub struct OxideConfig {
 pub struct Context {
     /// Absolute path to the workspace root (contains top-level `Cargo.toml`).
     pub workspace_root: PathBuf,
-    /// Path to `crates/rustc-codegen-cuda` (backend source tree).
+    /// Path to `crates/rustc-codegen-cuda` (backend source tree) in workspace
+    /// mode. In standalone mode it is the project directory, not a backend
+    /// source tree: the backend there is built from the project's cuda-oxide
+    /// dependency (see `backend::standalone_backend`).
     pub codegen_crate: PathBuf,
     /// Path to `crates/rustc-codegen-cuda/examples/`.
     pub examples_dir: PathBuf,
@@ -68,44 +77,37 @@ impl Context {
 ///   holds it (see `backend::standalone_backend`). Commands like `run`
 ///   operate on the current directory directly.
 pub fn resolve_context() -> Context {
-    if let Some(workspace_root) = backend::find_workspace_root() {
-        let codegen_crate = backend::codegen_crate_path(&workspace_root);
-        let examples_dir = codegen_crate.join("examples");
-        let config = load_oxide_config(&workspace_root);
-        let backend_so = backend::find_or_build_backend(&workspace_root, config.backend.as_deref());
-        return Context {
-            workspace_root,
-            codegen_crate,
-            examples_dir,
-            backend_so,
-            is_workspace: true,
-            config,
-        };
-    }
+    resolve_from_cwd(|cwd| {
+        resolve_context_in(cwd, load_oxide_config, backend::find_or_build_backend)
+    })
+}
 
-    let cwd = std::env::current_dir().unwrap_or_else(|e| {
-        eprintln!("Error: cannot determine current directory: {}", e);
-        std::process::exit(1);
-    });
+/// Same as [`resolve_context`], keeping `stdout` completely clean for commands
+/// whose stdout is the exported artifact stream (`lean-export`).
+pub fn resolve_context_quiet_stdout() -> Context {
+    resolve_from_cwd(|cwd| {
+        resolve_context_in(
+            cwd,
+            load_oxide_config,
+            backend::find_or_build_backend_quiet_stdout,
+        )
+    })
+}
 
-    if cwd.join("Cargo.toml").is_file() {
-        let config = load_oxide_config(&cwd);
-        let backend_so = backend::find_or_build_backend(&cwd, config.backend.as_deref());
-        return Context {
-            workspace_root: cwd.clone(),
-            codegen_crate: cwd.clone(),
-            examples_dir: cwd.clone(),
-            backend_so,
-            is_workspace: false,
-            config,
-        };
-    }
+/// Resolve a context for `cargo oxide setup`, which builds the backend itself.
+///
+/// The config is loaded as strictly as [`resolve_context`] does, since setup
+/// is a build command, but the backend is only located, as in
+/// [`resolve_passive_context`]. Resolving it eagerly would build the backend
+/// here and then again in `setup`, whose standalone refresh clears the cache
+/// first, so a cold cache would be built twice.
+pub fn resolve_setup_context() -> Context {
+    resolve_from_cwd(setup_context_in)
+}
 
-    eprintln!("Error: Could not find cuda-oxide workspace or a standalone Cargo.toml.");
-    eprintln!();
-    eprintln!("Run from inside the cuda-oxide repository, or from a project created");
-    eprintln!("with `cargo oxide new <name>`.");
-    std::process::exit(1);
+/// [`resolve_setup_context`] starting from `start` instead of the CWD.
+pub(super) fn setup_context_in(start: &Path) -> Option<Context> {
+    resolve_context_in(start, load_oxide_config, backend::backend_so_candidate)
 }
 
 /// Resolve a context for commands that must not build or fetch the backend.
@@ -116,39 +118,27 @@ pub fn resolve_context() -> Context {
 /// a warning instead of exiting (so `doctor` can report it as a failed
 /// check). Passive commands such as `doctor`, `clean`, `list` and `fmt` must
 /// remain usable without triggering backend setup or network access.
-/// `run`/`build`/`pipeline`/`setup` still build the backend on demand.
+/// `run`/`build`/`pipeline` still build the backend on demand, and `setup`
+/// builds it itself.
 pub fn resolve_passive_context() -> Context {
-    if let Some(workspace_root) = backend::find_workspace_root() {
-        let codegen_crate = backend::codegen_crate_path(&workspace_root);
-        let examples_dir = codegen_crate.join("examples");
-        let config = load_oxide_config_lenient(&workspace_root);
-        let backend_so = backend::backend_so_candidate(&workspace_root, config.backend.as_deref());
-        return Context {
-            workspace_root,
-            codegen_crate,
-            examples_dir,
-            backend_so,
-            is_workspace: true,
-            config,
-        };
-    }
+    resolve_from_cwd(|cwd| {
+        resolve_context_in(
+            cwd,
+            load_oxide_config_lenient,
+            backend::backend_so_candidate,
+        )
+    })
+}
 
+/// Runs `resolve` from the CWD, exiting with guidance when it finds neither
+/// the workspace nor a standalone project.
+fn resolve_from_cwd(resolve: impl FnOnce(&Path) -> Option<Context>) -> Context {
     let cwd = std::env::current_dir().unwrap_or_else(|e| {
         eprintln!("Error: cannot determine current directory: {}", e);
         std::process::exit(1);
     });
-
-    if cwd.join("Cargo.toml").is_file() {
-        let config = load_oxide_config_lenient(&cwd);
-        let backend_so = backend::backend_so_candidate(&cwd, config.backend.as_deref());
-        return Context {
-            workspace_root: cwd.clone(),
-            codegen_crate: cwd.clone(),
-            examples_dir: cwd.clone(),
-            backend_so,
-            is_workspace: false,
-            config,
-        };
+    if let Some(ctx) = resolve(&cwd) {
+        return ctx;
     }
 
     eprintln!("Error: Could not find cuda-oxide workspace or a standalone Cargo.toml.");
@@ -156,6 +146,46 @@ pub fn resolve_passive_context() -> Context {
     eprintln!("Run from inside the cuda-oxide repository, or from a project created");
     eprintln!("with `cargo oxide new <name>`.");
     std::process::exit(1);
+}
+
+/// Resolves the context for a command run from `start`, loading the project
+/// config with `load_config` and the backend `.so` with `find_backend`.
+/// Returns `None` when `start` is in neither the workspace nor a standalone
+/// project.
+fn resolve_context_in(
+    start: &Path,
+    load_config: fn(&Path) -> OxideConfig,
+    find_backend: fn(&Path, Option<&Path>) -> PathBuf,
+) -> Option<Context> {
+    if let Some(workspace_root) = backend::find_workspace_root(start) {
+        let codegen_crate = backend::codegen_crate_path(&workspace_root);
+        let examples_dir = codegen_crate.join("examples");
+        let config = load_config(&workspace_root);
+        let backend_so = find_backend(&workspace_root, config.backend.as_deref());
+        return Some(Context {
+            workspace_root,
+            codegen_crate,
+            examples_dir,
+            backend_so,
+            is_workspace: true,
+            config,
+        });
+    }
+
+    if !start.join("Cargo.toml").is_file() {
+        return None;
+    }
+
+    let config = load_config(start);
+    let backend_so = find_backend(start, config.backend.as_deref());
+    Some(Context {
+        workspace_root: start.to_path_buf(),
+        codegen_crate: start.to_path_buf(),
+        examples_dir: start.to_path_buf(),
+        backend_so,
+        is_workspace: false,
+        config,
+    })
 }
 
 // =============================================================================
@@ -330,6 +360,13 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             Vec::new()
         }
     };
+    let target_rustflags = match table.get("target") {
+        None => BTreeMap::new(),
+        Some(value) => parse_config_targets(value, &config_path).unwrap_or_else(|target_errors| {
+            errors.extend(target_errors);
+            BTreeMap::new()
+        }),
+    };
     let env = match table.get("env") {
         None => Vec::new(),
         Some(value) => match parse_config_env(value, &config_path) {
@@ -351,6 +388,26 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             }
         },
     };
+    let mut env = env;
+    // `short-pointers = false` is sugar for `[env] CUDA_OXIDE_NO_SHORT_PTR`
+    // (64-bit pointers in every address space, needed by OptiX programs), so
+    // it reaches the backend and the codegen fingerprint like `cubin-archs`.
+    // `true` states the default; either spelling next to the `[env]` key is
+    // a conflict rather than a silent precedence rule.
+    match optional_config_bool(table, "short-pointers", &config_path) {
+        Ok(None) => {}
+        Ok(Some(short)) => {
+            if env.iter().any(|(key, _)| key == NO_SHORT_PTR_ENV) {
+                errors.push(format!(
+                    "cuda-oxide config {} sets both `short-pointers` and `[env] {NO_SHORT_PTR_ENV}`; keep one",
+                    config_path.display()
+                ));
+            } else if !short {
+                env.push((NO_SHORT_PTR_ENV.to_string(), "1".to_string()));
+            }
+        }
+        Err(error) => errors.push(error),
+    }
 
     if !errors.is_empty() {
         return OxideConfigInspection::Invalid { errors, warnings };
@@ -361,6 +418,7 @@ pub(super) fn inspect_oxide_config(workspace_root: &Path) -> OxideConfigInspecti
             backend,
             default_arch,
             extra_rustflags,
+            target_rustflags,
             env,
         },
         warnings,
@@ -448,6 +506,22 @@ fn optional_config_string(
     }
 }
 
+fn optional_config_bool(
+    table: &toml::Table,
+    key: &str,
+    config_path: &Path,
+) -> Result<Option<bool>, String> {
+    match table.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| {
+            format!(
+                "cuda-oxide config {} field `{key}` must be a boolean",
+                config_path.display()
+            )
+        }),
+    }
+}
+
 fn optional_config_string_array(
     table: &toml::Table,
     key: &str,
@@ -507,7 +581,12 @@ fn parse_config_env(
 pub(super) fn example_roots(ctx: &Context) -> Vec<PathBuf> {
     let mut roots = vec![ctx.examples_dir.clone()];
     if ctx.is_workspace {
-        for relative in ["cute-rs-preview/examples", "cute-rs-preview/models"] {
+        for relative in [
+            "models",
+            "examples",
+            "cute-rs-preview/examples",
+            "cute-rs-preview/models",
+        ] {
             let root = ctx.oxide_workspace_root().join(relative);
             if root.is_dir() {
                 roots.push(root);

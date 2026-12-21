@@ -14,7 +14,7 @@ The macro runs at Rust compile time and emits three kinds of output:
 The expanded Rust lets rustc type-check kernel bodies and report errors.
 The JIT specializes ranks from the original source. Support for user-defined
 structs or methods belongs in the JIT; the macro handles the Rust patterns
-used by operation signatures in `_core.rs`.
+used by [Tile IR instructions](../cutile/src/_tileir.rs) and [cuTile helpers](../cutile/src/_core.rs).
 
 ## Linker-registry module discovery
 

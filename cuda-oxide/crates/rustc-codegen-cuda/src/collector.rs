@@ -135,8 +135,8 @@ use rustc_middle::mir::{
 };
 use rustc_middle::mono::{CodegenUnit, MonoItem};
 use rustc_middle::ty::{
-    GenericArgsRef, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypeVisitableExt,
-    TypingEnv,
+    GenericArgKind, GenericArgsRef, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind,
+    TypeVisitableExt, TypingEnv,
 };
 use rustc_span::Span;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -283,21 +283,23 @@ fn is_cute_recognition_stub_identity(
         CuteImplOwner::Tensor | CuteImplOwner::TensorMut | CuteImplOwner::TensorMutTile1D => {
             "tensor"
         }
-        CuteImplOwner::BlockScaledTensor => "block_scaled::tensor",
+        CuteImplOwner::BlockScaledTensor => "utils::blockscaled::tensor",
         CuteImplOwner::BlockScaledThreadRow
         | CuteImplOwner::BlockScaledTile64
-        | CuteImplOwner::LoadedBlockScaledTile64 => "block_scaled::gemv",
-        CuteImplOwner::StaticPersistentTileScheduler | CuteImplOwner::WorkTileInfo => "scheduler",
+        | CuteImplOwner::LoadedBlockScaledTile64 => "utils::blockscaled::gemv",
+        CuteImplOwner::StaticPersistentTileScheduler | CuteImplOwner::WorkTileInfo => {
+            "utils::scheduler"
+        }
         CuteImplOwner::PipelineTmaAsync
         | CuteImplOwner::PipelineState
         | CuteImplOwner::PipelineTmaStore => "pipeline",
-        CuteImplOwner::SharedTensor => "copy::tiled",
-        CuteImplOwner::Mxf4TiledMma => "mma::block_scaled::tiled",
+        CuteImplOwner::SharedTensor => "atom::tiled",
+        CuteImplOwner::Mxf4TiledMma => "nvgpu::warp::block_scaled::tiled",
         CuteImplOwner::Mxf4AccumulatorTile2x8 | CuteImplOwner::Mxf4ScaleTile128 => {
-            "mma::block_scaled::fragments"
+            "nvgpu::warp::block_scaled::fragments"
         }
         CuteImplOwner::Sm120Epilogue128x128 | CuteImplOwner::Sm120EpilogueWarp128x128 => {
-            "epilogue::sm120"
+            "nvgpu::warp::epilogue"
         }
     };
     let Some(rest) = definition_path
@@ -356,7 +358,7 @@ fn is_cute_recognition_stub_identity(
         CuteImplOwner::SharedTensor => method == "from_raw_parts",
         CuteImplOwner::Mxf4TiledMma => matches!(
             method,
-            "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64"
+            "get_slice" | "load_scale_atom_128" | "load_a_128" | "get_b_tile_k64" | "gemm"
         ),
         CuteImplOwner::Mxf4AccumulatorTile2x8 => matches!(method, "zero" | "gemm"),
         CuteImplOwner::Mxf4ScaleTile128 => method == "pairs_at_unchecked",
@@ -364,7 +366,7 @@ fn is_cute_recognition_stub_identity(
             method,
             "from_raw" | "get_slice" | "sync_reusable" | "sync_ready_for_tma" | "tma_half"
         ),
-        CuteImplOwner::Sm120EpilogueWarp128x128 => method == "store_tile",
+        CuteImplOwner::Sm120EpilogueWarp128x128 => matches!(method, "store_tile" | "store_atom"),
         CuteImplOwner::PipelineTmaStore => {
             matches!(
                 method,
@@ -388,8 +390,9 @@ fn is_cute_recognition_stub_identity(
 use oxide_tile_export::TileExportDesc;
 use reserved_oxide_symbols::{
     device_base_name, device_extern_base_name, is_current_device_symbol, is_current_kernel_symbol,
-    is_device_extern_symbol, is_device_symbol, is_kernel_symbol, is_legacy_kernel_symbol,
-    is_ptx_merge_required_marker, is_tile_export_meta_symbol, kernel_base_name,
+    is_device_extern_symbol, is_device_symbol, is_exported_device_symbol, is_kernel_symbol,
+    is_legacy_kernel_symbol, is_ptx_merge_required_marker, is_tile_export_meta_symbol,
+    kernel_base_name,
 };
 
 /// Sanitize a symbol name for use as a PTX identifier.
@@ -727,7 +730,7 @@ fn truncate_path_for_box(fn_path: &str, width: usize) -> String {
 /// We never actually run `std` here: mir-importer rewrites each of these
 /// names to the matching NVIDIA libdevice function (`__nv_tan`, `__nv_sinh`,
 /// ...). This list just tells the guard "these are fine, we handle them."
-/// Keep it in sync with the `std::sys::cmath` matches in float_math.rs.
+/// The same generated shard owns importer dispatch and this exact allow-list.
 ///
 /// A few functions (`sin`, `cos`, `exp`, ...) take a different, allowed route
 /// on this toolchain: the compiler lowers them to a builtin in `core`, so
@@ -736,47 +739,7 @@ fn truncate_path_for_box(fn_path: &str, width: usize) -> String {
 /// case a build ever takes the `std` route too. Only `std::`-prefixed names
 /// belong here; `core`-based shims are already allowed.
 fn is_intrinsic_lowered_cmath_shim(fn_path: &str) -> bool {
-    matches!(
-        fn_path,
-        "std::sys::cmath::sinf"
-            | "std::sys::cmath::sin"
-            | "std::sys::cmath::cosf"
-            | "std::sys::cmath::cos"
-            | "std::sys::cmath::tanf"
-            | "std::sys::cmath::tan"
-            | "std::sys::cmath::asinf"
-            | "std::sys::cmath::asin"
-            | "std::sys::cmath::acosf"
-            | "std::sys::cmath::acos"
-            | "std::sys::cmath::atan2f"
-            | "std::sys::cmath::atan2"
-            | "std::sys::cmath::atanf"
-            | "std::sys::cmath::atan"
-            | "std::sys::cmath::cbrtf"
-            | "std::sys::cmath::cbrt"
-            | "std::sys::cmath::sinhf"
-            | "std::sys::cmath::sinh"
-            | "std::sys::cmath::coshf"
-            | "std::sys::cmath::cosh"
-            | "std::sys::cmath::tanhf"
-            | "std::sys::cmath::tanh"
-            // Inverse hyperbolics: on this nightly (rustc e457a7b0d) only
-            // asinh/acosh are `std::sys::cmath` shims; atanh is still the
-            // pure-Rust `ln_1p` formula and cmath declares no atanh, so its
-            // entries are defensive, for when std makes the same move.
-            | "std::sys::cmath::asinhf"
-            | "std::sys::cmath::asinh"
-            | "std::sys::cmath::acoshf"
-            | "std::sys::cmath::acosh"
-            | "std::sys::cmath::atanhf"
-            | "std::sys::cmath::atanh"
-            | "std::sys::cmath::expm1f"
-            | "std::sys::cmath::expm1"
-            | "std::sys::cmath::log1pf"
-            | "std::sys::cmath::log1p"
-            | "std::sys::cmath::hypotf"
-            | "std::sys::cmath::hypot"
-    )
+    dialect_mir::rust_intrinsics::is_intrinsic_lowered_cmath_shim(fn_path)
 }
 
 /// `std`'s inherent float methods: `std::f32::<impl f32>::atan` and friends.
@@ -795,9 +758,9 @@ fn is_intrinsic_lowered_cmath_shim(fn_path: &str) -> bool {
 ///
 /// Nothing in these wrappers touches the OS or the heap, so collect them like
 /// any other reachable pure function. Every stable method's shim is in
-/// `is_intrinsic_lowered_cmath_shim`; the unstable `gamma`/`erf` family and
-/// `f128` still stop one level deeper, at their shim, with the guard naming
-/// that shim.
+/// `is_intrinsic_lowered_cmath_shim`; `gamma` is also intercepted for f32/f64.
+/// Unsupported methods such as `erf`, and f128 shims, still stop one level
+/// deeper with the guard naming that shim.
 fn is_std_float_inherent_method(fn_path: &str) -> bool {
     ["f16", "f32", "f64", "f128"]
         .iter()
@@ -859,17 +822,25 @@ fn is_ptx_asm_marker_path(fn_path: &str) -> bool {
         || has_arity_suffix(fn_path, "cuda_device::ptx::__ptx_asm_void_")
 }
 
-/// Returns true for the hidden `__unroll_config::<FACTOR>` marker function.
+/// Returns true for the hidden `__unroll_config(factor)` and
+/// `__nounroll_config` marker functions.
 ///
-/// `#[unroll]` / `#[unroll(N)]` on a loop makes the `#[kernel]` or `#[device]`
-/// macro plant a call to this marker at the top of the loop body. The MIR
-/// importer rewrites that call to a `mir.unroll_hint` op (consumed by the
-/// loop-unroll pass) and never emits a real call. So the marker's empty body must
-/// not be collected, or it would show up as a dead `.func` in the generated PTX.
-/// Matches both the re-exported path (`cuda_device::__unroll_config`) and the
-/// full path.
+/// `#[unroll]` / `#[unroll(N)]` / `#[nounroll]` on a loop makes the `#[kernel]`
+/// or `#[device]` macro plant a call to one of these markers at the top of the
+/// loop body. The MIR importer rewrites that call to a `mir.unroll_hint` or
+/// `mir.nounroll_hint` op and never emits a real call. So the marker's empty
+/// body must not be collected, or it would show up as a dead `.func` in the
+/// generated PTX. Matches both the re-exported path
+/// (`cuda_device::__unroll_config`) and the full path, with or without generic
+/// arguments, and nothing else: a user function whose name merely starts with
+/// a marker's name must still be collected.
 fn is_unroll_marker_path(fn_path: &str) -> bool {
-    fn_path.contains("::__unroll_config")
+    let Some(path) = fn_path.strip_prefix("cuda_device::") else {
+        return false;
+    };
+    let name = path.strip_prefix("thread::").unwrap_or(path);
+    let name = name.split_once("::<").map_or(name, |(name, _)| name);
+    matches!(name, "__unroll_config" | "__nounroll_config")
 }
 
 /// Returns true for zero-cost compile-time configuration markers planted by
@@ -888,17 +859,47 @@ fn is_launch_metadata_marker_path(fn_path: &str) -> bool {
             | "cuda_device::thread::__launch_contract_config"
             | "cuda_device::__launch_contract_block_config"
             | "cuda_device::thread::__launch_contract_block_config"
+            | "cuda_device::__launch_contract_requires_step_config"
+            | "cuda_device::thread::__launch_contract_requires_step_config"
+            | "cuda_device::__verify_no_oob_idx_config"
+            | "cuda_device::thread::__verify_no_oob_idx_config"
+            | "cuda_device::__verify_disjoint_writes_config"
+            | "cuda_device::thread::__verify_disjoint_writes_config"
+            | "cuda_device::__verify_writes_all_elems_config"
+            | "cuda_device::thread::__verify_writes_all_elems_config"
+            | "cuda_device::__verify_no_oob_shared_config"
+            | "cuda_device::thread::__verify_no_oob_shared_config"
+            | "cuda_device::__verify_no_data_race_config"
+            | "cuda_device::thread::__verify_no_data_race_config"
+            | "cuda_device::__verify_no_global_race_config"
+            | "cuda_device::thread::__verify_no_global_race_config"
+            | "cuda_device::__verify_uniform_barriers_config"
+            | "cuda_device::thread::__verify_uniform_barriers_config"
+            | "cuda_device::__verify_tmem_lifecycle_config"
+            | "cuda_device::thread::__verify_tmem_lifecycle_config"
             | "cuda_device::__grid_constant_config"
             | "cuda_device::thread::__grid_constant_config"
             | "cuda_device::__unchecked_indexing_config"
             | "cuda_device::thread::__unchecked_indexing_config"
     ) || fn_path.strip_prefix("cuda_device::").is_some_and(|path| {
-        path.starts_with("__launch_bounds_config::<")
-            || path.starts_with("thread::__launch_bounds_config::<")
-            || path.starts_with("__launch_contract_config::<")
+        path.starts_with("__launch_contract_config::<")
             || path.starts_with("thread::__launch_contract_config::<")
             || path.starts_with("__launch_contract_block_config::<")
             || path.starts_with("thread::__launch_contract_block_config::<")
+            || path.starts_with("__launch_contract_requires_step_config::<")
+            || path.starts_with("thread::__launch_contract_requires_step_config::<")
+            || path.starts_with("__verify_no_oob_idx_config::<")
+            || path.starts_with("thread::__verify_no_oob_idx_config::<")
+            || path.starts_with("__verify_disjoint_writes_config::<")
+            || path.starts_with("thread::__verify_disjoint_writes_config::<")
+            || path.starts_with("__verify_writes_all_elems_config::<")
+            || path.starts_with("thread::__verify_writes_all_elems_config::<")
+            || path.starts_with("__verify_no_oob_shared_config::<")
+            || path.starts_with("thread::__verify_no_oob_shared_config::<")
+            || path.starts_with("__verify_no_data_race_config::<")
+            || path.starts_with("thread::__verify_no_data_race_config::<")
+            || path.starts_with("__verify_no_global_race_config::<")
+            || path.starts_with("thread::__verify_no_global_race_config::<")
             || path.starts_with("__grid_constant_config::<")
             || path.starts_with("thread::__grid_constant_config::<")
             || path.starts_with("__unchecked_indexing_config::<")
@@ -1234,6 +1235,7 @@ pub fn collect_device_functions<'tcx>(
         })
     });
 
+    let mut kernel_roots = Vec::new();
     // Find all kernel entry points. `#[tile_export]` metadata functions are
     // host-only (their descriptions were read above) and never device code;
     // the prefix cannot match a kernel, but say so here rather than rely on it.
@@ -1289,9 +1291,37 @@ pub fn collect_device_functions<'tcx>(
                     eprintln!("[collector] Found kernel: {} -> {}", name, export_name);
                 }
 
-                collector.add_root(*instance, true, export_name);
+                let fqdn = collector.fqdn(*instance);
+                let structural_key = structural_instance_key(tcx, *instance);
+                kernel_roots.push(PendingKernelRoot {
+                    base_name,
+                    fqdn,
+                    structural_key,
+                    export_name,
+                    symbol: tcx.symbol_name(*instance).name,
+                    instance: *instance,
+                });
             }
         }
+    }
+
+    // CGU iteration order can change with -C metadata. Seed the worklist in
+    // name order so those changes don't reorder the device module. Sort by
+    // base name, then by the path with its generic arguments: a generic
+    // kernel's export name ends in a type hash, which itself changes with
+    // -C metadata. When display paths tie (for example, local closures in a
+    // generic helper only print their span), break ties with a structural
+    // key that walks parent substitutions without crate metadata hashes.
+    kernel_roots.sort_unstable_by(|a, b| {
+        (&a.base_name, &a.fqdn, &a.structural_key, a.symbol).cmp(&(
+            &b.base_name,
+            &b.fqdn,
+            &b.structural_key,
+            b.symbol,
+        ))
+    });
+    for root in kernel_roots {
+        collector.add_root(root.instance, true, root.export_name);
     }
 
     let has_kernels = !collector.worklist.is_empty();
@@ -1318,6 +1348,10 @@ pub fn collect_device_functions<'tcx>(
                 {
                     continue;
                 }
+                found = true;
+                if collector.is_seen(*instance) {
+                    continue;
+                }
                 let name = collector.fqdn(*instance);
                 let export_name = collector.compute_export_name(&name, *instance);
                 if verbose {
@@ -1327,7 +1361,6 @@ pub fn collect_device_functions<'tcx>(
                     );
                 }
                 collector.add_root(*instance, false, export_name);
-                found = true;
             }
         }
         if !found {
@@ -1341,46 +1374,70 @@ pub fn collect_device_functions<'tcx>(
         }
     }
 
-    // Find standalone device function roots (Phase 2: device functions without kernels).
-    // Only scan when there are NO kernels — when kernels exist, device functions are
-    // already collected transitively via the call graph walk. Tile export
-    // implementations were rooted above and are skipped here so their export
-    // names are not computed twice.
-    if !has_kernels {
-        for cgu in cgus {
-            for (item, _data) in cgu.items() {
-                if let MonoItem::Fn(instance) = item
-                    // Host-only metadata, never device code (see the kernel scan).
-                    && !is_tile_export_meta_symbol(&tcx.def_path_str(instance.def_id()))
-                    && is_device_function(tcx, instance.def_id())
-                    && is_fully_monomorphized(tcx, *instance)
-                    && !collector.is_seen(*instance)
-                {
-                    let raw_name = tcx.def_path_str(instance.def_id());
+    // Find standalone and explicitly exported device function roots (Phase 2).
+    // When kernels exist, ordinary `#[device]` helpers are collected transitively
+    // via the call-graph walk, while `#[device(export)]` and
+    // `#[device(export_name = "...")]` functions (`is_exported_device_symbol`)
+    // remain roots so external callers (C++ interop, dynamic parallelism,
+    // function tables, or OptiX callable programs) can resolve them as
+    // `.visible .func` definitions alongside kernels. Tile export implementations
+    // were rooted above and are skipped here so their export names are not
+    // computed twice.
+    let mut device_roots = Vec::new();
+    for cgu in cgus {
+        for (item, _data) in cgu.items() {
+            if let MonoItem::Fn(instance) = item
+                // Host-only metadata, never device code (see the kernel scan).
+                && !is_tile_export_meta_symbol(&tcx.def_path_str(instance.def_id()))
+                && is_device_function(tcx, instance.def_id())
+                && is_fully_monomorphized(tcx, *instance)
+                && !collector.is_seen(*instance)
+            {
+                let raw_name = tcx.def_path_str(instance.def_id());
 
-                    // Skip closures inside device functions
-                    if raw_name.contains("{closure") || raw_name.contains("::closure") {
-                        continue;
-                    }
-
-                    // Use FQDN so the export name matches what the MIR translator
-                    // sees via `CrateDef::name()` on the call side. The lowering
-                    // layer converts `::` to `__` on both sides.
-                    let name = collector.fqdn(*instance);
-                    let export_name = collector.compute_export_name(&name, *instance);
-
-                    if verbose {
-                        eprintln!(
-                            "[collector] Found standalone device function: {} -> {}",
-                            name, export_name
-                        );
-                    }
-
-                    // Add as a non-kernel root — produces .func (not .entry) in PTX
-                    collector.add_root(*instance, false, export_name);
+                // Skip closures inside device functions
+                if raw_name.contains("{closure") || raw_name.contains("::closure") {
+                    continue;
                 }
+                if has_kernels && !is_exported_device_symbol(&raw_name) {
+                    continue;
+                }
+
+                // Use FQDN so the export name matches what the MIR translator
+                // sees via `CrateDef::name()` on the call side. The lowering
+                // layer converts `::` to `__` on both sides.
+                let name = collector.fqdn(*instance);
+                let structural_key = structural_instance_key(tcx, *instance);
+                device_roots.push(PendingDeviceRoot {
+                    name,
+                    structural_key,
+                    symbol: tcx.symbol_name(*instance).name,
+                    instance: *instance,
+                });
             }
         }
+    }
+
+    // As for kernels, CGU order must not decide the device module's order.
+    // It must not decide export names either: `compute_export_name` gives a
+    // name already taken the mangled symbol instead, so name the roots only
+    // after sorting them. One item can appear in several CGUs.
+    device_roots.sort_unstable_by(|a, b| {
+        (&a.name, &a.structural_key, a.symbol).cmp(&(&b.name, &b.structural_key, b.symbol))
+    });
+    device_roots.dedup_by(|a, b| a.symbol == b.symbol);
+    for root in device_roots {
+        let export_name = collector.compute_export_name(&root.name, root.instance);
+
+        if verbose {
+            eprintln!(
+                "[collector] Found standalone device function: {} -> {}",
+                root.name, export_name
+            );
+        }
+
+        // Add as a non-kernel root — produces .func (not .entry) in PTX
+        collector.add_root(root.instance, false, export_name);
     }
 
     // Process the worklist to collect all reachable functions
@@ -1388,6 +1445,181 @@ pub fn collect_device_functions<'tcx>(
     result.requires_ptx_bundle_merge = requires_ptx_bundle_merge;
     result.tile_exports = tile_exports;
     result
+}
+
+/// Staged kernel entry point collected across codegen units before deterministic sorting.
+struct PendingKernelRoot<'tcx> {
+    /// Unmangled kernel base identifier after stripping the reserved kernel prefix.
+    base_name: String,
+    /// Full display path including concrete generic arguments.
+    fqdn: String,
+    /// Crate-hash-free structural key that distinguishes equal display paths.
+    structural_key: String,
+    /// Final PTX `.entry` symbol name (`<base>` or `<base>_TID_<hex>`).
+    export_name: String,
+    /// Mangled Rust symbol name used for deduplication and last-resort ordering.
+    symbol: &'tcx str,
+    /// Monomorphized kernel instance to seed into the collector worklist.
+    instance: Instance<'tcx>,
+}
+
+/// Staged standalone or `#[device(export)]` function root collected before naming.
+struct PendingDeviceRoot<'tcx> {
+    /// Full display path passed to [`DeviceCollector::compute_export_name`].
+    name: String,
+    /// Crate-hash-free structural key that distinguishes equal display paths.
+    structural_key: String,
+    /// Mangled Rust symbol name used to deduplicate appearances across CGUs.
+    symbol: &'tcx str,
+    /// Monomorphized device function instance to seed into the collector worklist.
+    instance: Instance<'tcx>,
+}
+
+/// Canonical, `-C metadata`-independent sort key for a monomorphized instance.
+///
+/// Display paths (`def_path_str_with_args`) print local closures using only
+/// their source span (`{closure@file:line:col}`), omitting the enclosing
+/// generic function's substitutions, while mangled symbols embed crate
+/// metadata hashes (`StableCrateId`). Walking the disambiguated `DefPath` and
+/// every generic argument (including closure parent substitutions) breaks
+/// display-path ties without leaking `-C metadata` into root ordering.
+fn structural_instance_key<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> String {
+    let mut out = String::new();
+    write_structural_def_id(tcx, instance.def_id(), &mut out);
+    write_structural_args(tcx, instance.args, &mut out);
+    out
+}
+
+/// Append a crate-hash-free disambiguated definition path for `def_id`.
+fn write_structural_def_id(tcx: TyCtxt<'_>, def_id: DefId, out: &mut String) {
+    use std::fmt::Write;
+    if def_id.krate == LOCAL_CRATE {
+        out.push_str("local");
+    } else {
+        let _ = write!(out, "ext:{}", tcx.crate_name(def_id.krate));
+    }
+    for seg in &tcx.def_path(def_id).data {
+        let _ = write!(out, "::{:?}#{}", seg.data, seg.disambiguator);
+    }
+}
+
+/// Append structural representations of every generic argument in `args`.
+fn write_structural_args<'tcx>(tcx: TyCtxt<'tcx>, args: GenericArgsRef<'tcx>, out: &mut String) {
+    out.push('[');
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match arg.kind() {
+            GenericArgKind::Lifetime(_) => out.push_str("lt"),
+            GenericArgKind::Type(ty) => write_structural_ty(tcx, ty, out),
+            GenericArgKind::Const(ct) => {
+                let rendered = rustc_middle::ty::print::with_resolve_crate_name!(
+                    rustc_middle::ty::print::with_no_trimmed_paths!(format!("{ct}"))
+                );
+                out.push_str("const(");
+                out.push_str(&rendered);
+                out.push(')');
+            }
+        }
+    }
+    out.push(']');
+}
+
+/// Append a crate-hash-free structural representation of `ty`, recursing into
+/// closure/coroutine parent substitutions that rustc's display printer omits.
+fn write_structural_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, out: &mut String) {
+    use std::fmt::Write;
+    match ty.kind() {
+        TyKind::Bool
+        | TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::Str
+        | TyKind::Never => {
+            let _ = write!(out, "{ty:?}");
+        }
+        TyKind::Adt(adt_def, args) => {
+            out.push_str("adt(");
+            write_structural_def_id(tcx, adt_def.did(), out);
+            write_structural_args(tcx, args, out);
+            out.push(')');
+        }
+        TyKind::Closure(def_id, args)
+        | TyKind::CoroutineClosure(def_id, args)
+        | TyKind::Coroutine(def_id, args) => {
+            out.push_str("callable(");
+            write_structural_def_id(tcx, *def_id, out);
+            write_structural_args(tcx, args, out);
+            out.push(')');
+        }
+        TyKind::FnDef(def_id, args) => {
+            out.push_str("fndef(");
+            write_structural_def_id(tcx, *def_id, out);
+            write_structural_args(tcx, args.skip_binder(), out);
+            out.push(')');
+        }
+        TyKind::Tuple(tys) => {
+            out.push_str("tup(");
+            for (idx, elem) in tys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_structural_ty(tcx, elem, out);
+            }
+            out.push(')');
+        }
+        TyKind::Array(elem, len) => {
+            let rendered_len = rustc_middle::ty::print::with_resolve_crate_name!(
+                rustc_middle::ty::print::with_no_trimmed_paths!(format!("{len}"))
+            );
+            out.push_str("arr(");
+            write_structural_ty(tcx, *elem, out);
+            out.push(';');
+            out.push_str(&rendered_len);
+            out.push(')');
+        }
+        TyKind::Slice(elem) => {
+            out.push_str("slice(");
+            write_structural_ty(tcx, *elem, out);
+            out.push(')');
+        }
+        TyKind::RawPtr(inner, mutbl) => {
+            let _ = write!(out, "ptr({mutbl:?},");
+            write_structural_ty(tcx, *inner, out);
+            out.push(')');
+        }
+        TyKind::Ref(_, inner, mutbl) => {
+            let _ = write!(out, "ref({mutbl:?},");
+            write_structural_ty(tcx, *inner, out);
+            out.push(')');
+        }
+        TyKind::FnPtr(sig_tys, hdr) => {
+            let sig = sig_tys.skip_binder();
+            let _ = write!(out, "fnptr({hdr:?},(");
+            for (idx, input) in sig.inputs().iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_structural_ty(tcx, *input, out);
+            }
+            out.push_str(")->");
+            write_structural_ty(tcx, sig.output(), out);
+            out.push(')');
+        }
+        TyKind::Foreign(def_id) => {
+            out.push_str("extern(");
+            write_structural_def_id(tcx, *def_id, out);
+            out.push(')');
+        }
+        _ => {
+            let rendered = rustc_middle::ty::print::with_resolve_crate_name!(
+                rustc_middle::ty::print::with_no_trimmed_paths!(format!("{ty}"))
+            );
+            out.push_str(&rendered);
+        }
+    }
 }
 
 /// Worklist-based collector for device-reachable functions.
@@ -2421,7 +2653,7 @@ impl<'tcx> DeviceCollector<'tcx> {
         // implementations (e.g. `libm::math::generic::sqrt::sqrt_round`) would
         // both be wasted work and trip importer gaps. Skip the whole crate; any
         // libm function we don't yet intercept will surface as a missing symbol,
-        // signalling that `from_libm_path` needs another entry.
+        // signalling that the libdevice math shard needs another row.
         if name_str == "libm" {
             return CollectDecision::SkipIntentional;
         }
@@ -2494,6 +2726,13 @@ impl<'tcx> DeviceCollector<'tcx> {
 
         // Filter out problematic modules (intentional skip, not an error)
         let path = self.tcx.def_path_str(def_id);
+
+        // `tcgen05_smem_descriptor` has a real body for host code and constant
+        // evaluation. mir-importer replaces every device call to it with the
+        // descriptor operation, so the body never enters device codegen.
+        if path == "cuda_device::tcgen05::tcgen05_smem_descriptor" {
+            return CollectDecision::SkipIntentional;
+        }
 
         // Skip formatting and panic machinery (uses FnPtr types we can't translate)
         if path.contains("::fmt::") || path.contains("::panicking::") {
@@ -3204,13 +3443,240 @@ mod tests {
     use super::{
         CuteImplOwner, device_runtime_checks_target, is_cute_recognition_stub_identity,
         is_host_cpu_arch_def_path, is_kernel_entry_def_path, is_spin_loop_expansion,
-        is_std_float_inherent_method, truncate_path_for_box, unsupported_codegen_protocol_root,
+        is_std_float_inherent_method, is_unroll_marker_path, truncate_path_for_box,
+        unsupported_codegen_protocol_root,
     };
     use reserved_oxide_symbols::{
-        DEVICE_PREFIX, KERNEL_PREFIX, LEGACY_DEVICE_PREFIX, LEGACY_KERNEL_PREFIX,
-        PTX_MERGE_REQUIRED_PREFIX, is_ptx_merge_required_marker, ptx_merge_required_marker,
+        DEVICE_EXPORT_PREFIX, DEVICE_PREFIX, KERNEL_PREFIX, LEGACY_DEVICE_PREFIX,
+        LEGACY_KERNEL_PREFIX, PTX_MERGE_REQUIRED_PREFIX, is_ptx_merge_required_marker,
+        ptx_merge_required_marker,
     };
     use rustc_middle::mir::BasicBlock;
+
+    /// The collected functions of an in-memory crate, compiled under each of
+    /// `metadatas` with `extra_args`, as `(export name, generic arguments)`.
+    /// Collection stops before host code generation, so no output files are written.
+    fn collected_with_args(
+        source: &str,
+        metadatas: [&str; 2],
+        extra_args: &[&str],
+    ) -> [Vec<(String, String)>; 2] {
+        use rustc_driver::{Callbacks, Compilation};
+        use rustc_interface::interface::{Compiler, Config};
+        use rustc_session::config::Input;
+
+        /// In-memory `rustc_driver` callback that records collected device functions.
+        struct Collect(String, Vec<(String, String)>);
+
+        impl Callbacks for Collect {
+            /// Supply `roots.rs` directly from memory instead of touching disk.
+            fn config(&mut self, config: &mut Config) {
+                config.input = Input::Str {
+                    name: rustc_span::FileName::Custom("roots.rs".into()),
+                    input: std::mem::take(&mut self.0),
+                };
+            }
+
+            /// Partition mono items, run [`super::collect_device_functions`], and stop.
+            fn after_analysis<'tcx>(
+                &mut self,
+                _: &Compiler,
+                tcx: rustc_middle::ty::TyCtxt<'tcx>,
+            ) -> Compilation {
+                let cgus = tcx.collect_and_partition_mono_items(()).codegen_units;
+                let result = super::collect_device_functions(tcx, cgus, false);
+                self.1 = result
+                    .functions
+                    .into_iter()
+                    .map(|f| (f.export_name, format!("{:?}", f.instance.args)))
+                    .collect();
+                Compilation::Stop
+            }
+        }
+
+        metadatas.map(|metadata| {
+            let mut collect = Collect(source.to_string(), Vec::new());
+            let mut args = vec![
+                "rustc".to_string(),
+                "--crate-type=lib".to_string(),
+                "--crate-name=roots".to_string(),
+                format!("-Cmetadata={metadata}"),
+            ];
+            args.extend(extra_args.iter().map(|s| (*s).to_string()));
+            args.push("roots.rs".to_string());
+            rustc_driver::run_compiler(&args, &mut collect);
+            collect.1
+        })
+    }
+
+    /// The collected functions of an in-memory crate, compiled once per
+    /// `-C metadata` value (`"a"` and `"b"`), as `(export name, generic arguments)`.
+    fn collected(source: &str) -> [Vec<(String, String)>; 2] {
+        collected_with_args(source, ["a", "b"], &[])
+    }
+
+    /// Export names of the roots of a crate of empty `pub fn`s, one per
+    /// `(prefix, name)`, compiled once per `-C metadata` value.
+    fn collected_roots(functions: &[(&str, &str)]) -> [Vec<String>; 2] {
+        let source = functions
+            .iter()
+            .map(|(prefix, name)| format!("pub fn {prefix}{name}() {{}}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        collected(&source).map(|roots| roots.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// Changing crate metadata can reorder rustc's mono items. Both compilations
+    /// must visit the same kernel roots in PTX export order.
+    #[test]
+    fn kernel_roots_follow_export_order() {
+        let kernels = ["delta", "alpha", "gamma", "beta"].map(|name| (KERNEL_PREFIX, name));
+        assert_eq!(
+            collected_roots(&kernels),
+            [["alpha", "beta", "delta", "gamma"]; 2]
+        );
+    }
+
+    /// A generic kernel's export name ends in a type hash that changes with
+    /// crate metadata, so its instances are ordered by their generic
+    /// arguments instead: the same order under both metadata values.
+    #[test]
+    fn generic_kernel_roots_follow_argument_order() {
+        let source = format!(
+            "pub fn {KERNEL_PREFIX}scale<T>() {{}}\n\
+             pub fn instances() {{ {} }}",
+            ["u8", "i64", "u32", "i16", "f32", "u16"]
+                .map(|ty| format!("{KERNEL_PREFIX}scale::<{ty}>();"))
+                .join(" ")
+        );
+        let [a, b] = collected(&source).map(|roots| {
+            roots
+                .into_iter()
+                .map(|(name, args)| {
+                    assert!(name.starts_with("scale_TID_"), "{name}");
+                    args
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(a, ["[f32]", "[i16]", "[i64]", "[u16]", "[u32]", "[u8]"]);
+        assert_eq!(a, b);
+    }
+
+    /// `#[device(export)]` functions are roots beside kernels, ordered by name
+    /// after them. Ordinary `#[device]` functions are not roots when the crate
+    /// has kernels: nothing calls this one, so it is not collected at all.
+    #[test]
+    fn exported_device_roots_follow_name_order() {
+        let functions = [
+            (DEVICE_EXPORT_PREFIX, "zeta"),
+            (KERNEL_PREFIX, "delta"),
+            (DEVICE_EXPORT_PREFIX, "eta"),
+            (DEVICE_PREFIX, "unused"),
+            (KERNEL_PREFIX, "alpha"),
+            (DEVICE_EXPORT_PREFIX, "epsilon"),
+            (DEVICE_EXPORT_PREFIX, "theta"),
+        ];
+        let export = |name| format!("roots::{DEVICE_EXPORT_PREFIX}{name}");
+        let expected = vec![
+            "alpha".to_string(),
+            "delta".to_string(),
+            export("epsilon"),
+            export("eta"),
+            export("theta"),
+            export("zeta"),
+        ];
+        assert_eq!(collected_roots(&functions), [expected.clone(), expected]);
+    }
+
+    /// A crate without kernels roots every `#[device]` function, in name order.
+    #[test]
+    fn standalone_device_roots_follow_name_order() {
+        let functions =
+            ["delta", "alpha", "gamma", "beta", "eta", "epsilon"].map(|name| (DEVICE_PREFIX, name));
+        let mut expected = functions.map(|(prefix, name)| format!("roots::{prefix}{name}"));
+        expected.sort();
+        let expected = expected.to_vec();
+        assert_eq!(collected_roots(&functions), [expected.clone(), expected]);
+    }
+
+    /// Closures instantiated at the same source span inside a generic helper
+    /// share an identical display FQDN, and their v0 mangled back-reference
+    /// order flips across `-C metadata=0` vs `-C metadata=2`. Structural
+    /// instance ordering inspects closure parent substitutions so both
+    /// metadata values collect the roots in the same order.
+    #[test]
+    fn closure_generic_kernel_roots_ignore_metadata() {
+        let source = format!(
+            "pub struct A;\n\
+             pub struct B;\n\
+             pub fn {KERNEL_PREFIX}run<F: Fn() -> usize>(f: F) -> usize {{ f() }}\n\
+             pub fn instantiate<T>() -> usize {{ {KERNEL_PREFIX}run(|| core::mem::size_of::<T>()) }}\n\
+             pub fn instances() -> usize {{ instantiate::<(A, B, A)>() + instantiate::<(A, B, B)>() }}"
+        );
+        for extra in [
+            &[][..],
+            &["-Zunstable-options", "-Csymbol-mangling-version=legacy"][..],
+        ] {
+            let [m0, m2] = collected_with_args(&source, ["0", "2"], extra).map(|roots| {
+                roots
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with("run_TID_"))
+                    .map(|(_, args)| {
+                        if args.contains("(A, B, A)") {
+                            "(A, B, A)"
+                        } else if args.contains("(A, B, B)") {
+                            "(A, B, B)"
+                        } else {
+                            panic!("unexpected closure args: {args}");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(m0, ["(A, B, A)", "(A, B, B)"], "extra_args={extra:?}");
+            assert_eq!(m0, m2, "extra_args={extra:?}");
+        }
+    }
+
+    /// Under multiple codegen units (`-Ccodegen-units=4`), inline standalone
+    /// `#[device]` roots duplicated across callers in separate modules are
+    /// deduplicated and ordered independent of metadata.
+    #[test]
+    fn multi_cgu_device_roots_deduplicate_in_name_order() {
+        let source = ["delta", "alpha", "gamma", "beta"]
+            .map(|name| format!("#[inline] pub fn {DEVICE_PREFIX}{name}() {{}}"))
+            .join("\n")
+            + &format!(
+                "\npub mod m1 {{ pub fn c1() {{ super::{DEVICE_PREFIX}delta(); super::{DEVICE_PREFIX}alpha(); super::{DEVICE_PREFIX}gamma(); super::{DEVICE_PREFIX}beta(); }} }}\
+                 \npub mod m2 {{ pub fn c2() {{ super::{DEVICE_PREFIX}beta(); super::{DEVICE_PREFIX}gamma(); super::{DEVICE_PREFIX}alpha(); super::{DEVICE_PREFIX}delta(); }} }}"
+            );
+        let [a, b] = collected_with_args(&source, ["a", "b"], &["-Ccodegen-units=4"])
+            .map(|roots| roots.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+        let expected: Vec<String> = ["alpha", "beta", "delta", "gamma"]
+            .map(|name| format!("roots::{DEVICE_PREFIX}{name}"))
+            .into();
+        assert_eq!(a, expected);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn special_math_cmath_shims_are_an_exact_allowlist() {
+        for path in ["std::sys::cmath::tgammaf", "std::sys::cmath::tgamma"] {
+            assert!(super::is_intrinsic_lowered_cmath_shim(path), "{path}");
+        }
+        for path in [
+            "user::std::sys::cmath::tgamma",
+            "std::sys::cmath::tgammaf128",
+            "std::sys::cmath::lgamma_r",
+            "std::sys::cmath::frexp",
+            "std::sys::cmath::erf",
+            "std::io::stdio::_print",
+        ] {
+            assert!(!super::is_intrinsic_lowered_cmath_shim(path), "{path}");
+        }
+        assert!(super::is_intrinsic_lowered_cmath_shim(
+            "std::sys::cmath::hypot"
+        ));
+    }
 
     #[test]
     fn std_float_wrappers_are_collected_not_forbidden() {
@@ -3273,6 +3739,29 @@ mod tests {
         assert!(is_spin_loop_expansion("::core_arch::x86::sse2::_mm_pause"));
         assert!(!is_spin_loop_expansion("::core_arch::x86::rdtsc::rdtsc"));
         assert!(!is_spin_loop_expansion("::hint::spin_loop"));
+    }
+
+    #[test]
+    fn unroll_markers_match_only_cuda_device_marker_names() {
+        for path in [
+            "cuda_device::__unroll_config",
+            "cuda_device::thread::__unroll_config",
+            "cuda_device::thread::__unroll_config::<0>",
+            "cuda_device::__nounroll_config",
+            "cuda_device::thread::__nounroll_config",
+        ] {
+            assert!(is_unroll_marker_path(path), "{path}");
+        }
+        for path in [
+            "cuda_device::thread::__nounroll_config_helper",
+            "cuda_device::__unroll_configure::<4>",
+            "my_kernels::__nounroll_config",
+            "my_kernels::cuda_device::__unroll_config",
+            "my_kernels::cuda_device::__unroll_config::<4>",
+            "cuda_device::thread::inner::__nounroll_config",
+        ] {
+            assert!(!is_unroll_marker_path(path), "{path}");
+        }
     }
 
     #[test]
@@ -3373,37 +3862,37 @@ mod tests {
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::block_scaled::__compiler::block_scaled_load_k64",
+            "::utils::blockscaled::__compiler::block_scaled_load_k64",
             None,
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::block_scaled::tensor::{impl#17}::from_slices",
+            "::utils::blockscaled::tensor::{impl#17}::from_slices",
             Some(CuteImplOwner::BlockScaledTensor),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::block_scaled::gemv::{impl#19}::k_tile",
+            "::utils::blockscaled::gemv::{impl#19}::k_tile",
             Some(CuteImplOwner::BlockScaledThreadRow),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::block_scaled::gemv::{impl#21}::dot_accumulate",
+            "::utils::blockscaled::gemv::{impl#21}::dot_accumulate",
             Some(CuteImplOwner::LoadedBlockScaledTile64),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::scheduler::__compiler::scheduler_current_tile",
+            "::utils::scheduler::__compiler::scheduler_current_tile",
             None,
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::scheduler::{impl#4}::has_work",
+            "::utils::scheduler::{impl#4}::has_work",
             Some(CuteImplOwner::StaticPersistentTileScheduler),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::scheduler::{impl#2}::tile_idx",
+            "::utils::scheduler::{impl#2}::tile_idx",
             Some(CuteImplOwner::WorkTileInfo),
         ));
         assert!(is_cute_recognition_stub_identity(
@@ -3431,60 +3920,76 @@ mod tests {
         );
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::copy::tiled::__compiler::shared_tensor_overlay",
+            "::atom::tiled::__compiler::shared_tensor_overlay",
             None,
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::copy::tiled::{impl#3}::from_raw_parts",
+            "::atom::tiled::{impl#3}::from_raw_parts",
             Some(CuteImplOwner::SharedTensor),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::mma::block_scaled::__compiler::tiled_gemm",
+            "::nvgpu::warp::block_scaled::__compiler::tiled_gemm",
             None,
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::mma::block_scaled::tiled::{impl#7}::load_a_128",
+            "::nvgpu::warp::block_scaled::tiled::{impl#7}::load_a_128",
             Some(CuteImplOwner::Mxf4TiledMma),
         ));
+        assert!(
+            is_cute_recognition_stub_identity(
+                "cute_rs",
+                "::nvgpu::warp::block_scaled::tiled::{impl#7}::gemm",
+                Some(CuteImplOwner::Mxf4TiledMma),
+            ),
+            "the rejected wrapper-only Mxf4TiledMma::gemm stub must not be body-translated"
+        );
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::mma::block_scaled::fragments::{impl#4}::zero",
+            "::nvgpu::warp::block_scaled::fragments::{impl#4}::zero",
             Some(CuteImplOwner::Mxf4AccumulatorTile2x8),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::mma::block_scaled::fragments::{impl#5}::pairs_at_unchecked",
+            "::nvgpu::warp::block_scaled::fragments::{impl#5}::pairs_at_unchecked",
             Some(CuteImplOwner::Mxf4ScaleTile128),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::epilogue::sm120::__compiler::epilogue_sync_ready_for_tma",
+            "::nvgpu::warp::epilogue::__compiler::epilogue_sync_ready_for_tma",
             None,
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::epilogue::sm120::{impl#2}::tma_half",
+            "::nvgpu::warp::epilogue::{impl#2}::tma_half",
             Some(CuteImplOwner::Sm120Epilogue128x128),
         ));
         assert!(is_cute_recognition_stub_identity(
             "cute_rs",
-            "::epilogue::sm120::{impl#9}::store_tile",
+            "::nvgpu::warp::epilogue::{impl#9}::store_tile",
             Some(CuteImplOwner::Sm120EpilogueWarp128x128),
         ));
+        assert!(
+            is_cute_recognition_stub_identity(
+                "cute_rs",
+                "::nvgpu::warp::epilogue::{impl#3}::store_atom",
+                Some(CuteImplOwner::Sm120EpilogueWarp128x128),
+            ),
+            "the rejected wrapper-only store_atom stub must not be body-translated"
+        );
         // Free functions with host-panicking bodies are recognized through the
         // importer registry at their defining paths.
         for path in [
-            "::copy::vector::load_tile",
-            "::copy::vector::assume",
-            "::copy::cooperative::copy_g2s",
-            "::copy::tma::copy_tma_2d",
-            "::copy::tma::copy_tma_s2g_2d",
-            "::mma::load_matrix_a",
-            "::sm100::__compiler::sm100_tiled_mma",
-            "::attention::sm100::__compiler::tma_load",
+            "::atom::vector::load_tile",
+            "::atom::vector::assume",
+            "::atom::cooperative::copy_g2s",
+            "::nvgpu::cpasync::copy_tma_2d",
+            "::nvgpu::cpasync::copy_tma_s2g_2d",
+            "::nvgpu::warp::load_matrix_a",
+            "::nvgpu::tcgen05::__compiler::sm100_tiled_mma",
+            "::nvgpu::tcgen05::__compiler::tma_load",
         ] {
             assert!(
                 is_cute_recognition_stub_identity("cute_rs", path, None),
@@ -3518,12 +4023,9 @@ mod tests {
             "::pipeline::{impl#4}::producer_tail",
             Some(CuteImplOwner::PipelineTmaStore),
         ));
-        // The SM100 store pipeline shares the item name but lives in
-        // cute_rs::sm100::pipeline; its methods are ordinary Rust over the
-        // sm100 hooks, so the owner table must not claim them.
         assert!(!is_cute_recognition_stub_identity(
             "cute_rs",
-            "::sm100::pipeline::{impl#4}::producer_tail",
+            "::nvgpu::tcgen05::pipeline::{impl#4}::producer_tail",
             Some(CuteImplOwner::PipelineTmaStore),
         ));
 
@@ -3540,12 +4042,12 @@ mod tests {
         ));
         assert!(!is_cute_recognition_stub_identity(
             "cute_rs",
-            "::block_scaled::gemv::{impl#21}::value_pair",
+            "::utils::blockscaled::gemv::{impl#21}::value_pair",
             Some(CuteImplOwner::LoadedBlockScaledTile64),
         ));
         assert!(!is_cute_recognition_stub_identity(
             "cute_rs",
-            "::scheduler::{impl#4}::for_worker",
+            "::utils::scheduler::{impl#4}::for_worker",
             Some(CuteImplOwner::StaticPersistentTileScheduler),
         ));
         assert!(!is_cute_recognition_stub_identity(
@@ -3555,13 +4057,8 @@ mod tests {
         ));
         assert!(!is_cute_recognition_stub_identity(
             "cute_rs",
-            "::mma::block_scaled::tiled::{impl#7}::load_b_pair",
+            "::nvgpu::warp::block_scaled::tiled::{impl#7}::load_b_pair",
             Some(CuteImplOwner::Mxf4TiledMma),
-        ));
-        assert!(!is_cute_recognition_stub_identity(
-            "cute_rs",
-            "::epilogue::sm120::{impl#3}::store_atom",
-            Some(CuteImplOwner::Sm120EpilogueWarp128x128),
         ));
         assert!(!is_cute_recognition_stub_identity(
             "other",
@@ -3574,31 +4071,31 @@ mod tests {
     fn cute_nested_impl_owners_reject_old_and_near_miss_paths() {
         for (module, owner, method) in [
             (
-                "block_scaled::tensor",
+                "utils::blockscaled::tensor",
                 CuteImplOwner::BlockScaledTensor,
                 "from_slices",
             ),
             (
-                "block_scaled::gemv",
+                "utils::blockscaled::gemv",
                 CuteImplOwner::BlockScaledThreadRow,
                 "k_tile",
             ),
             (
-                "mma::block_scaled::tiled",
+                "nvgpu::warp::block_scaled::tiled",
                 CuteImplOwner::Mxf4TiledMma,
                 "load_a_128",
             ),
             (
-                "mma::block_scaled::fragments",
+                "nvgpu::warp::block_scaled::fragments",
                 CuteImplOwner::Mxf4AccumulatorTile2x8,
                 "zero",
             ),
             (
-                "epilogue::sm120",
+                "nvgpu::warp::epilogue",
                 CuteImplOwner::Sm120EpilogueWarp128x128,
                 "store_tile",
             ),
-            ("copy::tiled", CuteImplOwner::SharedTensor, "from_raw_parts"),
+            ("atom::tiled", CuteImplOwner::SharedTensor, "from_raw_parts"),
         ] {
             assert!(is_cute_recognition_stub_identity(
                 "cute_rs",
@@ -3730,5 +4227,36 @@ mod tests {
             let ascii = "a".repeat(count);
             assert_eq!(truncate_path_for_box(&ascii, 48).chars().count(), 48);
         }
+    }
+}
+
+#[cfg(test)]
+mod exported_device_tests {
+    use super::unsupported_codegen_protocol_root;
+    use reserved_oxide_symbols::{
+        device_base_name, device_export_symbol, device_symbol, is_exported_device_symbol,
+    };
+
+    #[test]
+    fn exported_device_functions_use_explicit_marker_not_name_prefixes() {
+        let exported = format!("my_crate::shaders::{}", device_export_symbol("shade"));
+        let custom = format!(
+            "my_crate::shaders::{}",
+            device_export_symbol("__direct_callable__shade")
+        );
+        let unexported_optix_name = format!(
+            "my_crate::shaders::{}",
+            device_symbol("__direct_callable__shade")
+        );
+
+        assert!(is_exported_device_symbol(&exported));
+        assert!(is_exported_device_symbol(&custom));
+        assert!(!is_exported_device_symbol(&format!("{exported}::closure")));
+        assert!(!is_exported_device_symbol(&unexported_optix_name));
+        assert_eq!(device_base_name(&exported), Some("shade"));
+        assert_eq!(device_base_name(&custom), Some("__direct_callable__shade"));
+        assert!(!unsupported_codegen_protocol_root(&device_export_symbol(
+            "shade"
+        )));
     }
 }

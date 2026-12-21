@@ -7,7 +7,7 @@ use crate::model::{
     OverlayFile, OverlayIntrinsic, OverlayShardFile, RegisterMmaAccumulator, Tcgen05Operation,
     TmaOperation,
 };
-use crate::util::sha256_bytes;
+use crate::util::{canonical_text_bytes, sha256_bytes};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -95,7 +95,7 @@ pub(super) fn read_overlay(
         }
         previous = Some(shard_name.as_str());
 
-        let relative = Path::new("intrinsics").join(shard_name);
+        let relative = format!("intrinsics/{shard_name}");
         let path = repo_root.join(&relative);
         let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let mut shard: OverlayShardFile =
@@ -113,7 +113,7 @@ pub(super) fn read_overlay(
         let sparse_mma_f8f6f4_admission = shard.sparse_mma_f8f6f4_f32.take();
         let sparse_mma_f8f6f4_f16_admission = shard.sparse_mma_f8f6f4_f16.take();
         let sparse_mma_fp8_f32_admission = shard.sparse_mma_fp8_f32.take();
-        let sparse_mma_ampere_float_admission = shard.sparse_mma_ordered_ampere_float.take();
+        let sparse_mma_ampere_float_admission = shard.sparse_mma_ampere_float.take();
         let prmt_admission = shard.prmt.take();
         let packed_conversion_fp8_admission = shard.packed_conversion_fp8.take();
         let packed_conversion_fp8_bf16x2_admission = shard.packed_conversion_fp8_bf16x2.take();
@@ -239,9 +239,9 @@ pub(super) fn read_overlay(
         if let Some(admission) = sparse_mma_ampere_float_admission {
             ensure!(
                 shard.family == "sparse_mma" && shard.intrinsics.is_empty(),
-                "compact ordered Ampere floating sparse MMA admission must be the only content of a sparse_mma shard"
+                "compact Ampere floating sparse MMA admission must be the only content of a sparse_mma shard"
             );
-            shard.intrinsics = expand_sparse_mma_ordered_ampere_float_admission(&admission)?;
+            shard.intrinsics = expand_sparse_mma_ampere_float_admission(&admission)?;
         }
         if let Some(admission) = prmt_admission {
             ensure!(
@@ -399,13 +399,7 @@ pub(super) fn read_overlay(
             );
         }
 
-        append_overlay_hash_input(
-            &mut hash_input,
-            relative
-                .to_str()
-                .context("overlay shard path is not valid UTF-8")?,
-            &bytes,
-        );
+        append_overlay_hash_input(&mut hash_input, &relative, &bytes);
         overlay.intrinsics.extend(shard.intrinsics);
     }
 
@@ -438,9 +432,9 @@ pub(super) fn validate_overlay_shard_schema_with_max(
         SPARSE_MMA_F8F6F4_F16_SHARD_SCHEMA
     );
     ensure!(
-        shard.sparse_mma_ordered_ampere_float.is_none()
+        shard.sparse_mma_ampere_float.is_none()
             || shard.schema >= SPARSE_MMA_AMPERE_FLOAT_SHARD_SCHEMA,
-        "compact ordered Ampere floating sparse MMA admission requires overlay shard schema {}",
+        "compact Ampere floating sparse MMA admission requires overlay shard schema {}",
         SPARSE_MMA_AMPERE_FLOAT_SHARD_SCHEMA
     );
     ensure!(
@@ -710,10 +704,11 @@ pub(super) fn validate_overlay_shard_path(path: &str) -> Result<()> {
 }
 
 pub(super) fn append_overlay_hash_input(output: &mut Vec<u8>, path: &str, contents: &[u8]) {
+    let contents = canonical_text_bytes(contents);
     output.extend_from_slice(&(path.len() as u64).to_le_bytes());
     output.extend_from_slice(path.as_bytes());
     output.extend_from_slice(&(contents.len() as u64).to_le_bytes());
-    output.extend_from_slice(contents);
+    output.extend_from_slice(&contents);
 }
 
 pub(super) fn shares_tma_2d_g2s_symbol(record: &OverlayIntrinsic, symbol: &str) -> bool {

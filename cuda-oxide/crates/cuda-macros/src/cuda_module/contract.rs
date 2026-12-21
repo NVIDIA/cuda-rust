@@ -10,7 +10,7 @@ use crate::common::{attr_path_ends_with, internal_ident};
 use crate::cuda_module::model::{
     CudaModuleKernel, CudaModuleParam, CudaModuleParamMarshal, ScalarIntClass,
 };
-use crate::launch_attrs::{ClusterArgs, ConstU32Expr, LaunchBoundsArgs};
+use crate::launch_attrs::{ClusterArgs, ConstU32Expr, LaunchBoundsArgs, single_launch_bounds_attr};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
@@ -294,6 +294,23 @@ pub(super) fn cuda_module_cooperative(attrs: &[syn::Attribute]) -> syn::Result<b
     Ok(false)
 }
 
+pub(super) fn cuda_module_programmatic_dependent_launch(
+    attrs: &[syn::Attribute],
+) -> syn::Result<bool> {
+    for attr in attrs {
+        if attr_path_ends_with(attr, "programmatic_dependent_launch") {
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "programmatic_dependent_launch takes no arguments: use a bare #[programmatic_dependent_launch]",
+                ));
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn cuda_module_launch_contract(
     attrs: &[syn::Attribute],
     _fn_name: &Ident,
@@ -315,12 +332,21 @@ pub(super) fn cuda_module_launch_contract(
     };
     let args = attr.parse_args::<LaunchContractArgs>()?;
 
-    if let Some(param) = params.iter().find(|param| param.mutable_slice) {
-        return Err(syn::Error::new(
-            param.name.span(),
-            "contracted kernels cannot take `&mut [T]`; use `DisjointSlice<T, IndexSpace>` so the launch domain and per-thread write ownership are explicit",
+    let verify_attrs: Vec<_> = attrs
+        .iter()
+        .filter(|a| attr_path_ends_with(a, "verify"))
+        .collect();
+    if verify_attrs.len() > 1 {
+        return Err(syn::Error::new_spanned(
+            verify_attrs[1],
+            "a kernel may have only one #[verify(...)] attribute",
         ));
     }
+    let parsed_verify = match verify_attrs.first() {
+        Some(v_attr) => Some(v_attr.parse_args::<crate::verify::VerifyArgs>()?),
+        None => None,
+    };
+    crate::verify::validate_mutable_slice_verify_coverage(parsed_verify.as_ref(), params)?;
     if let Some(block) = args.exact_block {
         validate_dimensions_for_domain(block, args.domain, "block", attr.span())?;
     }
@@ -601,6 +627,17 @@ fn validate_requires_operand(expr: &Expr, params: &[CudaModuleParam]) -> syn::Re
             "nested comparisons are not supported in requires: each relation is exactly one \
                  comparison; split it into multiple comma-separated relations instead",
         )),
+        Expr::Binary(binary) if matches!(binary.op, syn::BinOp::Div(_) | syn::BinOp::Rem(_)) => {
+            let op = &binary.op;
+            Err(syn::Error::new_spanned(
+                binary,
+                format!(
+                    "operator `{}` is intentionally excluded from requires (to avoid integer-truncation traps, `/ 0` mismatches, and solver limits); rewrite divisibility or scaled bounds with `*` (for example `k == 4 * kpack` or `input.len() >= 2 * n`); {}",
+                    quote! { #op },
+                    requires_grammar_help(params)
+                ),
+            ))
+        }
         Expr::Binary(binary) => {
             let op = &binary.op;
             Err(syn::Error::new_spanned(
@@ -677,9 +714,11 @@ fn render_requires_expr(expr: &Expr) -> String {
 pub(super) fn generate_requires_checks(
     kernel: &CudaModuleKernel,
     access: RequiresLenAccess,
+    prepared_ident: &Ident,
 ) -> Option<TokenStream2> {
     let contract = kernel.launch_contract.as_ref()?;
-    if contract.requires.is_empty() {
+    let has_coverage = contract.domain == 1 && !kernel.writes_all_elems_params.is_empty();
+    if contract.requires.is_empty() && !has_coverage {
         return None;
     }
     let kernel_name = kernel.fn_name.to_string();
@@ -710,7 +749,46 @@ pub(super) fn generate_requires_checks(
             }
         }
     });
-    Some(quote! { #(#checks)* })
+    let coverage_checks = has_coverage
+        .then(|| {
+            kernel.writes_all_elems_params.iter().map(|param_ident| {
+                let len_expr = match access {
+                    RequiresLenAccess::SyncBuffer => quote! { (#param_ident.len() as u64) },
+                    RequiresLenAccess::AsyncRef => {
+                        quote! { (::cuda_host::KernelSliceArg::len(#param_ident) as u64) }
+                    }
+                    RequiresLenAccess::OwnedValue => {
+                        quote! { (::cuda_host::KernelSliceArg::len(&#param_ident) as u64) }
+                    }
+                };
+                let relation_text =
+                    format!("{param_ident}.len() <= grid.x * block.x (writes_all_elems)");
+                quote! {
+                    {
+                        let #lhs_binding: u64 = #len_expr;
+                        let __cuda_oxide_raw_cfg = #prepared_ident.__raw_config();
+                        let #rhs_binding: u64 = (__cuda_oxide_raw_cfg.grid_dim.0 as u64)
+                            .saturating_mul(__cuda_oxide_raw_cfg.block_dim.0 as u64);
+                        if !(#lhs_binding <= #rhs_binding) {
+                            return ::core::result::Result::Err(
+                                ::cuda_core::LaunchContractError::SizeRequirementViolated {
+                                    kernel: #kernel_name,
+                                    relation: #relation_text,
+                                    lhs: #lhs_binding,
+                                    rhs: #rhs_binding,
+                                },
+                            );
+                        }
+                    }
+                }
+            })
+        })
+        .into_iter()
+        .flatten();
+    Some(quote! {
+        #(#checks)*
+        #(#coverage_checks)*
+    })
 }
 
 /// Transliterates one validated side of a `requires` comparison into a `u64`
@@ -776,25 +854,20 @@ fn requires_operand_tokens(
     }
 }
 
+/// Parsed `#[launch_bounds]` maximum thread limit retained for generating a
+/// `#[cuda_module]` host launch contract.
 #[derive(Clone)]
 struct ContractLaunchBounds {
+    /// Maximum threads per block expression copied into the host contract.
     max_threads: ConstU32Expr,
 }
 
+/// Parse the single `#[launch_bounds]` attribute on a `#[cuda_module]` kernel,
+/// rejecting duplicate `launch_bounds` attributes.
 fn cuda_module_launch_bounds(
     attrs: &[syn::Attribute],
 ) -> syn::Result<Option<ContractLaunchBounds>> {
-    let matching: Vec<_> = attrs
-        .iter()
-        .filter(|attr| attr_path_ends_with(attr, "launch_bounds"))
-        .collect();
-    if matching.len() > 1 {
-        return Err(syn::Error::new_spanned(
-            matching[1],
-            "a kernel may have only one launch_bounds attribute",
-        ));
-    }
-    let Some(attr) = matching.first() else {
+    let Some(attr) = single_launch_bounds_attr(attrs)? else {
         return Ok(None);
     };
     let args = attr.parse_args::<LaunchBoundsArgs>()?;

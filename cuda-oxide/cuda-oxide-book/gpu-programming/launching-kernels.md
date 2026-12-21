@@ -53,7 +53,7 @@ PreparedLaunch<K>  -> safe launch of exactly K
 GPU execution can still overlap the host until you synchronize.
 
 ```rust
-use cuda_core::simt::LaunchConfig;
+use cuda_core::LaunchConfig;
 use cuda_core::{CudaContext, DeviceBuffer};
 use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
 
@@ -110,6 +110,8 @@ The generated method maps kernel parameters to host values:
 | `&mut [T]`         | `&mut DeviceBuffer<T>` | Pointer + length |
 | `DisjointSlice<T>` | `&mut DeviceBuffer<T>` | Pointer + length |
 | scalar/raw pointer | Same value             | Value directly   |
+
+Plain `&mut [T]` kernel parameters require `#[verify(no_oob_idx(...), disjoint_writes(...))]` (preview); unverified kernels take `DisjointSlice<T>` instead (see [The Safety Model](../gpu-safety/the-safety-model.md)).
 
 ### Return value
 
@@ -410,25 +412,11 @@ unsafe {
 }
 ```
 
-### Current limitations
+### Where policy expressions apply
 
-Policy expressions are currently supported first for:
-
-* `#[launch_bounds(...)]`
-* partial loop `#[unroll(...)]`
-
-Generic constant expressions require Rust's `generic_const_exprs` feature:
-
-```rust
-#![feature(generic_const_exprs)]
-#![allow(incomplete_features)]
-```
-
-The following values currently remain literal rather than policy-derived:
-
-* `launch_contract` fields
-* cluster dimensions
-* dynamic shared-memory sizes
+Policy expressions can be used in `#[launch_bounds(...)]` and partial loop
+`#[unroll(...)]`. `launch_contract` fields, cluster dimensions, and dynamic
+shared-memory sizes take literal values.
 
 A policy-derived maximum launch bound can still be combined with a host launch
 contract. The contract and the policy maximum are checked separately for each
@@ -532,7 +520,7 @@ explains why this can differ from the normal LLVM-to-PTX path.
 `LaunchConfig` specifies the grid shape:
 
 ```rust
-use cuda_core::simt::LaunchConfig;
+use cuda_core::LaunchConfig;
 
 let config = LaunchConfig {
     grid_dim: (num_blocks, 1, 1),
@@ -592,8 +580,8 @@ instead of enqueuing immediately. No stream is specified at launch time -- the
 scheduling policy chooses one when the operation is executed:
 
 ```rust
-use cuda_async::simt::device_context::init_device_contexts;
-use cuda_async::simt::device_operation::DeviceOperation;
+use cuda_async::device_context::init_device_contexts;
+use cuda_async::device_operation::DeviceOperation;
 
 init_device_contexts(0, 1)?;
 let module = kernels::load_async(0)?;

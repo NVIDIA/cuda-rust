@@ -131,6 +131,21 @@ sudo apt install clang-21   # or libclang-common-21-dev
 
 `cargo oxide doctor` verifies this up front.
 
+## Install Lean 4 (optional, for `#[verify(...)]` kernels)
+
+Kernels that use compile-time formal verification (`#[verify(...)]`, such as the
+`safe_*` examples) invoke Lean 4 (`lake` and `lean`) against
+`cuda-oxide/oxide-proofs-preview/`, which pins `leanprover/lean4:v4.33.1`. Both
+`nix develop` and the Dev Container preinstall it; on a manual host setup,
+install [Elan](https://github.com/leanprover/elan):
+
+```bash
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+  | sh -s -- -y --default-toolchain leanprover/lean4:v4.33.1
+export PATH="$HOME/.elan/bin:$PATH"
+lake --version
+```
+
 ## Build the workspace
 
 The SIMT workspace lives under `cuda-oxide/`. It contains the user-facing
@@ -298,3 +313,9 @@ CUDA driver version mismatch
 : The backend is built on first use. If the build fails, check that
   `rust-src` and `rustc-dev` are installed and that the active toolchain
   matches `rust-toolchain.toml`.
+
+`could not locate 'lake' on PATH or at ~/.elan/bin/lake`
+: Compiling a `#[verify(...)]` kernel requires Lean 4. Enter `nix develop` /
+  the Dev Container, or install Elan with
+  `--default-toolchain leanprover/lean4:v4.33.1` and add `~/.elan/bin` to
+  `PATH`.

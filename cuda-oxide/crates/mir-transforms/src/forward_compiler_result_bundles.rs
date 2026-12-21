@@ -13,21 +13,22 @@
 //! the original SSA results.  For wide operations this can become a large
 //! insertvalue/store/GEP/load web and materially change register allocation.
 //!
-//! This pass is deliberately narrower than aggregate SROA.  It considers only
-//! importer-marked `mir.compiler_result_bundle` constructors and rewrites only
-//! after proving the complete boundary:
+//! This module provides two fail-closed aggregate-forwarding entry points, both
+//! deliberately narrower than general aggregate SROA:
 //!
-//! * the construct tree contains every result of exactly one producer, in order;
-//! * the outer bundle has one non-volatile store to one local alloca;
-//! * the alloca has no other stores, copies, escapes, or unknown pointer users;
-//! * every read is a non-volatile load through constant projections, or through
-//!   one terminal array projection whose unsigned runtime index is proven to be
-//!   `value % C` or guarded by an exact `assert(index < C)` with a small constant
-//!   candidate set;
-//! * the producer/store dominate every rewritten load.
+//! 1. [`forward_compiler_result_bundles`] (`require_marker = true`): considers
+//!    only importer-marked `mir.compiler_result_bundle` constructors whose
+//!    construct tree captures every result of one producer in order, with reads
+//!    through constant projections or a proven bounded terminal array index.
+//! 2. [`forward_constant_projected_aggregates`] (`require_marker = false`):
+//!    collapses same-block element-populated local arrays, forwards single-store
+//!    aggregate copy chains, and forwards unmarked `MirConstruct*` aggregates
+//!    (such as `TmemFragment` and `RegisterTile`) whose reads are all constant
+//!    field/element projections dominated by the single store.
 //!
-//! Any failed proof leaves the IR untouched.  Ordinary Rust aggregates are
-//! never candidates because only the importer can attach the marker.
+//! Both entry points require a single non-volatile store to a local alloca with
+//! no other writes, escapes, or unknown pointer users, and prove dominance for
+//! every rewritten load. Any failed proof leaves the IR untouched.
 
 use dialect_mir::{
     attributes::{COMPILER_RESULT_BUNDLE_ATTR_KEY, CompilerResultBundleAttr},
@@ -40,7 +41,10 @@ use dialect_mir::{
 };
 use pliron::{
     basic_block::BasicBlock,
-    builtin::types::{IntegerType, Signedness},
+    builtin::{
+        ops::ModuleOp,
+        types::{IntegerType, Signedness},
+    },
     context::{Context, Ptr},
     graph::{ControlFlowGraph, dominance::DomInfo},
     irbuild::{
@@ -57,15 +61,21 @@ use pliron::{
 };
 use rustc_hash::FxHashSet;
 
+/// Proven bounded runtime array index for a terminal bundle projection.
 #[derive(Clone, Copy)]
 enum BoundedIndex {
+    /// Remainder-bounded index (`value % C`) already guaranteed in range.
     Direct(Value),
+    /// Guarded index proven `< bound` by a dominating `mir.assert`.
     Asserted { index: Value, bound: Value },
 }
 
+/// SSA replacement chosen for one dominated aggregate load.
 #[derive(Clone, Copy)]
 enum LoadReplacement {
+    /// Direct leaf scalar or sub-aggregate operand from the construct tree.
     Direct(Value),
+    /// Bounded runtime extraction from an array constructor value.
     BoundedArrayElement {
         array: Value,
         index: BoundedIndex,
@@ -73,16 +83,20 @@ enum LoadReplacement {
     },
 }
 
+/// Pairing of an original `MirLoadOp` with its proven SSA replacement.
 #[derive(Clone, Copy)]
 struct LoadForwarding {
     load: Ptr<Operation>,
     replacement: LoadReplacement,
 }
+
+/// Complete validated rewrite plan for one single-store local aggregate slot.
 struct ForwardingPlan {
     store: Ptr<Operation>,
     bundle_nodes: Vec<Ptr<Operation>>,
     projection_nodes: Vec<Ptr<Operation>>,
     loads: Vec<LoadForwarding>,
+    leaves: Vec<Value>,
     producer_block: Ptr<BasicBlock>,
     store_block: Ptr<BasicBlock>,
 }
@@ -94,22 +108,41 @@ pub fn forward_compiler_result_bundles(
     analyses: &mut AnalysisManager,
     verbose: bool,
 ) -> Result<usize> {
-    let mut operations = Vec::new();
-    collect_ops(ctx, module, &mut operations);
+    forward_bundles_inner(module, ctx, analyses, verbose, true)
+}
 
-    let mut plans = Vec::new();
-    for operation in operations {
-        let Some(plan) = analyze_marked_bundle(ctx, operation) else {
-            continue;
-        };
-        if domination_is_proven(module, ctx, analyses, &plan)? {
-            plans.push(plan);
-        }
+/// Forward single-store `MirConstruct*` aggregates whose reads are all constant
+/// field/element projections dominated by the store (such as `TmemFragment` and `RegisterTile`).
+pub fn forward_constant_projected_aggregates(
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    analyses: &mut AnalysisManager,
+    verbose: bool,
+) -> Result<usize> {
+    forward_bundles_inner(module, ctx, analyses, verbose, false)
+}
+
+/// Partition `module` into per-function scopes (falling back to `module` itself
+/// for standalone function or region roots) and forward each scope to a fixed point.
+fn forward_bundles_inner(
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    analyses: &mut AnalysisManager,
+    verbose: bool,
+    require_marker: bool,
+) -> Result<usize> {
+    let mut scopes = if Operation::get_op::<ModuleOp>(module, ctx).is_some() {
+        crate::unroll::collect_functions(module, ctx)
+    } else {
+        Vec::new()
+    };
+    if scopes.is_empty() {
+        scopes.push(module);
     }
 
     let mut forwarded_loads = 0;
-    for plan in plans {
-        forwarded_loads += rewrite_plan(ctx, plan);
+    for scope in scopes {
+        forwarded_loads += forward_in_scope(scope, module, ctx, analyses, require_marker)?;
     }
 
     if forwarded_loads > 0 && verbose {
@@ -118,6 +151,384 @@ pub fn forward_compiler_result_bundles(
         );
     }
     Ok(forwarded_loads)
+}
+
+/// Forward eligible aggregates inside `scope` until no further rewrite applies.
+///
+/// Every non-empty round strictly reduces the number of `MirStoreOp`s in `scope`:
+/// array collapse replaces at least two stores with one, copy forwarding erases
+/// one store, and each rewritten plan erases its single store. Dominance stays
+/// cached on `module` because none of those rewrites alter the control-flow graph.
+fn forward_in_scope(
+    scope: Ptr<Operation>,
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    analyses: &mut AnalysisManager,
+    require_marker: bool,
+) -> Result<usize> {
+    let mut forwarded_loads = 0;
+    loop {
+        let collapsed = if require_marker {
+            0
+        } else {
+            collapse_element_populated_array_allocas(scope, ctx)
+        };
+        let copied = if require_marker {
+            0
+        } else {
+            forward_single_store_aggregate_copies(scope, module, ctx, analyses)?
+        };
+        let mut operations = Vec::new();
+        collect_ops(ctx, scope, &mut operations);
+
+        let mut plans = Vec::new();
+        for operation in operations {
+            let Some(plan) = analyze_marked_bundle(ctx, operation, require_marker) else {
+                continue;
+            };
+            if domination_is_proven(module, ctx, analyses, &plan)? {
+                plans.push(plan);
+                if !require_marker {
+                    break;
+                }
+            }
+        }
+        if plans.is_empty() && copied == 0 && collapsed == 0 {
+            break;
+        }
+        for plan in plans {
+            forwarded_loads += rewrite_plan(ctx, plan);
+        }
+    }
+    Ok(forwarded_loads)
+}
+
+/// Collect every `MirAllocaOp` nested under `root` in region/block order.
+fn collect_allocas(ctx: &Context, root: Ptr<Operation>, output: &mut Vec<Ptr<Operation>>) {
+    if Operation::get_op::<MirAllocaOp>(root, ctx).is_some() {
+        output.push(root);
+    }
+    let regions: Vec<_> = root.deref(ctx).regions().collect();
+    for region in regions {
+        let blocks: Vec<_> = region.deref(ctx).iter(ctx).collect();
+        for block in blocks {
+            let children: Vec<_> = block.deref(ctx).iter(ctx).collect();
+            for child in children {
+                collect_allocas(ctx, child, output);
+            }
+        }
+    }
+}
+
+/// Collapse an array `MirAllocaOp` populated by a same-block sequence of constant-index
+/// element stores (optionally preceded by a whole-array `MirConstructArrayOp` store, as in
+/// `let mut values = [first; N]; values[1] = ...;`) into a single `MirStoreOp` of one
+/// `MirConstructArrayOp` when all writes occur in the same block before any read.
+fn collapse_element_populated_array_allocas(scope: Ptr<Operation>, ctx: &mut Context) -> usize {
+    let mut operations = Vec::new();
+    collect_allocas(ctx, scope, &mut operations);
+    let mut collapsed = 0;
+
+    for operation in operations {
+        let root_pointer = operation.deref(ctx).get_result(0);
+        let ptr_ty = root_pointer.get_type(ctx);
+        let Some(pointee_ty) = ptr_ty
+            .deref(ctx)
+            .downcast_ref::<dialect_mir::types::MirPtrType>()
+            .map(|p| p.pointee)
+        else {
+            continue;
+        };
+        let Some(array_len) = pointee_ty
+            .deref(ctx)
+            .downcast_ref::<MirArrayType>()
+            .map(|a| a.size() as usize)
+        else {
+            continue;
+        };
+        if array_len == 0 || array_len > 128 {
+            continue;
+        }
+
+        let mut write_stores: FxHashSet<Ptr<Operation>> = FxHashSet::default();
+        let mut write_projs: Vec<Ptr<Operation>> = Vec::new();
+        let mut init_constructs: Vec<Ptr<Operation>> = Vec::new();
+        let mut read_anchors: Vec<Ptr<Operation>> = Vec::new();
+        let mut write_block: Option<Ptr<BasicBlock>> = None;
+        let mut valid = true;
+
+        for use_ref in root_pointer.uses(ctx) {
+            let user = use_ref.user_op();
+            if use_ref.find_index(ctx) != 0 {
+                valid = false;
+                break;
+            }
+            if let Some(store) = Operation::get_op::<MirStoreOp>(user, ctx) {
+                if store.is_volatile(ctx) {
+                    valid = false;
+                    break;
+                }
+                let val = user.deref(ctx).get_operand(1);
+                let Some(def_op) = val.defining_op() else {
+                    valid = false;
+                    break;
+                };
+                if Operation::get_op::<MirConstructArrayOp>(def_op, ctx).is_none()
+                    || def_op.deref(ctx).get_num_operands() != array_len
+                {
+                    valid = false;
+                    break;
+                }
+                let Some(bb) = user.deref(ctx).get_parent_block() else {
+                    valid = false;
+                    break;
+                };
+                if write_block.is_some_and(|wb| wb != bb) {
+                    valid = false;
+                    break;
+                }
+                write_block = Some(bb);
+                write_stores.insert(user);
+                init_constructs.push(def_op);
+            } else if Operation::get_op::<MirArrayElementAddrOp>(user, ctx).is_some() {
+                let idx_val = user.deref(ctx).get_operand(1);
+                let proj_res = user.deref(ctx).get_result(0);
+                if let Some(const_idx) = integer_constant_usize(ctx, idx_val)
+                    && const_idx < array_len
+                    && proj_res.num_uses(ctx) == 1
+                {
+                    let u = proj_res.uses(ctx).into_iter().next().unwrap();
+                    let u_op = u.user_op();
+                    if u.find_index(ctx) == 0
+                        && let Some(store) = Operation::get_op::<MirStoreOp>(u_op, ctx)
+                        && !store.is_volatile(ctx)
+                    {
+                        let Some(bb) = u_op.deref(ctx).get_parent_block() else {
+                            valid = false;
+                            break;
+                        };
+                        if user.deref(ctx).get_parent_block() != Some(bb)
+                            || write_block.is_some_and(|wb| wb != bb)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        write_block = Some(bb);
+                        write_stores.insert(u_op);
+                        write_projs.push(user);
+                        continue;
+                    }
+                }
+                read_anchors.push(user);
+            } else if Operation::get_op::<MirLoadOp>(user, ctx).is_some() {
+                read_anchors.push(user);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+
+        if !valid || write_stores.len() < 2 {
+            continue;
+        }
+        let Some(wb) = write_block else {
+            continue;
+        };
+
+        let mut elements: Vec<Option<Value>> = vec![None; array_len];
+        let mut ordered_write_stores: Vec<Ptr<Operation>> = Vec::with_capacity(write_stores.len());
+        let mut last_write_op: Option<Ptr<Operation>> = None;
+        let mut order_ok = true;
+        for op in wb.deref(ctx).iter(ctx) {
+            if read_anchors.contains(&op) && ordered_write_stores.len() < write_stores.len() {
+                order_ok = false;
+                break;
+            }
+            if write_stores.contains(&op) {
+                ordered_write_stores.push(op);
+                last_write_op = Some(op);
+                let addr = op.deref(ctx).get_operand(0);
+                let val = op.deref(ctx).get_operand(1);
+                if addr == root_pointer {
+                    let construct_op = val.defining_op().unwrap();
+                    for (slot, elem) in elements.iter_mut().enumerate().take(array_len) {
+                        *elem = Some(construct_op.deref(ctx).get_operand(slot));
+                    }
+                } else {
+                    let proj_op = addr.defining_op().unwrap();
+                    let idx_val = proj_op.deref(ctx).get_operand(1);
+                    let idx = integer_constant_usize(ctx, idx_val).unwrap();
+                    elements[idx] = Some(val);
+                }
+            }
+        }
+        if !order_ok
+            || ordered_write_stores.len() != write_stores.len()
+            || elements.iter().any(Option::is_none)
+        {
+            continue;
+        }
+        let Some(anchor) = last_write_op else {
+            continue;
+        };
+        let loc = anchor.deref(ctx).loc().clone();
+        let operands: Vec<Value> = elements.into_iter().map(Option::unwrap).collect();
+        let new_construct = Operation::new(
+            ctx,
+            MirConstructArrayOp::get_concrete_op_info(),
+            vec![pointee_ty],
+            operands,
+            vec![],
+            0,
+        );
+        new_construct.deref_mut(ctx).set_loc(loc.clone());
+        new_construct.insert_before(ctx, anchor);
+        let new_arr_val = new_construct.deref(ctx).get_result(0);
+        let new_store = Operation::new(
+            ctx,
+            MirStoreOp::get_concrete_op_info(),
+            vec![],
+            vec![root_pointer, new_arr_val],
+            vec![],
+            0,
+        );
+        new_store.deref_mut(ctx).set_loc(loc);
+        new_store.insert_before(ctx, anchor);
+
+        let mut rewriter = IRRewriter::<Recorder>::default();
+        for store_op in ordered_write_stores {
+            rewriter.erase_operation(ctx, store_op);
+        }
+        for proj_op in write_projs {
+            if proj_op.deref(ctx).get_result(0).num_uses(ctx) == 0 {
+                rewriter.erase_operation(ctx, proj_op);
+            }
+        }
+        for init_op in init_constructs {
+            if init_op.deref(ctx).get_result(0).num_uses(ctx) == 0 {
+                rewriter.erase_operation(ctx, init_op);
+            }
+        }
+        collapsed += 1;
+    }
+
+    collapsed
+}
+
+/// Forward whole-aggregate `MirAllocaOp` slots that have a single non-volatile `MirStoreOp`
+/// and only non-volatile `MirLoadOp` readers dominated by that store (collapsing inlined return
+/// copy chains `_tmp1 -> _tmp2 -> dst` that `mem2reg` skips on struct/array types).
+fn forward_single_store_aggregate_copies(
+    scope: Ptr<Operation>,
+    module: Ptr<Operation>,
+    ctx: &mut Context,
+    analyses: &mut AnalysisManager,
+) -> Result<usize> {
+    let mut operations = Vec::new();
+    collect_allocas(ctx, scope, &mut operations);
+    let mut forwarded = 0;
+
+    for operation in operations {
+        let root_pointer = operation.deref(ctx).get_result(0);
+        let mut store_op: Option<Ptr<Operation>> = None;
+        let mut load_ops: Vec<Ptr<Operation>> = Vec::new();
+        let mut valid = true;
+
+        for use_ref in root_pointer.uses(ctx) {
+            let user = use_ref.user_op();
+            let idx = use_ref.find_index(ctx);
+            if idx != 0 {
+                valid = false;
+                break;
+            }
+            if let Some(store) = Operation::get_op::<MirStoreOp>(user, ctx) {
+                if store.is_volatile(ctx) || store_op.is_some() {
+                    valid = false;
+                    break;
+                }
+                store_op = Some(user);
+            } else if let Some(load) = Operation::get_op::<MirLoadOp>(user, ctx) {
+                if load.is_volatile(ctx) {
+                    valid = false;
+                    break;
+                }
+                load_ops.push(user);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid || load_ops.is_empty() {
+            continue;
+        }
+        let Some(store_op) = store_op else {
+            continue;
+        };
+        let stored_value = store_op.deref(ctx).get_operand(1);
+        let Some(store_block) = store_op.deref(ctx).get_parent_block() else {
+            continue;
+        };
+        let Some(region) = store_block.deref(ctx).get_parent_region() else {
+            continue;
+        };
+        let mut dom_info = analyses.get_analysis_mut::<DomInfo>(module, ctx)?;
+        let dom = dom_info.get_dom_tree(ctx, region);
+
+        if let Some(val_op) = stored_value.defining_op() {
+            let Some(val_block) = val_op.deref(ctx).get_parent_block() else {
+                continue;
+            };
+            if val_block.deref(ctx).get_parent_region() != Some(region) {
+                continue;
+            }
+            if val_block == store_block {
+                if !operation_precedes(ctx, val_op, store_op) {
+                    continue;
+                }
+            } else if !dom.dominates(&val_block, &store_block) {
+                continue;
+            }
+        }
+
+        let mut all_dominated = true;
+        for &load_op in &load_ops {
+            if load_op.deref(ctx).get_result(0).get_type(ctx) != stored_value.get_type(ctx) {
+                all_dominated = false;
+                break;
+            }
+            let Some(load_block) = load_op.deref(ctx).get_parent_block() else {
+                all_dominated = false;
+                break;
+            };
+            if load_block.deref(ctx).get_parent_region() != Some(region) {
+                all_dominated = false;
+                break;
+            }
+            if load_block == store_block {
+                if !operation_precedes(ctx, store_op, load_op) {
+                    all_dominated = false;
+                    break;
+                }
+            } else if !dom.dominates(&store_block, &load_block) {
+                all_dominated = false;
+                break;
+            }
+        }
+        if !all_dominated {
+            continue;
+        }
+
+        let mut rewriter = IRRewriter::<Recorder>::default();
+        for load_op in load_ops {
+            let old_res = load_op.deref(ctx).get_result(0);
+            old_res.replace_all_uses_with(ctx, &stored_value);
+            rewriter.erase_operation(ctx, load_op);
+            forwarded += 1;
+        }
+        rewriter.erase_operation(ctx, store_op);
+    }
+
+    Ok(forwarded)
 }
 
 fn collect_ops(ctx: &Context, root: Ptr<Operation>, output: &mut Vec<Ptr<Operation>>) {
@@ -134,11 +545,21 @@ fn collect_ops(ctx: &Context, root: Ptr<Operation>, output: &mut Vec<Ptr<Operati
     }
 }
 
-fn analyze_marked_bundle(ctx: &Context, outer: Ptr<Operation>) -> Option<ForwardingPlan> {
+fn analyze_marked_bundle(
+    ctx: &Context,
+    outer: Ptr<Operation>,
+    require_marker: bool,
+) -> Option<ForwardingPlan> {
+    if !is_construct_op(ctx, outer) {
+        return None;
+    }
     let key = COMPILER_RESULT_BUNDLE_ATTR_KEY.try_into().ok()?;
-    let outer_ref = outer.deref(ctx);
-    let marker = outer_ref.attributes.get::<CompilerResultBundleAttr>(&key)?;
-    if !marker.0 || !is_construct_op(ctx, outer) {
+    let is_marked = outer
+        .deref(ctx)
+        .attributes
+        .get::<CompilerResultBundleAttr>(&key)
+        .is_some_and(|marker| marker.0);
+    if require_marker && !is_marked {
         return None;
     }
 
@@ -160,25 +581,32 @@ fn analyze_marked_bundle(ctx: &Context, outer: Ptr<Operation>) -> Option<Forward
     let mut bundle_nodes = Vec::new();
     let mut leaves = Vec::new();
     flatten_construct_tree(ctx, outer_value, &mut bundle_nodes, &mut leaves)?;
-    let first_leaf = *leaves.first()?;
-    let producer = first_leaf.defining_op()?;
-    if producer.deref(ctx).get_num_results() != leaves.len() || leaves.len() <= 1 {
+    if leaves.is_empty() {
         return None;
     }
-    for (index, leaf) in leaves.iter().enumerate() {
-        if *leaf != producer.deref(ctx).get_result(index)
-            || leaf.defining_op() != Some(producer)
-            || leaf.num_uses(ctx) != 1
-        {
+    let store_block = store_op.deref(ctx).get_parent_block()?;
+    let producer_block = if is_marked {
+        let first_leaf = *leaves.first()?;
+        let producer = first_leaf.defining_op()?;
+        if producer.deref(ctx).get_num_results() != leaves.len() || leaves.len() <= 1 {
             return None;
         }
-    }
-
-    let producer_block = producer.deref(ctx).get_parent_block()?;
-    let store_block = store_op.deref(ctx).get_parent_block()?;
-    if producer_block != store_block || !operation_precedes(ctx, producer, store_op) {
-        return None;
-    }
+        for (index, leaf) in leaves.iter().enumerate() {
+            if *leaf != producer.deref(ctx).get_result(index)
+                || leaf.defining_op() != Some(producer)
+                || leaf.num_uses(ctx) != 1
+            {
+                return None;
+            }
+        }
+        let pb = producer.deref(ctx).get_parent_block()?;
+        if pb != store_block || !operation_precedes(ctx, producer, store_op) {
+            return None;
+        }
+        pb
+    } else {
+        store_block
+    };
     if bundle_nodes.iter().any(|node| {
         node.deref(ctx).get_parent_block() != Some(store_block)
             || !operation_precedes(ctx, *node, store_op)
@@ -215,12 +643,20 @@ fn analyze_marked_bundle(ctx: &Context, outer: Ptr<Operation>) -> Option<Forward
     if loads.is_empty() {
         return None;
     }
+    if !is_marked
+        && loads
+            .iter()
+            .any(|l| matches!(l.replacement, LoadReplacement::BoundedArrayElement { .. }))
+    {
+        return None;
+    }
 
     Some(ForwardingPlan {
         store: store_op,
         bundle_nodes,
         projection_nodes,
         loads,
+        leaves,
         producer_block,
         store_block,
     })
@@ -512,6 +948,23 @@ fn domination_is_proven(
 
     let mut dom_info = analyses.get_analysis_mut::<DomInfo>(module, ctx)?;
     let dom = dom_info.get_dom_tree(ctx, region);
+    for &leaf in &plan.leaves {
+        if let Some(leaf_op) = leaf.defining_op() {
+            let Some(leaf_block) = leaf_op.deref(ctx).get_parent_block() else {
+                return Ok(false);
+            };
+            if leaf_block.deref(ctx).get_parent_region() != Some(region) {
+                return Ok(false);
+            }
+            if leaf_block == plan.store_block {
+                if !operation_precedes(ctx, leaf_op, plan.store) {
+                    return Ok(false);
+                }
+            } else if !dom.dominates(&leaf_block, &plan.store_block) {
+                return Ok(false);
+            }
+        }
+    }
     for load in &plan.loads {
         let Some(load_block) = load.load.deref(ctx).get_parent_block() else {
             return Ok(false);
@@ -629,7 +1082,6 @@ mod tests {
         builtin::{
             attributes::{IntegerAttr, StringAttr, TypeAttr},
             op_interfaces::{SingleBlockRegionInterface, SymbolOpInterface},
-            ops::ModuleOp,
             types::{FunctionType, IntegerType, Signedness},
         },
         identifier::Identifier,
@@ -658,10 +1110,12 @@ mod tests {
         DynamicAssertedBound,
     }
 
+    /// Build a single-function module fixture reading the last constant element.
     fn build_fixture(ctx: &mut Context, marked: bool, extra_store: bool, width: usize) -> Fixture {
         build_fixture_with_index(ctx, marked, extra_store, width, IndexShape::ConstantLast)
     }
 
+    /// Build a single-function module fixture parameterized by `index_shape`.
     fn build_fixture_with_index(
         ctx: &mut Context,
         marked: bool,
@@ -671,11 +1125,33 @@ mod tests {
     ) -> Fixture {
         dialect_mir::register(ctx);
 
+        let module = ModuleOp::new(ctx, "test".try_into().unwrap());
+        append_fixture(
+            ctx,
+            &module,
+            "kernel",
+            marked,
+            extra_store,
+            width,
+            index_shape,
+        )
+    }
+
+    /// Add one independent producer and projected array read to the module.
+    /// A distinct symbol lets several fixtures share one pass invocation.
+    fn append_fixture(
+        ctx: &mut Context,
+        module: &ModuleOp,
+        name: &str,
+        marked: bool,
+        extra_store: bool,
+        width: usize,
+        index_shape: IndexShape,
+    ) -> Fixture {
         let element_type: TypeHandle = IntegerType::get(ctx, 32, Signedness::Unsigned).into();
         let array_type: TypeHandle = MirArrayType::get(ctx, element_type, width as u64).into();
         let pointer_type: TypeHandle = MirPtrType::get_generic(ctx, array_type, true).into();
 
-        let module = ModuleOp::new(ctx, "test".try_into().unwrap());
         let function_type = FunctionType::get(ctx, vec![], vec![element_type]);
         let function = Operation::new(
             ctx,
@@ -686,7 +1162,7 @@ mod tests {
             1,
         );
         let function_op = MirFuncOp::new(ctx, function, TypeAttr::new(function_type.into()));
-        function_op.set_symbol_name(ctx, "kernel".try_into().unwrap());
+        function_op.set_symbol_name(ctx, name.try_into().unwrap());
         module.append_operation(ctx, function, 0);
 
         let region: Ptr<Region> = function.deref(ctx).get_region(0);
@@ -1177,6 +1653,225 @@ mod tests {
             producer,
             return_op,
         }
+    }
+
+    /// Each function has one constant projection. The first 64 functions
+    /// used to exhaust the module's budget before the last one was visited.
+    #[test]
+    fn constant_projection_budget_is_per_function() {
+        let mut ctx = Context::new();
+        dialect_mir::register(&mut ctx);
+        let module = ModuleOp::new(&mut ctx, "test".try_into().unwrap());
+        let fixtures: Vec<_> = (0..65)
+            .map(|i| {
+                append_fixture(
+                    &mut ctx,
+                    &module,
+                    &format!("kernel_{i}"),
+                    false,
+                    false,
+                    4,
+                    IndexShape::ConstantLast,
+                )
+            })
+            .collect();
+
+        let forwarded = forward_constant_projected_aggregates(
+            module.get_operation(),
+            &mut ctx,
+            &mut AnalysisManager::default(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(forwarded, fixtures.len());
+        assert_eq!(count::<MirLoadOp>(&ctx, module.get_operation()), 0);
+        for fixture in fixtures {
+            assert_eq!(
+                fixture.return_op.deref(&ctx).get_operand(0),
+                fixture.producer.deref(&ctx).get_result(3)
+            );
+        }
+    }
+
+    /// A single function containing more than 64 unmarked constant-projected
+    /// aggregates (as after loop unrolling) must still reach its fixed point in
+    /// one invocation, and a second invocation must be a no-op.
+    #[test]
+    fn single_function_forwards_past_sixty_four_aggregates_and_is_idempotent() {
+        let mut ctx = Context::new();
+        dialect_mir::register(&mut ctx);
+        let module = ModuleOp::new(&mut ctx, "test".try_into().unwrap());
+        let element_type: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let array_type: TypeHandle = MirArrayType::get(&mut ctx, element_type, 4).into();
+        let array_ptr_type: TypeHandle = MirPtrType::get_generic(&mut ctx, array_type, true).into();
+        let elem_ptr_type: TypeHandle =
+            MirPtrType::get_generic(&mut ctx, element_type, false).into();
+        let index_int_type = IntegerType::get(&ctx, 64, Signedness::Unsigned);
+        let index_type: TypeHandle = index_int_type.into();
+
+        let function_type = FunctionType::get(&ctx, vec![], vec![element_type]);
+        let function = Operation::new(
+            &mut ctx,
+            MirFuncOp::get_concrete_op_info(),
+            vec![],
+            vec![],
+            vec![],
+            1,
+        );
+        let function_op = MirFuncOp::new(&mut ctx, function, TypeAttr::new(function_type.into()));
+        function_op.set_symbol_name(&mut ctx, "unrolled_kernel".try_into().unwrap());
+        module.append_operation(&mut ctx, function, 0);
+
+        let region = function.deref(&ctx).get_region(0);
+        let entry = BasicBlock::new(&mut ctx, None, vec![]);
+        entry.insert_at_back(region, &ctx);
+
+        let callee_attr = StringAttr::new("test::tile_step".into());
+        let mut last_loaded = None;
+        let mut last_expected = None;
+        for _ in 0..70 {
+            let alloca = Operation::new(
+                &mut ctx,
+                MirAllocaOp::get_concrete_op_info(),
+                vec![array_ptr_type],
+                vec![],
+                vec![],
+                0,
+            );
+            alloca.insert_at_back(entry, &ctx);
+            let slot = alloca.deref(&ctx).get_result(0);
+
+            let producer = Operation::new(
+                &mut ctx,
+                MirCallOp::get_concrete_op_info(),
+                vec![element_type; 4],
+                vec![],
+                vec![],
+                0,
+            );
+            producer
+                .deref_mut(&ctx)
+                .attributes
+                .set(Identifier::try_from("callee").unwrap(), callee_attr.clone());
+            producer.insert_at_back(entry, &ctx);
+            let leaves: Vec<_> = (0..4)
+                .map(|idx| producer.deref(&ctx).get_result(idx))
+                .collect();
+            last_expected = Some(leaves[2]);
+
+            let construct = Operation::new(
+                &mut ctx,
+                MirConstructArrayOp::get_concrete_op_info(),
+                vec![array_type],
+                leaves,
+                vec![],
+                0,
+            );
+            construct.insert_at_back(entry, &ctx);
+            let bundle = construct.deref(&ctx).get_result(0);
+
+            let store = Operation::new(
+                &mut ctx,
+                MirStoreOp::get_concrete_op_info(),
+                vec![],
+                vec![slot, bundle],
+                vec![],
+                0,
+            );
+            store.insert_at_back(entry, &ctx);
+
+            let two = Operation::new(
+                &mut ctx,
+                MirConstantOp::get_concrete_op_info(),
+                vec![index_type],
+                vec![],
+                vec![],
+                0,
+            );
+            MirConstantOp::new(two).set_attr_value(
+                &ctx,
+                IntegerAttr::new(
+                    index_int_type,
+                    APInt::from_u64(2, NonZeroUsize::new(64).unwrap()),
+                ),
+            );
+            two.insert_at_back(entry, &ctx);
+            let two_val = two.deref(&ctx).get_result(0);
+
+            let elem_addr = Operation::new(
+                &mut ctx,
+                MirArrayElementAddrOp::get_concrete_op_info(),
+                vec![elem_ptr_type],
+                vec![slot, two_val],
+                vec![],
+                0,
+            );
+            elem_addr.insert_at_back(entry, &ctx);
+            let elem_ptr = elem_addr.deref(&ctx).get_result(0);
+
+            let load = Operation::new(
+                &mut ctx,
+                MirLoadOp::get_concrete_op_info(),
+                vec![element_type],
+                vec![elem_ptr],
+                vec![],
+                0,
+            );
+            load.insert_at_back(entry, &ctx);
+            last_loaded = Some(load.deref(&ctx).get_result(0));
+        }
+
+        let ret = Operation::new(
+            &mut ctx,
+            MirReturnOp::get_concrete_op_info(),
+            vec![],
+            vec![last_loaded.unwrap()],
+            vec![],
+            0,
+        );
+        ret.insert_at_back(entry, &ctx);
+
+        let mut analyses = AnalysisManager::default();
+        let forwarded = forward_constant_projected_aggregates(
+            module.get_operation(),
+            &mut ctx,
+            &mut analyses,
+            false,
+        )
+        .unwrap();
+        assert_eq!(forwarded, 70);
+        assert_eq!(count::<MirLoadOp>(&ctx, module.get_operation()), 0);
+        assert_eq!(ret.deref(&ctx).get_operand(0), last_expected.unwrap());
+
+        let second = forward_constant_projected_aggregates(
+            module.get_operation(),
+            &mut ctx,
+            &mut analyses,
+            false,
+        )
+        .unwrap();
+        assert_eq!(second, 0);
+    }
+
+    /// Passing a standalone `MirFuncOp` root (rather than a `ModuleOp`) uses
+    /// the direct-scope fallback cleanly.
+    #[test]
+    fn standalone_function_scope_forwards_without_module_wrapper() {
+        let mut ctx = Context::new();
+        let fixture = build_fixture(&mut ctx, false, false, 4);
+        let funcs = crate::unroll::collect_functions(fixture.module, &ctx);
+        assert_eq!(funcs.len(), 1);
+
+        let forwarded = forward_constant_projected_aggregates(
+            funcs[0],
+            &mut ctx,
+            &mut AnalysisManager::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(forwarded, 1);
+        assert_eq!(count::<MirLoadOp>(&ctx, funcs[0]), 0);
     }
 
     #[test]

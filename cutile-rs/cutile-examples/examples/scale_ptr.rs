@@ -13,10 +13,11 @@
 //! The reshape/broadcast pattern avoids the ptr-to-int/int-to-ptr workaround
 //! that was previously required for PointerTile shape manipulation.
 
+use cuda_async::device_operation::DeviceOp;
+use cuda_core::Context;
 use cutile::api::{arange, zeros};
 use cutile::tensor::{Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
-use std::future::IntoFuture;
 
 #[cutile::module]
 mod my_module {
@@ -80,30 +81,30 @@ mod my_module {
 
 use my_module::scale_ptr;
 
-#[tokio::main()]
-async fn main() -> Result<(), cutile::error::Error> {
+fn main() -> Result<(), cutile::error::Error> {
     if !cutile_examples::requirements::BASELINE.check("scale_ptr", 0)? {
         return Ok(());
     }
 
     let len = 1024usize;
     let scale = 3.0f32;
+    let stream = Context::new(0)?.new_stream()?;
 
-    let input: Tensor<f32> = arange(len).await?;
-    let output: Tensor<f32> = zeros(&[len]).await?;
+    let input: Tensor<f32> = arange(len).sync_on(&stream)?;
+    let output: Tensor<f32> = zeros(&[len]).sync_on(&stream)?;
 
     let out_ptr = output.device_pointer();
     let in_ptr = input.device_pointer();
 
     // Multiple blocks process elements via the grid-stride loop.
     let num_blocks = 4u32;
-    let op = unsafe { scale_ptr(out_ptr, in_ptr, scale, len as i32) }.grid((num_blocks, 1, 1));
-    tokio::spawn(op.into_future())
-        .await
-        .expect("Failed to execute tokio task.")?;
+    // SAFETY: the buffers are distinct, contain `len` elements, and outlive the launch.
+    unsafe { scale_ptr(out_ptr, in_ptr, scale, len as i32) }
+        .grid((num_blocks, 1, 1))
+        .sync_on(&stream)?;
 
-    let input_host = input.to_host_vec().await?;
-    let output_host = output.to_host_vec().await?;
+    let input_host = input.to_host_vec().sync_on(&stream)?;
+    let output_host = output.to_host_vec().sync_on(&stream)?;
     for i in 0..len {
         let expected = input_host[i] * scale;
         assert_eq!(

@@ -42,14 +42,34 @@ fn overloaded_symbols_require_distinct_resolved_identities() {
     assert!(error.to_string().contains("duplicate resolved LLVM symbol"));
 }
 
+/// Verifies that overlay shard hashing feeds forward-slash repository-relative
+/// paths (`intrinsics/...`) rather than OS `PathBuf` separators (`\` on Windows).
+#[test]
+fn overlay_hash_uses_repository_relative_paths() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest_path = repo_root.join("intrinsics/overlay.toml");
+    let (overlay, actual) = read_overlay(&repo_root, &manifest_path).unwrap();
+    let mut expected = Vec::new();
+    append_overlay_hash_input(
+        &mut expected,
+        "intrinsics/overlay.toml",
+        &std::fs::read(manifest_path).unwrap(),
+    );
+    for shard in &overlay.shards {
+        let contents = std::fs::read(repo_root.join("intrinsics").join(shard)).unwrap();
+        append_overlay_hash_input(&mut expected, &format!("intrinsics/{shard}"), &contents);
+    }
+    assert_eq!(actual, crate::util::sha256_bytes(&expected));
+}
+
 #[test]
 fn overlay_manifest_loads_sorted_family_shards() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let (overlay, hash) =
         read_overlay(&repo_root, &repo_root.join("intrinsics/overlay.toml")).unwrap();
     assert_eq!(overlay.schema, OVERLAY_SCHEMA);
-    assert_eq!(overlay.shards.len(), 68);
-    assert_eq!(overlay.intrinsics.len(), 1042);
+    assert_eq!(overlay.shards.len(), 69);
+    assert_eq!(overlay.intrinsics.len(), 1066);
     assert_eq!(
         overlay
             .intrinsics
@@ -144,7 +164,7 @@ fn overlay_manifest_loads_sorted_family_shards() {
             .iter()
             .filter(|record| record.family == "sparse_mma")
             .count(),
-        126
+        134
     );
     assert_eq!(
         overlay
@@ -265,7 +285,7 @@ fn overlay_shard_schema_range_is_composable_and_new_fields_fail_closed() {
         sparse_mma_f8f6f4_f32,
         sparse_mma_f8f6f4_f16: None,
         sparse_mma_fp8_f32: None,
-        sparse_mma_ordered_ampere_float: None,
+        sparse_mma_ampere_float: None,
         prmt,
         packed_conversion_fp8: None,
         packed_conversion_fp8_bf16x2: None,
@@ -369,14 +389,9 @@ fn overlay_shard_schema_range_is_composable_and_new_fields_fail_closed() {
 
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let ampere_float_bytes =
-        std::fs::read(repo_root.join("intrinsics/overlay/sparse_mma_ordered_ampere_float.toml"))
-            .unwrap();
+        std::fs::read(repo_root.join("intrinsics/overlay/sparse_mma_ampere_float.toml")).unwrap();
     let mut sparse_ampere_float: OverlayShardFile = toml::from_slice(&ampere_float_bytes).unwrap();
-    assert!(
-        sparse_ampere_float
-            .sparse_mma_ordered_ampere_float
-            .is_some()
-    );
+    assert!(sparse_ampere_float.sparse_mma_ampere_float.is_some());
     assert_eq!(
         sparse_ampere_float.schema,
         SPARSE_MMA_AMPERE_FLOAT_SHARD_SCHEMA
@@ -418,7 +433,7 @@ fn overlay_shard_schema_range_is_composable_and_new_fields_fail_closed() {
         sparse_mma_f8f6f4_f32: None,
         sparse_mma_f8f6f4_f16: None,
         sparse_mma_fp8_f32: None,
-        sparse_mma_ordered_ampere_float: None,
+        sparse_mma_ampere_float: None,
         prmt: None,
         packed_conversion_fp8: Some(test_fp8_conversion_admission()),
         packed_conversion_fp8_bf16x2: None,
@@ -465,7 +480,7 @@ fn overlay_shard_schema_range_is_composable_and_new_fields_fail_closed() {
         sparse_mma_f8f6f4_f32: None,
         sparse_mma_f8f6f4_f16: None,
         sparse_mma_fp8_f32: None,
-        sparse_mma_ordered_ampere_float: None,
+        sparse_mma_ampere_float: None,
         prmt: None,
         packed_conversion_fp8: None,
         packed_conversion_fp8_bf16x2: None,
@@ -513,7 +528,7 @@ fn overlay_shard_schema_range_is_composable_and_new_fields_fail_closed() {
         sparse_mma_f8f6f4_f32: None,
         sparse_mma_f8f6f4_f16: None,
         sparse_mma_fp8_f32: None,
-        sparse_mma_ordered_ampere_float: None,
+        sparse_mma_ampere_float: None,
         prmt: None,
         packed_conversion_fp8: None,
         packed_conversion_fp8_bf16x2: None,

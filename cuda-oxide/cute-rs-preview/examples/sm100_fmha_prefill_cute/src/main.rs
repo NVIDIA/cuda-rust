@@ -11,7 +11,8 @@
 mod kernel;
 
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D, sys};
-use cute_rs::attention::sm100::{SmemLayout, create_tensor_map_tiled};
+use cute_rs::nvgpu::cpasync::sm100_host::create_tensor_map_tiled;
+use cute_rs::nvgpu::tcgen05::SmemLayout;
 use serde_json::json;
 use std::{error::Error, path::PathBuf};
 
@@ -65,7 +66,7 @@ impl Args {
             match key.as_str() {
                 "--help" | "-h" => {
                     println!(
-                        "sm100_fmha_prefill_cute [--shape B,Sq,Sk,Hq,Hkv] [--causal]\n  [--warmup 10] [--iters 100] [--windows 3] [--check-only] [--json FILE]\nDefault: compare the Rust cubin and pinned CuTeDSL on identical FP16 inputs.\nPrints CuTeDSL and CuTe-RS timings; --json saves the full report.\nD=128, top-left causal or dense, MHA/GQA, persistent schedule, SM100 required.\nAdapter interface: --input-dir DIR --oracle oracle.f32 --output o.f16 [--atol 0.1]\nPython: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, then python3."
+                        "sm100_fmha_prefill_cute [--shape B,Sq,Sk,Hq,Hkv] [--causal]\n  [--warmup 10] [--iters 100] [--windows 3] [--check-only] [--json FILE]\nDefault: compare the Rust cubin and pinned CuTeDSL on identical FP16 inputs.\nPrints CuTeDSL and CuTe-RS timings; --json saves the full report.\nD=128, top-left causal or dense, MHA/GQA, persistent schedule, SM100 required.\nAdapter interface: --input-dir DIR --oracle oracle.f32 --output o.f16 [--atol 0.1]\nPython: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, otherwise set up cute-rs-preview/.venv automatically."
                     );
                     std::process::exit(0);
                 }
@@ -138,20 +139,67 @@ impl Args {
     }
 }
 
+/// Return `cute-rs-preview/.venv/bin/python` when it is already populated and up to date.
+/// Incomplete auto-installs (`.setup.lock` without a current `.requirements.sha256` stamp)
+/// return `None` so `setup_venv.py` repairs or updates the shared environment.
+fn prepared_shared_python(preview_dir: &std::path::Path) -> Option<PathBuf> {
+    let venv = preview_dir.join(".venv");
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(python);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview_dir.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(python)
+}
+
+/// Select `CUDA_OXIDE_CUTE_PYTHON`, example `.venv`, or shared `cute-rs-preview/.venv`,
+/// provisioning `cute-rs-preview/.venv` automatically when no prepared environment exists.
+fn select_python(directory: &std::path::Path) -> Result<PathBuf> {
+    if let Some(python) = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON") {
+        return Ok(PathBuf::from(python));
+    }
+    let local_python = directory.join(".venv/bin/python");
+    if local_python.is_file() {
+        return Ok(local_python);
+    }
+    let preview_dir = directory.join("../..");
+    if let Some(shared_python) = prepared_shared_python(&preview_dir) {
+        return Ok(shared_python);
+    }
+    let setup = preview_dir.join("setup_venv.py");
+    if !setup.is_file() {
+        return Err(format!("missing comparison setup helper: {}", setup.display()).into());
+    }
+    let output = std::process::Command::new("python3")
+        .arg(&setup)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not start comparison setup with python3: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("comparison environment setup failed ({})", output.status).into());
+    }
+    let python = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    if !python.is_file() {
+        return Err(format!("setup returned an unavailable Python: {}", python.display()).into());
+    }
+    Ok(python)
+}
+
 /// Run the pinned Python comparison harness, forwarding shape and timing options.
 fn compare(args: &Args) -> Result<()> {
     let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let python = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| {
-            [
-                directory.join(".venv/bin/python"),
-                directory.join("../../.venv/bin/python"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from("python3"));
+    let python = select_python(&directory)?;
     let shape = args.shape.map(|n| n.to_string()).join(",");
     let mut command = std::process::Command::new(&python);
     command
@@ -204,8 +252,13 @@ fn load_half(path: &std::path::Path, count: usize) -> Result<Vec<u16>> {
 }
 
 /// Pack one 128-byte TMA descriptor per batch/head for a BSHD allocation with D=128.
-fn descriptors<L: SmemLayout>(base: u64, batch: u32, sequence: u32, heads: u32) -> Result<Vec<u8>> {
-    let mut result = Vec::with_capacity(batch as usize * heads as usize * 128);
+fn descriptors<L: SmemLayout>(
+    base: u64,
+    batch: u32,
+    sequence: u32,
+    heads: u32,
+) -> Result<Vec<cute_rs::TensorMap<f16, L>>> {
+    let mut result = Vec::with_capacity(batch as usize * heads as usize);
     for b in 0..batch {
         for h in 0..heads {
             let offset =
@@ -216,7 +269,7 @@ fn descriptors<L: SmemLayout>(base: u64, batch: u32, sequence: u32, heads: u32) 
                 128,
                 u64::from(heads) * 128,
             )?;
-            result.extend_from_slice(&desc.bytes);
+            result.push(desc);
         }
     }
     Ok(result)
@@ -281,8 +334,9 @@ fn main() -> Result<()> {
         .map(|x| f32::from_le_bytes(*x))
         .collect();
     let ctx = CudaContext::new(0)?;
-    if ctx.compute_capability()? != (10, 0) {
-        return Err("this matched FP16 example requires SM100".into());
+    let capability = ctx.compute_capability()?;
+    if !matches!(capability, (10, 0) | (10, 3)) {
+        return Err("this matched FP16 example requires SM100 or SM103".into());
     }
     let stream = ctx.new_stream()?;
     let qdev = DeviceBuffer::from_host(&stream, &qhost)?;
@@ -322,10 +376,10 @@ fn main() -> Result<()> {
             module.sm100_fmha_prefill_cute_rs(
                 &stream,
                 &prepared,
-                qmaps.cu_deviceptr() as *const _,
-                kmaps.cu_deviceptr() as *const _,
-                vmaps.cu_deviceptr() as *const _,
-                omaps.cu_deviceptr() as *const _,
+                &qmaps,
+                &kmaps,
+                &vmaps,
+                &omaps,
                 u64::from(b),
                 u64::from(q),
                 u64::from(k),
@@ -346,8 +400,8 @@ fn main() -> Result<()> {
                 run()?;
             }
             stream.synchronize()?;
-            let start = ctx.new_event(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
-            let end = ctx.new_event(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
+            let start = ctx.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
+            let end = ctx.new_event_with_flags(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
             start.record(&stream)?;
             for _ in 0..args.iters {
                 run()?;
@@ -382,7 +436,7 @@ fn main() -> Result<()> {
         "shared_memory_bytes":kernel::DYNAMIC_SMEM_BYTES,"registers_per_thread":registers,
         "compiler_optimization_level":option_env!("CUDA_OXIDE_CUTLASS_OPT_LEVEL")
             .and_then(|value| value.parse::<u32>().ok()).unwrap_or(3),
-        "compiler":"CUTLASS 4.7.0", "target":"sm_100a",
+        "compiler":"CUTLASS 4.7.0", "target":format!("sm_{}{}a", capability.0, capability.1),
         "source_commit":"dcf215af68a2d08d305076c152a06f201728cd53"});
     let rendered = serde_json::to_string_pretty(&report)?;
     if let Some(path) = args.json {

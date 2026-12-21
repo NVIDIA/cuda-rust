@@ -177,9 +177,12 @@ impl<'a> ModuleExportState<'a> {
             "!{dwarf_version_id} = !{{i32 2, !\"Dwarf Version\", i32 2}}"
         )
         .unwrap();
+        // NVVM requires Error (1), including when linking native CUDA LTO-IR.
+        // Ordinary LLVM debug metadata keeps its Warning (2) merge behavior.
+        let debug_version_behavior = if self.nvvm_ir_dialect.is_some() { 1 } else { 2 };
         writeln!(
             output,
-            "!{debug_info_version_id} = !{{i32 2, !\"Debug Info Version\", i32 3}}"
+            "!{debug_info_version_id} = !{{i32 {debug_version_behavior}, !\"Debug Info Version\", i32 3}}"
         )
         .unwrap();
 
@@ -572,7 +575,9 @@ impl<'a> ModuleExportState<'a> {
                 scope: callee_scope,
                 inlined_at,
             }
-        } else if let Some(span) = source_scope_data.span.as_ref() {
+        } else if parent.inlined_at.is_none()
+            && let Some(span) = source_scope_data.span.as_ref()
+        {
             ResolvedDebugScope {
                 scope: self.ensure_debug_lexical_block(parent.scope, span)?,
                 inlined_at: parent.inlined_at,
@@ -730,9 +735,14 @@ impl<'a> ModuleExportState<'a> {
             }
             DebugLocalTypeKind::Pointer { name, size_bits } => {
                 let name = escape_debug_string(name);
+                let (effective_bits, addr_space) = if *size_bits == 32 {
+                    (self.shared_pointer_size_bits, ", dwarfAddressSpace: 8")
+                } else {
+                    (*size_bits, "")
+                };
                 format!(
                     "!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", \
-                     baseType: null, size: {size_bits})"
+                     baseType: null, size: {effective_bits}{addr_space})"
                 )
             }
             DebugLocalTypeKind::TypedPointer {
@@ -746,9 +756,14 @@ impl<'a> ModuleExportState<'a> {
                 );
                 let base = self.ensure_debug_type(pointee);
                 let name = escape_debug_string(name);
+                let (effective_bits, addr_space) = if *size_bits == 32 {
+                    (self.shared_pointer_size_bits, ", dwarfAddressSpace: 8")
+                } else {
+                    (*size_bits, "")
+                };
                 format!(
                     "!DIDerivedType(tag: DW_TAG_pointer_type, name: \"{name}\", \
-                     baseType: !{base}, size: {size_bits})"
+                     baseType: !{base}, size: {effective_bits}{addr_space})"
                 )
             }
             DebugLocalTypeKind::Struct {
@@ -1210,6 +1225,17 @@ impl<'a> ModuleExportState<'a> {
 }
 
 fn split_file_and_directory(path: &Path) -> (String, String) {
+    let resolved;
+    let path = if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+        && cwd.join(path).exists()
+    {
+        resolved = cwd.join(path);
+        resolved.as_path()
+    } else {
+        path
+    };
+
     let filename = path
         .file_name()
         .filter(|name| !name.is_empty())
@@ -1304,6 +1330,68 @@ mod tests {
         assert_eq!(
             split_file_and_directory(Path::new("/tmp/cuda-oxide/kernel.rs")),
             ("kernel.rs".to_string(), "/tmp/cuda-oxide".to_string())
+        );
+        let (filename, directory) = split_file_and_directory(Path::new("Cargo.toml"));
+        assert_eq!(filename, "Cargo.toml");
+        assert!(
+            Path::new(&directory).is_absolute(),
+            "existing relative path should anchor to absolute compilation directory: {directory}"
+        );
+    }
+
+    #[test]
+    fn shared_32bit_pointers_emit_dwarf_address_space_8() {
+        let ctx = Context::new();
+        let mut state = ModuleExportState::new(
+            &ctx,
+            true,
+            super::super::DebugKind::Full,
+            None,
+            FunctionLocalStaticPlacement::CompileUnitGlobals,
+        );
+        let typed = DebugLocalTypeKind::TypedPointer {
+            name: "*mut u32".to_string(),
+            size_bits: 32,
+            pointee: Box::new(DebugLocalTypeKind::Basic {
+                name: "u32".to_string(),
+                size_bits: 32,
+                encoding: "DW_ATE_unsigned",
+            }),
+        };
+        let id = state.ensure_debug_type(&typed);
+        let node = &state
+            .debug_nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == id)
+            .unwrap()
+            .1;
+        assert!(
+            node.contains("size: 32, dwarfAddressSpace: 8"),
+            "32-bit shared pointer should carry size 32 and dwarfAddressSpace 8: {node}"
+        );
+
+        let mut wide_state = ModuleExportState::new(
+            &ctx,
+            true,
+            super::super::DebugKind::Full,
+            None,
+            FunctionLocalStaticPlacement::CompileUnitGlobals,
+        );
+        wide_state.shared_pointer_size_bits =
+            super::super::config::ExportBackendConfig::shared_pointer_size_bits(
+                &super::super::config::PtxWideExportConfig,
+            );
+        assert_eq!(wide_state.shared_pointer_size_bits, 64);
+        let wide_id = wide_state.ensure_debug_type(&typed);
+        let wide_node = &wide_state
+            .debug_nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == wide_id)
+            .unwrap()
+            .1;
+        assert!(
+            wide_node.contains("size: 64, dwarfAddressSpace: 8"),
+            "wide-pointer PTX shared pointer must match its 64-bit slot while keeping dwarfAddressSpace 8: {wide_node}"
         );
     }
 

@@ -9,31 +9,77 @@ use crate::fixture::Shape;
 use std::{
     error::Error,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 /// Host-side errors from comparison setup, paths, and process execution.
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// Choose explicit, environment, local-venv, shared-venv, then PATH Python.
+/// Return `cute-rs-preview/.venv/bin/python` when it is already populated and up to date.
+/// Incomplete auto-installs (`.setup.lock` without a current `.requirements.sha256` stamp)
+/// return `None` so `setup_venv.py` repairs or updates the shared environment.
+fn prepared_shared_python(preview_dir: &Path) -> Option<PathBuf> {
+    let venv = preview_dir.join(".venv");
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(python);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview_dir.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(python)
+}
+
+/// Choose explicit, environment, local-venv, or shared-venv Python; otherwise run `setup_venv.py`
+/// to provision `cute-rs-preview/.venv` before starting GPU verification and timing.
 fn resolve_python(
     directory: &Path,
     explicit: Option<&PathBuf>,
     environment: Option<PathBuf>,
-) -> PathBuf {
+) -> Result<PathBuf> {
+    if let Some(explicit) = explicit {
+        return Ok(explicit.clone());
+    }
+    if let Some(environment) = environment {
+        return Ok(environment);
+    }
     let local_python = directory.join(".venv/bin/python");
-    explicit.cloned().or(environment).unwrap_or_else(|| {
-        if local_python.is_file() {
-            local_python
-        } else {
-            directory
-                .parent()
-                .and_then(Path::parent)
-                .map(|cute_rs_preview| cute_rs_preview.join(".venv/bin/python"))
-                .filter(|shared_python| shared_python.is_file())
-                .unwrap_or_else(|| PathBuf::from("python3"))
-        }
-    })
+    if local_python.is_file() {
+        return Ok(local_python);
+    }
+    let preview_dir = directory
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("example directory has no cute-rs-preview root")?;
+    if let Some(shared_python) = prepared_shared_python(preview_dir) {
+        return Ok(shared_python);
+    }
+    let setup = preview_dir.join("setup_venv.py");
+    if !setup.is_file() {
+        return Err(format!("missing comparison setup helper: {}", setup.display()).into());
+    }
+    let output = Command::new("python3")
+        .arg(&setup)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not start comparison setup with python3: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("comparison environment setup failed ({})", output.status).into());
+    }
+    let python = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    if !python.is_file() {
+        return Err(format!("setup returned an unavailable Python: {}", python.display()).into());
+    }
+    Ok(python)
 }
 
 /// Reject Python selection in standalone mode and raw output in comparison mode.
@@ -90,7 +136,7 @@ pub fn run(
         directory,
         python,
         std::env::var_os("CUDA_OXIDE_CUTE_PYTHON").map(PathBuf::from),
-    );
+    )?;
     // Dispatch before CUDA context creation; Python invokes this binary with --rust-only.
     let mut command = Command::new(&python);
     command
@@ -190,27 +236,43 @@ mod tests {
         let explicit = PathBuf::from("explicit-python");
         let environment = PathBuf::from("environment-python");
         assert_eq!(
-            resolve_python(&directory, Some(&explicit), Some(environment.clone())),
+            resolve_python(&directory, Some(&explicit), Some(environment.clone())).unwrap(),
             explicit
         );
         assert_eq!(
-            resolve_python(&directory, None, Some(environment.clone())),
+            resolve_python(&directory, None, Some(environment.clone())).unwrap(),
             environment
         );
     }
 
-    /// Check the local-venv, shared-venv, and PATH fallback order.
+    /// Check local-venv over shared-venv precedence and automatic `setup_venv.py` fallback.
     #[test]
-    fn python_falls_back_from_local_to_shared_virtualenv_then_path() {
+    fn python_prefers_local_then_shared_virtualenv_and_runs_setup_when_missing() {
         let temp = TempDirectory::new();
         let directory = temp.0.join("examples/fmha");
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(resolve_python(&directory, None, None).is_err());
+
+        let setup_script = temp.0.join("setup_venv.py");
+        let bootstrapped = temp.0.join("bootstrapped/python");
+        std::fs::create_dir_all(bootstrapped.parent().unwrap()).unwrap();
+        std::fs::write(&bootstrapped, "").unwrap();
+        std::fs::write(
+            &setup_script,
+            format!(
+                "import pathlib; print({:?})\n",
+                bootstrapped.display().to_string()
+            ),
+        )
+        .unwrap();
         assert_eq!(
-            resolve_python(&directory, None, None),
-            PathBuf::from("python3")
+            resolve_python(&directory, None, None).unwrap(),
+            bootstrapped
         );
+
         let shared = temp.interpreter(".venv/bin/python");
-        assert_eq!(resolve_python(&directory, None, None), shared);
+        assert_eq!(resolve_python(&directory, None, None).unwrap(), shared);
         let local = temp.interpreter("examples/fmha/.venv/bin/python");
-        assert_eq!(resolve_python(&directory, None, None), local);
+        assert_eq!(resolve_python(&directory, None, None).unwrap(), local);
     }
 }

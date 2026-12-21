@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Compile a kernel faster: type inference shares what it has recorded for a
   function between the attempts of a method call, where it copied all of it
   for every method call.
+- Compile a kernel faster: the `#[cuda_tile::ty]` attribute of a type is
+  parsed once for a compilation, where it was parsed at every use of the type.
 
 ### Documentation
 

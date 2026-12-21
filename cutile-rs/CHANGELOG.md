@@ -72,6 +72,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for every method call.
 - Compile a kernel faster: the `#[cuda_tile::ty]` attribute of a type is
   parsed once for a compilation, where it was parsed at every use of the type.
+- Compile a kernel faster: the source of a `#[cutile::module]` is parsed once
+  for a thread, where every kernel compilation parsed each module it uses
+  again, `cutile::core` among them.
 
 ### Documentation
 

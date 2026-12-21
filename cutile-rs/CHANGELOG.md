@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `.mlir` sources; the checked-in bytecode is removed. They take
   `cuda-tile-translate` from `CUTILE_TILE_TRANSLATE`, or from next to
   `tileiras`.
+- Compile a kernel faster: type inference shares what it has recorded for a
+  function between the attempts of a method call, where it copied all of it
+  for every method call.
 
 ### Documentation
 

@@ -24,6 +24,7 @@ use crate::types::{get_lit_type, TypeParam};
 use proc_macro2::TokenTree;
 use quote::ToTokens;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use syn::{
     Expr, ExprCall, ExprLit, ExprMacro, ExprMethodCall, GenericArgument, Generics, ImplItemFn,
     ItemFn, ItemImpl, Lit, Pat, PathArguments, Stmt, TraitItem, Type, TypeParamBound,
@@ -217,12 +218,19 @@ struct ClosureSignature {
     output: Option<Type>,
 }
 
+/// The inference results for the expressions of one function.
+///
+/// The map entries are reference-counted. Inference copies these maps for
+/// each method call that it resolves (`TypeInferenceCx::fork`). An entry
+/// holds syntax, such as a type or a method with its `impl` block. A copy
+/// of a map increments one reference count for each entry and does not
+/// copy the syntax.
 #[derive(Clone, Default)]
 pub struct TypeckResults {
-    resolved_expr_types: HashMap<NodeId, ResolvedType>,
-    expr_types: HashMap<NodeId, TileRustType>,
-    method_selections: HashMap<NodeId, MethodSelection>,
-    lowered_method_calls: HashMap<NodeId, ExprMethodCall>,
+    resolved_expr_types: HashMap<NodeId, Rc<ResolvedType>>,
+    expr_types: HashMap<NodeId, Rc<TileRustType>>,
+    method_selections: HashMap<NodeId, Rc<MethodSelection>>,
+    lowered_method_calls: HashMap<NodeId, Rc<ExprMethodCall>>,
 }
 
 impl TypeckResults {
@@ -235,23 +243,27 @@ impl TypeckResults {
 
     fn insert_expr_type_by_id(&mut self, id: NodeId, ty: TileRustType) {
         self.resolved_expr_types
-            .insert(id, ResolvedType::from_syn_type(&ty.rust_ty));
-        self.expr_types.insert(id, ty);
+            .insert(id, Rc::new(ResolvedType::from_syn_type(&ty.rust_ty)));
+        self.expr_types.insert(id, Rc::new(ty));
     }
 
     pub fn insert_resolved_expr_type(&mut self, expr: &Expr, ty: ResolvedType) {
         let Some(id) = node_ids::expr_id(expr) else {
             return;
         };
-        self.resolved_expr_types.insert(id, ty);
+        self.resolved_expr_types.insert(id, Rc::new(ty));
     }
 
     pub fn expr_type(&self, expr: &Expr) -> Option<&TileRustType> {
-        self.expr_types.get(&node_ids::expr_id(expr)?)
+        self.expr_types
+            .get(&node_ids::expr_id(expr)?)
+            .map(Rc::as_ref)
     }
 
     pub fn resolved_expr_type(&self, expr: &Expr) -> Option<&ResolvedType> {
-        self.resolved_expr_types.get(&node_ids::expr_id(expr)?)
+        self.resolved_expr_types
+            .get(&node_ids::expr_id(expr)?)
+            .map(Rc::as_ref)
     }
 
     pub fn required_resolved_expr_type(&self, expr: &Expr) -> Result<&ResolvedType, JITError> {
@@ -329,24 +341,26 @@ impl TypeckResults {
         let Some(id) = node_ids::expr_id(expr) else {
             return;
         };
-        self.method_selections.insert(id, selection);
+        self.method_selections.insert(id, Rc::new(selection));
     }
 
     pub fn method_selection(&self, method_call: &ExprMethodCall) -> Option<&MethodSelection> {
         self.method_selections
             .get(&node_ids::expr_id(&Expr::MethodCall(method_call.clone()))?)
+            .map(Rc::as_ref)
     }
 
     pub fn insert_lowered_method_call(&mut self, call: &ExprCall, method_call: ExprMethodCall) {
         let Some(id) = node_ids::expr_id(&Expr::Call(call.clone())) else {
             return;
         };
-        self.lowered_method_calls.insert(id, method_call);
+        self.lowered_method_calls.insert(id, Rc::new(method_call));
     }
 
     pub fn lowered_method_call(&self, call: &ExprCall) -> Option<&ExprMethodCall> {
         self.lowered_method_calls
             .get(&node_ids::expr_id(&Expr::Call(call.clone()))?)
+            .map(Rc::as_ref)
     }
 }
 
@@ -396,7 +410,9 @@ struct InferVar {
 #[derive(Clone, Debug, Default)]
 struct InferenceState {
     vars: Vec<InferVar>,
-    expr_terms: HashMap<NodeId, InferredTy>,
+    /// The term of each expression. Reference-counted; see
+    /// [`TypeckResults`].
+    expr_terms: HashMap<NodeId, Rc<InferredTy>>,
 }
 
 pub fn infer_function(
@@ -475,8 +491,12 @@ struct TypeInferenceCx<'a, 'm> {
     generic_type_bounds: HashMap<String, Vec<String>>,
     syn_vars: HashMap<String, Type>,
     mutable_vars: HashSet<String>,
-    vars: HashMap<String, TileRustType>,
-    local_terms: HashMap<String, InferredTy>,
+    /// The type of each variable in scope. Reference-counted; see
+    /// [`TypeckResults`].
+    vars: HashMap<String, Rc<TileRustType>>,
+    /// The term of each variable in scope. Reference-counted; see
+    /// [`TypeckResults`].
+    local_terms: HashMap<String, Rc<InferredTy>>,
     inference: InferenceState,
     results: TypeckResults,
 }
@@ -646,7 +666,11 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
                     let name = get_ident_from_path_expr(path).to_string();
                     if name == "None" {
                         expected.filter(|ty| option_payload_syn_type(&ty.rust_ty).is_some())
-                    } else if let Some(term) = self.local_terms.get(&name).cloned() {
+                    } else if let Some(term) = self
+                        .local_terms
+                        .get(&name)
+                        .map(|term| InferredTy::clone(term))
+                    {
                         let term = if let Some(expected) = expected.clone() {
                             self.unify_with_known(term, expected)?
                         } else {
@@ -658,7 +682,8 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
                         Some(ty)
                     } else if let Some(ty) = self.infer_global_static_type(path)? {
                         Some(ty)
-                    } else if let Some(ty) = self.vars.get(&name).cloned() {
+                    } else if let Some(ty) = self.vars.get(&name).map(|ty| TileRustType::clone(ty))
+                    {
                         Some(ty)
                     } else {
                         self.infer_unit_struct_value_type(path)
@@ -923,8 +948,8 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
     fn bind_tile_var(&mut self, name: String, ty: TileRustType) {
         self.syn_vars.insert(name.clone(), ty.rust_ty.clone());
         self.local_terms
-            .insert(name.clone(), InferredTy::Known(ty.clone()));
-        self.vars.insert(name, ty);
+            .insert(name.clone(), Rc::new(InferredTy::Known(ty.clone())));
+        self.vars.insert(name, Rc::new(ty));
     }
 
     fn bind_syn_var(&mut self, name: String, ty: Type) {
@@ -935,12 +960,16 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
         if let Some(ty) = self.term_known_type(&term) {
             self.bind_tile_var(name, ty);
         } else {
-            self.local_terms.insert(name, term);
+            self.local_terms.insert(name, Rc::new(term));
         }
     }
 
     fn infer_assignment(&mut self, lhs_name: &str, rhs: &Expr) -> Result<(), JITError> {
-        if let Some(lhs_term) = self.local_terms.get(lhs_name).cloned() {
+        if let Some(lhs_term) = self
+            .local_terms
+            .get(lhs_name)
+            .map(|term| InferredTy::clone(term))
+        {
             let rhs_term = if let Some(lhs_ty) = self.term_known_type(&lhs_term) {
                 self.infer_expr_term(rhs, Some(lhs_ty))?
             } else {
@@ -951,7 +980,7 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
             return Ok(());
         }
 
-        let lhs_ty = self.vars.get(lhs_name).cloned();
+        let lhs_ty = self.vars.get(lhs_name).map(|ty| TileRustType::clone(ty));
         let rhs_ty = self.infer_expr(rhs, lhs_ty.clone())?;
         if let Some(ty) = rhs_ty.or(lhs_ty) {
             self.bind_tile_var(lhs_name.to_string(), ty);
@@ -1372,10 +1401,14 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
         match expr {
             Expr::Path(path) if path.path.segments.len() == 1 => {
                 let name = get_ident_from_path_expr(path).to_string();
-                if let Some(term) = self.local_terms.get(&name).cloned() {
+                if let Some(term) = self
+                    .local_terms
+                    .get(&name)
+                    .map(|term| InferredTy::clone(term))
+                {
                     self.record_expr_term(expr, term.clone());
                     Ok(term)
-                } else if let Some(ty) = self.vars.get(&name).cloned() {
+                } else if let Some(ty) = self.vars.get(&name).map(|ty| TileRustType::clone(ty)) {
                     Ok(InferredTy::Known(ty))
                 } else if let Some(ty) = self.infer_global_const_type(path)? {
                     Ok(InferredTy::Known(ty))
@@ -1580,7 +1613,7 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
         self.inference
             .expr_terms
             .get(&node_ids::expr_id(expr)?)
-            .cloned()
+            .map(|term| InferredTy::clone(term))
     }
 
     fn expr_or_local_term(&self, expr: &Expr) -> Option<InferredTy> {
@@ -1594,7 +1627,9 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
             return None;
         }
         let name = get_ident_from_path_expr(path).to_string();
-        self.local_terms.get(&name).cloned()
+        self.local_terms
+            .get(&name)
+            .map(|term| InferredTy::clone(term))
     }
 
     fn term_origin(&self, term: &InferredTy) -> Option<Expr> {
@@ -1612,7 +1647,7 @@ impl<'a, 'm> TypeInferenceCx<'a, 'm> {
             return;
         };
         let term = self.normalize_term(term);
-        self.inference.expr_terms.insert(id, term.clone());
+        self.inference.expr_terms.insert(id, Rc::new(term.clone()));
         if let InferredTy::Var(var_id) = term {
             let Some(root_id) = self.find_var_id(var_id) else {
                 return;

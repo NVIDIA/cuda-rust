@@ -1,0 +1,162 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+// Renovate configuration for NVIDIA/cuda-rust (hosted Renovate GitHub App).
+// Scope: Cargo dependencies of the four real workspaces and GitHub Actions.
+// The newest CUDA image (the line marked `# renovate: track`) is tracked too;
+// older CUDA images stay as they are for backward compatibility. Everything
+// else tied to a pin that a parity guard checks (Rust toolchain, rust:<version>
+// images, devcontainers, Nix flakes) is left to people.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: ["config:recommended", "helpers:pinGitHubActionDigests"],
+
+  // copy-pr-bot mirrors trusted PRs to pull-request/<n>; only main is a base.
+  baseBranchPatterns: ["main"],
+
+  // Only these managers run. Nix and rust-toolchain updates are out on purpose
+  // (see the header and the toolchain guards).
+  enabledManagers: ["cargo", "github-actions", "custom.regex"],
+
+  // CUDA images: only a line that ends with `# renovate: track` is updated, and
+  // the comment stays when the version changes. That marks the newest lane (now
+  // nvcr.io/nvidia/cuda:13.5.1); the older toolkits are kept as they are for
+  // backward compatibility, so they carry no marker. When a newer toolkit
+  // becomes the newest lane, move the marker. The job-name suffix of that lane
+  // is " (latest CUDA)", with no version, so a bump leaves no stale label.
+  // Renovate's built-in managers skip matrix entries (`- image: ...`), so this
+  // regex manager reads job containers and matrix entries in workflow and action
+  // files. The devcontainer Dockerfile is left alone, and so are images set from
+  // an expression (`image: ${{ ... }}`).
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/(^|/)\\.github/(workflows|actions)/.+\\.ya?ml$/"],
+      matchStrings: [
+        "image:\\s*(?<depName>(?:nvcr\\.io/)?nvidia/cuda):(?<currentValue>[0-9][^\\s\"']*)[ \\t]*#[ \\t]*renovate:[ \\t]*track",
+      ],
+      datasourceTemplate: "docker",
+      versioningTemplate: "docker",
+    },
+  ],
+
+  packageRules: [
+    // The github-actions manager also reads `container: image:`. The rust:<version>
+    // images are pinned in step with rust-toolchain.toml; leave them alone. The
+    // CUDA images come from the regex manager above, which this rule does not touch.
+    {
+      matchManagers: ["github-actions"],
+      matchDatasources: ["docker"],
+      enabled: false,
+    },
+
+    // CUDA images (the marked newest lane): one grouped PR; a major toolkit waits
+    // for a tick on the Dependency Dashboard. The tag suffix (-devel-ubuntu24.04)
+    // never changes under docker versioning.
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["nvidia/cuda", "nvcr.io/nvidia/cuda"],
+      groupName: "CUDA container images",
+    },
+    {
+      matchManagers: ["custom.regex"],
+      matchPackageNames: ["nvidia/cuda", "nvcr.io/nvidia/cuda"],
+      matchUpdateTypes: ["major"],
+      dependencyDashboardApproval: true,
+    },
+
+    // Grouped to keep the PR count low.
+    {
+      matchManagers: ["github-actions"],
+      groupName: "GitHub Actions",
+    },
+    {
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "Rust dependencies (non-major)",
+    },
+
+    // pliron is pinned with `=` and moves with the compiler integration;
+    // 0.x minor bumps break the API. Never grouped, and only on request.
+    {
+      matchManagers: ["cargo"],
+      matchPackageNames: ["pliron", "pliron-{/,}**"],
+      groupName: "pliron",
+      dependencyDashboardApproval: true,
+    },
+
+    // Major bumps wait for a tick on the Dependency Dashboard.
+    {
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["major"],
+      dependencyDashboardApproval: true,
+    },
+
+    // CONTRIBUTING.md asks for a component label and a kind label on every PR;
+    // dependency maintenance is `swqa`.
+    {
+      matchFileNames: ["cuda-oxide/**"],
+      addLabels: ["cuda-oxide", "swqa"],
+    },
+    {
+      matchFileNames: ["cutile-rs/**"],
+      addLabels: ["cutile-rs", "swqa"],
+    },
+    {
+      matchFileNames: ["cuda-flow/**"],
+      addLabels: ["cuflow", "swqa"],
+    },
+    {
+      // Root workspace (shared host crates) and workflow files.
+      matchFileNames: ["Cargo.toml", "cuda-*/Cargo.toml", ".github/**"],
+      addLabels: ["swqa"],
+    },
+  ],
+
+  // Left out: fixtures, examples and benchmarks with their own lockfiles (about
+  // 290 Cargo.lock files), vendored third-party code, and flow-graphir, which
+  // needs the prepared GraphIR SDK and vendor snapshot.
+  ignorePaths: [
+    "**/node_modules/**",
+    "cuda-oxide/crates/rustc-codegen-cuda/examples/**",
+    "cuda-oxide/crates/rustc-codegen-cuda/tests/**",
+    "cuda-oxide/crates/cuda-macros/tests/**",
+    "cuda-oxide/crates/fuzzer/**",
+    "cuda-oxide/cute-rs-preview/**",
+    "cuda-oxide/examples/**",
+    "cuda-oxide/models/**",
+    "cutile-rs/cutile-benchmarks/**",
+    "cuda-flow/crates/flow-graphir/**",
+  ],
+
+  // Supply chain: wait before taking a new release, and hold the PR until the
+  // release has aged (strict) so a yanked or malicious version is less likely.
+  minimumReleaseAge: "5 days",
+  internalChecksFilter: "strict",
+
+  // Noise limits for the shared self-hosted runners.
+  schedule: ["before 6am on monday"],
+  timezone: "UTC",
+  prConcurrentLimit: 5,
+  prHourlyLimit: 2,
+  dependencyDashboard: { enabled: true },
+
+  // A human reviews and merges every PR.
+  automerge: false,
+
+  // Keep Cargo.lock files current for the four workspaces.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 6am on monday"],
+  },
+
+  // Commits: GitHub-signed (App commits through the API) and conventional.
+  platformCommit: "enabled",
+  semanticCommits: "enabled",
+  semanticCommitType: "chore",
+  semanticCommitScope: "deps",
+
+  // DCO: every commit needs a Signed-off-by line (CONTRIBUTING.md). Confirm the
+  // exact bot identity with the App owners, or whether the DCO check exempts it.
+  commitBody: "Signed-off-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>",
+}

@@ -13,7 +13,7 @@ use pliron::r#type::TypeHandle;
 use super::layout::mir_stored_size;
 use super::{
     StructLayoutInfo, build_struct_slot_map, convert_type, enum_unmodeled_in_memory,
-    llvm_type_size_align,
+    llvm_packed_struct_contains_pointer_in_address_space, llvm_type_size_align,
 };
 
 /// Prove that an initialized Rust global can be accessed through the LLVM
@@ -57,15 +57,13 @@ pub(crate) fn validate_initialized_global_layout(
 
 /// Validate an initialized global that carries pointer relocations.
 ///
-/// Ordinary initialized globals keep their existing conservative semantic
-/// layout validator. Relocated globals use a separate segmented physical
-/// carrier, so a top-level `repr(packed)` struct may use that relocation path
-/// as long as rustc's field ranges are explicit, non-overlapping, and in-bounds.
-/// One direct nested struct may use the same relaxation when the top-level
-/// struct itself has an ordinary, non-divergent LLVM layout and the child's
-/// LLVM packed representation exactly reproduces rustc's offsets and size. A
-/// packed top-level struct may not stack the relaxation on a packed child, and
-/// deeper packed nesting remains on the ordinary fail-closed path.
+/// Ordinary initialized globals accept byte-faithful packed and unpacked
+/// layouts whose offsets, total size, and alignment match rustc. Relocated
+/// globals use a separate segmented physical carrier, so the fallback below
+/// preserves the relocation-specific relaxation for any layout rejected by the
+/// ordinary validator as long as rustc's field ranges are explicit,
+/// non-overlapping, and in-bounds (with at most one direct nested exact-packed
+/// child under an ordinary top-level struct).
 pub(crate) fn validate_relocated_initialized_global_layout(
     ctx: &mut Context,
     mir_ty: TypeHandle,
@@ -422,13 +420,30 @@ fn validate_initialized_aggregate_layout(
     }
 
     let slots = build_struct_slot_map(ctx, layout)?;
-    let llvm_fields: Vec<_> = slots
-        .llvm_struct_ty
-        .deref(ctx)
-        .downcast_ref::<llvm_types::StructType>()
-        .expect("aggregate slot map must produce an LLVM struct")
-        .fields()
-        .collect();
+    let (is_packed, llvm_fields) = {
+        let ty_ref = slots.llvm_struct_ty.deref(ctx);
+        let struct_ty = ty_ref
+            .downcast_ref::<llvm_types::StructType>()
+            .expect("aggregate slot map must produce an LLVM struct");
+        (
+            struct_ty.layout() == llvm_types::StructLayout::Packed,
+            struct_ty.fields().collect::<Vec<_>>(),
+        )
+    };
+
+    if is_packed
+        && llvm_packed_struct_contains_pointer_in_address_space(
+            ctx,
+            slots.llvm_struct_ty,
+            llvm_types::address_space::SHARED,
+        )
+    {
+        return Err(anyhow::anyhow!(
+            "initialized {} `{}` is a packed aggregate containing a shared-memory pointer, whose physical width is target-mode dependent",
+            kind_noun,
+            name
+        ));
+    }
 
     let mut slot_offsets = Vec::with_capacity(llvm_fields.len());
     let mut current_offset = 0u64;
@@ -441,9 +456,27 @@ fn validate_initialized_aggregate_layout(
                     name
                 )
             })?;
-        current_offset = current_offset.div_ceil(field_align.max(1)) * field_align.max(1);
+        if !is_packed {
+            let align = field_align.max(1);
+            current_offset = current_offset
+                .div_ceil(align)
+                .checked_mul(align)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "initialized {} `{}` field offset overflows",
+                        kind_noun,
+                        name
+                    )
+                })?;
+        }
         slot_offsets.push(current_offset);
-        current_offset += field_size;
+        current_offset = current_offset.checked_add(field_size).ok_or_else(|| {
+            anyhow::anyhow!(
+                "initialized {} `{}` field offset overflows",
+                kind_noun,
+                name
+            )
+        })?;
     }
 
     for (decl_index, slot) in slots.decl_to_llvm.iter().enumerate() {
@@ -454,7 +487,7 @@ fn validate_initialized_aggregate_layout(
         let expected_offset = layout.field_offsets[decl_index];
         if actual_offset != expected_offset {
             return Err(anyhow::anyhow!(
-                "initialized {} `{}` field {} lowers at byte {}, but rustc placed it at byte {}; packed and overlapping field layouts are not yet supported",
+                "initialized {} `{}` field {} lowers at byte {}, but rustc placed it at byte {}; overlapping and non-sequential field layouts are not yet supported",
                 kind_noun,
                 name,
                 decl_index,
@@ -516,10 +549,14 @@ mod tests {
     }
 
     #[test]
-    fn initialized_global_layout_rejects_packed_and_nested_packed_structs() {
+    fn initialized_global_layout_accepts_packed_and_nested_packed_structs() {
         let mut ctx = make_ctx();
         let byte = mir_uint(&mut ctx, 8);
+        let u16_ty = mir_uint(&mut ctx, 16);
         let word = mir_uint(&mut ctx, 32);
+        let wide = mir_uint(&mut ctx, 64);
+
+        // Packed struct with offset divergence: { tag: u8 @ 0, word: u32 @ 1 }, size 5, align 1.
         let packed: TypeHandle = MirStructType::get_with_full_layout(
             &mut ctx,
             "Packed".into(),
@@ -536,11 +573,62 @@ mod tests {
         validate_initialized_global_layout(&mut ctx, empty_packed, 0, 1)
             .expect("[Packed; 0] has no element bytes whose field layout can diverge");
 
-        let err = validate_initialized_global_layout(&mut ctx, packed, 5, 1).unwrap_err();
-        assert!(err.to_string().contains("field 1 lowers at byte 4"));
+        validate_initialized_global_layout(&mut ctx, packed, 5, 1)
+            .expect("byte-faithful packed struct should be accepted");
 
-        // Nesting must not hide the incompatible packed representation.
-        let wide = mir_uint(&mut ctx, 64);
+        // G_PS shape: packed struct of scalars { a: u16 @ 0, b: u32 @ 2 }, size 6, align 1.
+        let ps: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "PS".into(),
+            vec!["a".into(), "b".into()],
+            vec![u16_ty, word],
+            vec![0, 1],
+            vec![0, 2],
+            6,
+            1,
+        )
+        .into();
+        validate_initialized_global_layout(&mut ctx, ps, 6, 1)
+            .expect("packed struct of scalars should be accepted");
+
+        // G_PA shape: packed struct with array field { f0: [u64; 1] @ 0, f1: u64 @ 8 }, size 16, align 1.
+        let u64_arr: TypeHandle = MirArrayType::get(&mut ctx, wide, 1).into();
+        let pa: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "PA".into(),
+            vec!["f0".into(), "f1".into()],
+            vec![u64_arr, wide],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            1,
+        )
+        .into();
+        validate_initialized_global_layout(&mut ctx, pa, 16, 1)
+            .expect("packed struct with array field should be accepted");
+
+        // [P1; 1] shape: array of single-field packed structs { f0: u64 @ 0 }, size 8, align 1.
+        let p1: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P1".into(),
+            vec!["f0".into()],
+            vec![wide],
+            vec![0],
+            vec![0],
+            8,
+            1,
+        )
+        .into();
+        let p1_arr: TypeHandle = MirArrayType::get(&mut ctx, p1, 1).into();
+        validate_initialized_global_layout(&mut ctx, p1_arr, 8, 1)
+            .expect("array of packed structs should be accepted");
+
+        // [PS; 2] shape: stride 6, align 1.
+        let ps_arr: TypeHandle = MirArrayType::get(&mut ctx, ps, 2).into();
+        validate_initialized_global_layout(&mut ctx, ps_arr, 12, 1)
+            .expect("multi-element array of packed structs should be accepted");
+
+        // Nested packed struct inside a naturally aligned outer struct.
         let outer: TypeHandle = MirStructType::get_with_full_layout(
             &mut ctx,
             "Outer".into(),
@@ -552,8 +640,67 @@ mod tests {
             8,
         )
         .into();
-        let err = validate_initialized_global_layout(&mut ctx, outer, 16, 8).unwrap_err();
-        assert!(err.to_string().contains("lowers at byte"));
+        validate_initialized_global_layout(&mut ctx, outer, 16, 8)
+            .expect("nested byte-faithful packed struct should be accepted");
+
+        // Overlapping fields at align 1 must still fail closed.
+        let overlapping: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "OverlappingPacked".into(),
+            vec!["left".into(), "right".into()],
+            vec![word, word],
+            vec![0, 1],
+            vec![0, 0],
+            4,
+            1,
+        )
+        .into();
+        let err = validate_initialized_global_layout(&mut ctx, overlapping, 4, 1).unwrap_err();
+        assert!(err.to_string().contains("lowers at byte"), "{err}");
+
+        // Packed struct containing a target-dependent shared-memory pointer must fail closed.
+        let shared_ptr: TypeHandle = MirPtrType::get_shared(&mut ctx, word, false).into();
+        let packed_shared: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "PackedShared".into(),
+            vec!["tag".into(), "ptr".into()],
+            vec![byte, shared_ptr],
+            vec![0, 1],
+            vec![0, 1],
+            9,
+            1,
+        )
+        .into();
+        let err = validate_initialized_global_layout(&mut ctx, packed_shared, 9, 1).unwrap_err();
+        assert!(err.to_string().contains("shared-memory pointer"), "{err}");
+
+        // Nested packed aggregate carrying a shared-memory pointer inside an array must also fail closed.
+        let shared_arr: TypeHandle = MirArrayType::get(&mut ctx, shared_ptr, 1).into();
+        let nested_packed_shared: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "NestedPackedShared".into(),
+            vec!["tag".into(), "ptrs".into()],
+            vec![byte, shared_arr],
+            vec![0, 1],
+            vec![0, 1],
+            9,
+            1,
+        )
+        .into();
+        let outer_with_packed_shared: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "OuterWithPackedShared".into(),
+            vec!["head".into(), "inner".into()],
+            vec![word, nested_packed_shared],
+            vec![0, 1],
+            vec![0, 4],
+            16,
+            4,
+        )
+        .into();
+        let err = validate_initialized_global_layout(&mut ctx, outer_with_packed_shared, 16, 4)
+            .unwrap_err();
+        assert!(err.to_string().contains("shared-memory pointer"), "{err}");
     }
 
     #[test]
@@ -576,7 +723,8 @@ mod tests {
 
         validate_relocated_initialized_global_layout(&mut ctx, packed, 9, 1)
             .expect("relocated top-level packed struct must be accepted");
-        assert!(validate_initialized_global_layout(&mut ctx, packed, 9, 1).is_err());
+        validate_initialized_global_layout(&mut ctx, packed, 9, 1)
+            .expect("ordinary validator now accepts byte-faithful packed struct");
     }
 
     #[test]
@@ -654,11 +802,12 @@ mod tests {
 
         validate_relocated_initialized_global_layout(&mut ctx, outer, 16, 4)
             .expect("one direct nested packed relocation carrier must be accepted");
-        assert!(validate_initialized_global_layout(&mut ctx, outer, 16, 4).is_err());
+        validate_initialized_global_layout(&mut ctx, outer, 16, 4)
+            .expect("ordinary validator now accepts nested byte-faithful packed struct");
     }
 
     #[test]
-    fn relocated_initialized_global_layout_rejects_packed_root_with_packed_child() {
+    fn relocated_initialized_global_layout_accepts_packed_root_with_packed_child() {
         let mut ctx = make_ctx();
         let byte = mir_uint(&mut ctx, 8);
         let word = mir_uint(&mut ctx, 32);
@@ -687,13 +836,12 @@ mod tests {
         )
         .into();
 
-        let error = validate_relocated_initialized_global_layout(&mut ctx, packed_root, 14, 1)
-            .expect_err("a packed top-level struct must not stack the nested packed relaxation");
-        assert!(error.to_string().contains("lowers at byte"), "{error}");
+        validate_relocated_initialized_global_layout(&mut ctx, packed_root, 14, 1)
+            .expect("byte-faithful packed root with packed child must be accepted");
     }
 
     #[test]
-    fn relocated_initialized_global_layout_rejects_deeper_packed_nesting() {
+    fn relocated_initialized_global_layout_accepts_deeper_packed_nesting() {
         let mut ctx = make_ctx();
         let byte = mir_uint(&mut ctx, 8);
         let word = mir_uint(&mut ctx, 32);
@@ -733,9 +881,8 @@ mod tests {
         )
         .into();
 
-        let error = validate_relocated_initialized_global_layout(&mut ctx, outer, 20, 4)
-            .expect_err("packed relocation relaxation must stop after one nesting level");
-        assert!(error.to_string().contains("lowers at byte"), "{error}");
+        validate_relocated_initialized_global_layout(&mut ctx, outer, 20, 4)
+            .expect("byte-faithful nested packed relocation carrier must be accepted");
     }
 
     #[test]

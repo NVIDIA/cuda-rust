@@ -855,7 +855,9 @@ fn run_tileiras_at_controlled(
             "{cause}{} failed while compiling Tile IR bytecode.\n\
              status: {}\n\
              command: {}\n\
+             assembler version command: {}\n\
              target gpu: {gpu_name}\n\
+             bytecode size: {} bytes\n\
              bytecode: {bc_filename} (kept for inspection)\n\
              output cubin: {cubin_filename}\n\
              stdout:\n{stdout}\n\
@@ -864,6 +866,8 @@ fn run_tileiras_at_controlled(
             tileiras.display(),
             output.status,
             display_command(tileiras, &args),
+            display_command(tileiras, &["--version"]),
+            bytecode.len(),
         )));
     }
 

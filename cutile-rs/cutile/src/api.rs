@@ -399,6 +399,7 @@ pub fn copy_device_to_host_vec<T: DType>(
 
 struct CopyHostVecToDevice<T: DType> {
     vec: Arc<Vec<T>>,
+    shape: Option<Vec<usize>>,
 }
 
 impl<T: DType> DeviceOp for CopyHostVecToDevice<T> {
@@ -411,8 +412,15 @@ impl<T: DType> DeviceOp for CopyHostVecToDevice<T> {
         let vec = self.vec;
         let element_size = std::mem::size_of::<T>();
         let num_elements = vec.len();
-        let shape = vec![num_elements as i32];
-        let strides = vec![1];
+        let (shape, strides) = match self.shape {
+            Some(dims) => host_copy_layout(&dims, num_elements)?,
+            None => {
+                let len = i32::try_from(num_elements).map_err(|_| {
+                    DeviceError::Internal("flat host copy length exceeds i32::MAX".into())
+                })?;
+                (vec![len], vec![1])
+            }
+        };
         let dptr = ctx.alloc_async(element_size * num_elements)?;
         let tensor = Tensor::from_raw_parts(
             dptr,
@@ -444,7 +452,52 @@ impl<T: DType> IntoFuture for CopyHostVecToDevice<T> {
 }
 
 pub fn copy_host_vec_to_device<T: DType>(vec: &Arc<Vec<T>>) -> impl DeviceOp<Output = Tensor<T>> {
-    CopyHostVecToDevice { vec: vec.clone() }
+    CopyHostVecToDevice {
+        vec: vec.clone(),
+        shape: None,
+    }
+}
+
+/// Copies a host vector directly into a contiguous tensor of the given shape.
+///
+/// Unlike copying into a flat tensor and reshaping, this supports more than
+/// `i32::MAX` elements when every dimension and row-major stride fits in i32.
+/// Execution returns an error before allocation for invalid dimensions,
+/// unrepresentable strides, or a length mismatch.
+pub fn copy_host_vec_to_device_with_shape<T: DType>(
+    vec: &Arc<Vec<T>>,
+    shape: &[usize],
+) -> impl DeviceOp<Output = Tensor<T>> {
+    CopyHostVecToDevice {
+        vec: vec.clone(),
+        shape: Some(shape.to_vec()),
+    }
+}
+
+fn host_copy_layout(dims: &[usize], len: usize) -> Result<(Vec<i32>, Vec<i32>), DeviceError> {
+    let mut shape = vec![0; dims.len()];
+    let mut strides = vec![0; dims.len()];
+    let mut count = 1usize;
+    for (axis, &dim) in dims.iter().enumerate().rev() {
+        if dim == 0 {
+            return Err(DeviceError::Internal(format!("zero extent at axis {axis}")));
+        }
+        shape[axis] = i32::try_from(dim).map_err(|_| {
+            DeviceError::Internal(format!("extent {dim} at axis {axis} exceeds i32::MAX"))
+        })?;
+        strides[axis] = i32::try_from(count).map_err(|_| {
+            DeviceError::Internal(format!("stride {count} at axis {axis} exceeds i32::MAX"))
+        })?;
+        count = count.checked_mul(dim).ok_or_else(|| {
+            DeviceError::Internal("host copy element count overflows usize".into())
+        })?;
+    }
+    if count != len {
+        return Err(DeviceError::Internal(format!(
+            "host copy shape requires {count} elements, got {len}"
+        )));
+    }
+    Ok((shape, strides))
 }
 
 /// Creates a metadata-only tensor: valid shape/stride/spec, **no GPU allocation**.
@@ -1004,6 +1057,29 @@ pub trait DeviceOpReshapeShared<T: DType + Send>:
 }
 
 impl<T: DType + Send, DI: DeviceOp<Output = Arc<Tensor<T>>>> DeviceOpReshapeShared<T> for DI {}
+
+#[cfg(test)]
+mod host_copy_layout_tests {
+    use super::host_copy_layout;
+
+    #[test]
+    fn large_matrix_needs_no_flat_dimension() {
+        let dims = [262_144, 8_960];
+        let (shape, strides) = host_copy_layout(&dims, 2_348_810_240).unwrap();
+        assert_eq!(shape, [262_144, 8_960]);
+        assert_eq!(strides, [8_960, 1]);
+        assert!(host_copy_layout(&[1, 262_144, 8_960], 2_348_810_240).is_err());
+    }
+
+    #[test]
+    fn checks_shape_before_allocation() {
+        assert_eq!(host_copy_layout(&[], 1).unwrap(), (vec![], vec![]));
+        assert_eq!(host_copy_layout(&[2, 3, 4], 24).unwrap().1, [12, 4, 1]);
+        assert!(host_copy_layout(&[2, 3], 5).is_err());
+        assert!(host_copy_layout(&[0], 0).is_err());
+        assert!(host_copy_layout(&[usize::MAX], usize::MAX).is_err());
+    }
+}
 
 #[cfg(test)]
 mod full_shape_tests {

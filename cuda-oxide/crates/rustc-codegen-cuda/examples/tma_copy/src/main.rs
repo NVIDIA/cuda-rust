@@ -215,10 +215,12 @@ mod kernels {
         }
         thread::sync_threads();
 
-        // Thread 0 issues TMA
+        // Thread 0 issues TMA into this CTA's shared memory.
         if tid == 0 {
+            // SAFETY: TILE and BAR belong to the issuing CTA and outlive the
+            // copy, which completes on BAR before the CTA exits.
             unsafe {
-                cp_async_bulk_tensor_2d_g2s(
+                cp_async_bulk_tensor_2d_g2s_cta(
                     &raw mut TILE as *mut u8,
                     tensor_map,
                     0,

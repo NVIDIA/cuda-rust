@@ -32,7 +32,7 @@ use cuda_device::tcgen05::{
     stmatrix_m8n8_x2, tcgen05_alloc, tcgen05_commit_shared_cluster, tcgen05_dealloc,
     tcgen05_ld_16x256b_pure, tcgen05_load_wait, tcgen05_mma_f16,
 };
-use cuda_device::tma::{TmaDescriptor, cp_async_bulk_tensor_2d_g2s};
+use cuda_device::tma::{TmaDescriptor, cp_async_bulk_tensor_2d_g2s_cta};
 use cuda_device::{DisjointSlice, kernel, thread, warp};
 use cuda_host::cuda_module;
 use half::f16;
@@ -115,14 +115,17 @@ mod kernels {
 
             // PHASE 3: TMA load
             if is_thread0 {
-                cp_async_bulk_tensor_2d_g2s(
+                // SAFETY: SMEM_A, SMEM_B, and TMA_BAR belong to the issuing CTA
+                // and outlive the copies, which complete on TMA_BAR before any
+                // thread reads SMEM_A or SMEM_B.
+                cp_async_bulk_tensor_2d_g2s_cta(
                     &raw mut SMEM_A as *mut u8,
                     a_tma,
                     tile_a_x,
                     tile_a_y,
                     &raw mut TMA_BAR,
                 );
-                cp_async_bulk_tensor_2d_g2s(
+                cp_async_bulk_tensor_2d_g2s_cta(
                     &raw mut SMEM_B as *mut u8,
                     b_tma,
                     tile_b_x,

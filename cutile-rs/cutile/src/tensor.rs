@@ -868,9 +868,12 @@ pub struct Tensor<T: DType> {
 fn contiguous_strides(shape: &[i32]) -> Vec<i32> {
     let mut stride = 1;
     let mut strides = Vec::with_capacity(shape.len());
-    for dim in shape.iter().rev() {
+    for (axis, &dim) in shape.iter().enumerate().rev() {
         strides.push(stride);
-        stride *= *dim;
+        // The full element count can exceed i32 even when every stride fits.
+        if axis != 0 {
+            stride *= dim;
+        }
     }
     strides.reverse();
     strides
@@ -2769,6 +2772,13 @@ mod tests {
         assert!(recorded.storage.acquire(1, true, false).is_err());
         drop(executing);
         assert!(recorded.storage.acquire(1, true, false).is_ok());
+    }
+
+    #[test]
+    fn contiguous_strides_do_not_compute_the_total_element_count() {
+        assert_eq!(contiguous_strides(&[262_144, 8_960]), vec![8_960, 1]);
+        assert_eq!(contiguous_strides(&[2, 3, 4]), vec![12, 4, 1]);
+        assert!(contiguous_strides(&[]).is_empty());
     }
 
     #[test]

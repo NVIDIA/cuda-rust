@@ -114,6 +114,24 @@ These are set automatically by `cargo oxide`. For manual invocations, all four a
 | `CUDA_OXIDE_NO_SPILL_WARN`           | Silence the register-spill warning          |
 | `CUDA_OXIDE_NO_SHORT_PTR`            | 64-bit pointers everywhere (presence only)  |
 
+#### Keeping PTX from multiple builds
+
+The backend defaults to the compiler process's working directory and uses
+the local crate name as the output name. Two builds of the same crate can
+therefore write the same path. Before invoking the backend, give each
+target its own absolute directory, for example:
+
+```bash
+arch=sm_90a
+export CUDA_OXIDE_PTX_DIR="$PWD/artifacts/$arch"
+mkdir -p "$CUDA_OXIDE_PTX_DIR"
+```
+
+Set `arch` to match the build target each time. This shell variable only
+names the directory. It does not select a GPU architecture. Ensure the
+backend actually runs again when changing targets, since a cached build
+may produce no new files. Redirecting output does not skip host linking.
+
 `CUDA_OXIDE_DEBUG` overrides the DWARF level rustc's `-C debuginfo` would
 imply: `0`/`off`/`none`, `1`/`line`/`lines`/`line-tables`/`line-tables-only`,
 or `2`/`full` (case-insensitive). Any other value is ignored and the rustc

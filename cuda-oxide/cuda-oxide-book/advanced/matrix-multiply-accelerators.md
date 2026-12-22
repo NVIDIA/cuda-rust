@@ -160,13 +160,18 @@ hardware shape uses K=8.
 
 ### Current cuda-oxide WGMMA lowering
 
-The compiler supports `m64n64k16.f32.bf16.bf16` across three conservative
-lowering shapes, `m64n64k16.f32.f16.f16` for canonical linear full-drain and
-counted K-loop regions, `m64n64k8.f32.tf32.tf32` for canonical linear
-full-drain regions only, and `m64n128k16.f32.bf16.bf16` and
-`m64n128k16.f32.f16.f16` for canonical linear full-drain regions. In every
-accepted case, the entire asynchronous
-accumulator lifetime stays inside one convergent inline-PTX statement so LLVM
+Choose the instruction shape and wait schedule together. Widening a BF16
+tile from N=64 to N=128 also changes which schedules the compiler accepts.
+
+| Shape | Inputs | Linear full drain | Single-slot counted K-loop | Static partial waits |
+|---|---|---|---|---|
+| `m64n64k16` | BF16 | Yes | Yes | Yes |
+| `m64n64k16` | F16 | Yes | Yes | No |
+| `m64n64k8` | TF32 | Yes | No | No |
+| `m64n128k16` | BF16 or F16 | Yes | No | No |
+
+All rows accumulate in F32. The canonical forms below keep the asynchronous
+accumulator lifetime inside one convergent inline-PTX statement so LLVM
 cannot insert a spill boundary while a WGMMA group is pending.
 
 **m64n64 linear full drain.** A canonical `[[f32; 8]; 4]` accumulator is loaded

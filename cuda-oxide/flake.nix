@@ -173,6 +173,8 @@
             # `cuda_fp16.h` and other CTK headers reach into.
             cuda_cccl
             libnvvm
+            # The device FFI tools include nvJitLink.h from CUDA_HOME/include.
+            libnvjitlink.include
             libnvjitlink.lib
             # cuRAND headers: the shared cuda-bindings crate (cutile-rs) runs
             # bindgen over cuda.h and curand.h, so curand.h is a build input.

@@ -1,19 +1,34 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 510" width="1240" height="510" role="img"
   aria-label="cutlass-primitives at a glance: typed carriers on the left select instruction families in the middle, consumed by one of two compiler profiles on the right; the author owns election, phases, completion, collector order and lifetimes">
 <style>
-  :root, svg {
-  --bg: #f4f6f8; --fg: #1a232e; --muted: #5d6b7a; --line: #9aa7b4; --panel: #ffffff;
-  --meta: #0e7c72; --meta-fill: #d9f3ef; --code: #b4560a; --code-fill: #fdebd2;
-  --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
- }
-  @media (prefers-color-scheme: dark) { :root, svg {
-  --bg: #1b1d23; --fg: #f2f4f7; --muted: #bcc4d0; --line: #5c6475; --panel: #282c36;
-  --meta: #7ed8bb; --meta-fill: #346357; --code: #f4c474; --code-fill: #735a3c;
- } }
+  :root, svg, svg[data-theme="light"] {
+    --bg: #f8fafc; --panel: #ffffff; --line: #cbd5e1;
+    --fg: #0f172a; --muted: #64748b;
+    --meta: #065f46; --meta-fill: #dcfce7;
+    --code: #92400e; --code-fill: #fef3c7;
+    --rust: #5b21b6; --rust-fill: #ede9fe;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root, svg:not([data-theme="light"]) {
+      --bg: #111827; --panel: #151e2e; --line: #3b4c66;
+      --fg: #f8fafc; --muted: #94a3b8;
+      --meta: #a7f3d0; --meta-fill: #064e3b;
+      --code: #fde68a; --code-fill: #451a03;
+      --rust: #ddd6fe; --rust-fill: #2e1065;
+    }
+  }
+  svg[data-theme="dark"] {
+    --bg: #111827; --panel: #151e2e; --line: #3b4c66;
+    --fg: #f8fafc; --muted: #94a3b8;
+    --meta: #a7f3d0; --meta-fill: #064e3b;
+    --code: #fde68a; --code-fill: #451a03;
+    --rust: #ddd6fe; --rust-fill: #2e1065;
+  }
 </style>
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" style="fill: var(--fg)"/></marker></defs>
-<rect x="0" y="0" width="1240" height="510" style="fill: var(--bg)"/>
+<rect x="1" y="1" width="1238" height="508" rx="16" style="fill: var(--bg); stroke: var(--line); stroke-width: 2px"/>
 <text x="40" y="34" text-anchor="start" style="font: 600 17px var(--sans); fill: var(--fg)">cutlass-primitives at a glance</text>
 <text x="40" y="56" text-anchor="start" style="font: 400 12.5px var(--sans); fill: var(--muted)">Typed instruction primitives beneath cute-rs. The types check the local contract; the author owns the schedule.</text>
 <text x="40" y="92" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--muted)">TYPED RUST API</text>

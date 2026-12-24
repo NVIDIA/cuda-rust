@@ -168,7 +168,7 @@ What `#[verify(...)]` unlocks in safe Rust (zero `unsafe`, zero runtime check ov
 - **Plain `&mut [T]` parameters**: Unverified `&mut [T]` kernel parameters are rejected at compile time; `#[verify(no_oob_idx(c), disjoint_writes(c))]` proves cross-thread exclusivity and unlocks `&mut [T]`.
 - **Async TMA, warp rings, 2-CTA clusters, and Blackwell `TMEM`**: Proves `mbarrier` token ordering, `SharedArray<Barrier, N>` ring back-pressure, 2-CTA `cluster_sync()` + `map_shared_rank` rank bounds, `CLC` responses, and `tcgen05` + `TMEM` lifecycles (`tmem_lifecycle`).
 
-See [Provably Safe Kernels (preview)](verified-kernels.md) for the full guide and nine runnable examples from `safe_vecadd` to `2.118 PFLOP/s` Blackwell GEMM.
+See [Provably Safe Kernels (preview)](verified-kernels.md) for the full guide and ten runnable examples from `safe_vecadd` to `2.120 PFLOP/s` Blackwell GEMM.
 
 ---
 

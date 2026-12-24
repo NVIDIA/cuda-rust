@@ -1,14 +1,13 @@
 # Windows Setup
 
-`cuda-oxide` supports `x86_64-pc-windows-msvc` on Windows 10 22H2 and Windows 11.
-For Linux, see [Installation](installation.md).
+`cuda-oxide` supports `x86_64-pc-windows-msvc` on Windows 10 22H2 and Windows 11. For Linux, see [Installation](installation.md).
 
 ## Requirements
 
-- NVIDIA GPU and a driver compatible with the installed CUDA Toolkit.
+- NVIDIA GPU and a driver compatible with the installed CUDA Toolkit (R580+ for CUDA 13.x).
 - [CUDA Toolkit 13.0+](https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/) (including `nvcc`, `libNVVM`, `nvJitLink`, and `cuRAND` headers).
 - Visual Studio 2022 or newer with MSVC x64 Build Tools, Windows SDK, and C++ Clang tools (`libclang.dll` and `lld-link.exe`).
-- Rust 1.99.1 (`x86_64-pc-windows-msvc`) with `rust-src`, `rustc-dev`, `rust-analyzer`, `rustfmt`, `clippy`, and `llvm-tools`.
+- Rust `1.99.1` (`x86_64-pc-windows-msvc`) with `rust-src`, `rustc-dev`, `rust-analyzer`, `rustfmt`, `clippy`, and `llvm-tools`.
 - `libffi:x64-windows` installed via `vcpkg`.
 
 Install the pinned Rust toolchain and components:
@@ -29,9 +28,9 @@ $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:LIBCLANG_PATH;$env:PATH"
 ```
 
-## Build from Source
+## Build and Verify
 
-Open a Developer PowerShell for VS 2022 (x64) and install `libffi:x64-windows` with `vcpkg`:
+Open a Developer PowerShell for VS 2022 (x64), install `libffi:x64-windows`, and run `doctor` + `vecadd`:
 
 ```powershell
 $env:VCPKG_ROOT = "C:\vcpkg"
@@ -43,7 +42,7 @@ cargo oxide doctor
 cargo oxide run vecadd
 ```
 
-For a build-only check without a GPU, run `scripts/smoketest.ps1 -BuildOnly` from `cuda-oxide/`:
+For a build-only check on a machine without a GPU, run:
 
 ```powershell
 .\scripts\smoketest.ps1 -BuildOnly
@@ -51,7 +50,7 @@ For a build-only check without a GPU, run `scripts/smoketest.ps1 -BuildOnly` fro
 
 ## Compute Sanitizer on Windows (WDDM)
 
-When running `cargo oxide sanitize` on a Windows GPU using the WDDM driver model, enable the WDDM debugger interface once from an elevated Administrator prompt:
+Before running `cargo oxide sanitize` on a Windows GPU using the WDDM driver model, enable the WDDM debugger interface once from an elevated Administrator prompt:
 
 ```powershell
 & "$env:CUDA_PATH\compute-sanitizer\EnableDebuggerInterface.bat"

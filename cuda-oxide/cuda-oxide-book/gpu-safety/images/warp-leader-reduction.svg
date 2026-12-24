@@ -1,130 +1,139 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 380" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
-    :root, svg {
-      --bg: #ffffff;
-      --bg-stroke: #e2e8f0;
-      --panel: #f8fafc;
-      --panel-stroke: #cbd5e1;
-      --fg: #0f172a;
-      --text: #334155;
-      --sub: #475569;
-      --muted: #64748b;
-      --green: #15803d;
-      --green-text: #14532d;
-      --green-sub: #166534;
-      --green-fill: #dcfce7;
-      --green-soft: #f0fdf4;
-      --blue: #2563eb;
-      --blue-text: #1e3a8a;
-      --blue-fill: #dbeafe;
-      --blue-soft: #eff6ff;
-      --idle-fill: #f1f5f9;
-      --idle-stroke: #94a3b8;
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
     }
     @media (prefers-color-scheme: dark) {
-      :root, svg {
-        --bg: #161b22;
-        --bg-stroke: #30363d;
-        --panel: #1e242c;
-        --panel-stroke: #3d444d;
-        --fg: #f0f6fc;
-        --text: #c9d1d9;
-        --sub: #b1bac4;
-        --muted: #8b949e;
-        --green: #3fb950;
-        --green-text: #7ee787;
-        --green-sub: #56d364;
-        --green-fill: #163323;
-        --green-soft: #12261e;
-        --blue: #58a6ff;
-        --blue-text: #a5d6ff;
-        --blue-fill: #172b4d;
-        --blue-soft: #132238;
-        --idle-fill: #21262d;
-        --idle-stroke: #484f58;
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
       }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+    }
+    @keyframes leaderDrop1 {
+      0%   { transform: translate(0px, 0px); opacity: 0; }
+      10%  { opacity: 1; }
+      38%  { transform: translate(48px, 42px); opacity: 1; }
+      46%, 100% { transform: translate(48px, 42px); opacity: 0; }
+    }
+    @keyframes leaderDrop2 {
+      0%   { transform: translate(0px, 0px); opacity: 0; }
+      10%  { opacity: 1; }
+      38%  { transform: translate(24px, 42px); opacity: 1; }
+      46%, 100% { transform: translate(24px, 42px); opacity: 0; }
+    }
+    @keyframes scanPulse {
+      0%, 54% { opacity: 0; }
+      62%, 88%{ opacity: 1; }
+      96%,100%{ opacity: 0; }
+    }
+    .ld1 { animation: leaderDrop1 3.8s infinite ease-in-out; }
+    .ld2 { animation: leaderDrop2 3.8s infinite ease-in-out; }
+    .sp  { animation: scanPulse 3.8s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
     }
   </style>
   <defs>
     <marker id="arrow-g" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--green)"/>
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--emerald-border)"/>
     </marker>
     <marker id="arrow-b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--blue)"/>
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--blue-border)"/>
     </marker>
   </defs>
 
-  <rect width="1080" height="380" rx="14" style="fill: var(--bg); stroke: var(--bg-stroke)" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1078" height="378" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <text x="40" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">Leader-Guarded Warp &amp; Block Reduction in Shared Memory</text>
-  <text x="40" y="62" font-size="13" style="fill: var(--muted)">Why <tspan font-family="'Roboto Mono', monospace">if lane == 0 { WARP_SUMS[tid / 32] = warp_sum } </tspan>followed by <tspan font-family="'Roboto Mono', monospace">sync_threads() </tspan>is proven data-race-free.</text>
+  <text x="36" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">Leader-Guarded Warp &amp; Block Reduction in Shared Memory</text>
+  <text x="36" y="62" font-size="13" style="fill: var(--fg-muted)">Why <tspan font-family="'JetBrains Mono', monospace">if lane == 0 { WARP_SUMS[tid / 32] = warp_sum }</tspan> followed by <tspan font-family="'JetBrains Mono', monospace">sync_threads()</tspan> is proven data-race-free.</text>
 
   <!-- Left Box: Phase 0 -->
-  <g transform="translate(36, 88)">
-    <rect width="420" height="254" rx="10" style="fill: var(--panel); stroke: var(--panel-stroke)" stroke-width="1.5"/>
+  <g transform="translate(36, 86)">
+    <rect width="424" height="258" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
     <text x="24" y="30" font-size="15" font-weight="700" style="fill: var(--fg)">Phase 0: Warp Leader Stage</text>
-    <text x="24" y="50" font-family="'Roboto Mono', monospace" font-size="12" style="fill: var(--green)">if lane == 0 { WARP_SUMS[tid / 32] = warp_sum }</text>
+    <text x="24" y="50" font-family="'JetBrains Mono', monospace" font-size="11.2" style="fill: var(--emerald-text)">if lane == 0 { WARP_SUMS[tid / 32] = warp_sum }</text>
 
-    <!-- Warp 0 group -->
-    <rect x="44" y="68" width="152" height="46" rx="8" style="fill: var(--bg); stroke: var(--panel-stroke)" stroke-width="1"/>
-    <circle cx="72" cy="91" r="14" style="fill: var(--green-soft); stroke: var(--green)" stroke-width="2"/>
-    <text x="72" y="95" text-anchor="middle" font-size="10.5" font-weight="700" style="fill: var(--green-text)">t₀</text>
-    <circle cx="112" cy="91" r="13" style="fill: var(--idle-fill); stroke: var(--idle-stroke)" stroke-width="1.2" stroke-dasharray="3 2"/>
-    <text x="112" y="95" text-anchor="middle" font-size="10" style="fill: var(--muted)">t₁</text>
-    <text x="156" y="95" text-anchor="middle" font-size="10.5" style="fill: var(--muted)">..t₃₁</text>
+    <rect x="38" y="68" width="160" height="46" rx="8" style="fill: var(--surface-alt); stroke: var(--border-strong)"/>
+    <circle cx="68" cy="91" r="14" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/>
+    <text x="68" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--emerald-text)">t0</text>
+    <circle cx="110" cy="91" r="13" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="110" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">t1</text>
+    <text x="160" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">..t31</text>
 
-    <!-- Warp 1 group -->
-    <rect x="224" y="68" width="152" height="46" rx="8" style="fill: var(--bg); stroke: var(--panel-stroke)" stroke-width="1"/>
-    <circle cx="252" cy="91" r="14" style="fill: var(--green-soft); stroke: var(--green)" stroke-width="2"/>
-    <text x="252" y="95" text-anchor="middle" font-size="10.5" font-weight="700" style="fill: var(--green-text)">t₃₂</text>
-    <circle cx="292" cy="91" r="13" style="fill: var(--idle-fill); stroke: var(--idle-stroke)" stroke-width="1.2" stroke-dasharray="3 2"/>
-    <text x="292" y="95" text-anchor="middle" font-size="10" style="fill: var(--muted)">t₃₃</text>
-    <text x="336" y="95" text-anchor="middle" font-size="10.5" style="fill: var(--muted)">..t₆₃</text>
+    <rect x="224" y="68" width="160" height="46" rx="8" style="fill: var(--surface-alt); stroke: var(--border-strong)"/>
+    <circle cx="254" cy="91" r="14" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/>
+    <text x="254" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--emerald-text)">t32</text>
+    <circle cx="296" cy="91" r="13" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="1.2" stroke-dasharray="3 2"/>
+    <text x="296" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">t33</text>
+    <text x="346" y="95" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">..t63</text>
 
-    <!-- Leader write arrows -->
-    <line x1="72"  y1="114" x2="120" y2="156" style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-g)"/>
-    <line x1="252" y1="114" x2="275" y2="156" style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-g)"/>
+    <line x1="68"  y1="114" x2="118" y2="156" style="stroke: var(--emerald-border)" stroke-width="2" stroke-dasharray="3 3" marker-end="url(#arrow-g)"/>
+    <line x1="254" y1="114" x2="278" y2="156" style="stroke: var(--emerald-border)" stroke-width="2" stroke-dasharray="3 3" marker-end="url(#arrow-g)"/>
+    <circle cx="68"  cy="114" r="4.8" style="fill: var(--emerald-border)" class="ld1"/>
+    <circle cx="254" cy="114" r="4.8" style="fill: var(--emerald-border)" class="ld2"/>
 
-    <!-- Shared Array Slots -->
-    <rect x="70"  y="162" width="108" height="36" rx="4" style="fill: var(--green-fill); stroke: var(--green)" stroke-width="1.5"/>
-    <text x="124" y="185" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--green-text)">WARP_SUMS[0]</text>
-    <rect x="224" y="162" width="108" height="36" rx="4" style="fill: var(--green-fill); stroke: var(--green)" stroke-width="1.5"/>
-    <text x="278" y="185" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--green-text)">WARP_SUMS[1]</text>
+    <rect x="64"  y="162" width="116" height="36" rx="5" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="122" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">WARP_SUMS[0]</text>
+    <rect x="224" y="162" width="116" height="36" rx="5" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="282" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">WARP_SUMS[1]</text>
 
-    <text x="210" y="226" text-anchor="middle" font-size="12.5" style="fill: var(--text)">Only <tspan font-family="'Roboto Mono', monospace">lane == 0</tspan> writes <tspan font-family="'Roboto Mono', monospace">tid / 32</tspan>: 1 writer per warp slot.</text>
+    <text x="212" y="230" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">Only <tspan font-family="'JetBrains Mono', monospace">lane == 0</tspan> writes <tspan font-family="'JetBrains Mono', monospace">tid / 32</tspan>: 1 writer per slot.</text>
   </g>
 
   <!-- Center Barrier Wall -->
-  <g transform="translate(476, 88)">
-    <rect x="12" y="0" width="104" height="254" rx="8" style="fill: var(--green-soft); stroke: var(--green)" stroke-width="2" stroke-dasharray="6 4"/>
-    <text x="64" y="118" text-anchor="middle" font-size="13" font-weight="700" style="fill: var(--green-text)">BARRIER</text>
-    <text x="64" y="138" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--green)">sync_threads()</text>
-    <text x="64" y="162" text-anchor="middle" font-size="11" style="fill: var(--green-sub)">Phase 0 ≠ Phase 1</text>
+  <g transform="translate(480, 86)">
+    <rect x="8" y="0" width="104" height="258" rx="10" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="60" y="114" text-anchor="middle" font-size="13" font-weight="700" style="fill: var(--violet-text)">BARRIER</text>
+    <text x="60" y="136" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--violet-text)">sync_threads()</text>
+    <text x="60" y="160" text-anchor="middle" font-size="10.2" style="fill: var(--fg-muted)">Phase 0 != Phase 1</text>
   </g>
 
   <!-- Right Box: Phase 1 -->
-  <g transform="translate(624, 88)">
-    <rect width="420" height="254" rx="10" style="fill: var(--panel); stroke: var(--panel-stroke)" stroke-width="1.5"/>
+  <g transform="translate(620, 86)">
+    <rect width="424" height="258" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
     <text x="24" y="30" font-size="15" font-weight="700" style="fill: var(--fg)">Phase 1: Block Sum Scan</text>
-    <text x="24" y="50" font-family="'Roboto Mono', monospace" font-size="12" style="fill: var(--blue)">while w &lt; 8 { block_sum += WARP_SUMS[w] }</text>
+    <text x="24" y="50" font-family="'JetBrains Mono', monospace" font-size="11.2" style="fill: var(--blue-text)">while w &lt; 8 { block_sum += WARP_SUMS[w] }</text>
 
-    <!-- Thread scanning across WARP_SUMS[0..8] -->
-    <circle cx="130" cy="92" r="15" style="fill: var(--blue-soft); stroke: var(--blue)" stroke-width="2"/>
-    <text x="130" y="96" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--blue-text)">t₀</text>
-    <text x="156" y="96" font-size="12" style="fill: var(--sub)">scans <tspan font-family="'Roboto Mono', monospace">w = 0 .. 7</tspan> across warps</text>
+    <circle cx="128" cy="92" r="15" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="128" y="96" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--blue-text)">t0</text>
+    <text x="156" y="96" font-size="12" style="fill: var(--fg-muted)">scans <tspan font-family="'JetBrains Mono', monospace">w = 0 .. 7</tspan> across warps</text>
 
-    <line x1="124" y1="110" x2="104" y2="156" style="stroke: var(--blue)" stroke-width="1.8" marker-end="url(#arrow-b)"/>
-    <line x1="132" y1="110" x2="210" y2="156" style="stroke: var(--blue)" stroke-width="1.8" marker-end="url(#arrow-b)"/>
-    <line x1="140" y1="110" x2="316" y2="156" style="stroke: var(--blue)" stroke-width="1.8" marker-end="url(#arrow-b)"/>
+    <line x1="122" y1="110" x2="98"  y2="156" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
+    <line x1="130" y1="110" x2="212" y2="156" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
+    <line x1="138" y1="110" x2="326" y2="156" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
 
-    <!-- Shared Array Slots -->
-    <rect x="52"  y="162" width="98" height="36" rx="4" style="fill: var(--blue-fill); stroke: var(--blue)" stroke-width="1.5"/>
-    <text x="101" y="185" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--blue-text)">WARP_SUMS[0]</text>
-    <rect x="160" y="162" width="98" height="36" rx="4" style="fill: var(--blue-fill); stroke: var(--blue)" stroke-width="1.5"/>
-    <text x="209" y="185" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--blue-text)">WARP_SUMS[1]</text>
-    <rect x="268" y="162" width="98" height="36" rx="4" style="fill: var(--blue-fill); stroke: var(--blue)" stroke-width="1.5"/>
-    <text x="317" y="185" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--blue-text)">..SUMS[7]</text>
+    <g class="sp">
+      <circle cx="98"  cy="148" r="4.5" style="fill: var(--blue-border)"/>
+      <circle cx="212" cy="148" r="4.5" style="fill: var(--blue-border)"/>
+      <circle cx="326" cy="148" r="4.5" style="fill: var(--blue-border)"/>
+    </g>
 
-    <text x="210" y="226" text-anchor="middle" font-size="12.5" style="fill: var(--text)">Read-only scan in Phase 1: 2 bounds checks erased!</text>
+    <rect x="44"  y="162" width="104" height="36" rx="5" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="96"  y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" font-weight="600" style="fill: var(--blue-text)">WARP_SUMS[0]</text>
+    <rect x="160" y="162" width="104" height="36" rx="5" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="212" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" font-weight="600" style="fill: var(--blue-text)">WARP_SUMS[1]</text>
+    <rect x="276" y="162" width="104" height="36" rx="5" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="328" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" font-weight="600" style="fill: var(--blue-text)">..SUMS[7]</text>
+
+    <text x="212" y="230" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">Read-only scan in Phase 1: 2 bounds checks erased.</text>
   </g>
 </svg>

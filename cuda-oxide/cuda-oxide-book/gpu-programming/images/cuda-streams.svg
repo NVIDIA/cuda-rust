@@ -1,115 +1,119 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 800" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
-  <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/>
-    </pattern>
-    <linearGradient id="titleAccent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#79c0ff"/>
-      <stop offset="100%" stop-color="#d2a8ff"/>
-    </linearGradient>
-  </defs>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 420" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #451a03; --amber-soft: #2e1304; --amber-border: #fbbf24; --amber-text: #fde68a;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #451a03; --amber-soft: #2e1304; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes sweepFifo {
+      0%   { transform: translateX(0px); opacity: 0; }
+      10%  { opacity: 1; }
+      85%  { transform: translateX(740px); opacity: 1; }
+      96%,100% { transform: translateX(740px); opacity: 0; }
+    }
+    @keyframes eventDrop {
+      0%, 40% { transform: translate(0px, 0px); opacity: 0; }
+      48%     { opacity: 1; }
+      72%     { transform: translate(40px, 66px); opacity: 1; }
+      84%,100%{ transform: translate(40px, 66px); opacity: 0; }
+    }
+    .sf { animation: sweepFifo 4.2s infinite linear; }
+    .ed { animation: eventDrop 4.2s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
 
-  <rect width="1260" height="800" fill="#0d1117"/>
-  <rect width="1260" height="800" fill="url(#grid)" opacity="0.5"/>
+  <rect x="1" y="1" width="1078" height="418" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- Title -->
-  <text x="630" y="44" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">CUDA Streams</text>
-  <line x1="430" y1="58" x2="830" y2="58" stroke="url(#titleAccent)" stroke-width="2" opacity="0.8"/>
-  <text x="630" y="84" text-anchor="middle" font-size="16" fill="#b1bac4">Ordered queues of GPU operations &#x2014; same stream = FIFO, different streams = concurrent</text>
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">CUDA Streams: Same-Stream FIFO vs. Multi-Stream Overlap</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">Operations on one stream execute in strict FIFO order; independent non-blocking streams overlap and sync via events.</text>
 
-  <!-- ==================== TOP: Single Stream (FIFO) ==================== -->
-  <g transform="translate(40, 118)">
-    <rect width="1180" height="244" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="244" rx="12" fill="none" stroke="#79c0ff" stroke-width="2"/>
+  <!-- Top: Single Stream -->
+  <g transform="translate(32, 80)">
+    <rect width="1016" height="126" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="20" y="28" font-size="14" font-weight="700" style="fill: var(--blue-text)">Single Stream (ctx.default_stream()) · Strict FIFO Order</text>
 
-    <rect x="2" y="2" width="1176" height="44" rx="10" fill="#1c2128"/>
-    <text x="590" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#79c0ff">Single stream &#x2014; sequential execution</text>
+    <text x="24" y="72" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="700" style="fill: var(--fg-muted)">Stream 0</text>
+    <line x1="112" y1="68" x2="988" y2="68" style="stroke: var(--border-strong)" stroke-width="2"/>
+    <circle cx="130" cy="68" r="5" style="fill: var(--blue-border)" class="sf"/>
 
-    <!-- Timeline axis -->
-    <text x="50" y="92" font-size="14" font-weight="600" fill="#b1bac4">Stream 0</text>
-    <line x1="140" y1="86" x2="1140" y2="86" stroke="#30363d" stroke-width="2"/>
+    <rect x="130" y="50" width="180" height="36" rx="6" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="220" y="73" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">1. H2D memcpy</text>
 
-    <!-- Operations on stream -->
-    <rect x="160" y="70" width="200" height="34" rx="6" fill="#d2a8ff" opacity="0.8"/>
-    <text x="260" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">H2D memcpy</text>
+    <rect x="334" y="50" width="230" height="36" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="449" y="73" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">2. module.vecadd(...)</text>
 
-    <text x="370" y="92" text-anchor="middle" font-size="16" fill="#79c0ff">&#x2192;</text>
+    <rect x="588" y="50" width="180" height="36" rx="6" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.5"/>
+    <text x="678" y="73" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--violet-text)">3. D2H memcpy</text>
 
-    <rect x="380" y="70" width="260" height="34" rx="6" fill="#f97583" opacity="0.8"/>
-    <text x="510" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">kernel launch</text>
+    <rect x="792" y="50" width="150" height="36" rx="6" style="fill: var(--amber-bg); stroke: var(--amber-border)" stroke-width="1.5"/>
+    <text x="867" y="73" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--amber-text)">4. async free</text>
 
-    <text x="650" y="92" text-anchor="middle" font-size="16" fill="#79c0ff">&#x2192;</text>
-
-    <rect x="660" y="70" width="200" height="34" rx="6" fill="#79c0ff" opacity="0.8"/>
-    <text x="760" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">D2H memcpy</text>
-
-    <text x="870" y="92" text-anchor="middle" font-size="16" fill="#79c0ff">&#x2192;</text>
-
-    <rect x="880" y="70" width="120" height="34" rx="6" fill="#e8912d" opacity="0.8"/>
-    <text x="940" y="92" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">free</text>
-
-    <!-- Explanation -->
-    <text x="590" y="146" text-anchor="middle" font-size="14" fill="#c9d1d9">Each operation waits for the previous one to complete &#x2014; automatic ordering, no synchronization needed.</text>
-
-    <!-- Code -->
-    <text x="590" y="196" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">let stream = ctx.default_stream();</text>
-    <text x="590" y="220" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" fill="#b1bac4">// all ops on the same stream &#x2192; sequential</text>
+    <text x="508" y="110" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Each step waits automatically for the previous step on Stream 0.</text>
   </g>
 
-  <!-- ==================== BOTTOM: Multi-Stream (Concurrent) ==================== -->
-  <g transform="translate(40, 400)">
-    <rect width="1180" height="370" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="370" rx="12" fill="none" stroke="#d2a8ff" stroke-width="2"/>
+  <!-- Bottom: Multi-Stream + Event -->
+  <g transform="translate(32, 222)">
+    <rect width="1016" height="172" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <text x="20" y="28" font-size="14" font-weight="700" style="fill: var(--violet-text)">Multiple Non-Blocking Streams (stream_a.fork() / join()) · Concurrent Overlap</text>
 
-    <rect x="2" y="2" width="1176" height="44" rx="10" fill="#1c2128"/>
-    <text x="590" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#d2a8ff">Multiple streams &#x2014; concurrent execution</text>
+    <!-- Stream A -->
+    <text x="24" y="68" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="700" style="fill: var(--fg-muted)">Stream A</text>
+    <line x1="112" y1="64" x2="988" y2="64" style="stroke: var(--border-strong)" stroke-width="2"/>
+    <rect x="130" y="46" width="160" height="34" rx="6" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="210" y="68" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">H2D memcpy</text>
 
-    <!-- Stream A timeline -->
-    <text x="50" y="96" font-size="14" font-weight="600" fill="#b1bac4">Stream A</text>
-    <line x1="140" y1="90" x2="1140" y2="90" stroke="#30363d" stroke-width="2"/>
+    <rect x="306" y="46" width="220" height="34" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="416" y="68" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">kernel_write</text>
 
-    <rect x="160" y="74" width="200" height="34" rx="6" fill="#d2a8ff" opacity="0.8"/>
-    <text x="260" y="96" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">H2D memcpy</text>
+    <circle cx="548" cy="64" r="7" style="fill: var(--amber-bg); stroke: var(--amber-border)" stroke-width="2"/>
+    <text x="548" y="42" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--amber-text)">record event</text>
 
-    <rect x="380" y="74" width="260" height="34" rx="6" fill="#f97583" opacity="0.8"/>
-    <text x="510" y="96" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">kernel_write</text>
+    <rect x="576" y="46" width="210" height="34" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.4"/>
+    <text x="681" y="68" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">independent_work</text>
 
-    <!-- Event record marker -->
-    <circle cx="660" cy="90" r="8" fill="#e8912d" stroke="#ffffff" stroke-width="2"/>
-    <text x="660" y="68" text-anchor="middle" font-size="11" font-weight="600" fill="#e8912d">record event</text>
+    <!-- Event dashed link -->
+    <line x1="548" y1="71" x2="588" y2="130" style="stroke: var(--amber-border)" stroke-width="2" stroke-dasharray="5 3"/>
+    <circle cx="548" cy="64" r="4.8" style="fill: var(--amber-border)" class="ed"/>
 
-    <rect x="780" y="74" width="180" height="34" rx="6" fill="#f97583" opacity="0.5"/>
-    <text x="870" y="96" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">unrelated_work</text>
+    <!-- Stream B -->
+    <text x="24" y="134" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="700" style="fill: var(--fg-muted)">Stream B</text>
+    <line x1="112" y1="130" x2="988" y2="130" style="stroke: var(--border-strong)" stroke-width="2"/>
 
-    <!-- Event connection line (drawn before Stream B elements) -->
-    <line x1="660" y1="98" x2="700" y2="178" stroke="#e8912d" stroke-width="2" stroke-dasharray="6,3"/>
+    <rect x="260" y="112" width="240" height="34" rx="6" style="fill: var(--violet-soft); stroke: var(--violet-border)" stroke-width="1.4"/>
+    <text x="380" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--violet-text)">overlapped prep</text>
 
-    <!-- Stream B timeline -->
-    <text x="50" y="192" font-size="14" font-weight="600" fill="#b1bac4">Stream B</text>
-    <line x1="140" y1="186" x2="1140" y2="186" stroke="#30363d" stroke-width="2"/>
+    <circle cx="588" cy="130" r="7" style="fill: var(--amber-bg); stroke: var(--amber-border)" stroke-width="2"/>
+    <text x="588" y="158" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--amber-text)">wait_event (GPU-side)</text>
 
-    <!-- Wait event marker (circle + label to the RIGHT to avoid dashed line overlap) -->
-    <circle cx="700" cy="186" r="8" fill="#e8912d" stroke="#ffffff" stroke-width="2"/>
-    <text x="718" y="162" text-anchor="start" font-size="11" font-weight="600" fill="#e8912d">wait event</text>
-
-    <rect x="720" y="170" width="260" height="34" rx="6" fill="#79c0ff" opacity="0.8"/>
-    <text x="850" y="192" text-anchor="middle" font-size="12" font-weight="700" fill="#ffffff">kernel_read</text>
-
-    <!-- Overlap bracket -->
-    <rect x="380" y="222" width="600" height="26" rx="4" fill="rgba(210, 168, 255, 0.08)" stroke="#d2a8ff" stroke-width="1" stroke-dasharray="4,3"/>
-    <text x="680" y="240" text-anchor="middle" font-size="12" font-weight="600" fill="#d2a8ff">kernel_write and kernel_read overlap &#x2014; event ensures data is ready</text>
-
-    <!-- Code -->
-    <text x="280" y="280" text-anchor="start" font-family="'RobotoMono', monospace" font-size="12" fill="#d2a8ff">let stream_b = stream_a.fork()?;</text>
-    <text x="280" y="304" text-anchor="start" font-family="'RobotoMono', monospace" font-size="12" fill="#d2a8ff">stream_b.join(&amp;stream_a)?;</text>
-    <text x="280" y="328" text-anchor="start" font-family="'RobotoMono', monospace" font-size="12" fill="#b1bac4">// explicit sync &#x2014; you control the ordering</text>
+    <rect x="614" y="112" width="230" height="34" rx="6" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.6"/>
+    <text x="729" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--violet-text)">kernel_read (safe)</text>
   </g>
 </svg>

@@ -1,217 +1,74 @@
 # Glossary
 
-Terms are defined as they are used in the cuda-oxide project and this book.
+Quick definitions of terms used throughout `cuda-oxide` and this book.
 
 ---
 
+## `.oxart` Bundle (`oxide-artifacts`)
+The architecture-neutral binary container that packages compiled GPU payloads (PTX, NVVM IR, LTOIR, or cubins) and target metadata directly inside the host executable for `#[cuda_module]`.
+
 ## ABI Scalarization
+How `cuda-oxide` passes Rust types across the host/device launch boundary: slices (`&[T]`, `DisjointSlice<T>`) split into `(ptr, len)` pairs and reassemble at kernel entry, while structs and closures pass by value as a single `byval` `.param` matching `rustc`'s exact field offsets.
 
-The process of decomposing composite types into a shape both host and
-device agree on. Slices flatten at all call boundaries: `&[T]` becomes
-a `(ptr, len)` pair, reconstructed inside the function via
-`insertvalue`/`extractvalue`. Structs and closures by value flatten the
-same way for internal device-to-device calls, but at the **kernel**
-boundary they instead travel as one byval `.param` (one host packet
-slot) — that matches what the host launcher pushes and avoids
-mismatches between flattened device declarations and a single-slot host
-packet.
-
-## Block (Thread Block)
-
-A group of threads that execute on the same Streaming Multiprocessor and share
-access to shared memory. Threads within a block can synchronize via
-`sync_threads()`. Identified by `blockIdx` and sized by `blockDim`.
+## Block (Thread Block / CTA)
+A group of up to 1,024 threads scheduled onto one Streaming Multiprocessor (SM) that share on-chip `SharedArray` memory and synchronize via `thread::sync_threads()`.
 
 ## Cluster (Thread Block Cluster)
+A Hopper+ (`sm_90+`) group of co-scheduled thread blocks within one GPC that can synchronize via `cluster::cluster_sync()` and read/write each other's shared memory directly through Distributed Shared Memory (DSMEM, `cluster::map_shared_rank`). Declared with `#[cluster_launch(x, y, z)]`.
 
-A Hopper+ (sm_90) feature: a group of up to 16 thread blocks guaranteed to be
-co-scheduled on the same GPC. Blocks in a cluster can access each other's shared
-memory via Distributed Shared Memory (DSMEM) and synchronize via
-`cluster_sync()`. Configured with `#[cluster_launch]`.
-
-## Codegen Backend
-
-The `rustc_codegen_cuda` crate — a custom rustc backend loaded as a dylib. It
-intercepts MIR during compilation, lowers it through `dialect-mir` →
-`mem2reg` → annotated loop unroll → LLVM dialect → LLVM IR → PTX. It emits PTX
-alongside the normal host binary.
+## Codegen Backend (`rustc-codegen-cuda` + `cuda-oxide-codegen`)
+`rustc-codegen-cuda` is the custom `rustc` dylib that collects `#[kernel]` call graphs through `rustc_public` while delegating host code to LLVM. `cuda-oxide-codegen` is the `rustc`-free compiler engine that runs `mem2reg`, `#[verify]`, `mir-transforms`, and LLVM / `libNVVM` / CUTLASS codegen.
 
 ## `cuda-async`
-
-The async execution layer, a crate shared with cutile-rs and maintained at
-the repository root (`cuda-async/`). Tile and SIMT share the same types:
-`DeviceOperation` (lazy GPU work description), `DeviceFuture` (stream-bound
-execution), and `DeviceBox<T>` (device-owned memory). Compose work with
-`zip!`, `and_then`, and `value()`.
-
-## `cuda-device`
-
-The `#![no_std]` device-side crate providing all GPU intrinsics and types:
-thread identification, shared memory, warp primitives, barriers, TMA, tensor
-cores, atomics, and debug facilities.
+Shared async host crate (`cuda-async/` at the repository root) providing lazy `DeviceOperation` graphs, `DeviceFuture` (`cuLaunchHostFunc` wakeups), `DeviceBox<T>` (`cuMemFreeAsync` on drop), and round-robin stream-pool scheduling.
 
 ## `cuda-core`
+Shared host Driver API crate (`cuda-core/` at the repository root) providing RAII `CudaContext`, `CudaStream`, `DeviceBuffer<T>`, `PinnedHostBuffer<T>`, `CudaGraph`, Virtual Memory Management (`vmm`), and peer access (`peer`).
 
-Safe RAII wrappers around the CUDA Driver API: `CudaContext`, `CudaStream`,
-`DeviceBuffer<T>`, and module loading. Handles GPU context and memory management
-on the host side. Shared with cutile-rs and maintained at the repository root
-(`cuda-core/`). Both programming models use its shared `Context`, `Stream`,
-`LaunchConfig` and typed allocation storage. A `Device` identifies the physical GPU;
-a `Context` identifies an execution context on that GPU.
+## `cuda-device`
+The `#![no_std]` device library providing GPU indexing (`thread::*`), `DisjointSlice`, `SharedArray`, `ConstantMemory`, `warp::*` collectives, scoped atomics, `mbarrier`, TMA, `wmma` / `wgmma` / `tcgen05`, and debug macros.
 
-## `DeviceOperation`
-
-A lazy, composable description of GPU work (allocation, kernel launch, or data
-transfer). Not executed until `.sync()` or `.await` is called. Can be combined
-with `zip!` (parallel) and `and_then` (sequential).
+## `cute-rs` (preview)
+Typed Rust frontend for CUTLASS CuTe layouts (`cute-layout`), swizzles, TMA pipelines, and Tensor Core MMAs (`cute-rs-preview/`), compiled ahead of time through `dialect-cute` and NVIDIA's CUTLASS 4.8.1 compiler for `sm_100a`, `sm_103a`, `sm_107a`, and `sm_120a`.
 
 ## `DisjointSlice<T, IndexSpace>`
-
-A safe mutable output abstraction for kernels. Accepts only a
-`ThreadIndex` whose `IndexSpace` matches its own type parameter,
-providing bounds-checked `Option<&mut T>` returns. With matching prepared
-launch geometry, each thread can only write to its own element. The
-`get_mut_indexed()` shortcut mints the witness and resolves it to a
-mutable reference in a single call.
-
-## Distributed Shared Memory (DSMEM)
-
-A Hopper+ feature allowing blocks within a cluster to read and write each
-other's shared memory directly, without going through global memory. Accessed
-via `cluster::map_shared_rank()` to translate local shared pointers to remote
-addresses.
-
-## Grid
-
-The top-level organization of threads in a kernel launch. A grid is a
-3-dimensional array of thread blocks, sized by `gridDim`. The total number of
-threads is `gridDim × blockDim`.
+Safe mutable output slice for kernels. Grants `&mut T` only when indexed with a matching `ThreadIndex<'kernel, IndexSpace>` (`Index1D`, `Index2D<S>`, `Runtime2DIndex`, `LinearTiles<N>`, or `RowMajorTiles`), preventing cross-thread write races without `unsafe`.
 
 ## HMM (Heterogeneous Memory Management)
+Linux kernel + NVIDIA driver feature (Turing+, Linux 6.1.24+) that lets GPU threads dereference ordinary host stack or heap pointers via demand page faults (used automatically by non-`move` reference closures).
 
-A Linux kernel feature (6.1.24+) that lets the GPU access host memory directly
-through page faults, without explicit `cudaMemcpy`. cuda-oxide leverages HMM for
-reference captures in closures — the GPU reads host addresses transparently.
-Also called Unified Memory Management (UMM).
+## Lane & Warp
+A **warp** is 32 consecutive threads executing instructions in lockstep (SIMT). Each thread's position `0..31` within its warp is its **lane** (`warp::lane_id()`). Lanes exchange registers directly in ~1 cycle via `warp::shuffle_{xor,down,up}`.
 
-## Lane
-
-A single thread within a warp. Lanes are numbered 0–31 and identified by
-`warp::lane_id()`. Warp shuffle and vote operations communicate between lanes
-without shared memory or barriers.
+## Lean 4 Verification (`#[verify(...)]`, preview)
+Compile-time formal verification pass (`lean-exporter` + `oxide-proofs-preview/`). Transcribes `PostMem2Reg` MIR 1-to-1 into Lean 4 to prove `no_oob_idx`, `no_data_race`, `disjoint_writes`, `writes_all_elems`, `uniform_barriers`, and `tmem_lifecycle`, then erases proven `mir.assert` bounds checks before PTX lowering.
 
 ## LTOIR (Link-Time Optimized IR)
+Binary device IR produced by `libNVVM` and linked by `nvJitLink`, enabling cross-language device calls between Rust (`#[device]`), CUDA C++ / CCCL, MathDx (`cuFFTDx`, `cuBLASDx`), and cuTile [Tile Libraries](../advanced/tile-libraries.md) (`#[tile_export]`).
 
-An intermediate representation used for device-side link-time optimization.
-cuda-oxide emits NVVM IR for libNVVM, which can compile it to LTOIR for
-linking Rust device code with CUDA C++ device code using `nvJitLink`.
-
-## `ManagedBarrier<State, Kind, ID>`
-
-A typestate barrier for async operations on Hopper+. Tracks its lifecycle at
-compile time (`Uninit → Ready → Invalidated`) and its purpose (`TmaBarrier`,
-`MmaBarrier`, `GeneralBarrier`). Invalid state transitions are compile errors.
-
-## Monomorphization
-
-The process by which the Rust compiler generates specialized copies of generic
-functions for each concrete type used. cuda-oxide fully supports
-monomorphization on device — `scale::<f32>` and `scale::<f64>` each become
-separate PTX functions.
-
-## `PreparedLaunch<K>`
-
-A reusable host-side proof that a launch configuration was checked for the
-exact kernel `K`. Generated safe methods accept this branded value. Passing a
-raw `LaunchConfig` directly to a generated method is instead unsafe because it
-does not prove the kernel's indexing or resource requirements.
+## `ManagedBarrier` (`mbarrier`)
+Hardware asynchronous barrier in shared memory on Hopper+ (`sm_90+`) that tracks both thread arrivals and TMA byte transactions. `ManagedBarrier` / `TmaBarrierHandle` encode `Uninit -> Ready -> Invalidated` in Rust types.
 
 ## Pliron
+Pure-Rust, MLIR-inspired compiler IR framework (`pliron =0.20.0`) using generational arenas, typed dialects, `PassManager` / `AnalysisManager`, and `DialectConversion`.
 
-An MLIR-inspired IR framework written in Rust, used as the intermediate
-representation in the cuda-oxide compilation pipeline. MIR is imported into
-Pliron IR, transformed through dialect passes, and exported as LLVM IR.
+## `PreparedLaunch<K>`
+Host-side proof token returned by `module.prepare_<kernel>(...)` when a kernel declares `#[launch_contract(...)]`. Validates dimensionality, exact block shape, `requires` buffer preconditions, shared memory, and cluster/cooperative residency once on the CPU so launching `K` is safe.
 
-## PTX (Parallel Thread Execution)
-
-NVIDIA's low-level virtual ISA for GPU kernels. The cuda-oxide compiler emits
-PTX as its primary output, which the CUDA driver JIT-compiles to native GPU
-machine code (SASS) at load time.
+## PTX & `cubin` (SASS)
+**PTX** is NVIDIA's virtual GPU assembly ISA (JIT-compiled at load time by the CUDA driver). A **`cubin`** contains architecture-specific native **SASS** machine instructions assembled ahead of time by `ptxas`, `nvJitLink`, or CUTLASS.
 
 ## `SharedArray<T, N, ALIGN>`
-
-A compile-time sized, block-scoped shared memory array. Declared as
-`static mut` in kernel functions. Optional alignment parameter (use `ALIGN=128`
-for TMA destinations). Access requires `unsafe` because shared memory is `!Sync`.
+Compile-time-sized per-block shared memory (`addrspace(3)`), declared as `static mut` inside a kernel. Use `ALIGN = 128` for TMA destinations. Safe without `unsafe` when proved by `#[verify(no_oob_idx, no_data_race, uniform_barriers)]`.
 
 ## SM (Streaming Multiprocessor)
+Core execution unit of an NVIDIA GPU containing warp schedulers, register files, L1 / shared memory, TMA engine, and Tensor Cores.
 
-The primary processing unit on an NVIDIA GPU. Each SM has its own registers,
-shared memory, warp schedulers, and execution pipelines including Tensor Cores.
-Thread blocks are scheduled onto SMs by the hardware scheduler.
-
-## `sync_threads()`
-
-The block-level barrier: all threads in the thread block must reach this point
-before any thread proceeds past it. Equivalent to `__syncthreads()` in CUDA C++.
-Lowers to `llvm.nvvm.barrier0()`.
-
-## Tensor Cores
-
-Specialized matrix multiply-accumulate hardware units. WGMMA (Hopper, sm_90)
-operates at warpgroup granularity from shared memory. tcgen05 (Blackwell,
-sm_100+) uses single-thread issue with dedicated Tensor Memory (TMEM).
+## Tensor Cores (`wmma`, `wgmma`, `tcgen05`)
+Dedicated matrix multiply-accumulate hardware units: warp-level `mma.sync` (`cuda_device::wmma`, `sm_75+` and `sm_120a`), Hopper 4-warp `wgmma` (`sm_90a`), and Blackwell single-thread-issued 5th-gen `tcgen05` (`sm_100a` / `sm_107a`) accumulating into **Tensor Memory (`TMEM`)** managed by `TmemGuard`.
 
 ## `ThreadIndex<'kernel, IndexSpace>`
-
-An opaque witness that can only be constructed by trusted index
-functions. Three forms:
-
-- `thread::index_1d() -> ThreadIndex<'_, Index1D>`. Always returns a
-  witness. It is unique only when block and grid Y/Z dimensions are 1;
-  a `domain = 1` prepared launch proves this.
-- `thread::index_2d::<S>() -> Option<ThreadIndex<'_, Index2D<S>>>`. The
-  row stride is a const generic, so a `DisjointSlice<T, Index2D<S>>`
-  only accepts a witness with the matching `S` -- mixing strides is a
-  type error.
-- `thread::index_2d_runtime(&slice) -> Option<ThreadIndex<'_, Runtime2DIndex>>`.
-  For strides only known at launch time, and safe: the row width lives
-  in the slice, written once by the host into the launch packet. The
-  witness stores the thread's `(row, col)` coordinates, and the slice
-  being addressed resolves them against its own width, so every thread
-  indexing one slice uses the same row width by construction.
-
-The witness is `!Send + !Sync + !Copy + !Clone` and `'kernel`-scoped, so
-threads cannot launder it through shared memory and it cannot outlive
-the kernel body.
+Unforgeable `!Send + !Sync + !Copy + !Clone` thread coordinate witness minted by `thread::index_1d()`, `index_2d::<S>()`, or `index_2d_runtime(&slice)` to unlock safe `DisjointSlice` writes.
 
 ## TMA (Tensor Memory Accelerator)
-
-Hopper+ hardware unit for asynchronous bulk copies between global and shared
-memory. Operates via `TmaDescriptor` (128-byte opaque descriptor built on host)
-and `cp_async_bulk_tensor_*` intrinsics. Completion tracked by `ManagedBarrier`.
-
-## `TmemGuard<State, N_COLS>`
-
-A typestate wrapper for Blackwell Tensor Memory (TMEM) — dedicated accumulator
-storage for tcgen05 MMA operations. Manages TMEM lifetime:
-`TmemUninit → TmemReady → TmemDeallocated`. Invalid transitions are compile
-errors.
-
-## Warp
-
-A group of 32 threads that execute instructions in lockstep on an SM. Warps are
-the smallest scheduling unit. Warp-level operations (shuffle, vote) exchange
-data between lanes in ~1 cycle without shared memory or synchronization barriers.
-
-## Warpgroup
-
-Four consecutive warps (128 threads) that operate collectively for WGMMA
-operations on Hopper. The warpgroup is the issuing unit for warpgroup-level
-matrix multiply-accumulate.
-
-## WGMMA (Warpgroup Matrix Multiply-Accumulate)
-
-The Hopper (sm_90) tensor core instruction set. Four warps collectively issue
-MMA from shared memory operands into register accumulators. Asynchronous
-execution with commit/wait via `ManagedBarrier`.
+Hopper+ (`sm_90+`) hardware DMA engine that copies 1D-5D tiles asynchronously between global and 128B-aligned shared memory (including cross-CTA cluster multicast) from a 128-byte host-encoded `TmaDescriptor`.

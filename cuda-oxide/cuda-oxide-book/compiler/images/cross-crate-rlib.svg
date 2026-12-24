@@ -1,124 +1,118 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 740" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #451a03; --amber-soft: #2e1304; --amber-border: #fbbf24; --amber-text: #fde68a;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172554; --blue-soft: #111c3d; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #2e1065; --violet-soft: #1e1145; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #064e3b; --emerald-soft: #052e24; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #451a03; --amber-soft: #2e1304; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes rmetaDrop {
+      0%, 25% { transform: translateY(0px); opacity: 0; }
+      35%     { opacity: 1; }
+      75%     { transform: translateY(42px); opacity: 1; }
+      88%,100%{ transform: translateY(42px); opacity: 0; }
+    }
+    .rd { animation: rmetaDrop 3.6s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
   <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/></pattern>
-    <linearGradient id="titleAccent" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#79c0ff"/><stop offset="100%" stop-color="#d2a8ff"/></linearGradient>
+    <marker id="arr-cr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--fg-muted)"/>
+    </marker>
+    <marker id="arr-ca" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--amber-border)"/>
+    </marker>
   </defs>
 
-  <rect width="1260" height="740" fill="#0d1117"/>
-  <rect width="1260" height="740" fill="url(#grid)" opacity="0.5"/>
+  <rect x="1" y="1" width="1078" height="388" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- Title -->
-  <text x="630" y="44" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">Cross-Crate Device Compilation</text>
-  <line x1="340" y1="58" x2="920" y2="58" stroke="url(#titleAccent)" stroke-width="2" opacity="0.8"/>
-  <text x="630" y="84" text-anchor="middle" font-size="16" fill="#b1bac4">How MIR flows from dependency crates to PTX via .rlib metadata</text>
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">Cross-Crate Device Compilation via .rmeta MIR</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">cargo-oxide passes -Z always-encode-mir so dependency .rlib metadata carries optimized MIR for every callee.</text>
 
-  <!-- ==================== Phase 1 ==================== -->
-  <rect x="40" y="104" width="1180" height="230" rx="12" fill="#161b22" filter="url(#shadow)"/>
-  <rect x="40" y="104" width="1180" height="230" rx="12" fill="none" stroke="#30363d" stroke-width="2"/>
-  <rect x="42" y="106" width="1176" height="36" rx="10" fill="#1c2128"/>
-  <text x="64" y="130" font-size="15" font-weight="700" fill="#79c0ff">Phase 1</text>
-  <text x="144" y="130" font-size="15" font-weight="500" fill="#c9d1d9">Compiling cuda_device</text>
-  <text x="1090" y="130" font-size="11" fill="#9ca3af">no kernels found</text>
+  <!-- Phase 1: Dependency Crate -->
+  <g transform="translate(32, 80)">
+    <rect width="1016" height="122" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="20" y="26" font-size="13.5" font-weight="700" style="fill: var(--blue-text)">Phase 1: Dependency Crate (cuda_device or helper library, no #[kernel] entries)</text>
 
-  <!-- cuda_device.rs -->
-  <rect x="80" y="170" width="150" height="40" rx="8" fill="rgba(121, 192, 255, 0.08)" stroke="#79c0ff" stroke-width="1.5"/>
-  <text x="155" y="195" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" font-weight="700" fill="#79c0ff">cuda_device.rs</text>
+    <rect x="20" y="46" width="160" height="52" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
+    <text x="100" y="77" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">cuda_device.rs</text>
 
-  <!-- Arrow: cuda_device.rs -> rustc -->
-  <line x1="236" y1="190" x2="288" y2="190" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="286,184 298,190 286,196" fill="#c9d1d9" opacity="0.7"/>
+    <line x1="184" y1="72" x2="220" y2="72" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cr)"/>
 
-  <!-- rustc -->
-  <rect x="300" y="170" width="120" height="40" rx="8" fill="rgba(121, 192, 255, 0.08)" stroke="#79c0ff" stroke-width="1.5"/>
-  <text x="360" y="195" text-anchor="middle" font-size="14" font-weight="700" fill="#79c0ff">rustc</text>
+    <rect x="224" y="46" width="150" height="52" rx="8" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <text x="299" y="69" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--fg)">rustc</text>
+    <text x="299" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="9.5" style="fill: var(--fg-muted)">always-encode-mir</text>
 
-  <!-- Arrow: rustc -> .rlib -->
-  <line x1="426" y1="190" x2="496" y2="190" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="494,184 508,190 494,196" fill="#c9d1d9" opacity="0.7"/>
+    <line x1="378" y1="72" x2="414" y2="72" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cr)"/>
 
-  <!-- cuda_device.rlib container -->
-  <rect x="510" y="156" width="670" height="160" rx="10" fill="rgba(121, 192, 255, 0.03)" stroke="#79c0ff" stroke-width="1" stroke-dasharray="6,3"/>
-  <text x="845" y="180" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="14" font-weight="700" fill="#79c0ff">cuda_device.rlib</text>
+    <!-- .rlib container -->
+    <rect x="418" y="38" width="578" height="68" rx="8" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="434" y="56" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--fg-muted)">libcuda_device.rlib</text>
 
-  <!-- Object code (dimmed) -->
-  <rect x="534" y="196" width="290" height="100" rx="8" fill="rgba(156, 163, 175, 0.05)" stroke="#9ca3af" stroke-width="1" opacity="0.5"/>
-  <text x="679" y="228" text-anchor="middle" font-size="13" font-weight="600" fill="#9ca3af" opacity="0.6">object code (host)</text>
-  <text x="679" y="250" text-anchor="middle" font-size="11" fill="#9ca3af" opacity="0.4">compiled x86_64 machine code</text>
-  <text x="679" y="270" text-anchor="middle" font-size="11" fill="#9ca3af" opacity="0.4">not used for device compilation</text>
+    <rect x="434" y="64" width="240" height="32" rx="5" style="fill: var(--surface); stroke: var(--border-strong)"/>
+    <text x="554" y="84" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">host .o (unused on GPU)</text>
 
-  <!-- .rmeta (highlighted) -->
-  <rect x="848" y="196" width="310" height="100" rx="8" fill="rgba(232, 145, 45, 0.08)" stroke="#e8912d" stroke-width="2"/>
-  <rect x="850" y="198" width="4" height="96" rx="2" fill="#e8912d" opacity="0.8"/>
-  <text x="1003" y="228" text-anchor="middle" font-size="15" font-weight="700" fill="#e8912d" filter="url(#glow)">.rmeta</text>
-  <text x="1003" y="252" text-anchor="middle" font-size="12" fill="#b1bac4">types + trait impls +</text>
-  <text x="1003" y="272" text-anchor="middle" font-size="13" font-weight="700" fill="#e8912d">serialized optimized MIR</text>
+    <rect x="690" y="50" width="290" height="46" rx="6" style="fill: var(--amber-soft); stroke: var(--amber-border)" stroke-width="1.8"/>
+    <text x="835" y="70" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="700" style="fill: var(--amber-text)">.rmeta (Serialized MIR)</text>
+    <text x="835" y="87" text-anchor="middle" font-size="10.5" style="fill: var(--fg-body)">Types + generics + function MIR</text>
+  </g>
 
-  <!-- ==================== Cross-crate arrow ==================== -->
-  <!-- Clean dashed arrow from Phase 2 top up to .rmeta bottom -->
-  <line x1="1003" y1="374" x2="1003" y2="306" stroke="#e8912d" stroke-width="2" stroke-dasharray="8,4" opacity="0.7"/>
-  <polygon points="997,310 1003,296 1009,310" fill="#e8912d" opacity="0.8"/>
-  <text x="1044" y="340" font-size="12" font-weight="600" fill="#e8912d">reads MIR</text>
-  <text x="1044" y="356" font-size="12" font-weight="600" fill="#e8912d">from .rmeta</text>
+  <!-- Vertical MIR handoff arrow -->
+  <line x1="867" y1="202" x2="867" y2="246" style="stroke: var(--amber-border)" stroke-width="2.2" stroke-dasharray="4 3" marker-end="url(#arr-ca)"/>
+  <circle cx="867" cy="204" r="5" style="fill: var(--amber-border)" class="rd"/>
+  <text x="880" y="229" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--amber-text)">instance_mir()</text>
 
-  <!-- ==================== Phase 2 ==================== -->
-  <rect x="40" y="380" width="1180" height="330" rx="12" fill="#161b22" filter="url(#shadow)"/>
-  <rect x="40" y="380" width="1180" height="330" rx="12" fill="none" stroke="#30363d" stroke-width="2"/>
-  <rect x="42" y="382" width="1176" height="36" rx="10" fill="#1c2128"/>
-  <text x="64" y="406" font-size="15" font-weight="700" fill="#d2a8ff">Phase 2</text>
-  <text x="144" y="406" font-size="15" font-weight="500" fill="#c9d1d9">Compiling vecadd (later)</text>
-  <text x="1060" y="406" font-size="11" fill="#f97583" font-weight="600">kernel found!</text>
+  <!-- Phase 2: Downstream Kernel Crate -->
+  <g transform="translate(32, 252)">
+    <rect width="1016" height="114" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <text x="20" y="26" font-size="13.5" font-weight="700" style="fill: var(--violet-text)">Phase 2: Kernel Crate (#[cuda_module] mod kernels)</text>
 
-  <!-- vecadd.rs -->
-  <rect x="80" y="446" width="140" height="40" rx="8" fill="rgba(210, 168, 255, 0.08)" stroke="#d2a8ff" stroke-width="1.5"/>
-  <text x="150" y="471" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" font-weight="700" fill="#d2a8ff">vecadd.rs</text>
+    <rect x="20" y="44" width="160" height="52" rx="8" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="100" y="75" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--violet-text)">vecadd/main.rs</text>
 
-  <!-- Arrow: vecadd.rs -> rustc -->
-  <line x1="226" y1="466" x2="278" y2="466" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="276,460 288,466 276,472" fill="#c9d1d9" opacity="0.7"/>
+    <line x1="184" y1="70" x2="220" y2="70" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cr)"/>
 
-  <!-- rustc -->
-  <rect x="290" y="446" width="120" height="40" rx="8" fill="rgba(121, 192, 255, 0.08)" stroke="#79c0ff" stroke-width="1.5"/>
-  <text x="350" y="471" text-anchor="middle" font-size="14" font-weight="700" fill="#79c0ff">rustc</text>
+    <rect x="224" y="44" width="290" height="52" rx="8" style="fill: var(--amber-soft); stroke: var(--amber-border)"/>
+    <text x="369" y="66" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--amber-text)">collector + mir-importer</text>
+    <text x="369" y="84" text-anchor="middle" font-size="10.5" style="fill: var(--fg-body)">Pulls local + cross-crate .rmeta MIR</text>
 
-  <!-- Arrow: rustc -> codegen_crate -->
-  <line x1="416" y1="466" x2="476" y2="466" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="474,460 488,466 474,472" fill="#c9d1d9" opacity="0.7"/>
+    <line x1="518" y1="70" x2="554" y2="70" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cr)"/>
 
-  <!-- codegen_crate container -->
-  <rect x="490" y="432" width="690" height="260" rx="10" fill="rgba(210, 168, 255, 0.03)" stroke="#d2a8ff" stroke-width="1" stroke-dasharray="6,3" opacity="0.6"/>
-  <text x="835" y="458" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" font-weight="700" fill="#e8912d">codegen_crate()</text>
+    <rect x="558" y="44" width="224" height="52" rx="8" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="670" y="66" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--violet-text)">cuda-oxide-codegen</text>
+    <text x="670" y="84" text-anchor="middle" font-size="10.5" style="fill: var(--fg-body)">Pliron SSA -&gt; LLVM/NVVM</text>
 
-  <!-- Step items with accent bars -->
-  <rect x="520" y="476" width="4" height="16" rx="2" fill="#f97583" opacity="0.8"/>
-  <text x="534" y="490" font-size="13" font-weight="600" fill="#f97583">collector finds #[kernel]</text>
+    <line x1="786" y1="70" x2="822" y2="70" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cr)"/>
 
-  <rect x="520" y="508" width="4" height="16" rx="2" fill="#e8912d" opacity="0.8"/>
-  <text x="534" y="522" font-size="13" font-weight="600" fill="#e8912d">BFS walks into cuda_device::thread::index_1d()</text>
-
-  <rect x="520" y="540" width="4" height="16" rx="2" fill="#e8912d" opacity="0.8"/>
-  <text x="534" y="554" font-size="13" font-weight="600" fill="#e8912d">tcx.instance_mir() reads from .rmeta</text>
-
-  <!-- Arrow: steps -> pipeline -->
-  <line x1="660" y1="568" x2="660" y2="594" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="654,590 660,604 666,590" fill="#c9d1d9" opacity="0.7"/>
-
-  <!-- Pipeline box -->
-  <rect x="520" y="606" width="380" height="38" rx="8" fill="rgba(210, 168, 255, 0.08)" stroke="#d2a8ff" stroke-width="1.5"/>
-  <text x="710" y="630" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="700" fill="#d2a8ff">device pipeline compiles to PTX</text>
-
-  <!-- Arrow: pipeline -> PTX -->
-  <line x1="906" y1="625" x2="966" y2="625" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="964,619 978,625 964,631" fill="#c9d1d9" opacity="0.7"/>
-
-  <!-- PTX output pill -->
-  <rect x="980" y="610" width="90" height="30" rx="15" fill="rgba(210, 168, 255, 0.2)" stroke="#d2a8ff" stroke-width="1.5"/>
-  <text x="1025" y="630" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" font-weight="700" fill="#d2a8ff" filter="url(#glow)">PTX</text>
+    <rect x="826" y="44" width="170" height="52" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.8"/>
+    <text x="911" y="66" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--emerald-text)">PTX + .oxart</text>
+    <text x="911" y="84" text-anchor="middle" font-size="10.5" style="fill: var(--emerald-text)">Embedded in binary</text>
+  </g>
 </svg>

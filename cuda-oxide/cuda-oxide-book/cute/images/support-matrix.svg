@@ -1,18 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 836" width="1240" height="836" role="img"
   aria-label="cute-rs preview against CuTeDSL 4.8: a status grid of feature areas for CuTeDSL 4.8 and the cute-rs preview on sm_100a, sm_103a, sm_107a and sm_120a">
 <style>
-  :root, svg {
-  --bg: #f4f6f8; --fg: #1a232e; --muted: #5d6b7a; --line: #9aa7b4; --panel: #ffffff;
-  --meta: #0e7c72; --meta-fill: #d9f3ef; --code: #b4560a; --code-fill: #fdebd2;
-  --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
- }
-  @media (prefers-color-scheme: dark) { :root, svg {
-  --bg: #1b1d23; --fg: #f2f4f7; --muted: #bcc4d0; --line: #5c6475; --panel: #282c36;
-  --meta: #7ed8bb; --meta-fill: #346357; --code: #f4c474; --code-fill: #735a3c;
- } }
+  :root, svg, svg[data-theme="light"] {
+    --bg: #f8fafc; --panel: #ffffff; --line: #cbd5e1;
+    --fg: #0f172a; --muted: #64748b;
+    --meta: #065f46; --meta-fill: #dcfce7;
+    --code: #92400e; --code-fill: #fef3c7;
+    --rust: #5b21b6; --rust-fill: #ede9fe;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root, svg:not([data-theme="light"]) {
+      --bg: #111827; --panel: #151e2e; --line: #3b4c66;
+      --fg: #f8fafc; --muted: #94a3b8;
+      --meta: #a7f3d0; --meta-fill: #064e3b;
+      --code: #fde68a; --code-fill: #451a03;
+      --rust: #ddd6fe; --rust-fill: #2e1065;
+    }
+  }
+  svg[data-theme="dark"] {
+    --bg: #111827; --panel: #151e2e; --line: #3b4c66;
+    --fg: #f8fafc; --muted: #94a3b8;
+    --meta: #a7f3d0; --meta-fill: #064e3b;
+    --code: #fde68a; --code-fill: #451a03;
+    --rust: #ddd6fe; --rust-fill: #2e1065;
+  }
 </style>
-<rect x="0" y="0" width="1240" height="836" style="fill: var(--bg)"/>
+<rect x="1" y="1" width="1238" height="834" rx="16" style="fill: var(--bg); stroke: var(--line); stroke-width: 2px"/>
 <text x="40" y="34" text-anchor="start" style="font: 600 17px var(--sans); fill: var(--fg)">cute-rs preview against CuTeDSL 4.8</text>
 <text x="40" y="56" text-anchor="start" style="font: 400 12.5px var(--sans); fill: var(--muted)">Rust CuTe kernels compiled ahead of time through the pinned CUTLASS 4.8.1 compiler for Blackwell and Vera Rubin targets.</text>
 <text x="40" y="92" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--muted)">TARGETS</text>

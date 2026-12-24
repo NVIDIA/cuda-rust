@@ -8,7 +8,7 @@
 project = 'cuda-oxide'
 copyright = '2025-2026, NVIDIA Corporation'
 author = 'Nihal Pasham, NVIDIA Corporation'
-release = '0.3.0'
+release = '0.5.0'
 
 # -- General configuration ---------------------------------------------------
 extensions = [
@@ -96,6 +96,7 @@ html_css_files = [
     'css/lightbox.css',
 ]
 html_js_files = [
+    'js/svg-theme.js',
     'js/lightbox.js',
     'js/spa-nav.js',
 ]

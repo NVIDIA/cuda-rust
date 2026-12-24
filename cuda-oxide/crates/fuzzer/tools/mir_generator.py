@@ -36,13 +36,13 @@ from pathlib import Path
 
 DEFAULT_RUSTLANTIS_DIR = (Path(__file__).resolve().parent.parent / "rustlantis").resolve()
 
-TINY_CONFIG = """\
-bb_max_len = 8
+CONFIG_TEMPLATE = """\
+bb_max_len = {bb_max_len}
 max_switch_targets = 2
-max_bb_count = 3
-max_bb_count_hard = 6
-max_fn_count = 1
-max_args_count = 3
+max_bb_count = {max_bb_count}
+max_bb_count_hard = {max_bb_count_hard}
+max_fn_count = {max_fn_count}
+max_args_count = {max_args_count}
 var_dump_chance = 1.0
 static_count = {static_count}
 tuple_max_len = 2
@@ -50,13 +50,50 @@ array_max_len = 2
 struct_max_fields = 2
 adt_max_variants = 2
 composite_count = 3
-adt_count = 0
+adt_count = {adt_count}
 
 [backends.llvm]
 type = "llvm"
 toolchain = "nightly"
 flags = ["-Zmir-opt-level=0"]
 """
+
+# Generation profiles. `tiny` is the original single-function, scalar-and-
+# composite space the per-function adapter was written for. `wide` turns on
+# what that space leaves out: user ADTs (structs and enums), calls between
+# generated functions, and longer bodies. Only whole-program mode can carry a
+# `wide` or `deep` program to the device, because its functions call each other and
+# name the ADTs, so extracting one function leaves dangling references.
+PROFILES: dict[str, dict[str, int]] = {
+    "tiny": {
+        "bb_max_len": 8,
+        "max_bb_count": 3,
+        "max_bb_count_hard": 6,
+        "max_fn_count": 1,
+        "max_args_count": 3,
+        "adt_count": 0,
+    },
+    "wide": {
+        "bb_max_len": 16,
+        "max_bb_count": 10,
+        "max_bb_count_hard": 20,
+        "max_fn_count": 6,
+        "max_args_count": 4,
+        "adt_count": 3,
+    },
+    # `wide` with room for call chains. rustlantis weighs a call against the
+    # other terminators as `max_fn_count - functions so far` vs 60, so most
+    # `wide` programs make few calls (2 per program on average); here 88% of
+    # programs reach 6+ functions, with about 11 calls each.
+    "deep": {
+        "bb_max_len": 16,
+        "max_bb_count": 16,
+        "max_bb_count_hard": 32,
+        "max_fn_count": 12,
+        "max_args_count": 4,
+        "adt_count": 3,
+    },
+}
 
 
 def run(cmd: list[str], *, cwd: Path) -> str:
@@ -75,7 +112,12 @@ def run(cmd: list[str], *, cwd: Path) -> str:
 
 
 def generate_source(
-    rustlantis_dir: Path, seed: int, *, build: bool, static_count: int = 0
+    rustlantis_dir: Path,
+    seed: int,
+    *,
+    build: bool,
+    static_count: int = 0,
+    profile: str = "tiny",
 ) -> str:
     if build:
         run(["cargo", "build", "-q", "-p", "generate"], cwd=rustlantis_dir)
@@ -86,7 +128,8 @@ def generate_source(
 
     with tempfile.TemporaryDirectory(prefix="rustlantis-cuda-oxide-") as tmp:
         tmpdir = Path(tmp)
-        (tmpdir / "config.toml").write_text(TINY_CONFIG.format(static_count=static_count))
+        config = CONFIG_TEMPLATE.format(static_count=static_count, **PROFILES[profile])
+        (tmpdir / "config.toml").write_text(config)
         return run([str(generator), str(seed)], cwd=tmpdir)
 
 
@@ -181,7 +224,7 @@ def normalize_dump_arg(arg: str) -> str:
 
 
 def collect_types(fn_src: str) -> dict[str, str]:
-    header = re.search(r"pub fn\s+\w+\((?P<args>.*?)\)\s*->", fn_src, re.S)
+    header = re.search(r"\bfn\s+\w+\((?P<args>.*?)\)\s*->", fn_src, re.S)
     if not header:
         raise SystemExit("function header parse failed")
 
@@ -200,7 +243,7 @@ def collect_types(fn_src: str) -> dict[str, str]:
 
 
 def function_args(fn_src: str) -> list[tuple[str, str]]:
-    header = re.search(r"pub fn\s+\w+\((?P<args>.*?)\)\s*->", fn_src, re.S)
+    header = re.search(r"\bfn\s+\w+\((?P<args>.*?)\)\s*->", fn_src, re.S)
     if not header:
         raise SystemExit("function header parse failed")
 
@@ -214,7 +257,7 @@ def function_args(fn_src: str) -> list[tuple[str, str]]:
 
 
 def return_type(fn_src: str) -> str:
-    match = re.search(r"pub fn\s+\w+\(.*?\)\s*->\s*(?P<ret>[^{]+){", fn_src, re.S)
+    match = re.search(r"\bfn\s+\w+\(.*?\)\s*->\s*(?P<ret>[^{]+){", fn_src, re.S)
     if not match:
         raise SystemExit("function return type parse failed")
     return match.group("ret").strip()
@@ -326,7 +369,15 @@ def supported_trace_type(ty: str) -> bool:
     return False
 
 
-def adapt_function(fn_src: str, fn_name: str) -> str:
+def adapt_function(fn_src: str, fn_name: str, *, drop_untraceable: bool = False) -> str:
+    """Rewrite one custom-MIR function for the cuda-oxide harness.
+
+    `drop_untraceable` leaves out of a dump site any value the trace API
+    cannot fold, instead of refusing the seed. Whole-program mode sets it:
+    there a refused seed would hide every other function in the program from
+    the compiler, and a dump site is only an observation point, so dropping
+    one value narrows what the trace sees without changing what runs.
+    """
     types = collect_types(fn_src)
     dump_pattern = re.compile(
         r"Call\((?P<dest>[^=]+)=\s*dump_var\((?P<args>.*?)\),\s*ReturnTo\((?P<target>bb\d+)\),\s*UnwindUnreachable\(\)\)",
@@ -342,6 +393,12 @@ def adapt_function(fn_src: str, fn_name: str) -> str:
         raw_args = split_args(match.group("args"))
         values = [normalize_dump_arg(arg) for arg in raw_args]
         kept_values = [value for value in values if types.get(value) != "()"]
+        if drop_untraceable:
+            kept_values = [
+                value
+                for value in kept_values
+                if value in types and supported_trace_type(types[value])
+            ]
         kept_types = [types[value] for value in kept_values]
         for ty in kept_types:
             if not supported_trace_type(ty):
@@ -367,7 +424,7 @@ def adapt_function(fn_src: str, fn_name: str) -> str:
         count=1,
     )
     adapted = re.sub(
-        r"pub fn\s+\w+\((?P<args>.*?)\)\s*->\s*[^{]+{",
+        r"(?:\bpub\s+)?\bfn\s+\w+\((?P<args>.*?)\)\s*->\s*[^{]+{",
         lambda match: (
             f"fn {fn_name}({', '.join(split_args(match.group('args')))}) "
             f"-> {return_type(fn_src)} {{"
@@ -403,6 +460,186 @@ def adapt_function(fn_src: str, fn_name: str) -> str:
     return format_rust_block(adapted)
 
 
+def matching_brace(source: str, open_idx: int, *, pair: str = "{}") -> int:
+    """Return the index of the bracket closing the one at `open_idx`."""
+    opener, closer = pair
+    depth = 0
+    for idx in range(open_idx, len(source)):
+        ch = source[idx]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return idx
+    raise SystemExit(f"unterminated {opener}{closer} block at offset {open_idx}")
+
+
+def extract_custom_mir_fns(source: str) -> list[str]:
+    """Extract every generated custom-MIR function, in source order."""
+    fns: list[str] = []
+    pos = 0
+    while (start := source.find("#[custom_mir", pos)) >= 0:
+        # Only the entry is `pub`; rustlantis emits its callees as private.
+        header = re.compile(r"\bfn\s+\w+\(").search(source, start)
+        if header is None:
+            raise SystemExit("custom MIR function header not found")
+        body_start = source.find("{", header.start())
+        if body_start < 0:
+            raise SystemExit("custom MIR function body not found")
+        end = matching_brace(source, body_start)
+        fns.append(source[start : end + 1])
+        pos = end + 1
+    if not fns:
+        raise SystemExit("no #[custom_mir] function found")
+    return fns
+
+
+ADT_HEADER_RE = re.compile(
+    r"(?m)^#\[derive\((?P<derives>[^)]*)\)\]\s*\n\s*pub (?:struct|enum) Adt\d+\s*\{"
+)
+
+
+def extract_adt_defs(source: str) -> list[str]:
+    """Extract the generated struct and enum definitions, without `Debug`.
+
+    rustlantis derives `Debug` on every ADT for its own CPU printing. The
+    harness never formats an ADT, and a `Debug` impl would only drag
+    `core::fmt` into the device crate's view, so the derive is dropped and
+    `Copy`/`Clone` are kept because the generated MIR relies on them.
+    """
+    defs: list[str] = []
+    for match in ADT_HEADER_RE.finditer(source):
+        end = matching_brace(source, match.end() - 1)
+        derives = [d.strip() for d in match.group("derives").split(",") if d.strip()]
+        kept = [d for d in derives if d != "Debug"]
+        body = source[match.start() : end + 1]
+        header_end = body.index("\n")
+        body = body[header_end + 1 :]
+        if kept:
+            body = f"#[derive({', '.join(kept)})]\n{body}"
+        defs.append(body)
+    return defs
+
+
+def split_top_level(text: str) -> list[str]:
+    """Split comma-separated expressions at depth zero over (), [] and {}."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:idx].strip())
+            start = idx + 1
+    last = text[start:].strip()
+    if last:
+        parts.append(last)
+    return parts
+
+
+def entry_call_args(source: str, entry: str) -> list[str]:
+    """Read the arguments rustlantis' `main` passes to the entry function.
+
+    `main` wraps each one in `std::hint::black_box` so the CPU backend cannot
+    constant-fold the call. The harness passes plain expressions instead, the
+    same as the per-function adapter's literals: the device build has no
+    `std`, and the generated function is not inlined into its caller anyway.
+    """
+    main_pos = source.find("pub fn main()")
+    if main_pos < 0:
+        raise SystemExit("rustlantis `main` not found")
+    call = re.compile(rf"\b{re.escape(entry)}\(")
+    match = call.search(source, main_pos)
+    if match is None:
+        raise SystemExit(f"`main` does not call {entry}")
+    open_idx = match.end() - 1
+    close_idx = matching_brace(source, open_idx, pair="()")
+    args: list[str] = []
+    wrapper = "std::hint::black_box("
+    for arg in split_top_level(source[open_idx + 1 : close_idx]):
+        if arg.startswith(wrapper) and arg.endswith(")"):
+            arg = arg[len(wrapper) : -1].strip()
+        args.append(arg)
+    return args
+
+
+def fn_name_of(fn_src: str) -> str:
+    match = re.search(r"\bfn\s+(?P<name>\w+)\(", fn_src)
+    if match is None:
+        raise SystemExit("function name parse failed")
+    return match.group("name")
+
+
+def module_header(seed: int, generated_lints: str) -> list[str]:
+    return [
+        "/*",
+        " * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
+        " * SPDX-License-Identifier: Apache-2.0",
+        " */",
+        "",
+        "// AUTO-GENERATED by crates/fuzzer/tools/mir_generator.py.",
+        f"// rustlantis seed: {seed}",
+        "// Adapted dump calls update the fuzzer crate's global trace state.",
+        "",
+        "// Machine-generated MIR-shaped code is lint-hostile by design",
+        "// (explicit casts, redundant temps); clippy findings carry no",
+        "// signal here, and checked-in cases sit inside the example's",
+        "// `cargo clippy -- -D warnings` CI gate.",
+        f"#![allow({generated_lints})]",
+        "#![allow(clippy::all)]",
+        "",
+        "use core::intrinsics::mir::*;",
+        "use fuzzer::{dump_var, trace_finish, trace_reset};",
+        "",
+    ]
+
+
+def whole_program_module(source: str, seed: int) -> str:
+    """Carry a whole rustlantis program to the device, not just one function.
+
+    Every generated function is kept under its own name, so the calls
+    between them resolve, and the generated ADTs come along so the types
+    they name exist. `fn0` is the entry, called with the arguments
+    rustlantis' own `main` would pass it.
+    """
+    fns = extract_custom_mir_fns(source)
+    entry = fn_name_of(fns[0])
+    adapted = [adapt_function(f, fn_name_of(f), drop_untraceable=True) for f in fns]
+    adts = extract_adt_defs(source)
+    statics = generated_static_decls(source, before=source.find("#[custom_mir"))
+
+    generated_lints = "unused_assignments, unused_parens, overflowing_literals, dead_code"
+    if statics:
+        generated_lints += ", non_upper_case_globals"
+
+    call = f"{entry}({', '.join(entry_call_args(source, entry))})"
+    if supported_trace_type(return_type(fns[0])):
+        trace_lines = [f"    let result = {call};", "    dump_var((result,));"]
+    else:
+        trace_lines = [f"    let _ = {call};"]
+
+    return "\n".join(
+        [
+            *module_header(seed, generated_lints),
+            *statics,
+            *([""] if statics else []),
+            *(f"{adt}\n" for adt in adts),
+            "\n\n".join(adapted),
+            "",
+            "#[inline(never)]",
+            "pub fn compute_rustlantis_trace() -> u64 {",
+            "    trace_reset();",
+            *trace_lines,
+            "    trace_finish()",
+            "}",
+        ]
+    )
+
+
 def generated_module(fn_src: str, fn_name: str, seed: int) -> str:
     adapted = adapt_function(fn_src, fn_name)
     generated_lints = "unused_assignments, unused_parens, overflowing_literals"
@@ -429,25 +666,7 @@ def generated_module(fn_src: str, fn_name: str, seed: int) -> str:
 
     return "\n".join(
         [
-            "/*",
-            " * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.",
-            " * SPDX-License-Identifier: Apache-2.0",
-            " */",
-            "",
-            "// AUTO-GENERATED by crates/fuzzer/tools/mir_generator.py.",
-            f"// rustlantis seed: {seed}",
-            "// Adapted dump calls update the fuzzer crate's global trace state.",
-            "",
-            "// Machine-generated MIR-shaped code is lint-hostile by design",
-            "// (explicit casts, redundant temps); clippy findings carry no",
-            "// signal here, and checked-in cases sit inside the example's",
-            "// `cargo clippy -- -D warnings` CI gate.",
-            f"#![allow({generated_lints})]",
-            "#![allow(clippy::all)]",
-            "",
-            "use core::intrinsics::mir::*;",
-            "use fuzzer::{dump_var, trace_finish, trace_reset};",
-            "",
+            *module_header(seed, generated_lints),
             adapted,
             "",
             "#[inline(never)]",
@@ -472,6 +691,20 @@ def main() -> int:
             "RUSTLANTIS_STATIC_COUNT or 0"
         ),
     )
+    parser.add_argument(
+        "--profile",
+        choices=sorted(PROFILES),
+        default="tiny",
+        help="rustlantis generation profile (default: tiny)",
+    )
+    parser.add_argument(
+        "--whole-program",
+        action="store_true",
+        help=(
+            "carry every generated function and ADT to the device instead of "
+            "extracting the first function; required by the wide profile"
+        ),
+    )
     parser.add_argument("--rustlantis-dir", type=Path, default=DEFAULT_RUSTLANTIS_DIR)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--no-build", action="store_true")
@@ -489,13 +722,19 @@ def main() -> int:
         args.seed,
         build=not args.no_build,
         static_count=args.static_count,
+        profile=args.profile,
     )
-    fn_src = extract_first_custom_mir_fn(source)
-    adapted = (
-        adapt_function(fn_src, args.fn_name)
-        if args.function_only
-        else generated_module(fn_src, args.fn_name, args.seed)
-    )
+    if args.whole_program:
+        if args.function_only:
+            parser.error("--whole-program and --function-only are exclusive")
+        adapted = whole_program_module(source, args.seed)
+    else:
+        fn_src = extract_first_custom_mir_fn(source)
+        adapted = (
+            adapt_function(fn_src, args.fn_name)
+            if args.function_only
+            else generated_module(fn_src, args.fn_name, args.seed)
+        )
 
     if args.output:
         args.output.write_text(adapted + "\n")

@@ -69,6 +69,44 @@ The seed controls rustlantis' pseudo-random generator. Same seed plus same
 rustlantis config produces the same custom-MIR program, which makes failures
 reproducible.
 
+### Without a GPU: compile-only
+
+`--compile-only` builds each seed with `cargo oxide build` instead of running
+it, then assembles the emitted PTX with `ptxas` for the `.target` the PTX
+declares. That needs the CUDA toolkit but no GPU or driver, and it finds
+everything a build can show: backend rejections, verifier failures, compiler
+panics, and PTX the assembler refuses.
+
+```bash
+python3 cuda-oxide/crates/fuzzer/tools/run_seed.py --compile-only --start 0 --count 200 --keep-going
+```
+
+### Whole programs: `--profile wide --whole-program`
+
+The default `tiny` profile asks rustlantis for one short function over
+scalars, tuples and arrays, and the adapter extracts that function. The `wide`
+profile turns on what that leaves out: user structs and enums (`adt_count`),
+calls between generated functions (`max_fn_count`), and longer bodies. Its
+functions call each other and name the generated ADTs, so it needs
+`--whole-program`, which carries every generated function and ADT definition
+to the device and calls the entry `fn0` with the arguments rustlantis' own
+`main` passes it. A dump site keeps the values the trace API can hash and
+drops the rest (an ADT, a pointer), since a dump only observes.
+
+```bash
+python3 cuda-oxide/crates/fuzzer/tools/run_seed.py --compile-only --profile wide --whole-program \
+    --start 0 --count 300 --keep-going
+```
+
+`--profile deep` is `wide` with room for call chains (up to 12 functions and
+16 blocks each). rustlantis weighs a call against the other terminators as
+`max_fn_count - functions so far` against 60, so a `wide` program averages two
+calls, while 88% of `deep` programs reach six or more functions. It also needs
+`--whole-program`.
+
+The `tiny` profile's output is unchanged, so existing seed numbers still name
+the same programs.
+
 ## What gets compared
 
 For each accepted seed:
@@ -108,8 +146,17 @@ rather than that file. Its header records this.
 - `COMPILE_FAIL [backend]`: The adapter produced a case, but cuda-oxide failed
   while compiling or running it. The log records the backend reason and includes
   the generated `generated_case.rs` snapshot.
+- `COMPILE_FAIL [rustc]`: rustc rejected the generated source with an error
+  code (`error[E0425]` and so on) before cuda-oxide saw it. The adapter wrote
+  invalid Rust, so this is a harness gap, not a compiler bug.
 - `UNSUPPORTED [adapter]`: rustlantis generated a MIR program, but our Python
   adapter refused to turn it into a cuda-oxide smoke case.
+- `NO_GPU [run]`: the case built, but there is no CUDA driver or device to run
+  it on. Use `--compile-only` on such machines.
+
+With `--compile-only`, a seed that builds and assembles reports
+`PASS [ptxas]`, and PTX that `ptxas` refuses reports `COMPILE_FAIL [ptxas]`.
+Without `ptxas` on `PATH` the build result stands alone as `NO_PTXAS [ptxas]`.
 
 For example, seed `1436` returns a `*const i8`, which the trace API does not
 hash, so `--start 1436 --count 2 --keep-going` currently reports:

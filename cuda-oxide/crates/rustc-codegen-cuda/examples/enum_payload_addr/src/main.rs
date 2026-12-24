@@ -15,6 +15,11 @@
 //! - `assign_payload` writes through `(x as Variant).field = v`.
 //! - `borrow_payload` takes `&mut` and hands it to a `#[device]` helper, so the
 //!   borrow survives into a call and cannot fold into a direct store.
+//! - `borrow_field_beside_bool`, `keep_field_reference` and `borrow_deep_field`
+//!   take `&mut` to a field of a payload that also holds a `bool`. The payload
+//!   as a whole uses canonical storage, but the field does not, so its address
+//!   can be handed out: to a `#[device]` helper, held in a local across a
+//!   branch, or two projections down through a struct and a tuple.
 //! - `shared_bytes` uses an enum whose two payload variants hold different
 //!   types at the same offset, so at most one of them has an LLVM slot of its
 //!   own and the other is addressed by byte offset.
@@ -79,6 +84,19 @@ mod kernels {
         Data([u32; 4]),
         #[allow(dead_code)]
         Empty,
+    }
+
+    /// A payload whose `bool` makes it canonical storage as a whole, beside
+    /// an `f32` whose bytes need no coercion.
+    pub struct Counter {
+        pub value: f32,
+        pub active: bool,
+    }
+
+    /// The same shape one level deeper, through a tuple, with a sibling byte.
+    pub struct Deep {
+        pub pair: (f32, bool),
+        pub mark: u8,
     }
 
     /// Scale a borrowed payload. Taking `&mut f32` across a call boundary
@@ -301,6 +319,97 @@ mod kernels {
         }
     }
 
+    /// Hand `&mut` to the `f32` beside a `bool` in an `Option` payload to a
+    /// `#[device]` helper. The borrow escapes into the call, so the field
+    /// needs a real address; the payload's `bool` must survive the write.
+    #[kernel]
+    pub fn borrow_field_beside_bool(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut counter = Some(Counter {
+            value: input[i],
+            active: true,
+        });
+        if let Some(c) = &mut counter {
+            scale_in_place(&mut c.value, 2.0);
+        }
+        let result = match counter {
+            Some(Counter {
+                value,
+                active: true,
+            }) => value,
+            _ => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
+    /// Hold `&mut` to the `f32` field in a local and write through it on
+    /// either side of a branch, so no single store names the payload place.
+    #[kernel]
+    pub fn keep_field_reference(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut counter = Some(Counter {
+            value: input[i],
+            active: true,
+        });
+        if let Some(c) = &mut counter {
+            let value = &mut c.value;
+            if i % 2 == 0 {
+                *value *= 2.0;
+            } else {
+                scale_in_place(value, 2.0);
+            }
+        }
+        let result = match counter {
+            Some(Counter {
+                value,
+                active: true,
+            }) => value,
+            _ => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
+    /// Borrow a field two projections below the payload, through a struct and
+    /// a tuple that both still hold the `bool`. The tuple's `bool` and the
+    /// struct's byte must survive.
+    #[kernel]
+    pub fn borrow_deep_field(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut deep = Some(Deep {
+            pair: (input[i], true),
+            mark: 7,
+        });
+        if let Some(d) = &mut deep {
+            scale_in_place(&mut d.pair.0, 2.0);
+        }
+        let result = match deep {
+            Some(Deep {
+                pair: (value, true),
+                mark: 7,
+            }) => value,
+            _ => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
     /// The workaround this replaces: rebuild the enum from a matched copy.
     #[kernel]
     pub fn rebuild_payload(input: &[f32], mut out: DisjointSlice<f32>) {
@@ -367,6 +476,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     check("borrow_payload", &|out| unsafe {
         module.borrow_payload(&stream, config, &input, out)
+    })?;
+    check("borrow_field_beside_bool", &|out| unsafe {
+        module.borrow_field_beside_bool(&stream, config, &input, out)
+    })?;
+    check("keep_field_reference", &|out| unsafe {
+        module.keep_field_reference(&stream, config, &input, out)
+    })?;
+    check("borrow_deep_field", &|out| unsafe {
+        module.borrow_deep_field(&stream, config, &input, out)
     })?;
     check("shared_bytes", &|out| unsafe {
         module.shared_bytes(&stream, config, &input, out)

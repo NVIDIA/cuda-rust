@@ -3,7 +3,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 385" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
     :root, svg, svg[data-theme="light"] {
-      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
       --border: #e2e8f0; --border-strong: #cbd5e1;
       --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
       --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
@@ -13,38 +13,43 @@
     }
     @media (prefers-color-scheme: dark) {
       :root, svg:not([data-theme="light"]) {
-        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
         --border: #263348; --border-strong: #3b4c66;
         --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
         --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
       }
     }
     svg[data-theme="dark"] {
-      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
       --border: #263348; --border-strong: #3b4c66;
       --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
       --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
     }
-    @keyframes dsmemRight {
-      0%, 35% { transform: translateX(0px); opacity: 0; }
-      44%     { opacity: 1; }
-      82%     { transform: translateX(224px); opacity: 1; }
-      92%,100%{ transform: translateX(224px); opacity: 0; }
+    @keyframes stageLocal {
+      0%, 28%  { fill: var(--blue-bg); stroke: var(--blue-border); stroke-width: 1.8px; }
+      34%, 100%{ fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
     }
-    @keyframes dsmemLeft {
-      0%, 35% { transform: translateX(0px); opacity: 0; }
-      44%     { opacity: 1; }
-      82%     { transform: translateX(-224px); opacity: 1; }
-      92%,100%{ transform: translateX(-224px); opacity: 0; }
+    @keyframes syncLink {
+      0%, 26%, 56%, 100% { fill: var(--surface); stroke: var(--border-strong); }
+      30%, 52%           { fill: var(--violet-soft); stroke: var(--violet-border); }
     }
-    .dr { animation: dsmemRight 3.6s infinite ease-in-out; }
-    .dl { animation: dsmemLeft 3.6s infinite ease-in-out; }
+    @keyframes mapPeer {
+      0%, 50%, 100% { fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
+      56%, 92%      { fill: var(--emerald-bg); stroke: var(--emerald-border); stroke-width: 1.8px; }
+    }
+    @keyframes visXfer { 0%,46%,90%,100%{opacity:0} 50%,86%{opacity:1} }
+    .sl  { animation: stageLocal 4.4s infinite; }
+    .sy  { animation: syncLink 4.4s infinite; }
+    .mp  { animation: mapPeer 4.4s infinite; }
+    .vx  { animation: visXfer 4.4s infinite; }
+    .sl, .mp { fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
+    .sy { fill: var(--violet-soft); stroke: var(--violet-border); }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -52,6 +57,9 @@
   <defs>
     <marker id="arrow-g8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
       <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--emerald-border)"/>
+    </marker>
+    <marker id="arrow-a8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--amber-border)"/>
     </marker>
   </defs>
 
@@ -66,23 +74,23 @@
     <text x="170" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Block 0 (CTA Rank 0)</text>
     <text x="170" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">peer = 0 ^ 1 = 1 (in bounds &lt; 2)</text>
 
-    <rect x="22" y="64" width="296" height="44" rx="6" style="fill: var(--bg); stroke: var(--border-strong)"/>
-    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">Stage LOCAL_TILE[tid]</text>
+    <rect x="22" y="64" width="296" height="44" rx="6" class="sl"/>
+    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">1. Stage LOCAL_TILE[tid]</text>
 
-    <rect x="22" y="118" width="296" height="44" rx="6" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
-    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">map_shared_rank(LOCAL_TILE, 1)</text>
+    <rect x="22" y="118" width="296" height="44" rx="6" class="mp"/>
+    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">2. map_shared_rank(LOCAL_TILE, 1)</text>
   </g>
 
   <!-- Center Cluster Sync + DSMEM Link -->
   <g transform="translate(396, 86)">
-    <rect width="288" height="178" rx="12" style="fill: var(--violet-soft); stroke: var(--violet-border)" stroke-width="2" stroke-dasharray="6 4"/>
+    <rect width="288" height="178" rx="12" stroke-width="2" stroke-dasharray="6 4" class="sy"/>
     <text x="144" y="34" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--violet-text)">2-CTA CLUSTER LINK</text>
     <text x="144" y="56" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--violet-text)">cluster::cluster_sync()</text>
 
-    <line x1="24"  y1="96"  x2="264" y2="96"  style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
-    <line x1="264" y1="122" x2="24"  y2="122" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
-    <circle cx="28"  cy="96"  r="4.8" style="fill: var(--emerald-border)" class="dr"/>
-    <circle cx="260" cy="122" r="4.8" style="fill: var(--emerald-border)" class="dl"/>
+    <line x1="20"  y1="96"  x2="268" y2="96"  style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
+    <line x1="268" y1="124" x2="20"  y2="124" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
+    <circle r="4.8" style="fill: var(--emerald-border)" class="vx"><animateMotion dur="4.4s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.86;1" calcMode="linear" path="M20,96 L266,96"/></circle>
+    <circle r="4.8" style="fill: var(--emerald-border)" class="vx"><animateMotion dur="4.4s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.86;1" calcMode="linear" path="M268,124 L22,124"/></circle>
 
     <text x="144" y="156" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">Verified DSMEM exchange</text>
   </g>
@@ -93,20 +101,23 @@
     <text x="170" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Block 1 (CTA Rank 1)</text>
     <text x="170" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">peer = 1 ^ 1 = 0 (in bounds &lt; 2)</text>
 
-    <rect x="22" y="64" width="296" height="44" rx="6" style="fill: var(--bg); stroke: var(--border-strong)"/>
-    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">Stage LOCAL_TILE[tid]</text>
+    <rect x="22" y="64" width="296" height="44" rx="6" class="sl"/>
+    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">1. Stage LOCAL_TILE[tid]</text>
 
-    <rect x="22" y="118" width="296" height="44" rx="6" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
-    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">map_shared_rank(LOCAL_TILE, 0)</text>
+    <rect x="22" y="118" width="296" height="44" rx="6" class="mp"/>
+    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">2. map_shared_rank(LOCAL_TILE, 0)</text>
   </g>
 
   <!-- Bottom CLC Work-Stealing Bar -->
   <g transform="translate(36, 282)">
-    <rect width="1008" height="76" rx="12" style="fill: var(--amber-soft); stroke: var(--amber-border)" stroke-width="2"/>
+    <rect width="1008" height="76" rx="12" style="fill: var(--surface); stroke: var(--amber-border)" stroke-width="2"/>
     <text x="24" y="31" font-size="13.5" font-weight="700" style="fill: var(--amber-text)">Hardware Work-Stealing (CLC)</text>
     <text x="24" y="54" font-size="12" style="fill: var(--fg-body)">16-byte response (<tspan font-family="'JetBrains Mono', monospace">SharedArray&lt;u64, 2, 16&gt;</tspan>) proved in bounds and awaited before reading.</text>
 
-    <rect x="690" y="18" width="296" height="40" rx="8" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="1.6"/>
+    <line x1="636" y1="38" x2="684" y2="38" style="stroke: var(--amber-border)" stroke-width="2" marker-end="url(#arrow-a8)"/>
+    <circle r="4.2" style="fill: var(--amber-border)"><animateMotion dur="2.2s" repeatCount="indefinite" path="M636,38 L682,38"/></circle>
+
+    <rect x="690" y="18" width="296" height="40" rx="8" style="fill: var(--well); stroke: var(--emerald-border)" stroke-width="1.6"/>
     <text x="838" y="43" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">expect_tx(16) -&gt; try_cancel -&gt; wait</text>
   </g>
 </svg>

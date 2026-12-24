@@ -3,46 +3,42 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 385" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
     :root, svg, svg[data-theme="light"] {
-      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
       --border: #e2e8f0; --border-strong: #cbd5e1;
       --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
       --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
-      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
       --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
-      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
     }
     @media (prefers-color-scheme: dark) {
       :root, svg:not([data-theme="light"]) {
-        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
         --border: #263348; --border-strong: #3b4c66;
         --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
         --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
       }
     }
     svg[data-theme="dark"] {
-      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
       --border: #263348; --border-strong: #3b4c66;
       --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
       --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
     }
-    @keyframes slotCycle {
-      0%, 100% { opacity: 0.65; }
-      25%, 50% { opacity: 1; }
+    /* Each slot transitions: neutral -> blue (filling) -> emerald (ready/read) -> neutral */
+    @keyframes ringSlot {
+      0%, 100% { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.5px; }
+      5%, 26%  { fill: var(--blue-bg); stroke: var(--blue-border); stroke-width: 2.2px; }
+      30%, 58% { fill: var(--emerald-bg); stroke: var(--emerald-border); stroke-width: 2.2px; }
+      64%      { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.5px; }
     }
-    @keyframes dashReturn {
-      to { stroke-dashoffset: -24; }
-    }
-    .sl0 { animation: slotCycle 3.2s infinite ease-in-out 0s; }
-    .sl1 { animation: slotCycle 3.2s infinite ease-in-out 0.8s; }
-    .sl2 { animation: slotCycle 3.2s infinite ease-in-out 1.6s; }
-    .sl3 { animation: slotCycle 3.2s infinite ease-in-out 2.4s; }
+    @keyframes dashReturn { to { stroke-dashoffset: -24; } }
+    .sl0 { animation: ringSlot 4.0s infinite 0.0s; }
+    .sl1 { animation: ringSlot 4.0s infinite 1.0s; }
+    .sl2 { animation: ringSlot 4.0s infinite 2.0s; }
+    .sl3 { animation: ringSlot 4.0s infinite 3.0s; }
     .ret-flow { animation: dashReturn 1.2s linear infinite; }
+    .sl0, .sl1, .sl2, .sl3 { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.5px; }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -63,75 +59,62 @@
 
   <!-- Producer Warp 4 -->
   <g transform="translate(36, 88)">
-    <rect width="276" height="220" rx="12" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="2"/>
+    <rect width="276" height="220" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
     <text x="138" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--blue-text)">Producer: Warp 4</text>
     <text x="138" y="47" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Single leader thread (lane 0)</text>
 
-    <rect x="18" y="62" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--blue-border)"/>
-    <text x="138" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg)">1. wait EMPTY_BAR[s]</text>
+    <rect x="18" y="62" width="240" height="40" rx="6" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="138" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">1. wait EMPTY_BAR[s]</text>
 
-    <rect x="18" y="110" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--blue-border)"/>
-    <text x="138" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg)">2. TMA -&gt; RING_BUF[s]</text>
+    <rect x="18" y="110" width="240" height="40" rx="6" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="138" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">2. TMA -&gt; RING_BUF[s]</text>
 
-    <rect x="18" y="158" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--blue-border)"/>
+    <rect x="18" y="158" width="240" height="40" rx="6" style="fill: var(--blue-bg); stroke: var(--blue-border)"/>
     <text x="138" y="182" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">3. arrive FULL_BAR[s]</text>
   </g>
 
-  <line x1="314" y1="172" x2="366" y2="172" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g7)"/>
-  <text x="340" y="160" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--emerald-text)">FULL[s]</text>
+  <line x1="314" y1="172" x2="366" y2="172" style="stroke: var(--blue-border)" stroke-width="2" marker-end="url(#arrow-b7)"/>
+  <circle r="4.5" style="fill: var(--blue-border)"><animateMotion dur="1.4s" repeatCount="indefinite" path="M314,172 L364,172"/></circle>
+  <text x="340" y="158" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--blue-text)">fill[s]</text>
 
   <!-- Center 4-Stage Ring -->
   <g transform="translate(370, 88)">
     <rect width="340" height="220" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
     <text x="170" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">4-Stage Shared Ring</text>
-    <text x="170" y="47" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--emerald-text)">stage s in 0..4 (wraps on 4)</text>
+    <text x="170" y="47" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg-muted)">stage s in 0..4 (wraps on 4)</text>
 
-    <g class="sl0">
-      <rect x="20"  y="68" width="68" height="54" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.6"/>
-      <text x="54"  y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--emerald-text)">Slot 0</text>
-      <text x="54"  y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--emerald-text)">ready</text>
-    </g>
-    <g class="sl1">
-      <rect x="97"  y="68" width="68" height="54" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.6"/>
-      <text x="131" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--emerald-text)">Slot 1</text>
-      <text x="131" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--emerald-text)">ready</text>
-    </g>
-    <g class="sl2">
-      <rect x="174" y="68" width="68" height="54" rx="6" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.6"/>
-      <text x="208" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--blue-text)">Slot 2</text>
-      <text x="208" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--blue-text)">filling</text>
-    </g>
-    <g class="sl3">
-      <rect x="251" y="68" width="68" height="54" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.6"/>
-      <text x="285" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--fg)">Slot 3</text>
-      <text x="285" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">empty</text>
-    </g>
+    <rect x="20"  y="68" width="68" height="54" rx="6" class="sl0"/><text x="54"  y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--fg)">Slot 0</text><text x="54"  y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="9.8" style="fill: var(--fg-muted)">s = 0</text>
+    <rect x="97"  y="68" width="68" height="54" rx="6" class="sl1"/><text x="131" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--fg)">Slot 1</text><text x="131" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="9.8" style="fill: var(--fg-muted)">s = 1</text>
+    <rect x="174" y="68" width="68" height="54" rx="6" class="sl2"/><text x="208" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--fg)">Slot 2</text><text x="208" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="9.8" style="fill: var(--fg-muted)">s = 2</text>
+    <rect x="251" y="68" width="68" height="54" rx="6" class="sl3"/><text x="285" y="92" text-anchor="middle" font-size="11" font-weight="700" style="fill: var(--fg)">Slot 3</text><text x="285" y="110" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="9.8" style="fill: var(--fg-muted)">s = 3</text>
 
-    <rect x="20" y="138" width="300" height="60" rx="8" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <rect x="20" y="138" width="300" height="60" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="170" y="162" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--fg)">Matching Slot Proof (s_bar == s_data)</text>
     <text x="170" y="183" text-anchor="middle" font-size="11" font-weight="600" style="fill: var(--emerald-text)">All 9 shared &amp; barrier checks erased</text>
   </g>
 
   <line x1="712" y1="172" x2="764" y2="172" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g7)"/>
-  <text x="738" y="160" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--emerald-text)">FULL[s]</text>
+  <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="1.4s" begin="0.5s" repeatCount="indefinite" path="M712,172 L762,172"/></circle>
+  <text x="738" y="158" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--emerald-text)">FULL[s]</text>
 
   <!-- Consumer Warps 0..3 -->
   <g transform="translate(768, 88)">
-    <rect width="276" height="220" rx="12" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/>
+    <rect width="276" height="220" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
     <text x="138" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--emerald-text)">Consumers: Warps 0..3</text>
     <text x="138" y="47" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">128 compute threads</text>
 
-    <rect x="18" y="62" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--emerald-border)"/>
-    <text x="138" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg)">1. wait FULL_BAR[s]</text>
+    <rect x="18" y="62" width="240" height="40" rx="6" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="138" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">1. wait FULL_BAR[s]</text>
 
-    <rect x="18" y="110" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--emerald-border)"/>
-    <text x="138" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg)">2. read RING_BUF[s]</text>
+    <rect x="18" y="110" width="240" height="40" rx="6" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="138" y="134" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">2. read RING_BUF[s]</text>
 
-    <rect x="18" y="158" width="240" height="40" rx="6" style="fill: var(--surface); stroke: var(--emerald-border)"/>
+    <rect x="18" y="158" width="240" height="40" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)"/>
     <text x="138" y="182" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">3. arrive EMPTY_BAR[s]</text>
   </g>
 
   <path d="M 906 310 L 906 348 L 174 348 L 174 314" fill="none" style="stroke: var(--blue-border)" stroke-width="2" stroke-dasharray="6 6" marker-end="url(#arrow-b7)" class="ret-flow"/>
-  <rect x="320" y="334" width="440" height="28" rx="14" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.4"/>
+  <circle r="4.5" style="fill: var(--blue-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M 906 310 L 906 348 L 174 348 L 174 314"/></circle>
+  <rect x="320" y="334" width="440" height="28" rx="14" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="1.6"/>
   <text x="540" y="352" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">Cyclic Back-Pressure: EMPTY_BAR[s] frees slot for next lap</text>
 </svg>

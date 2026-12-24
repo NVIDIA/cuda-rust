@@ -3,7 +3,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 370" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
     :root, svg, svg[data-theme="light"] {
-      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
       --border: #e2e8f0; --border-strong: #cbd5e1;
       --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
       --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
@@ -12,28 +12,49 @@
     }
     @media (prefers-color-scheme: dark) {
       :root, svg:not([data-theme="light"]) {
-        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
         --border: #263348; --border-strong: #3b4c66;
         --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
         --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
       }
     }
     svg[data-theme="dark"] {
-      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
       --border: #263348; --border-strong: #3b4c66;
       --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
       --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
     }
-    @keyframes waveA { 0%, 100% { opacity: 0.72; } 10%, 30% { opacity: 1; } }
-    @keyframes waveB { 0%, 100% { opacity: 0.72; } 42%, 62% { opacity: 1; } }
-    @keyframes waveC { 0%, 100% { opacity: 0.72; } 74%, 94% { opacity: 1; } }
-    .wa { animation: waveA 4.8s infinite ease-in-out; }
-    .wb { animation: waveB 4.8s infinite ease-in-out; }
-    .wc { animation: waveC 4.8s infinite ease-in-out; }
+    @keyframes ph0 {
+      0%, 24%  { fill: var(--emerald-soft); stroke: var(--emerald-border); stroke-width: 2.4px; }
+      28%, 100%{ fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+    }
+    @keyframes sy1 {
+      0%, 24%, 42%, 100% { fill: var(--surface); stroke: var(--border-strong); }
+      27%, 39%           { fill: var(--violet-bg); stroke: var(--violet-border); }
+    }
+    @keyframes ph1 {
+      0%, 38%, 68%, 100% { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+      41%, 65%           { fill: var(--blue-soft); stroke: var(--blue-border); stroke-width: 2.4px; }
+    }
+    @keyframes sy2 {
+      0%, 64%, 82%, 100% { fill: var(--surface); stroke: var(--border-strong); }
+      67%, 79%           { fill: var(--violet-bg); stroke: var(--violet-border); }
+    }
+    @keyframes ph2 {
+      0%, 78%, 100% { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+      81%, 98%      { fill: var(--emerald-soft); stroke: var(--emerald-border); stroke-width: 2.4px; }
+    }
+    .p0 { animation: ph0 5.4s infinite; }
+    .s1 { animation: sy1 5.4s infinite; }
+    .p1 { animation: ph1 5.4s infinite; }
+    .s2 { animation: sy2 5.4s infinite; }
+    .p2 { animation: ph2 5.4s infinite; }
+    .p0, .p1, .p2 { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+    .s1, .s2 { fill: var(--violet-bg); stroke: var(--violet-border); }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -45,16 +66,16 @@
   <text x="36" y="62" font-size="13" style="fill: var(--fg-muted)">Bit shifts and masks (<tspan font-family="'JetBrains Mono', monospace">tid &gt;&gt; 4</tspan>, <tspan font-family="'JetBrains Mono', monospace">tid &amp; 15</tspan>) coordinate three shared buffers across two barriers.</text>
 
   <!-- Phase 0 -->
-  <g transform="translate(36, 86)" class="wa">
-    <rect width="286" height="248" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+  <g transform="translate(36, 86)">
+    <rect width="286" height="248" rx="12" class="p0"/>
     <text x="143" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Phase 0: Guarded Pack</text>
     <text x="143" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--emerald-text)">if tid &lt; 64</text>
 
-    <rect x="20" y="64" width="246" height="62" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <rect x="20" y="64" width="246" height="62" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="143" y="88" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">S_XS_DIRECT[tid]</text>
     <text x="143" y="109" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">64 floats (1 scale / thread)</text>
 
-    <rect x="20" y="138" width="246" height="62" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <rect x="20" y="138" width="246" height="62" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="143" y="162" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">S_X_DIRECT[tid * 4 + w]</text>
     <text x="143" y="183" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">256 floats (4 packed / thread)</text>
 
@@ -63,23 +84,23 @@
 
   <!-- Barrier 1 -->
   <g transform="translate(334, 86)">
-    <rect width="64" height="248" rx="10" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.8" stroke-dasharray="6 4"/>
+    <rect width="64" height="248" rx="10" stroke-width="2" stroke-dasharray="6 4" class="s1"/>
     <text x="32" y="114" text-anchor="middle" font-size="11.5" font-weight="700" style="fill: var(--violet-text)">SYNC 1</text>
     <text x="32" y="134" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">256</text>
     <text x="32" y="150" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">threads</text>
   </g>
 
   <!-- Phase 1 -->
-  <g transform="translate(410, 86)" class="wb">
-    <rect width="296" height="248" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+  <g transform="translate(410, 86)">
+    <rect width="296" height="248" rx="12" class="p1"/>
     <text x="148" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Phase 1: Sub-Warp Scan</text>
     <text x="148" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">m = tid &gt;&gt; 4, k = tid &amp; 15</text>
 
-    <rect x="20" y="64" width="256" height="62" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <rect x="20" y="64" width="256" height="62" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="148" y="88" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">Scan S_X[k*16+g], S_XS[k*4+g]</text>
     <text x="148" y="109" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Read-only + 16-lane shuffle</text>
 
-    <rect x="20" y="138" width="256" height="62" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <rect x="20" y="138" width="256" height="62" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="148" y="162" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">if k == 0: S_ACT_DIRECT[m]</text>
     <text x="148" y="183" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">16 floats (1 leader / sub-warp)</text>
 
@@ -88,19 +109,19 @@
 
   <!-- Barrier 2 -->
   <g transform="translate(718, 86)">
-    <rect width="64" height="248" rx="10" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.8" stroke-dasharray="6 4"/>
+    <rect width="64" height="248" rx="10" stroke-width="2" stroke-dasharray="6 4" class="s2"/>
     <text x="32" y="114" text-anchor="middle" font-size="11.5" font-weight="700" style="fill: var(--violet-text)">SYNC 2</text>
     <text x="32" y="134" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">256</text>
     <text x="32" y="150" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">threads</text>
   </g>
 
   <!-- Phase 2 -->
-  <g transform="translate(794, 86)" class="wc">
-    <rect width="250" height="248" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+  <g transform="translate(794, 86)">
+    <rect width="250" height="248" rx="12" class="p2"/>
     <text x="125" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Phase 2: Epilogue</text>
-    <text x="125" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">if tid &lt; 16</text>
+    <text x="125" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--emerald-text)">if tid &lt; 16</text>
 
-    <rect x="20" y="76" width="210" height="108" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <rect x="20" y="76" width="210" height="108" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="125" y="114" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">Read S_ACT_DIRECT[tid]</text>
     <text x="125" y="138" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">First 16 threads read</text>
     <text x="125" y="162" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">All 6 checks erased</text>

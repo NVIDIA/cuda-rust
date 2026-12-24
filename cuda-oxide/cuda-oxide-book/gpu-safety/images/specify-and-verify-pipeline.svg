@@ -3,76 +3,68 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 360" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
     :root, svg, svg[data-theme="light"] {
-      --bg: #f8fafc;
-      --surface: #ffffff;
-      --surface-alt: #f1f5f9;
-      --border: #e2e8f0;
-      --border-strong: #cbd5e1;
-      --fg: #0f172a;
-      --fg-body: #1e293b;
-      --fg-muted: #64748b;
-      --blue-bg: #dbeafe;     --blue-soft: #eff6ff;    --blue-border: #3b82f6;    --blue-text: #1e40af;
-      --violet-bg: #ede9fe;   --violet-soft: #f5f3ff;  --violet-border: #8b5cf6;  --violet-text: #5b21b6;
-      --emerald-bg: #dcfce7;  --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
-      --amber-bg: #fef3c7;    --amber-soft: #fffbeb;   --amber-border: #d97706;   --amber-text: #92400e;
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
     }
     @media (prefers-color-scheme: dark) {
       :root, svg:not([data-theme="light"]) {
-        --bg: #111827;
-        --surface: #151e2e;
-        --surface-alt: #1e293b;
-        --border: #263348;
-        --border-strong: #3b4c66;
-        --fg: #f8fafc;
-        --fg-body: #cbd5e1;
-        --fg-muted: #94a3b8;
-        --blue-bg: #172542;     --blue-soft: #141e33;    --blue-border: #60a5fa;    --blue-text: #bfdbfe;
-        --violet-bg: #231942;   --violet-soft: #191833;  --violet-border: #a78bfa;  --violet-text: #ddd6fe;
-        --emerald-bg: #0d2e28;  --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-        --amber-bg: #291d0e;    --amber-soft: #181c2a;   --amber-border: #fbbf24;   --amber-text: #fde68a;
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
       }
     }
     svg[data-theme="dark"] {
-      --bg: #111827;
-      --surface: #151e2e;
-      --surface-alt: #1e293b;
-      --border: #263348;
-      --border-strong: #3b4c66;
-      --fg: #f8fafc;
-      --fg-body: #cbd5e1;
-      --fg-muted: #94a3b8;
-      --blue-bg: #172542;     --blue-soft: #141e33;    --blue-border: #60a5fa;    --blue-text: #bfdbfe;
-      --violet-bg: #231942;   --violet-soft: #191833;  --violet-border: #a78bfa;  --violet-text: #ddd6fe;
-      --emerald-bg: #0d2e28;  --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-      --amber-bg: #291d0e;    --amber-soft: #181c2a;   --amber-border: #fbbf24;   --amber-text: #fde68a;
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
     }
-    @keyframes hop1 {
-      0%, 10%  { transform: translateX(0px); opacity: 0; }
-      18%      { opacity: 1; }
-      32%      { transform: translateX(28px); opacity: 1; }
-      38%,100% { transform: translateX(28px); opacity: 0; }
+    @keyframes st1 {
+      0%, 22%  { fill: var(--blue-soft); stroke: var(--blue-border); stroke-width: 2.4px; }
+      25%, 100%{ fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
     }
-    @keyframes hop2 {
-      0%, 36%  { transform: translateX(0px); opacity: 0; }
-      44%      { opacity: 1; }
-      58%      { transform: translateX(28px); opacity: 1; }
-      64%,100% { transform: translateX(28px); opacity: 0; }
+    @keyframes st2 {
+      0%, 24%, 50%, 100% { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+      26%, 48%           { fill: var(--violet-soft); stroke: var(--violet-border); stroke-width: 2.4px; }
     }
-    @keyframes hop3 {
-      0%, 62%  { transform: translateX(0px); opacity: 0; }
-      70%      { opacity: 1; }
-      84%      { transform: translateX(28px); opacity: 1; }
-      90%,100% { transform: translateX(28px); opacity: 0; }
+    @keyframes st3 {
+      0%, 49%, 75%, 100% { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+      51%, 73%           { fill: var(--emerald-soft); stroke: var(--emerald-border); stroke-width: 2.4px; }
+    }
+    @keyframes st4 {
+      0%, 74%, 100% { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+      76%, 98%      { fill: var(--emerald-soft); stroke: var(--emerald-border); stroke-width: 2.4px; }
     }
     @keyframes assertFade {
-      0%, 64%  { opacity: 1; }
-      76%, 94% { opacity: 0.32; }
+      0%, 60%  { opacity: 1; }
+      72%, 96% { opacity: 0.22; }
       100%     { opacity: 1; }
     }
-    .h1 { animation: hop1 5.2s infinite ease-in-out; }
-    .h2 { animation: hop2 5.2s infinite ease-in-out; }
-    .h3 { animation: hop3 5.2s infinite ease-in-out; }
-    .assert-row { animation: assertFade 5.2s infinite ease-in-out; }
+    @keyframes vp1 { 0%,17%,28%,100%{opacity:0} 19%,26%{opacity:1} }
+    @keyframes vp2 { 0%,42%,53%,100%{opacity:0} 44%,51%{opacity:1} }
+    @keyframes vp3 { 0%,67%,78%,100%{opacity:0} 69%,76%{opacity:1} }
+    .c1 { animation: st1 6.0s infinite; }
+    .c2 { animation: st2 6.0s infinite; }
+    .c3 { animation: st3 6.0s infinite; }
+    .c4 { animation: st4 6.0s infinite; }
+    .assert-row { animation: assertFade 6.0s infinite ease-in-out; }
+    .p1 { animation: vp1 6.0s infinite; }
+    .p2 { animation: vp2 6.0s infinite; }
+    .p3 { animation: vp3 6.0s infinite; }
+    .c1, .c2, .c3, .c4 { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
+    .c3 { fill: var(--emerald-soft); stroke: var(--emerald-border); }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -93,35 +85,35 @@
 
   <!-- Step 1: Rust Source -->
   <g transform="translate(32, 88)">
-    <rect width="224" height="202" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <rect width="224" height="202" rx="12" class="c1"/>
     <rect x="14" y="12" width="58" height="20" rx="5" style="fill: var(--blue-bg)"/>
     <text x="43" y="26" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--blue-text)">STEP 1</text>
     <text x="82" y="27" font-size="14" font-weight="700" style="fill: var(--fg)">Rust Kernel</text>
 
-    <rect x="14" y="44" width="196" height="62" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.4"/>
+    <rect x="14" y="44" width="196" height="62" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="22" y="63" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--blue-text)">#[launch_contract(</text>
-    <text x="22" y="80" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--blue-text)">  requires = (a.len &gt;= c.len)</text>
+    <text x="22" y="80" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">  requires = (a.len &gt;= c.len)</text>
     <text x="22" y="97" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--blue-text)">)]</text>
 
-    <rect x="14" y="114" width="196" height="74" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.4"/>
+    <rect x="14" y="114" width="196" height="74" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="22" y="133" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--emerald-text)">#[verify(</text>
-    <text x="22" y="150" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--emerald-text)">  no_oob_idx(a, b, c),</text>
-    <text x="22" y="167" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--emerald-text)">  no_data_race(TILE)</text>
+    <text x="22" y="150" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">  no_oob_idx(a, b, c),</text>
+    <text x="22" y="167" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">  no_data_race(TILE)</text>
     <text x="22" y="182" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--emerald-text)">)]</text>
   </g>
 
   <line x1="258" y1="189" x2="290" y2="189" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-m)"/>
-  <circle cx="260" cy="189" r="4.5" style="fill: var(--blue-border)" class="h1"/>
+  <circle r="4.5" style="fill: var(--blue-border)" class="p1"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.18;0.27;1" calcMode="linear" path="M258,189 L290,189"/></circle>
 
   <!-- Step 2: PostMem2Reg MIR -->
   <g transform="translate(294, 88)">
-    <rect width="234" height="202" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <rect width="234" height="202" rx="12" class="c2"/>
     <rect x="14" y="12" width="58" height="20" rx="5" style="fill: var(--violet-bg)"/>
     <text x="43" y="26" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--violet-text)">STEP 2</text>
     <text x="82" y="27" font-size="14" font-weight="700" style="fill: var(--fg)">PostMem2Reg MIR</text>
     <text x="14" y="48" font-size="11.5" style="fill: var(--fg-muted)">Pipeline pauses before unroll</text>
 
-    <rect x="14" y="60" width="206" height="126" rx="8" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <rect x="14" y="60" width="206" height="126" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="24" y="80" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--violet-text)">^active:</text>
     <g class="assert-row">
       <rect x="24" y="88" width="186" height="20" rx="4" style="fill: var(--amber-bg)"/>
@@ -136,36 +128,36 @@
   </g>
 
   <line x1="530" y1="189" x2="562" y2="189" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-m)"/>
-  <circle cx="532" cy="189" r="4.5" style="fill: var(--violet-border)" class="h2"/>
+  <circle r="4.5" style="fill: var(--violet-border)" class="p2"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.43;0.52;1" calcMode="linear" path="M530,189 L562,189"/></circle>
 
   <!-- Step 3: Lean 4 Verifier -->
   <g transform="translate(566, 88)">
-    <rect width="240" height="202" rx="12" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/>
+    <rect width="240" height="202" rx="12" class="c3"/>
     <rect x="14" y="12" width="58" height="20" rx="5" style="fill: var(--emerald-bg)"/>
     <text x="43" y="26" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--emerald-text)">STEP 3</text>
-    <text x="82" y="27" font-size="14" font-weight="700" style="fill: var(--emerald-text)">Lean 4 Verifier</text>
+    <text x="82" y="27" font-size="14" font-weight="700" style="fill: var(--fg)">Lean 4 Verifier</text>
     <text x="14" y="48" font-size="11.5" style="fill: var(--fg-muted)">lean-exporter + lake env lean</text>
 
-    <rect x="14" y="60" width="212" height="126" rx="8" style="fill: var(--surface); stroke: var(--emerald-border)"/>
-    <text x="24" y="82" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--emerald-text)">def mirFunc : MirFunc := ...</text>
+    <rect x="14" y="60" width="212" height="126" rx="8" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="24" y="82" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">def mirFunc : MirFunc := ...</text>
     <text x="24" y="104" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg)">theorem verify_no_oob_idx :</text>
-    <text x="32" y="124" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--emerald-border)">MirNoOobGlobal ... := by</text>
+    <text x="32" y="124" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--emerald-text)">MirNoOobGlobal ... := by</text>
     <text x="32" y="144" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">mir_vc mirFunc</text>
-    <text x="24" y="168" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">#print axioms (0 sorryAx)</text>
+    <text x="24" y="168" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--emerald-text)">-- 0 sorryAx (QED)</text>
   </g>
 
   <line x1="808" y1="189" x2="840" y2="189" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arr-e)"/>
-  <circle cx="810" cy="189" r="4.5" style="fill: var(--emerald-border)" class="h3"/>
+  <circle r="4.5" style="fill: var(--emerald-border)" class="p3"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.68;0.77;1" calcMode="linear" path="M808,189 L840,189"/></circle>
 
   <!-- Step 4: Emitted PTX -->
   <g transform="translate(844, 88)">
-    <rect width="204" height="202" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+    <rect width="204" height="202" rx="12" class="c4"/>
     <rect x="14" y="12" width="58" height="20" rx="5" style="fill: var(--emerald-bg)"/>
     <text x="43" y="26" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--emerald-text)">STEP 4</text>
     <text x="82" y="27" font-size="14" font-weight="700" style="fill: var(--fg)">Emitted PTX</text>
     <text x="14" y="48" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">mir.assert checks erased</text>
 
-    <rect x="14" y="60" width="176" height="126" rx="8" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <rect x="14" y="60" width="176" height="126" rx="8" style="fill: var(--well); stroke: var(--border)"/>
     <text x="24" y="88" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">ld.global.f32 %f1, [a]</text>
     <text x="24" y="112" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">ld.global.f32 %f2, [b]</text>
     <text x="24" y="136" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">add.f32 %f3, %f1, %f2</text>

@@ -3,7 +3,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 350" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
     :root, svg, svg[data-theme="light"] {
-      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
       --border: #e2e8f0; --border-strong: #cbd5e1;
       --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
       --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
@@ -13,30 +13,39 @@
     }
     @media (prefers-color-scheme: dark) {
       :root, svg:not([data-theme="light"]) {
-        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
         --border: #263348; --border-strong: #3b4c66;
         --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
         --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
       }
     }
     svg[data-theme="dark"] {
-      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
       --border: #263348; --border-strong: #3b4c66;
       --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
       --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
-      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
-      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
-      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
     }
-    @keyframes hopA { 0%,8%{transform:translateX(0);opacity:0} 16%{opacity:1} 30%{transform:translateX(22px);opacity:1} 36%,100%{transform:translateX(22px);opacity:0} }
-    @keyframes hopB { 0%,34%{transform:translateX(0);opacity:0} 42%{opacity:1} 56%{transform:translateX(22px);opacity:1} 62%,100%{transform:translateX(22px);opacity:0} }
-    @keyframes hopC { 0%,64%{transform:translateX(0);opacity:0} 72%{opacity:1} 86%{transform:translateX(22px);opacity:1} 92%,100%{transform:translateX(22px);opacity:0} }
-    .ha { animation: hopA 4.8s infinite ease-in-out; }
-    .hb { animation: hopB 4.8s infinite ease-in-out; }
-    .hc { animation: hopC 4.8s infinite ease-in-out; }
+    @keyframes c1 { 0%,22%{fill:var(--violet-soft);stroke:var(--violet-border);stroke-width:2.4px} 26%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} }
+    @keyframes c2 { 0%,24%,50%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 27%,48%{fill:var(--blue-soft);stroke:var(--blue-border);stroke-width:2.4px} }
+    @keyframes c3 { 0%,49%,75%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 52%,73%{fill:var(--amber-soft);stroke:var(--amber-border);stroke-width:2.4px} }
+    @keyframes c4 { 0%,74%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 77%,98%{fill:var(--emerald-soft);stroke:var(--emerald-border);stroke-width:2.4px} }
+    @keyframes v1 { 0%,18%,29%,100%{opacity:0} 20%,27%{opacity:1} }
+    @keyframes v2 { 0%,43%,54%,100%{opacity:0} 45%,52%{opacity:1} }
+    @keyframes v3 { 0%,68%,79%,100%{opacity:0} 70%,77%{opacity:1} }
+    .st1 { animation: c1 5.6s infinite; }
+    .st2 { animation: c2 5.6s infinite; }
+    .st3 { animation: c3 5.6s infinite; }
+    .st4 { animation: c4 5.6s infinite; }
+    .p1  { animation: v1 5.6s infinite; }
+    .p2  { animation: v2 5.6s infinite; }
+    .p3  { animation: v3 5.6s infinite; }
+    .st1, .st2, .st3, .st4 { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1.8px; }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -57,50 +66,50 @@
 
   <!-- Step 1 -->
   <g transform="translate(36, 88)">
-    <rect width="228" height="226" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
+    <rect width="228" height="226" rx="12" class="st1"/>
     <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--fg)">1. Init &amp; Proxy Fence</text>
     <text x="114" y="47" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Thread 0, then block sync</text>
 
-    <rect x="16" y="62" width="196" height="38" rx="6" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <rect x="16" y="62" width="196" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="85" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">mbarrier_init(BAR, 1)</text>
 
-    <rect x="16" y="108" width="196" height="38" rx="6" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <rect x="16" y="108" width="196" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="131" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-body)">fence_proxy_async()</text>
 
-    <rect x="16" y="154" width="196" height="38" rx="6" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <rect x="16" y="154" width="196" height="38" rx="6" style="fill: var(--violet-bg); stroke: var(--violet-border)"/>
     <text x="114" y="177" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--violet-text)">sync_threads()</text>
   </g>
 
   <line x1="266" y1="201" x2="292" y2="201" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arrow-s5)"/>
-  <circle cx="268" cy="201" r="4.5" style="fill: var(--violet-border)" class="ha"/>
+  <circle r="4.5" style="fill: var(--violet-border)" class="p1"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.19;0.28;1" calcMode="linear" path="M266,201 L292,201"/></circle>
 
   <!-- Step 2 -->
   <g transform="translate(296, 88)">
-    <rect width="228" height="226" rx="12" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="2"/>
-    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--blue-text)">2. TMA DMA Issue</text>
+    <rect width="228" height="226" rx="12" class="st2"/>
+    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--fg)">2. TMA DMA Issue</text>
     <text x="114" y="47" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">if tid == 0</text>
 
-    <rect x="16" y="64" width="196" height="50" rx="6" style="fill: var(--surface); stroke: var(--blue-border)"/>
+    <rect x="16" y="64" width="196" height="50" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--fg)">expect_tx(BAR, 16384)</text>
     <text x="114" y="104" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">16 KiB = 4,096 floats</text>
 
-    <rect x="16" y="124" width="196" height="50" rx="6" style="fill: var(--surface); stroke: var(--blue-border)"/>
+    <rect x="16" y="124" width="196" height="50" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="146" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--fg)">2D TMA -&gt; TILE[4096]</text>
     <text x="114" y="164" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">Single-leader DMA write</text>
 
     <text x="114" y="202" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">Transfer fits inside TILE</text>
   </g>
 
-  <line x1="526" y1="201" x2="552" y2="201" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g5)"/>
-  <circle cx="528" cy="201" r="4.5" style="fill: var(--blue-border)" class="hb"/>
+  <line x1="526" y1="201" x2="552" y2="201" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arrow-s5)"/>
+  <circle r="4.5" style="fill: var(--blue-border)" class="p2"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.44;0.53;1" calcMode="linear" path="M526,201 L552,201"/></circle>
 
   <!-- Step 3 -->
   <g transform="translate(556, 88)">
-    <rect width="228" height="226" rx="12" style="fill: var(--amber-soft); stroke: var(--amber-border)" stroke-width="2" stroke-dasharray="6 4"/>
-    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--amber-text)">3. Parity Wait</text>
+    <rect width="228" height="226" rx="12" stroke-dasharray="6 4" class="st3"/>
+    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--fg)">3. Parity Wait</text>
     <text x="114" y="47" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">All 256 threads</text>
 
-    <rect x="16" y="76" width="196" height="76" rx="6" style="fill: var(--surface); stroke: var(--amber-border)"/>
+    <rect x="16" y="76" width="196" height="76" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="104" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--amber-text)">try_wait_parity(BAR, 0)</text>
     <text x="114" y="126" text-anchor="middle" font-size="11" style="fill: var(--fg-body)">Waits until all 16,384 B</text>
     <text x="114" y="142" text-anchor="middle" font-size="11" style="fill: var(--fg-body)">land in shared memory</text>
@@ -109,15 +118,15 @@
   </g>
 
   <line x1="786" y1="201" x2="812" y2="201" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g5)"/>
-  <circle cx="788" cy="201" r="4.5" style="fill: var(--emerald-border)" class="hc"/>
+  <circle r="4.5" style="fill: var(--emerald-border)" class="p3"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.69;0.78;1" calcMode="linear" path="M786,201 L812,201"/></circle>
 
   <!-- Step 4 -->
   <g transform="translate(816, 88)">
-    <rect width="228" height="226" rx="12" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/>
-    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--emerald-text)">4. Safe Tile Read</text>
+    <rect width="228" height="226" rx="12" class="st4"/>
+    <text x="114" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--fg)">4. Safe Tile Read</text>
     <text x="114" y="47" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">All 256 threads</text>
 
-    <rect x="16" y="76" width="196" height="76" rx="6" style="fill: var(--surface); stroke: var(--emerald-border)"/>
+    <rect x="16" y="76" width="196" height="76" rx="6" style="fill: var(--well); stroke: var(--border)"/>
     <text x="114" y="108" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="600" style="fill: var(--fg)">let val = TILE[tid];</text>
     <text x="114" y="134" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">0 unsafe blocks</text>
 

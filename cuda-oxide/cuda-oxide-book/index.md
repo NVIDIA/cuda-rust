@@ -88,23 +88,33 @@ Once the [prerequisites](getting-started/installation.md) are installed, run it 
 :gutter: 3
 
 :::{grid-item-card} Rust on the GPU
+:class-card: oxide-feature-card oxide-card-blue oxide-icon-gpu
 Write GPU kernels with Rust's type system, generics, closures, and RAII host buffers. See [the safety model](gpu-safety/the-safety-model.md) for how multi-thread GPU safety works.
 :::
 
-:::{grid-item-card} Native SIMT Compiler
-A custom `rustc` codegen backend built on Stable MIR and Pliron that compiles pure Rust to PTX, LTOIR, and cubins.
+:::{grid-item-card} SIMT Compiler
+:class-card: oxide-feature-card oxide-card-violet oxide-icon-layers
+A custom rustc codegen backend built on Stable MIR and Pliron that compiles pure Rust to PTX, LTOIR, and cubins. See the [architecture overview](compiler/architecture-overview.md).
 :::
 
-:::{grid-item-card} Composable Async Pipelines
-Build lazy `DeviceOperation` graphs, schedule across stream pools, and `.await` GPU completion without blocking host threads.
+:::{grid-item-card} Async Pipelines
+:class-card: oxide-feature-card oxide-card-amber oxide-icon-bolt
+Build lazy `DeviceOperation` graphs, schedule across stream pools, and `.await` GPU completion without blocking host threads. See [async GPU programming](async-programming/the-device-operation-model.md).
 :::
 
-:::{grid-item-card} Typed CuTe Kernels (preview)
-Encode layouts, swizzles, TMA pipelines, and Tensor Core MMA in Rust types with [cute-rs](cute/overview.md), compiled via CUTLASS 4.8.1 for `sm_100a`, `sm_103a`, `sm_107a` (Vera Rubin), and `sm_120a`.
+:::{grid-item-card} Typed CuTe (preview)
+:class-card: oxide-feature-card oxide-card-emerald oxide-icon-grid
+Encode layouts, swizzles, TMA pipelines, and Tensor Core MMA in Rust types with [cute-rs](cute/overview.md), compiled via CUTLASS 4.8.1 for Blackwell and Vera Rubin GPUs.
 :::
 
-:::{grid-item-card} Provably Safe Kernels (preview)
-Prove bounds, shared-memory race freedom, barrier uniformity, and async `tcgen05` / `TMEM` lifecycles in Lean 4 with [`#[verify(...)]`](gpu-safety/verified-kernels.md), erasing proven bounds checks before PTX codegen.
+:::{grid-item-card} Verified Kernels (preview)
+:class-card: oxide-feature-card oxide-card-emerald oxide-icon-shield
+Prove bounds, shared-memory race freedom, barrier uniformity, and async tcgen05 / TMEM lifecycles in Lean 4 with [`#[verify(...)]`](gpu-safety/verified-kernels.md), erasing proven checks before PTX codegen.
+:::
+
+:::{grid-item-card} Tooling & Interop
+:class-card: oxide-feature-card oxide-card-blue oxide-icon-terminal
+Embed .oxart GPU bundles into your host binary with `#[cuda_module]`, run sanitizers and cuda-gdb via [cargo oxide](getting-started/installation.md), or export [tile libraries](advanced/tile-libraries.md) to Tile C++ and Python.
 :::
 
 ::::

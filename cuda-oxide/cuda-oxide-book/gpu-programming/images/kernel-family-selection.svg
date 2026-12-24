@@ -1,0 +1,152 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg class="kf-select" xmlns="http://www.w3.org/2000/svg" width="1040" height="340" viewBox="0 0 1040 340" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif">
+<title>KernelFamily validated selection flow: Force override vs Auto cache and selector</title>
+<style>
+  .kf-select text { dominant-baseline: central; text-anchor: middle; }
+  .kf-select .l { text-anchor: start; }
+  .kf-select .r { text-anchor: end; }
+  .kf-select .bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 2px; }
+  .kf-select .card, .kf-select .k-gray { fill: #ffffff; stroke: #cbd5e1; stroke-width: 2px; }
+  .kf-select .tx-gray { fill: #0f172a; }
+  .kf-select .title { font-size: 17px; font-weight: 700; fill: #0f172a; }
+  .kf-select .sub { font-size: 12.5px; fill: #64748b; }
+  .kf-select .sec { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #64748b; }
+  .kf-select .th { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+  .kf-select .t { font-size: 13px; fill: #1e293b; }
+  .kf-select .ts { font-size: 12px; fill: #64748b; }
+  .kf-select .tm { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 500; }
+  .kf-select .k-box { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1.4px; }
+  .kf-select .tx-box { fill: #0f172a; }
+  .kf-select .k-blue { fill: #ffffff; stroke: #3b82f6; stroke-width: 2px; }
+  .kf-select .tx-blue { fill: #1e40af; }
+  .kf-select .k-purple { fill: #ffffff; stroke: #8b5cf6; stroke-width: 2px; }
+  .kf-select .tx-purple { fill: #5b21b6; }
+  .kf-select .k-teal { fill: #ffffff; stroke: #059669; stroke-width: 2px; }
+  .kf-select .tx-teal { fill: #065f46; }
+  .kf-select .k-amber { fill: #ffffff; stroke: #d97706; stroke-width: 2px; }
+  .kf-select .tx-amber { fill: #92400e; }
+  .kf-select .k-coral { fill: #ffffff; stroke: #dc2626; stroke-width: 2px; }
+  .kf-select .tx-coral { fill: #991b1b; }
+  .kf-select .hair { stroke: #e2e8f0; }
+  .kf-select .dash { fill: none; stroke: #94a3b8; stroke-dasharray: 5 4; }
+  .kf-select .arr { fill: none; stroke: #64748b; stroke-width: 1.8; }
+  .kf-select .arr-teal { fill: none; stroke: #059669; stroke-width: 2; }
+  .kf-select .head, .kf-select .arrhead { fill: none; stroke: #64748b; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .kf-select .head-teal { fill: none; stroke: #059669; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .kf-select .flow-dot { fill: #3b82f6; }
+  @keyframes dashFlow { to { stroke-dashoffset: -18; } }
+  @keyframes stagePulse { 0%, 100% { opacity: 0.84; } 50% { opacity: 1; } }
+  .kf-select .dash { animation: dashFlow 1.6s linear infinite; }
+  .kf-select .st-wave { animation: stagePulse 3s infinite ease-in-out; }
+  @media (prefers-color-scheme: dark) {
+    svg:not([data-theme="light"]).kf-select .bg { fill: #111827; stroke: #3b4c66; }
+    svg:not([data-theme="light"]).kf-select .card, svg:not([data-theme="light"]).kf-select .k-gray { fill: #151e2e; stroke: #3b4c66; }
+    svg:not([data-theme="light"]).kf-select .tx-gray { fill: #f8fafc; }
+    svg:not([data-theme="light"]).kf-select .title, svg:not([data-theme="light"]).kf-select .th { fill: #f8fafc; }
+    svg:not([data-theme="light"]).kf-select .t { fill: #cbd5e1; }
+    svg:not([data-theme="light"]).kf-select .sub, svg:not([data-theme="light"]).kf-select .sec, svg:not([data-theme="light"]).kf-select .ts { fill: #94a3b8; }
+    svg:not([data-theme="light"]).kf-select .k-box { fill: #0b0f17; stroke: #263348; }
+    svg:not([data-theme="light"]).kf-select .tx-box { fill: #e2e8f0; }
+    svg:not([data-theme="light"]).kf-select .k-blue { fill: #151e2e; stroke: #60a5fa; }
+    svg:not([data-theme="light"]).kf-select .tx-blue { fill: #93c5fd; }
+    svg:not([data-theme="light"]).kf-select .k-purple { fill: #151e2e; stroke: #a78bfa; }
+    svg:not([data-theme="light"]).kf-select .tx-purple { fill: #ddd6fe; }
+    svg:not([data-theme="light"]).kf-select .k-teal { fill: #151e2e; stroke: #34d399; }
+    svg:not([data-theme="light"]).kf-select .tx-teal { fill: #6ee7b7; }
+    svg:not([data-theme="light"]).kf-select .k-amber { fill: #151e2e; stroke: #fbbf24; }
+    svg:not([data-theme="light"]).kf-select .tx-amber { fill: #fde68a; }
+    svg:not([data-theme="light"]).kf-select .k-coral { fill: #151e2e; stroke: #f87171; }
+    svg:not([data-theme="light"]).kf-select .tx-coral { fill: #fecaca; }
+    svg:not([data-theme="light"]).kf-select .hair { stroke: #263348; }
+    svg:not([data-theme="light"]).kf-select .dash { stroke: #64748b; }
+    svg:not([data-theme="light"]).kf-select .arr, svg:not([data-theme="light"]).kf-select .head, svg:not([data-theme="light"]).kf-select .arrhead { stroke: #94a3b8; }
+    svg:not([data-theme="light"]).kf-select .arr-teal, svg:not([data-theme="light"]).kf-select .head-teal { stroke: #34d399; }
+    svg:not([data-theme="light"]).kf-select .flow-dot { fill: #60a5fa; }
+  }
+  svg[data-theme="dark"].kf-select .bg { fill: #111827; stroke: #3b4c66; }
+  svg[data-theme="dark"].kf-select .card, svg[data-theme="dark"].kf-select .k-gray { fill: #151e2e; stroke: #3b4c66; }
+  svg[data-theme="dark"].kf-select .tx-gray { fill: #f8fafc; }
+  svg[data-theme="dark"].kf-select .title, svg[data-theme="dark"].kf-select .th { fill: #f8fafc; }
+  svg[data-theme="dark"].kf-select .t { fill: #cbd5e1; }
+  svg[data-theme="dark"].kf-select .sub, svg[data-theme="dark"].kf-select .sec, svg[data-theme="dark"].kf-select .ts { fill: #94a3b8; }
+  svg[data-theme="dark"].kf-select .k-box { fill: #0b0f17; stroke: #263348; }
+  svg[data-theme="dark"].kf-select .tx-box { fill: #e2e8f0; }
+  svg[data-theme="dark"].kf-select .k-blue { fill: #151e2e; stroke: #60a5fa; }
+  svg[data-theme="dark"].kf-select .tx-blue { fill: #93c5fd; }
+  svg[data-theme="dark"].kf-select .k-purple { fill: #151e2e; stroke: #a78bfa; }
+  svg[data-theme="dark"].kf-select .tx-purple { fill: #ddd6fe; }
+  svg[data-theme="dark"].kf-select .k-teal { fill: #151e2e; stroke: #34d399; }
+  svg[data-theme="dark"].kf-select .tx-teal { fill: #6ee7b7; }
+  svg[data-theme="dark"].kf-select .k-amber { fill: #151e2e; stroke: #fbbf24; }
+  svg[data-theme="dark"].kf-select .tx-amber { fill: #fde68a; }
+  svg[data-theme="dark"].kf-select .k-coral { fill: #151e2e; stroke: #f87171; }
+  svg[data-theme="dark"].kf-select .tx-coral { fill: #fecaca; }
+  svg[data-theme="dark"].kf-select .hair { stroke: #263348; }
+  svg[data-theme="dark"].kf-select .dash { stroke: #64748b; }
+  svg[data-theme="dark"].kf-select .arr, svg[data-theme="dark"].kf-select .head, svg[data-theme="dark"].kf-select .arrhead { stroke: #94a3b8; }
+  svg[data-theme="dark"].kf-select .arr-teal, svg[data-theme="dark"].kf-select .head-teal { stroke: #34d399; }
+  svg[data-theme="dark"].kf-select .flow-dot { fill: #60a5fa; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; }
+  }
+</style>
+<defs>
+  <marker id="arr-kf" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path class="head" d="M2 1.5L8 5L2 8.5"/>
+  </marker>
+</defs>
+
+<rect class="bg" x="1" y="1" width="1038" height="338" rx="12" stroke-width="1.5"/>
+<text class="title l" x="34" y="32">KernelFamily Dispatch: Eligibility Before Preference</text>
+<text class="sub l" x="34" y="54">Every path validates KernelProblem::validate before returning an entry; neither caches nor overrides can bypass safety checks.</text>
+
+<!-- TOP ROW: Force(id) -->
+<text class="sec l" x="34" y="88">FORCE OVERRIDE PATH</text>
+<rect class="k-blue" x="34" y="102" width="210" height="54" rx="8"/>
+<text class="tm tx-blue" x="139" y="121">SelectionMode::Force(id)</text>
+<text class="ts tx-blue" x="139" y="140">Bypasses cache &amp; selector</text>
+
+<line class="arr" x1="244" y1="129" x2="294" y2="129" marker-end="url(#arr-kf)"/>
+
+<rect class="k-amber" x="298" y="102" width="388" height="54" rx="8"/>
+<text class="tm tx-amber" x="492" y="121">Resolve ID + problem.validate(variant)</text>
+<text class="ts tx-amber" x="492" y="140">Fails if unknown or ineligible for problem</text>
+
+<line class="arr" x1="686" y1="129" x2="778" y2="129" marker-end="url(#arr-kf)"/>
+
+<rect class="k-teal" x="782" y="102" width="224" height="54" rx="8"/>
+<text class="tm tx-teal" x="894" y="121">SelectedVariant</text>
+<text class="ts tx-teal" x="894" y="140">SelectionSource::Override</text>
+
+<!-- BOTTOM ROW: Auto -->
+<text class="sec l" x="34" y="192">AUTOMATIC SELECTION PATH</text>
+<rect class="k-blue" x="34" y="206" width="180" height="58" rx="8"/>
+<text class="tm tx-blue" x="124" y="226">SelectionMode::Auto</text>
+<text class="ts tx-blue" x="124" y="246">Lookup cached ID</text>
+
+<line class="arr" x1="214" y1="235" x2="244" y2="235" marker-end="url(#arr-kf)"/>
+<rect class="k-amber" x="248" y="206" width="226" height="58" rx="8"/>
+<text class="tm tx-amber" x="361" y="226">Revalidate Cache Hit</text>
+<text class="ts tx-amber" x="361" y="246">Hit &amp; valid -&gt; Source::Cache</text>
+
+<line class="arr" x1="474" y1="235" x2="504" y2="235" marker-end="url(#arr-kf)"/>
+
+<rect class="k-purple" x="508" y="206" width="240" height="58" rx="8"/>
+<text class="tm tx-purple" x="628" y="226">Filter Eligible + Selector</text>
+<text class="ts tx-purple" x="628" y="246">Chooses among valid variants</text>
+
+<line class="arr" x1="748" y1="235" x2="778" y2="235" marker-end="url(#arr-kf)"/>
+
+<rect class="k-teal" x="782" y="206" width="224" height="58" rx="8"/>
+<text class="tm tx-teal" x="894" y="226">Store in Cache + Return</text>
+<text class="ts tx-teal" x="894" y="246">SelectionSource::Selector</text>
+
+<!-- Fast path arrow from Revalidate Cache Hit to bottom note -->
+<text class="ts l" x="34" y="302">Stale or unknown cache entries never error: they fall through as cache misses and are overwritten once the selector picks a valid ID.</text>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.00s" repeatCount="indefinite" path="M244,129 L294,129"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.35s" repeatCount="indefinite" path="M686,129 L778,129"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.70s" repeatCount="indefinite" path="M214,235 L244,235"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.05s" repeatCount="indefinite" path="M474,235 L504,235"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.40s" repeatCount="indefinite" path="M748,235 L778,235"/></circle>
+</svg>

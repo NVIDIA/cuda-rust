@@ -2,9 +2,9 @@
 
 :::{admonition} Preview
 :class: warning
-Compile-time Lean 4 verification (`#[verify(...)]` and `cuda-oxide/oxide-proofs-preview/`) is in preview. It covers a validated subset of `PostMem2Reg` integer, shared-memory, barrier, 2-CTA cluster, and Blackwell `tcgen05` / `TMEM` MIR through the pinned Lean `v4.33.1` toolchain. Kernels outside that subset fail closed at compile time, and attribute syntax and supported operations may change between releases.
+Compile-time Lean 4 verification (`#[verify(...)]` and `cuda-oxide/oxide-proofs-preview/`) is in preview. It covers a validated subset of `PostMem2Reg` integer, shared-memory, barrier, 2-CTA cluster, and Blackwell tcgen05 / TMEM MIR through the pinned Lean v4.33.1 toolchain. Kernels outside that subset fail closed at compile time, and attribute syntax and supported operations may change between releases.
 
-The Dev Container and `nix develop` shell include Lean `v4.33.1` out of the box; for manual host setup, see the {ref}`installation guide <installation-lean-verifier>`.
+The Dev Container and `nix develop` shell include Lean v4.33.1 out of the box; for manual host setup, see the {ref}`installation guide <installation-lean-verifier>`.
 :::
 
 On a CPU, **Safe Rust** means your program has zero undefined behavior:
@@ -35,14 +35,14 @@ You declare the safety properties you want on the kernel, and the compiler prove
 
 We do not prove functional correctness or floating-point math formulas. Instead, we prove the exact memory and concurrency rules needed to make the kernel safe and strip out redundant bounds checks:
 
-| Property You Write  | What Lean 4 Proves at Compile Time                        | What Is Not Claimed                       |
-|:--------------------|:----------------------------------------------------------|:------------------------------------------|
-| `no_oob_idx`        | Every buffer read, write, and atomic index stays in range | Values stored at those indices (`NaN`)    |
-| `no_data_race`      | No non-serialized or wrong-scope races on shared/global   | Shared-memory bank conflicts (speed only) |
-| `disjoint_writes`   | Two different threads never write to the same output slot | Which formula is written (`a - b` vs `+`) |
-| `writes_all_elems`  | Every output slot is written by a launched thread         | Whether the written value is right        |
-| `uniform_barriers`  | Convergent barriers, warp votes, and CTA-uniform exits    | Waiting across different thread blocks    |
-| `tmem_lifecycle`    | Valid `TMEM` bounds, warpgroup slices, and async order    | Floating-point Tensor Core rounding       |
+| Property You Write | What Lean 4 Proves at Compile Time                        | What Is Not Claimed                       |
+|:-------------------|:----------------------------------------------------------|:------------------------------------------|
+| `no_oob_idx`       | Every buffer read, write, and atomic index stays in range | Values stored at those indices (`NaN`)    |
+| `no_data_race`     | No non-serialized or wrong-scope races on shared/global   | Shared-memory bank conflicts (speed only) |
+| `disjoint_writes`  | Two different threads never write to the same output slot | Which formula is written (`a - b` vs `+`) |
+| `writes_all_elems` | Every output slot is written by a launched thread         | Whether the written value is right        |
+| `uniform_barriers` | Convergent barriers, warp votes, and CTA-uniform exits    | Waiting across different thread blocks    |
+| `tmem_lifecycle`   | Valid TMEM bounds, warpgroup slices, and async order      | Floating-point Tensor Core rounding       |
 
 Because shared-memory race checks group accesses by each thread's barrier phase, `no_data_race(TILE)` on a `SharedArray` always requires `uniform_barriers` in the same `#[verify(...)]` attribute.
 
@@ -78,13 +78,13 @@ Almost all of the safety checking happens once when you build the kernel. Only t
 - **Paid per element on the GPU**:
   - **Nothing.** Proven bounds checks are stripped out before PTX codegen, so inner loops compile down to the exact same machine instructions as hand-written unchecked code.
 
-| What Needs Checking        | Compile Time (Lean 4)                      | Launch Time (Host CPU)              | GPU Threads at Runtime |
-|:---------------------------|:-------------------------------------------|:------------------------------------|:-----------------------|
-| Slice & shared bounds      | Proved from guards, loops, and block shape | Checks slice length rules once      | Bounds checks removed  |
-| Race freedom & phases      | Proved across thread pairs and barriers    | Nothing                             | Zero extra sync cost   |
-| Async rings & clusters     | Proved by the control-flow state machine   | Checks block & cluster sizes once   | Native hardware ops    |
-| Tensor Memory lifecycle    | Proves warp slices, order, and column caps | Nothing                             | Native Tensor Core ops |
-| Full output coverage       | Proves active threads write their slot     | Checks grid covers output length    | Nothing                |
+| What Needs Checking     | Compile Time (Lean 4)                      | Launch Time (Host CPU)            | GPU Threads at Runtime |
+|:------------------------|:-------------------------------------------|:----------------------------------|:-----------------------|
+| Slice & shared bounds   | Proved from guards, loops, and block shape | Checks slice length rules once    | Bounds checks removed  |
+| Race freedom & phases   | Proved across thread pairs and barriers    | Nothing                           | Zero extra sync cost   |
+| Async rings & clusters  | Proved by the control-flow state machine   | Checks block & cluster sizes once | Native hardware ops    |
+| Tensor Memory lifecycle | Proves warp slices, order, and column caps | Nothing                           | Native Tensor Core ops |
+| Full output coverage    | Proves active threads write their slot     | Checks grid covers output length  | Nothing                |
 
 ### What Rust Proves vs. What Lean 4 Proves
 
@@ -98,14 +98,14 @@ Unlike a C or CUDA C++ verifier, Lean 4 does not need to prove pointer validity,
   - Giving thousands of GPU threads a raw `&mut [f32]` (or shared-memory array) would let two threads mutate the same element at the same time.
   - Per-element exclusivity across GPU threads is proved by `DisjointSlice` (for unverified kernels) or by Lean 4 (`#[verify(no_oob_idx(c), disjoint_writes(c))]`, which unlocks plain `c: &mut [f32]` with zero `DisjointSlice` or `ThreadIndex` wrapper types).
 
-| Property                                  | Who Proves It                          | Why It Holds on the GPU                                        |
-|:------------------------------------------|:---------------------------------------|:---------------------------------------------------------------|
-| **Buffers are non-null, aligned, live**   | Rust compiler at host launch           | Host passes typed device buffer references                     |
-| **Output does not alias inputs**          | Rust borrow checker at host launch     | Host cannot pass the same buffer as both shared and mutable    |
-| **Multiple readers on read-only slices**  | Rust type system (`Sync`)              | Immutable slices never race across GPU threads                 |
-| **Disjoint per-thread output writes**     | `DisjointSlice` or Lean 4              | Each thread only writes to its own unique output slot          |
-| **Shared-memory exclusivity**             | Lean 4 (`no_data_race` + barriers)     | Phase 0 writes one slot per thread or leader; Phase 1 reads    |
-| **In-bounds indexing**                    | Lean 4 (`no_oob_idx` + host check)     | Proved across all active threads before erasing bounds checks  |
+| Property                                 | Who Proves It                      | Why It Holds on the GPU                                       |
+|:-----------------------------------------|:-----------------------------------|:--------------------------------------------------------------|
+| **Buffers are non-null, aligned, live**  | Rust compiler at host launch       | Host passes typed device buffer references                    |
+| **Output does not alias inputs**         | Rust borrow checker at host launch | Host cannot pass the same buffer as both shared and mutable   |
+| **Multiple readers on read-only slices** | Rust type system (`Sync`)          | Immutable slices never race across GPU threads                |
+| **Disjoint per-thread output writes**    | `DisjointSlice` or Lean 4          | Each thread only writes to its own unique output slot         |
+| **Shared-memory exclusivity**            | Lean 4 (`no_data_race` + barriers) | Phase 0 writes one slot per thread or leader; Phase 1 reads   |
+| **In-bounds indexing**                   | Lean 4 (`no_oob_idx` + host check) | Proved across all active threads before erasing bounds checks |
 
 ### How the Compiler Translates Your Kernel
 
@@ -118,11 +118,11 @@ cuda-oxide translates the kernel instruction by instruction before loop unrollin
 ### Trusted Computing Base
 
 Lean 4 checks every proof from scratch and rejects anything that leaves a gap or adds custom assumptions. Keep two boundaries in mind when reading a verification result:
-- **Safety scope (not functional math)**: `#[verify(...)]` proves memory bounds, thread/shared race freedom, barrier convergence, and async hardware lifecycles (`mbarrier`, TMA, `tcgen05` / `TMEM`) so proven bounds checks can be erased safely. It does **not** prove functional correctness of floating-point values, numerical rounding, or tail-loop math formulas.
+- **Safety scope (not functional math)**: `#[verify(...)]` proves memory bounds, thread/shared race freedom, barrier convergence, and async hardware lifecycles (mbarrier, TMA, tcgen05 / TMEM) so proven bounds checks can be erased safely. It does **not** prove functional correctness of floating-point values, numerical rounding, or tail-loop math formulas.
 - **Trusted Computing Base (TCB)**:
-  - **MIR import and SSA promotion**: `rustc`, `mir-importer`, and `mem2reg` lowering Rust into compiler IR and promoting stack variables to SSA registers (`--device-debug` skips SSA promotion and is rejected on `#[verify]` modules; pass `--lineinfo` for source-line info instead).
-  - **The Lean transcriber and kernel**: `lean-exporter` copying `PostMem2Reg` basic blocks 1-to-1 into Lean 4 (failing closed on unsupported ops) and the Lean 4 proof kernel checking the generated theorems.
-  - **Downstream lowering (`Emitted PTX`)**: Deleting proven bounds checks, unrolling loops, and lowering through `mir-lower`, LLVM / `libNVVM`, and `ptxas` after verification passes.
+  - **MIR import and SSA promotion**: rustc, mir-importer, and mem2reg lowering Rust into compiler IR and promoting stack variables to SSA registers (`--device-debug` skips SSA promotion and is rejected on `#[verify]` modules; pass `--lineinfo` for source-line info instead).
+  - **The Lean transcriber and kernel**: lean-exporter copying `PostMem2Reg` basic blocks 1-to-1 into Lean 4 (failing closed on unsupported ops) and the Lean 4 proof kernel checking the generated theorems.
+  - **Downstream lowering (`Emitted PTX`)**: Deleting proven bounds checks, unrolling loops, and lowering through mir-lower, LLVM / libNVVM, and ptxas after verification passes.
   - **Host launch checks and CUDA driver**: Checking block sizes and `requires` buffer lengths on the CPU before launching the kernel on the GPU.
 
 ---
@@ -154,7 +154,7 @@ How to read that output in three quick steps:
 1. **Start with the `where` legend at the bottom**:
    - `sliceLen 0`, `sliceLen 1`, `sliceLen 2` are your slice parameters in function order (`a`, `b`, `c`).
    - `bx` and `tx` are the block and thread coordinates (`256 * b + c` is the global thread index `idx`).
-   - Any `/ 18446744073709551616` terms are `2^64` from 64-bit `usize` wraparound checks; you can ignore them unless your index math itself overflows 64 bits.
+   - Any `/ 18446744073709551616` terms are 2^64 from 64-bit `usize` wraparound checks; you can ignore them unless your index math itself overflows 64 bits.
 2. **Read the constraints with those names**:
    - `a - (256*b + c) >= 1` means the thread passed `idx < c.len()`.
    - `a - e <= 0` means the host launch check `a.len() >= c.len()` holds.
@@ -310,11 +310,11 @@ $ cargo oxide lean-export safe_gemm_views
 $ cargo oxide run safe_gemm_views
 ```
 
-| Kernel Variant                   | Safety Status | Bounds Checks Removed by Lean 4  | Throughput (1024³) |
-|:---------------------------------|:--------------|:---------------------------------|-------------------:|
-| Naive with views                 | Safe          | None (uses matrix views)         | ~7,225 GFLOPS      |
-| Tiled with views                 | Safe          | 4 shared-memory checks           | ~9,405 GFLOPS      |
-| Tiled without views (`tiled_raw`)| Safe          | 2 global + 4 shared-memory checks| ~9,390 GFLOPS      |
+| Kernel Variant                    | Safety Status | Bounds Checks Removed by Lean 4   | Throughput (1024³) |
+|:----------------------------------|:--------------|:----------------------------------|-------------------:|
+| Naive with views                  | Safe          | None (uses matrix views)          |      ~7,225 GFLOPS |
+| Tiled with views                  | Safe          | 4 shared-memory checks            |      ~9,405 GFLOPS |
+| Tiled without views (`tiled_raw`) | Safe          | 2 global + 4 shared-memory checks |      ~9,390 GFLOPS |
 
 ---
 
@@ -699,7 +699,7 @@ $ cargo oxide run safe_cluster_clc
 
 ### Example 9: Speed-of-Light Blackwell GEMM
 
-`safe_gemm_sol_final` puts every piece together in a size-specialized production FP16/BF16 matrix multiply suite for NVIDIA B200 (`gemm_sol_short_k_m128n256` for `K <= 512`, `gemm_sol_clc_multicast_4_stage_pipeline` for `4096^3`, and `gemm_sol_clc_multicast_4_stage_pipeline_large` for `8192^3` / `16384^3`, 6 warps per block):
+`safe_gemm_sol_final` puts every piece together in a size-specialized production FP16/BF16 matrix multiply suite for NVIDIA B200 (`gemm_sol_short_k_m128n256` for `K <= 512`, `gemm_sol_clc_multicast_4_stage_pipeline` for 4096^3, and `gemm_sol_clc_multicast_4_stage_pipeline_large` for 8192^3 / 16384^3, 6 warps per block):
 - **Warp 4 (Producer + Work-Stealing)**: Waits on Programmatic Dependent Launch, streams A and B tiles into a 6- or 7-stage (`192–224 KiB`) shared-memory ring using 2-CTA multicast TMA, overlaps hardware work-stealing for the next tile, and posts tile coordinates to a 16-slot `TILE_INFO` mailbox.
 - **Warp 5 (2-CTA Tensor Cores)**: Issues cooperative 2-CTA Tensor Core instructions into two alternating 256-column halves of a 512-column Tensor Memory buffer.
 - **Warps 0..3 (TMA `S2G` Epilogue)**: Unload Tensor Memory into registers, release the Tensor Memory stage early so the next tile can start, stage packed BF16 tiles into `SMEM_EPI`, and issue asynchronous 2D TMA `S2G` stores (`cp.async.bulk.tensor.2d.global.shared::cta`).
@@ -716,14 +716,14 @@ All shared memory, hardware barriers, cross-block DSMEM signaling, hardware work
 
 Measured back-to-back on an NVIDIA B200 GPU, the Lean-verified suite matches the hand-tuned `--unchecked-indexing` baseline:
 
-| Problem Size        | Unsafe Baseline            | Lean-Verified Safe         | Safe vs. Unsafe |
-|:--------------------|:---------------------------|:---------------------------|:----------------|
-| 4096 x 4096 x 64    | 284.9 TFLOPS (7.54 us)     | 266.6 TFLOPS (8.05 us)     | 93.6%           |
-| 4096 x 4096 x 128   | 508.8 TFLOPS (8.44 us)     | 498.8 TFLOPS (8.61 us)     | 98.0%           |
-| 4096 x 4096 x 192   | 679.8 TFLOPS (9.48 us)     | 679.4 TFLOPS (9.48 us)     | 99.94%          |
-| 4096^3              | 1,855.8 TFLOPS (74.1 us)   | 1,849.0 TFLOPS (74.3 us)   | 99.63%          |
-| 8192^3              | 2,070.0 TFLOPS (531.2 us)  | 2,074.2 TFLOPS (530.1 us)  | 100.20%         |
-| 16384^3             | 2,119.3 TFLOPS (4.15 ms)   | 2,120.0 TFLOPS (4.15 ms)   | 100.03%         |
+| Problem Size      | Unsafe Baseline           | Lean-Verified Safe        | Safe vs. Unsafe |
+|:------------------|:--------------------------|:--------------------------|:----------------|
+| 4096 x 4096 x 64  | 284.9 TFLOPS (7.54 us)    | 266.6 TFLOPS (8.05 us)    | 93.6%           |
+| 4096 x 4096 x 128 | 508.8 TFLOPS (8.44 us)    | 498.8 TFLOPS (8.61 us)    | 98.0%           |
+| 4096 x 4096 x 192 | 679.8 TFLOPS (9.48 us)    | 679.4 TFLOPS (9.48 us)    | 99.94%          |
+| 4096^3            | 1,855.8 TFLOPS (74.1 us)  | 1,849.0 TFLOPS (74.3 us)  | 99.63%          |
+| 8192^3            | 2,070.0 TFLOPS (531.2 us) | 2,074.2 TFLOPS (530.1 us) | 100.20%         |
+| 16384^3           | 2,119.3 TFLOPS (4.15 ms)  | 2,120.0 TFLOPS (4.15 ms)  | 100.03%         |
 
 Build and benchmark on B200 with:
 
@@ -734,7 +734,7 @@ $ cargo oxide run safe_gemm_sol_final --arch sm_100a
 
 ---
 
-### Example 10: Scoped Atomics & Warp Votes (`safe_atomics`)
+### Example 10: Scoped Atomics & Warp Votes (safe_atomics)
 
 Histograms, stream compaction, and sticky fault words intentionally let multiple threads update the same slot through hardware atomics while voting across 32-lane warps:
 - **Warp convergence**: Lean 4 checks that full-warp collectives (`warp::ballot`, `redux`, `match`) execute with all 32 warp lanes converged, rejecting votes hidden inside lane-divergent branches (`if lane == 0`).

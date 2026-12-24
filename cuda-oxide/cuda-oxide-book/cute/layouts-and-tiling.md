@@ -28,7 +28,7 @@ In kernel signatures, you write static layouts as Rust type markers (`C<N>`, Rus
 :align: center
 :width: 100%
 
-`zipped_divide::<4>()` and `.slice(tid)` partition a 1,003-element vector across 251 threads: threads `0..249` take the vectorized `cute.copy` path, while thread `250` runs a scalar loop over the 3-element tail.
+`zipped_divide::<4>()` and `.slice(tid)` partition a 1,003-element vector across 251 threads: threads 0..249 take the vectorized `cute.copy` path, while thread 250 runs a scalar loop over the 3-element tail.
 ```
 
 ```rust

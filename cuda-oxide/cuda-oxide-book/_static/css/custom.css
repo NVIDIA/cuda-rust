@@ -7,8 +7,65 @@
 @import url('nvidia-sphinx-theme.css');
 
 /* ============================================
+   MLC / Blog-Matched Light & Dark Theme Tokens
+   ============================================ */
+html:not([data-theme]),
+html[data-theme="light"] {
+    color-scheme: light;
+    --pst-color-background: #ffffff;
+    --pst-color-on-background: #ffffff;
+    --pst-color-surface: #f8fafc;
+    --pst-color-on-surface: #e2e8f0;
+    --pst-color-border: #e2e8f0;
+    --pst-color-heading: #0f172a;
+    --pst-color-text-base: #1e293b;
+    --pst-color-text-muted: #64748b;
+    --pst-color-inline-code: #0f172a;
+    --pst-color-inline-code-links: #1e40af;
+    --oxide-code-pill-bg: #f1f5f9;
+    --oxide-code-pill-border: #e2e8f0;
+    --oxide-code-block-bg: #f8fafc;
+    --oxide-code-block-border: #e2e8f0;
+    --oxide-admonition-bg: #f8fafc;
+}
+
+html[data-theme="dark"] {
+    color-scheme: dark;
+    --pst-color-background: #0b0f17;
+    --pst-color-on-background: #0b0f17;
+    --pst-color-surface: #151e2e;
+    --pst-color-on-surface: #263348;
+    --pst-color-border: #263348;
+    --pst-color-shadow: rgba(0, 0, 0, 0.45);
+    --pst-color-heading: #f8fafc;
+    --pst-color-text-base: #cbd5e1;
+    --pst-color-text-muted: #94a3b8;
+    --pst-color-inline-code: #e2e8f0;
+    --pst-color-inline-code-links: #93c5fd;
+    --pst-color-table-row-hover-bg: rgba(59, 130, 246, 0.12);
+    --oxide-code-pill-bg: #1e293b;
+    --oxide-code-pill-border: #263348;
+    --oxide-code-block-bg: #0f172a;
+    --oxide-code-block-border: #1e293b;
+    --oxide-admonition-bg: #111827;
+}
+
+body,
+.bd-container,
+.bd-main,
+.bd-content,
+.bd-article-container {
+    background-color: var(--pst-color-background) !important;
+}
+
+.bd-header {
+    background-color: var(--pst-color-on-background) !important;
+    border-bottom: 1px solid var(--pst-color-border) !important;
+    box-shadow: none !important;
+}
+
+/* ============================================
    LEFT SIDEBAR - Table of Contents
-   Match TileIR exactly
    ============================================ */
 .bd-sidebar-primary {
     display: flex !important;
@@ -16,6 +73,13 @@
     flex-basis: 20%;
     min-width: 280px;
     max-width: 320px;
+    background-color: var(--pst-color-background) !important;
+    border-right: 1px solid var(--pst-color-border) !important;
+}
+
+.bd-sidebar-secondary {
+    background-color: var(--pst-color-background) !important;
+    border-left: 1px solid var(--pst-color-border) !important;
 }
 
 .bd-sidebar-primary.hide-on-wide {
@@ -30,21 +94,17 @@
         max-height: calc(100vh - var(--pst-header-height));
         overflow-y: auto;
     }
-    
+
     .bd-page-width {
         display: flex;
     }
 }
 
-/* ============================================
-   Table of Contents Styling - MATCH TILEIR
-   ============================================ */
 .sidebar-tree {
     padding: 1rem 1rem 1rem 1.25rem;
     font-family: var(--pst-font-family-base);
 }
 
-/* "Table of Contents" HEADER - bigger and bolder like TileIR */
 .sidebar-tree-title {
     font-weight: 700;
     font-size: 1.25rem;
@@ -53,27 +113,24 @@
     color: var(--pst-color-heading);
 }
 
-/* Section captions (Tutorials, User Guide, Appendix) - BIGGER */
 .sidebar-tree .caption {
     font-weight: 600;
-    font-size: 1.05rem;
-    margin-top: 1.75rem;
-    margin-bottom: 0.6rem;
+    font-size: 1.0rem;
+    margin-top: 1.6rem;
+    margin-bottom: 0.55rem;
     padding-left: 0;
     color: var(--pst-color-text-muted);
     text-transform: none;
 }
 
-/* Hide default bullets */
 .sidebar-tree ul {
     list-style: none;
     padding-left: 0;
     margin: 0;
 }
 
-/* TOC items - GREY by default, BOLDER font weight */
 .sidebar-tree .toctree-l1 {
-    margin: 0.3rem 0;
+    margin: 0.28rem 0;
     padding-left: 0;
     position: relative;
 }
@@ -91,17 +148,15 @@
 }
 
 .sidebar-tree .toctree-l1 > a:hover {
-    color: var(--nv-color-green);
+    color: var(--pst-color-heading);
 }
 
-/* ACTIVE/SELECTED item - GREEN text + green bar on left */
 .sidebar-tree .toctree-l1.current > a {
     color: var(--nv-color-green) !important;
-    font-weight: 500;
+    font-weight: 600;
     border-left: 3px solid var(--nv-color-green);
 }
 
-/* Nested items (l2, l3) */
 .sidebar-tree .toctree-l2,
 .sidebar-tree .toctree-l3 {
     margin: 0.2rem 0;
@@ -124,16 +179,16 @@
 }
 
 /* ============================================
-   MAIN CONTENT - Heavier/Bolder text like TileIR
+   MAIN CONTENT & TYPOGRAPHY
    ============================================ */
 body {
     font-family: var(--pst-font-family-base) !important;
     font-weight: 400;
 }
 
-/* Body text in article */
 .bd-article {
     font-weight: 400;
+    line-height: 1.7;
 }
 
 .bd-article p,
@@ -144,8 +199,22 @@ body {
     color: var(--pst-color-text-base);
 }
 
+.bd-article strong {
+    color: var(--pst-color-heading);
+    font-weight: 650;
+}
+
+.bd-article a {
+    color: #2563eb;
+    text-underline-offset: 3px;
+}
+
+html[data-theme="dark"] .bd-article a {
+    color: #60a5fa;
+}
+
 /* ============================================
-   HEADERS - Heavier and tighter letter-spacing
+   HEADERS
    ============================================ */
 h1, h2, h3, h4, h5, h6,
 .bd-article h1,
@@ -156,53 +225,146 @@ h1, h2, h3, h4, h5, h6,
 .bd-article h6 {
     font-family: var(--pst-font-family-heading) !important;
     font-weight: 700;
-    letter-spacing: -0.01em;  /* Tighter spacing like TileIR */
+    letter-spacing: -0.015em;
     color: var(--pst-color-heading);
 }
 
-/* Specific header sizes to match TileIR */
 .bd-article h1 {
-    font-size: 2.25rem;
-    letter-spacing: -0.02em;
+    font-size: 2.2rem;
+    letter-spacing: -0.025em;
 }
 
 .bd-article h2 {
-    font-size: 1.75rem;
+    font-size: 1.65rem;
     letter-spacing: -0.015em;
-    margin-top: 2rem;
+    margin-top: 2.2rem;
 }
 
 .bd-article h3 {
-    font-size: 1.5rem;
+    font-size: 1.35rem;
     letter-spacing: -0.01em;
 }
 
 .bd-article h4 {
-    font-size: 1.25rem;
+    font-size: 1.15rem;
 }
 
 /* ============================================
-   CODE - Heavier weight
+   INLINE CODE & CODE BLOCKS (Subtle Slate, No Neon Boxes)
    ============================================ */
 code, pre, .highlight,
 .bd-article code,
 .bd-article pre {
-    font-family: var(--pst-font-family-monospace) !important;
-    font-weight: 400;
+    font-family: 'JetBrains Mono', var(--pst-font-family-monospace) !important;
+    font-weight: 450;
 }
 
-/* Code blocks */
+code.literal,
+.bd-article code.docutils.literal {
+    background-color: var(--oxide-code-pill-bg) !important;
+    color: var(--pst-color-inline-code) !important;
+    border: 1px solid var(--oxide-code-pill-border) !important;
+    border-radius: 5px !important;
+    padding: 0.1rem 0.36rem !important;
+    font-size: 0.86em !important;
+}
+
+/* Never draw boxes around code inside headings or sidebars */
+h1 code.docutils.literal,
+h2 code.docutils.literal,
+h3 code.docutils.literal,
+h4 code.docutils.literal,
+.sidebar-tree code,
+.bd-sidebar-secondary code {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    color: inherit !important;
+    font-size: 0.94em !important;
+}
+
+div.highlight {
+    border-radius: 10px;
+    margin: 1.15em 0;
+    border: 1px solid var(--oxide-code-block-border);
+    background-color: var(--oxide-code-block-bg) !important;
+    overflow: hidden;
+}
+
 div.highlight pre {
-    font-weight: 400;
-}
-
-/* Inline code */
-.bd-article code {
-    font-weight: 400;
+    padding: 1rem 1.15rem;
+    overflow-x: auto;
+    font-size: 0.88rem;
+    line-height: 1.6;
+    background-color: var(--oxide-code-block-bg) !important;
+    margin: 0;
 }
 
 /* ============================================
-   Better font rendering - brighter/heavier appearance
+   TABLES & ADMONITIONS
+   ============================================ */
+.bd-article table.table {
+    border-collapse: collapse;
+    border-color: var(--pst-color-border);
+}
+
+.bd-article table.table th {
+    color: var(--pst-color-heading);
+    background-color: var(--pst-color-surface);
+    border-bottom: 2px solid var(--pst-color-border);
+}
+
+.bd-article table.table td {
+    border-color: var(--pst-color-border);
+}
+
+.admonition,
+div.admonition {
+    background-color: var(--oxide-admonition-bg) !important;
+    border: 1px solid var(--pst-color-border) !important;
+    border-left: 4px solid #3b82f6 !important;
+    border-radius: 10px !important;
+    box-shadow: none !important;
+}
+
+.admonition > .admonition-title {
+    background-color: rgba(59, 130, 246, 0.1) !important;
+    color: var(--pst-color-heading) !important;
+}
+
+.admonition.tip {
+    border-left-color: #059669 !important;
+}
+
+.admonition.tip > .admonition-title {
+    background-color: rgba(5, 150, 105, 0.12) !important;
+}
+
+.admonition.warning,
+.admonition.caution {
+    border-left-color: #d97706 !important;
+}
+
+.admonition.warning > .admonition-title,
+.admonition.caution > .admonition-title {
+    background-color: rgba(217, 119, 6, 0.12) !important;
+}
+
+/* ============================================
+   FIGURES & CAPTIONS
+   ============================================ */
+.bd-article figure {
+    margin: 1.6rem 0;
+}
+
+.bd-article figcaption {
+    margin-top: 0.65rem;
+    font-size: 0.88rem;
+    color: var(--pst-color-text-muted);
+}
+
+/* ============================================
+   Better font rendering
    ============================================ */
 html {
     -webkit-font-smoothing: antialiased;
@@ -210,66 +372,22 @@ html {
     text-rendering: optimizeLegibility;
 }
 
-html:not([data-theme]),
-html[data-theme="light"] {
-    color-scheme: light;
-}
-
-html[data-theme="dark"] {
-    color-scheme: dark;
-}
-
-/* Make sidebar text render with proper weight */
 .bd-sidebar-primary {
     -webkit-font-smoothing: subpixel-antialiased;
 }
 
-/* ============================================
-   Code Blocks styling
-   ============================================ */
-div.highlight {
-    border-radius: 8px;
-    margin: 1em 0;
-}
-
-div.highlight pre {
-    padding: 1em;
-    overflow-x: auto;
-    font-size: 0.9rem;
-}
-
-/* ============================================
-   Admonitions / Callouts
-   ============================================ */
-.admonition.tip {
-    border-left-color: var(--nv-color-green) !important;
-}
-
-.admonition.tip > .admonition-title {
-    background-color: rgba(118, 185, 0, 0.1) !important;
-}
-
-/* ============================================
-   Page Width
-   ============================================ */
 .bd-main .bd-content .bd-article-container {
     max-width: 900px;
 }
 
-/* ============================================
-   Heading Anchors
-   ============================================ */
 h1, h2, h3, h4, h5, h6 {
     scroll-margin-top: 80px;
 }
 
-/* ============================================
-   Prev/Next Navigation - Subtle like TileIR
-   ============================================ */
 .prev-next-area {
     margin-top: 2rem;
     padding-top: 1rem;
-    border-top: 1px solid var(--pst-color-on-surface);
+    border-top: 1px solid var(--pst-color-border);
 }
 
 .prev-next-area a {
@@ -281,69 +399,34 @@ h1, h2, h3, h4, h5, h6 {
     color: var(--nv-color-green);
 }
 
-/* ============================================
-   HIDE big green buttons
-   ============================================ */
 .sd-btn-success {
     display: none !important;
 }
 
 /* ============================================
-   Search Button - Circular background like TileIR
+   Navbar Buttons & Footer
    ============================================ */
 .search-button__button,
-button.search-button__button {
-    background-color: var(--pst-color-surface) !important;
-    border-radius: 50% !important;
-    width: 2.5rem !important;
-    height: 2.5rem !important;
-    padding: 0 !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    border: none !important;
-}
-
-.search-button__button:hover {
-    background-color: var(--pst-color-on-surface) !important;
-}
-
-/* Theme switcher button - also circular */
-.theme-switch-button {
-    background-color: var(--pst-color-surface) !important;
-    border-radius: 50% !important;
-    width: 2.5rem !important;
-    height: 2.5rem !important;
-    padding: 0 !important;
-    display: flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    border: none !important;
-}
-
-.theme-switch-button:hover {
-    background-color: var(--pst-color-on-surface) !important;
-}
-
-/* ============================================
-   Navbar Icon Links (GitHub, etc.) - Circular like search/theme buttons
-   ============================================ */
+button.search-button__button,
+.theme-switch-button,
 .navbar-icon-links a.nav-link {
     background-color: var(--pst-color-surface) !important;
+    border: 1px solid var(--pst-color-border) !important;
     border-radius: 50% !important;
-    width: 2.5rem !important;
-    height: 2.5rem !important;
+    width: 2.4rem !important;
+    height: 2.4rem !important;
     padding: 0 !important;
     display: flex !important;
     align-items: center !important;
     justify-content: center !important;
-    border: none !important;
     color: var(--pst-color-text-muted) !important;
 }
 
+.search-button__button:hover,
+.theme-switch-button:hover,
 .navbar-icon-links a.nav-link:hover {
     background-color: var(--pst-color-on-surface) !important;
-    color: var(--nv-color-green) !important;
+    color: var(--pst-color-heading) !important;
 }
 
 .navbar-icon-links a.nav-link::after {
@@ -355,11 +438,8 @@ button.search-button__button {
     font-size: 1.15rem;
 }
 
-/* ============================================
-   Footer - Match TileIR style exactly
-   ============================================ */
 .bd-footer {
-    border-top: none !important;
+    border-top: 1px solid var(--pst-color-border) !important;
     padding: 0 !important;
     margin-top: 2rem;
     background: transparent !important;
@@ -369,7 +449,6 @@ button.search-button__button {
     display: block;
 }
 
-/* Footer links styling */
 .bd-footer a,
 .footer-container a {
     color: var(--pst-color-text-muted);
@@ -382,22 +461,144 @@ button.search-button__button {
     text-decoration: underline;
 }
 
-/* Remove default footer padding */
 .bd-footer .container {
     padding: 0 !important;
 }
 
 /* ============================================
-   Vector Math Highlight - Tutorial Diagrams
+   Landing-Page Feature Cards & SVG Icon Badges
    ============================================ */
-.highlight-vectors pre {
-    background: linear-gradient(135deg, #161b22 0%, #0d1117 100%) !important;
-    border: 1px solid #30363d !important;
-    border-left: 3px solid var(--nv-color-green) !important;
-    border-radius: 8px !important;
-    padding: 1.25rem 1.5rem !important;
-    font-family: var(--pst-font-family-monospace) !important;
-    font-size: 0.95rem !important;
-    line-height: 1.7 !important;
-    letter-spacing: 0.02em;
+.sd-card.oxide-feature-card {
+    background-color: #ffffff !important;
+    border: 1.5px solid #cbd5e1 !important;
+    border-radius: 12px !important;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04) !important;
+    transition: border-color 0.18s ease, transform 0.18s ease !important;
+}
+
+html[data-theme="dark"] .sd-card.oxide-feature-card {
+    background-color: #151e2e !important;
+    border-color: #3b4c66 !important;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25) !important;
+}
+
+.sd-card.oxide-feature-card .sd-card-body {
+    padding: 1.15rem 1.25rem !important;
+}
+
+.sd-card.oxide-feature-card .sd-card-title {
+    display: flex !important;
+    align-items: center !important;
+    gap: 0.65rem !important;
+    font-size: 1.02rem !important;
+    font-weight: 700 !important;
+    color: var(--pst-color-heading) !important;
+    margin-bottom: 0.6rem !important;
+}
+
+.sd-card.oxide-feature-card .sd-card-text {
+    font-size: 0.9rem !important;
+    line-height: 1.58 !important;
+    color: var(--pst-color-text-base) !important;
+}
+
+.sd-card.oxide-feature-card .sd-card-title::before {
+    content: "";
+    flex: 0 0 30px;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background-color: var(--card-badge-bg);
+    border: 1px solid var(--card-badge-border);
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 17px 17px;
+}
+
+/* Semantic badge palettes */
+.oxide-card-blue {
+    --card-badge-bg: #eff6ff;
+    --card-badge-border: #bfdbfe;
+}
+.oxide-card-blue:hover { border-color: #3b82f6 !important; }
+html[data-theme="dark"] .oxide-card-blue {
+    --card-badge-bg: #172542;
+    --card-badge-border: #3b82f6;
+}
+html[data-theme="dark"] .oxide-card-blue:hover { border-color: #60a5fa !important; }
+
+.oxide-card-violet {
+    --card-badge-bg: #f5f3ff;
+    --card-badge-border: #ddd6fe;
+}
+.oxide-card-violet:hover { border-color: #8b5cf6 !important; }
+html[data-theme="dark"] .oxide-card-violet {
+    --card-badge-bg: #231942;
+    --card-badge-border: #8b5cf6;
+}
+html[data-theme="dark"] .oxide-card-violet:hover { border-color: #a78bfa !important; }
+
+.oxide-card-emerald {
+    --card-badge-bg: #f0fdf4;
+    --card-badge-border: #bbf7d0;
+}
+.oxide-card-emerald:hover { border-color: #059669 !important; }
+html[data-theme="dark"] .oxide-card-emerald {
+    --card-badge-bg: #0d2e28;
+    --card-badge-border: #10b981;
+}
+html[data-theme="dark"] .oxide-card-emerald:hover { border-color: #34d399 !important; }
+
+.oxide-card-amber {
+    --card-badge-bg: #fffbeb;
+    --card-badge-border: #fde68a;
+}
+.oxide-card-amber:hover { border-color: #d97706 !important; }
+html[data-theme="dark"] .oxide-card-amber {
+    --card-badge-bg: #291d0e;
+    --card-badge-border: #d97706;
+}
+html[data-theme="dark"] .oxide-card-amber:hover { border-color: #fbbf24 !important; }
+
+/* Vector SVG icons (light + dark stroke colors) */
+.oxide-icon-gpu .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232563eb' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-gpu .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2360a5fa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='4' y='4' width='16' height='16' rx='2'/%3E%3Crect x='9' y='9' width='6' height='6'/%3E%3Cpath d='M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3'/%3E%3C/svg%3E");
+}
+
+.oxide-icon-layers .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%237c3aed' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 2 2 7 12 12 22 7 12 2'/%3E%3Cpolyline points='2 12 12 17 22 12'/%3E%3Cpolyline points='2 17 12 22 22 17'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-layers .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23a78bfa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='12 2 2 7 12 12 22 7 12 2'/%3E%3Cpolyline points='2 12 12 17 22 12'/%3E%3Cpolyline points='2 17 12 22 22 17'/%3E%3C/svg%3E");
+}
+
+.oxide-icon-bolt .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23d97706' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='13 2 3 14 12 14 11 22 21 10 12 10 13 2'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-bolt .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fbbf24' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolygon points='13 2 3 14 12 14 11 22 21 10 12 10 13 2'/%3E%3C/svg%3E");
+}
+
+.oxide-icon-grid .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23059669' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='7' rx='1.5'/%3E%3Crect x='14' y='3' width='7' height='7' rx='1.5'/%3E%3Crect x='14' y='14' width='7' height='7' rx='1.5'/%3E%3Crect x='3' y='14' width='7' height='7' rx='1.5'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-grid .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2334d399' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='7' rx='1.5'/%3E%3Crect x='14' y='3' width='7' height='7' rx='1.5'/%3E%3Crect x='14' y='14' width='7' height='7' rx='1.5'/%3E%3Crect x='3' y='14' width='7' height='7' rx='1.5'/%3E%3C/svg%3E");
+}
+
+.oxide-icon-shield .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23059669' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpolyline points='9 12 11 14 15 10'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-shield .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2334d399' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3Cpolyline points='9 12 11 14 15 10'/%3E%3C/svg%3E");
+}
+
+.oxide-icon-terminal .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%232563eb' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='4 17 10 11 4 5'/%3E%3Cline x1='12' y1='19' x2='20' y2='19'/%3E%3C/svg%3E");
+}
+html[data-theme="dark"] .oxide-icon-terminal .sd-card-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2360a5fa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='4 17 10 11 4 5'/%3E%3Cline x1='12' y1='19' x2='20' y2='19'/%3E%3C/svg%3E");
 }

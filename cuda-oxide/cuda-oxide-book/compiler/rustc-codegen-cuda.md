@@ -1,35 +1,27 @@
 # The Code Generator: rustc-codegen-cuda
 
-Every Rust program eventually reaches the codegen backend -- the part of the
-compiler that turns optimized MIR into machine code. Normally, that backend is
-LLVM. cuda-oxide swaps in its own backend, `rustc-codegen-cuda`, which
-intercepts this process to extract device code and route it through the
-cuda-oxide pipeline before handing everything else back to LLVM as if nothing
-happened.
+rustc-codegen-cuda is the thin shared-library boundary between rustc and the rest of cuda-oxide. It wraps rustc's standard LLVM backend (rustc_codegen_llvm), extracts GPU kernels and their transitive callees during `codegen_crate`, runs the cuda-oxide device pipeline, and then hands host compilation and linking back to LLVM.
 
-This page explains how that backend loads, what it does when rustc calls it,
-and how it finds every function that belongs on the GPU.
+```{figure} images/codegen-flow.svg
+:align: center
+:width: 100%
+
+Inside rustc-codegen-cuda: dependency crates with no device roots skip straight to host LLVM codegen, while crates containing `#[kernel]` or `#[device]` roots run call-graph collection, GPU compilation, and .oxart embedding first.
+```
 
 ---
 
-## How rustc Loads a Custom Backend
+## How rustc Loads the Backend
 
-rustc has a flag most people never see:
+cargo-oxide invokes rustc with three key flags:
 
-```bash
-rustc -Z codegen-backend=path/to/libfoo.so
-```
+| Flag                                          | Why It Is Required                                                          |
+|:----------------------------------------------|:----------------------------------------------------------------------------|
+| `-Z codegen-backend=librustc_codegen_cuda.so` | Loads `CudaCodegenBackend` via `dlopen` + `__rustc_codegen_backend`         |
+| `-Z mir-enable-passes=-JumpThreading`         | Prevents rustc from duplicating GPU barriers (`sync_threads`) into branches |
+| `-Z always-encode-mir`                        | Serializes MIR for all functions in .rmeta so cross-crate calls resolve     |
 
-When you pass this flag, rustc does the following:
-
-1. Calls `dlopen` on the shared library.
-2. Calls `dlsym("__rustc_codegen_backend")` to find the entry point.
-3. Expects that function to return a `Box<dyn CodegenBackend>`.
-
-That's it. No plugin registry, no config files, no handshake protocol. One
-symbol, one trait object, and you own the codegen pipeline.
-
-cuda-oxide provides this entry point:
+The exported entry point constructs `CudaCodegenConfig` from environment variables and wraps `LlvmCodegenBackend`:
 
 ```rust
 #[unsafe(no_mangle)]
@@ -40,110 +32,12 @@ pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
 }
 ```
 
-Two things happen here. First, `CudaCodegenConfig::from_env()` reads
-environment variables (`CUDA_OXIDE_VERBOSE`, `CUDA_OXIDE_DUMP_MIR`, and
-friends -- see {ref}`Environment Variables
-<rustc-codegen-environment-variables>` below) to
-configure the backend's behavior. Second, it creates the standard LLVM backend
-and stores it inside the `CudaCodegenBackend`. This is the wrapping pattern
-that makes the whole architecture work: cuda-oxide does not *replace* the LLVM
-backend, it *wraps* it.
+`join_codegen()` and `link()` delegate directly to `self.llvm_backend`. All GPU work happens inside `codegen_crate(tcx)`:
 
-```{note}
-`cargo oxide build` sets the `-Z codegen-backend` flag for you. You never need
-to type the `dlopen` incantation yourself unless you enjoy that sort of thing.
-```
-
----
-
-## The Intercept: codegen_crate()
-
-The `CodegenBackend` trait has several methods, but the one that matters is
-`codegen_crate(tcx)`. This is where rustc hands over the entire typed,
-borrow-checked, monomorphized crate and says "make this into machine code."
-
-When rustc calls `CudaCodegenBackend::codegen_crate(tcx)`, here is what
-happens:
-
-### Step 1: Collect Monomorphized Items
-
-```rust
-let (items, cgus) = tcx.collect_and_partition_mono_items(());
-```
-
-This gives us every monomorphized function in the crate, grouped into
-**codegen units** (CGUs). A CGU is rustc's unit of parallel code generation --
-think of it as a bucket of functions that will become one object file.
-
-### Step 2: Scan for Device Entry Points
-
-The backend iterates over every function in every CGU and checks for the magic
-name prefixes:
-
-- `cuda_oxide_kernel_<hash>_` -- set by `#[kernel]`
-- `cuda_oxide_device_<hash>_` -- set by `#[device]`
-
-These prefixes are how the proc macros communicate with the backend. There is
-no special attribute metadata, no side channel -- just a name that stands out
-in a crowd. The exact prefix strings (and the helpers that match and strip
-them) live in the workspace-internal `reserved-oxide-symbols` crate; both the
-macro side and the collector side import from there so the contract stays in
-one place. The 8-hex-char `<hash>` makes accidental collisions effectively
-impossible: nobody writes `cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_foo` by accident.
-
-### Step 3: If Device Code Found, Build and Compile
-
-If any kernel or device function is found, two things happen in sequence:
-
-**a) Collect the device call graph.**
-`collector::collect_device_functions()` performs a breadth-first walk from
-every kernel entry point, discovering all functions that transitively get
-called from device code. More on this in {ref}`Device Function Collection
-<rustc-codegen-device-function-collection>`.
-
-**b) Generate device code.**
-`device_codegen::generate_device_code()` bridges the collected functions to
-stable MIR and runs the full cuda-oxide pipeline (`dialect-mir` -> `mem2reg` ->
-annotated loop unroll -> LLVM dialect -> `.ll` -> PTX).
-
-### Step 4: Always Compile Host Code
-
-Regardless of whether device code was found:
-
-```rust
-self.llvm_backend.codegen_crate(tcx)
-```
-
-The wrapped LLVM backend compiles all the host code -- `main()`, your CLI
-parser, your async runtime, everything. The device pipeline is a side quest;
-the host pipeline always runs.
-
-### The Other Trait Methods
-
-The `CodegenBackend` trait also requires `join_codegen()` and `link()`. These
-handle waiting for parallel codegen threads and invoking the linker,
-respectively. In cuda-oxide, both are pure delegation:
-
-```rust
-fn join_codegen(&self, ongoing: Box<dyn Any>, sess: &Session) -> ... {
-    self.llvm_backend.join_codegen(ongoing, sess)
-}
-
-fn link(&self, sess: &Session, codegen: ..., outputs: &OutputFilenames) -> ... {
-    self.llvm_backend.link(sess, codegen, outputs)
-}
-```
-
-No interception, no modification. The LLVM backend handles linking exactly as
-it normally would.
-
-```{note}
-For most crates in the dependency tree -- `core`, `cuda-core`, random
-utility crates -- no kernels are found and the backend just delegates to LLVM.
-The device pipeline only activates for the crate that actually contains a
-`#[kernel]` function. For a typical project, that means one crate out of
-dozens triggers device compilation.
-```
+1. **Partition monomorphized items** (`tcx.collect_and_partition_mono_items(())`).
+2. **Scan for device roots** matching the reserved prefixes from reserved-oxide-symbols (`cuda_oxide_kernel_<hash>_*` from `#[kernel]` and `cuda_oxide_device_<hash>_*` from `#[device]`).
+3. **If roots exist**: Run the BFS call-graph collector, bridge collected `Instance`s to rustc_public ({ref}`below <rustc-codegen-device-function-collection>`), compile the device module via `mir-importer` and `cuda-oxide-codegen`, and embed the finalized `.oxart` bundle.
+4. **Always**: Call `self.llvm_backend.codegen_crate(tcx)` so host code compiles normally.
 
 ---
 
@@ -151,303 +45,69 @@ dozens triggers device compilation.
 
 ## Device Function Collection
 
-Finding kernel entry points is the easy part. The hard part is figuring out
-*everything else* those kernels call. A kernel might call a helper, which calls
-a `cuda-device` intrinsic, which calls a `core` math function -- and all of
-those need to end up in the PTX.
-
-The `collector` module handles this with a breadth-first traversal of the MIR
-call graph.
-
-### The Worklist Algorithm
+A `#[kernel]` can call plain unannotated Rust helpers, `cuda_device` wrappers, cute-rs methods, and `core` iterators or `Option` combinators. `collector::collect_device_functions` discovers all of them with a breadth-first walk over `Call` and `Drop` MIR terminators:
 
 ```text
-worklist = [all kernel entry points]
-visited  = {}
-collected = []
-
-while worklist is not empty:
-    fn = worklist.pop()
-    if fn in visited: continue
-    visited.add(fn)
-
-    mir = tcx.instance_mir(fn)
-    collected.push(fn)
-
-    for basic_block in mir:
-        for terminator in [Call, Drop]:
-            callee = resolve_callee(terminator)
-            if should_collect(callee):
-                worklist.push(callee)
+worklist = [all #[kernel] and #[device] roots]
+while let Some(instance) = worklist.pop() {
+    let mir = tcx.instance_mir(instance.def);
+    for terminator in mir.calls_and_drops() {
+        if should_collect(callee) {
+            worklist.push(callee);
+        }
+    }
+}
 ```
 
-For each function, the collector retrieves its MIR via `tcx.instance_mir()`,
-then scans every basic block's terminator. `Call` and `Drop` terminators
-reference callees, which get added to the worklist if they pass the crate
-filtering rules.
+### Crate and stub filtering
 
-The output is a `Vec<CollectedFunction>`, where each entry carries:
+| Crate / Function Kind         | Collector Action                                                              |
+|:------------------------------|:------------------------------------------------------------------------------|
+| Local crate & `no_std` deps   | Collected and translated to device IR                                         |
+| `cuda_device` & `core`        | Collected (except intrinsic stubs, panic formatting, and `unreachable` stubs) |
+| `cuda_device` intrinsic stubs | Skipped here; mir-importer replaces the call with a dialect-nvvm op           |
+| `alloc`                       | Allowed by collector, but no device `#[global_allocator]` is wired today      |
+| `std`                         | Rejected with a clear `FORBIDDEN CRATE IN DEVICE CODE` compile error          |
 
-- The monomorphized `Instance` (the fully resolved, generic-free function).
-- An `is_kernel` flag (for marking GPU entry points in the PTX metadata).
-- The `export_name` (the symbol name visible in the final PTX).
+Checking the originating crate (`def_id.krate`) rather than display paths ensures `core` items re-exported through `std::prelude` work while accidental `println!` or filesystem calls fail immediately with a readable diagnostic.
 
-### Export Names and FQDN Alignment
+### Kernel symbol naming (_TID_<hex32>)
 
-The collector must produce export names that match what the MIR translator
-generates for call targets. Both sides use **fully qualified domain names
-(FQDNs)** -- for example, `helper_fn::cuda_oxide_device_<hash>_vecadd_device` rather
-than bare `vecadd_device`.
-
-The `rustc_public` API's `CrateDef::name()` returns FQDNs including the crate
-name. On the collector side, `def_path_str()` omits the crate name for local
-items, so a small helper (`fqdn()`) prepends it for local definitions to
-produce the same string.
-
-During lowering, `::` is converted to `__` on both the definition and call
-sides, producing valid LLVM/PTX identifiers (e.g., `helper_fn__vecadd_device`).
-
-For generic or complex names (angle brackets, closures), the mangled symbol
-name is used instead -- this is unique and already a valid identifier.
-
-Kernel entry points follow a separate path: `compute_kernel_export_name`
-takes the `#[kernel]` macro's base name and, for generic and closure-
-generic instantiations, appends `_TID_<hex32>` where `<hex32>` is
-rustc's 128-bit type-id hash of the concrete generated kernel function item.
-That `FnDef` contains ordered type and const arguments. The host launcher
-computes the same hash through the `core::intrinsics::reflection::type_id` intrinsic
-(wrapped by `cuda_host::type_id_u128_of_val`), so both sides agree
-byte-for-byte within one unified build. Non-generic kernels keep their bare
-base name.
-
-```{note}
-This FQDN alignment strategy will be replaced by pliron's `Legaliser` when
-the framework is upgraded. The `Legaliser` provides systematic name
-sanitization with collision detection, making manual `::` to `__` replacement
-unnecessary.
-```
-
-### Crate Filtering Rules
-
-Not every function in the dependency tree belongs on a GPU. The collector
-enforces rules about which crates are allowed in device code:
-
-| Crate                 | Status                     | Notes                                        |
-| :-------------------- | :------------------------- | :------------------------------------------- |
-| Local crate           | Allowed                    | Your kernel code                             |
-| `cuda_device`         | Allowed                    | GPU intrinsics (stubs filtered -- see below) |
-| `core`                | Allowed                    | `no_std` standard library                    |
-| Other `no_std` crates | Allowed                    | Any crate in the dependency tree             |
-| `std`                 | **Forbidden**              | Compile-time error                           |
-| `alloc`               | Allowed (if GPU allocator) | Requires a GPU allocator                     |
-
-The rule is simple: if a crate could conceivably run on a GPU (no OS
-dependencies, no file I/O, no networking), it is allowed. If it drags in
-`std`, it is not.
-
-### Error Messages
-
-When someone accidentally tries to use `std` in device code -- perhaps a
-stray `println!` left over from debugging -- the collector produces a clear
-error instead of letting the build fail with an inscrutable PTX assembler
-message three stages later:
-
-```text
-CUDA-OXIDE: FORBIDDEN CRATE IN DEVICE CODE
-Device code calls: std::io::_print
-From crate: 'std'
-Only these crates are allowed in device code:
-  - Local crate (your kernel code)
-  - cuda_device (GPU intrinsics)
-  - core (no_std standard library)
-```
-
-This is one of the advantages of catching the problem at the call graph level
-rather than hoping LLVM will produce a useful diagnostic. (It won't.)
-
-### Intrinsic Stub Filtering
-
-`cuda_device` contains functions like `threadIdx_x()` whose bodies are just
-`unreachable!()`. These are stubs -- placeholders that exist so rustc can
-type-check device code, but they are never meant to be compiled as real
-functions. They get replaced by `dialect-nvvm` operations later in the
-pipeline (for instance, `threadIdx_x()` becomes `nvvm.read_ptx_sreg_tid_x`).
-
-The collector recognizes these stubs -- they come from `cuda_device` and have no
-meaningful MIR beyond a single `unreachable` terminator -- and skips them. If
-you are wondering "but if the body is `unreachable!()`, won't that panic at
-runtime?": no, because `mir-importer` replaces calls to these functions with
-the corresponding GPU hardware instructions before any code generation
-happens. The stub body never executes.
+- **Non-generic `#[kernel]`**: Exports its plain function name (`vecadd`).
+- **Generic or closure-generic `#[kernel]`**: Appends `_TID_<hex32>` (`scale_TID_<hex32>`), where `<hex32>` is rustc's 128-bit `tcx.type_id_hash(ty)` of the concrete `FnDef` item (with lifetimes erased). Host launchers compute the exact same hash via `core::intrinsics::type_id::<T>()`, keeping host lookup and device PTX entry names in lockstep within the pinned toolchain.
+- **Internal device callees**: Sanitize `::` to `__` (or use mangled symbol names for generic instances), while `#[device]` and `#[device] extern "C"` strip their reserved prefixes at export time so C++ LTOIR linkers see clean names.
 
 ---
 
-## Cross-Crate Device Compilation
-
-Here is a question that sounds simple until you think about it: when you call
-`cuda_device::thread::index_1d()` from a kernel, how does the compiler get that
-function's MIR? Your crate does not have its source code. `cuda_device` was
-compiled hours ago, possibly by a different machine.
-
-The answer lies in how rustc stores metadata.
-
-### The .rlib Flow
-
-When rustc compiles `cuda_device`, there are no `#[kernel]` functions in that
-crate. The cuda-oxide backend finds nothing to intercept and delegates
-entirely to LLVM. The output is a standard `.rlib` archive containing:
-
-- **Compiled machine code** -- the host-side object file.
-- **`.rmeta` metadata blob** -- type information, trait impls, and crucially,
-  **serialized optimized MIR** for certain functions.
-
-Later, when you compile your `vecadd` crate, the collector finds a kernel
-entry point and starts the BFS walk. It encounters a call to
-`cuda_device::thread::index_1d()`. At this point, `tcx.instance_mir()` reaches
-into `cuda_device`'s `.rmeta` blob and retrieves the function's MIR -- fully
-optimized, monomorphized, ready to translate.
+## Cross-Crate Device Compilation (.rlib + .rmeta)
 
 ```{figure} images/cross-crate-rlib.svg
 :align: center
 :width: 100%
 
-Cross-crate device compilation. Phase 1 compiles cuda_device into an .rlib with
-serialized MIR in its .rmeta blob. Phase 2 compiles vecadd -- the collector
-finds a kernel, BFS walks into cuda_device, reads the MIR from .rmeta, and
-compiles everything to PTX.
+Dependency crates without kernels compile once into standard .rlibs with optimized MIR stored in .rmeta. Downstream kernel crates pull only the functions they transitively call.
 ```
 
-Device code from dependency crates is compiled to PTX **lazily** -- only when
-a kernel in your crate transitively references it. If you never call a
-function, it never ends up in the PTX, even if it exists in the dependency.
-
-### Which Functions Get Their MIR Encoded in .rmeta?
-
-Not every function's MIR survives into the `.rmeta` blob. rustc has rules
-about what gets serialized:
-
-| Category                      | Why it's serialized                                           |
-| :---------------------------- | :------------------------------------------------------------ |
-| Generic functions             | Must be monomorphized downstream -- the MIR is the "template" |
-| `#[inline]` functions         | Explicitly requested for cross-crate inlining                 |
-| `#[inline(always)]` functions | Same, but more insistent about it                             |
-| Small leaf functions          | Heuristic: no calls, few statements -- cheap to inline        |
-
-Most `cuda_device` functions fall into at least one of these categories. GPU
-intrinsics are small. Helper functions are `#[inline]`. Generic functions over
-element types are, well, generic. The result is that virtually all device-side
-library code has its MIR available for cross-crate compilation.
-
-```{note}
-This is not a cuda-oxide feature -- it is standard rustc behavior, designed
-to support cross-crate inlining and generic instantiation. cuda-oxide just
-happens to benefit enormously from it, since the same mechanism that lets
-rustc inline a `Vec::push` call across crates also lets us compile a
-`cuda_device::thread::index_1d()` call to PTX.
-```
-
----
-
-## The Bridge to Stable MIR
-
-After the collector finishes, we have a `Vec<CollectedFunction>` containing
-every device function as an internal rustc `Instance`. But `mir-importer` does
-not speak rustc internals -- it works with the stable MIR API provided by
-`rustc_public`. We need a bridge.
-
-The `device_codegen` module handles the translation:
-
-```rust
-rustc_internal::run(tcx, || {
-    let stable_instances: Vec<_> = collected
-        .iter()
-        .map(|f| rustc_internal::stable(f.instance))
-        .collect();
-    mir_importer::run_pipeline(&stable_instances, &config)
-})
-```
-
-Two things are happening here:
-
-1. **`rustc_internal::run(tcx, || { ... })`** sets up the thread-local context
-   that `rustc_public` requires. Inside this closure, stable MIR queries work.
-   Outside it, they would panic -- the stable API needs access to the compiler
-   session, and this function provides it.
-
-2. **`rustc_internal::stable(f.instance)`** converts each internal
-   `rustc_middle::ty::Instance` to its stable equivalent,
-   `stable_mir::mir::mono::Instance`. This is a one-way conversion -- internal
-   types can become stable types, but not the other way around.
-
-Once the conversion is done, `mir_importer::run_pipeline()` takes over. It
-reads the stable MIR for each instance, translates it into pliron's MIR
-dialect, and runs the full lowering pipeline through to PTX. That process is
-covered in [The MIR Importer](mir-importer.md).
+Because cargo-oxide passes `-Z always-encode-mir`, every `no_std` dependency crate stores optimized MIR for all of its functions (not just `#[inline]` or generic ones, so recursive helpers work too) inside its .rmeta metadata. Downstream kernel builds read `tcx.instance_mir()` on demand without recompiling dependencies from source, and unused library functions never enter the GPU module.
 
 ---
 
 (rustc-codegen-environment-variables)=
 
-## Environment Variables
+## Backend Environment Variables
 
-`CudaCodegenConfig::from_env()` reads the following environment variables to
-control the backend's behavior. All are optional -- the defaults produce a
-quiet, production-oriented build.
+cargo-oxide sets most backend controls from CLI flags (`--arch`, `--verbose`, `--lineinfo`, `--device-debug`), and you can also set them directly in the environment:
 
-| Variable                    | Effect                                                                                 |
-| :-------------------------- | :------------------------------------------------------------------------------------- |
-| `CUDA_OXIDE_VERBOSE`        | Print compilation progress (which kernels were found, pipeline stages, timing)         |
-| `CUDA_OXIDE_DUMP_MIR`       | Dump the `dialect-mir` module to stderr after import (and after `mem2reg`)             |
-| `CUDA_OXIDE_DUMP_LLVM`      | Dump the LLVM dialect module to stderr after lowering                                  |
-| `CUDA_OXIDE_PTX_DIR`        | Override the output directory for `.ptx` files (default: next to the host binary)      |
-| `CUDA_OXIDE_TARGET`         | Override the GPU target architecture (e.g., `sm_90a` for Hopper)                       |
-| `CUDA_OXIDE_SHOW_RUSTC_MIR` | Dump the raw rustc MIR before translation to pliron (useful for debugging import bugs) |
+| Variable                      | Effect                                                       |
+|:------------------------------|:-------------------------------------------------------------|
+| `CUDA_OXIDE_VERBOSE=1`        | Print collected functions, pass decisions, and stage timings |
+| `CUDA_OXIDE_SHOW_RUSTC_MIR=1` | Dump raw rustc MIR before mir-importer runs                  |
+| `CUDA_OXIDE_DUMP_MIR=1`       | Dump dialect-mir before and after mem2reg / preparation      |
+| `CUDA_OXIDE_DUMP_LLVM=1`      | Dump pliron-llvm before textual .ll export                   |
+| `CUDA_OXIDE_TARGET`           | Override target architecture (`--arch` takes precedence)     |
+| `CUDA_OXIDE_DEVICE_BACKEND`   | `native` (default) or `cutlass-mlir` (for cute-rs kernels)   |
+| `CUDA_OXIDE_MIR_PASSES`       | Comma-separated opt-in mir-transforms passes                 |
 
-These are intentionally environment variables rather than command-line flags.
-The codegen backend receives very limited information from rustc's argument
-parser -- environment variables are the simplest way to pass configuration
-without fighting the compiler driver's flag plumbing.
+Target precedence is `--arch` > `CUDA_OXIDE_TARGET` > detected GPU on `cargo oxide run` > feature-derived floor (at least sm_80, or the detected GPU if older).
 
-`CUDA_OXIDE_TARGET` sits in the middle of a precedence chain that
-`cargo oxide` honours: explicit `--arch` wins, then `CUDA_OXIDE_TARGET`,
-then `cargo oxide run`'s host-CC auto-detect (only for `run`, not `build`
-or `pipeline`), and finally the backend's feature-based default. That default
-is raised to the device-code floor -- `sm_80`, or the detected GPU if that is
-older -- so the target never falls below the floor `cuda-device` primitives
-were lowered for.
-
-```{note}
-`CUDA_OXIDE_VERBOSE=1 cargo oxide build` is your best friend when debugging
-the compiler. It shows exactly which functions were collected, which crates
-they came from, and how long each pipeline stage took.
-```
-
----
-
-## Putting It All Together
-
-Here is the complete flow from `cargo oxide build` to a `.ptx` file, as seen
-from the codegen backend:
-
-```{figure} images/codegen-flow.svg
-:align: center
-:width: 100%
-
-The complete codegen backend flow. When codegen_crate is called, CGUs are
-scanned for kernel/device symbols. If found, the collector does a BFS walk, the
-device codegen bridge converts to stable MIR, and mir_importer produces PTX. The
-LLVM host backend always runs regardless.
-```
-
-The beauty of the wrapping pattern is that cuda-oxide is invisible to the rest
-of the compilation pipeline. The linker sees normal object files. The build
-system sees normal artifacts. The only evidence that anything unusual happened
-is a `.ptx` file sitting next to the host binary, ready to be loaded by the
-CUDA driver at runtime.
-
----
-
-## Where to Go Next
-
-With device functions collected and stable MIR in hand, the next stage is
-translation -- covered in [The MIR Importer](mir-importer.md).
+Next: [The MIR Importer](mir-importer.md) shows how collected Stable MIR bodies become Pliron IR.

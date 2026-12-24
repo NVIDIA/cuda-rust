@@ -14,23 +14,23 @@
 :class: only-dark mb-4
 ```
 
-**cuda-oxide** is a Rust-to-CUDA compiler that lets you write (SIMT) GPU kernels in safe(ish), idiomatic Rust. It compiles standard Rust code directly to PTX — no DSLs, no foreign language bindings, just Rust.
+**cuda-oxide** compiles standard Rust directly to NVIDIA GPU code. Host and device code live in the same `.rs` file and build with one command: no DSLs, no separate `.cu` files, just Rust.
 
 :::{note}
-This book assumes familiarity with the Rust programming language, including ownership, traits, and generics. Later chapters on async GPU programming also assume working knowledge of `async`/`.await` and runtimes like tokio.
+This book assumes you are comfortable with Rust (ownership, traits, generics). Later chapters on async pipelines also assume familiarity with `async`/`.await` and Tokio.
 
-For a refresher, see [The Rust Programming Language](https://doc.rust-lang.org/book/), [Rust by Example](https://doc.rust-lang.org/rust-by-example/), or the [Async Book](https://rust-lang.github.io/async-book/).
+If you need a refresher, see [The Rust Programming Language](https://doc.rust-lang.org/book/), [Rust by Example](https://doc.rust-lang.org/rust-by-example/), or the [Async Book](https://rust-lang.github.io/async-book/).
 :::
 
 ---
 
 ## Project Status
 
-The v0.1.0 release is an early-stage alpha: **expect bugs, incomplete features, and API breakage** as we work to improve it. We hope you'll try it and help shape its direction by sharing feedback on your experience.
+cuda-oxide (v0.5.0) is an early-stage alpha under active development: **expect rough edges, missing features, and API changes** between releases. Give it a spin on real workloads and let us know what works and what breaks.
 
 ---
 
-## 🚀 Quick start
+## Quick Start
 
 ```rust
 use cuda_core::{CudaContext, DeviceBuffer, LaunchConfig1D};
@@ -67,27 +67,17 @@ fn main() {
     let prepared = module
         .prepare_vecadd(LaunchConfig1D::new(1024u32.div_ceil(256), 256, 0))
         .unwrap();
-    module
-        .vecadd(&stream, &prepared, &a, &b, &mut c)
-        .unwrap();
+    module.vecadd(&stream, &prepared, &a, &b, &mut c).unwrap();
 
     let result = c.to_host_vec(&stream).unwrap();
     assert_eq!(result[0], 3.0);
 }
 ```
 
-Build and run with `cargo oxide run vecadd` upon installing the [prerequisites](getting-started/installation.md). The same launch-contract pattern is what `cargo oxide new` scaffolds; see [Writing Your First Kernel](getting-started/hello-gpu.md).
+Once the [prerequisites](getting-started/installation.md) are installed, run it with `cargo oxide run vecadd`, or scaffold the same template in a standalone project with `cargo oxide new` (see [Writing Your First Kernel](getting-started/hello-gpu.md)).
 
 :::{note}
-`#[cuda_module]` embeds the generated device artifact into the host binary and
-generates a typed `kernels::load` function plus one launch method per kernel.
-Kernel arguments are type-checked. A declared `#[launch_contract]` unlocks the
-safe `PreparedLaunch` path (`prepare_*` + typed launch) described in
-[Launching Kernels](gpu-programming/launching-kernels.md). A raw `LaunchConfig`
-call remains available as an unsafe escape hatch when you need a one-off
-geometry that the contract does not cover. The lower-level
-`load_kernel_module` and unsafe `cuda_launch!` APIs remain available when you
-need to load a specific sidecar artifact or build custom launch code.
+`#[cuda_module]` embeds the compiled device bundle into your host binary and generates `kernels::load` plus typed launch methods. Adding `#[launch_contract]` gives you a safe two-step launch (`prepare_vecadd` + `vecadd`), covered in [Launching Kernels](gpu-programming/launching-kernels.md). Raw `LaunchConfig` launches and `cuda_launch!` stay available as `unsafe` escape hatches when you need custom geometry or runtime-loaded modules.
 :::
 
 ---
@@ -97,28 +87,34 @@ need to load a specific sidecar artifact or build custom launch code.
 ::::{grid} 1 2 2 3
 :gutter: 3
 
-:::{grid-item-card} 🦀  Rust on the GPU
-Write GPU kernels with Rust's type system and ownership model.
-Safety is a first-class goal, but GPUs have subtleties — read about
-[the safety model](gpu-safety/the-safety-model.md).
+:::{grid-item-card} Rust on the GPU
+:class-card: oxide-feature-card oxide-card-blue oxide-icon-gpu
+Write GPU kernels with Rust's type system, generics, closures, and RAII host buffers. See [the safety model](gpu-safety/the-safety-model.md) for how multi-thread GPU safety works.
 :::
 
-:::{grid-item-card} 💎  A SIMT Compiler
-Not a DSL. A custom rustc codegen backend that compiles
-pure Rust to PTX.
+:::{grid-item-card} SIMT Compiler
+:class-card: oxide-feature-card oxide-card-violet oxide-icon-layers
+A custom rustc codegen backend built on Stable MIR and Pliron that compiles pure Rust to PTX, LTOIR, and cubins. See the [architecture overview](compiler/architecture-overview.md).
 :::
 
-:::{grid-item-card} ⚡  Async Execution
-Compose GPU work as lazy `DeviceOperation` graphs.
-Schedule across stream pools. Await results with `.await`.
+:::{grid-item-card} Async Pipelines
+:class-card: oxide-feature-card oxide-card-amber oxide-icon-bolt
+Build lazy `DeviceOperation` graphs, schedule across stream pools, and `.await` GPU completion without blocking host threads. See [async GPU programming](async-programming/the-device-operation-model.md).
 :::
 
-:::{grid-item-card} 🧩  Typed CuTe Kernels (preview)
-Encode layouts, swizzles, TMA pipelines, and tensor-core MMA in Rust's type system with [cute-rs](cute/overview.md), compiled through CUTLASS 4.8.1 for `sm_100a`, `sm_103a`, `sm_107a` (Vera Rubin), and `sm_120a`. See the [support matrix](cute/support-matrix.md).
+:::{grid-item-card} Typed CuTe (preview)
+:class-card: oxide-feature-card oxide-card-emerald oxide-icon-grid
+Encode layouts, swizzles, TMA pipelines, and Tensor Core MMA in Rust types with [cute-rs](cute/overview.md), compiled via CUTLASS 4.8.1 for Blackwell and Vera Rubin GPUs.
 :::
 
-:::{grid-item-card} 🛡️  Provably Safe Kernels (preview)
-Prove bounds, shared-memory race freedom, barrier uniformity, and async `tcgen05` / `TMEM` lifecycles at compile time in Lean 4 with [`#[verify(...)]`](gpu-safety/verified-kernels.md), erasing proven bounds checks before PTX codegen.
+:::{grid-item-card} Verified Kernels (preview)
+:class-card: oxide-feature-card oxide-card-emerald oxide-icon-shield
+Prove bounds, shared-memory race freedom, barrier uniformity, and async tcgen05 / TMEM lifecycles in Lean 4 with [`#[verify(...)]`](gpu-safety/verified-kernels.md), erasing proven checks before PTX codegen.
+:::
+
+:::{grid-item-card} Tooling & Interop
+:class-card: oxide-feature-card oxide-card-blue oxide-icon-terminal
+Embed .oxart GPU bundles into your host binary with `#[cuda_module]`, run sanitizers and cuda-gdb via [cargo oxide](getting-started/installation.md), or export [tile libraries](advanced/tile-libraries.md) to Tile C++ and Python.
 :::
 
 ::::

@@ -20,9 +20,9 @@ cargo oxide toolchain install cutlass
 ```
 
 - Downloads the official CUTLASS 4.8.1 release archive from GitHub and verifies both the
-  archive and `libCutlassCompiler.so` SHA-256 digests. The bundle is covered by the NVIDIA
+  archive and libCutlassCompiler.so SHA-256 digests. The bundle is covered by the NVIDIA
   EULA, which the installer prints before downloading.
-- Supports both **Linux `x86_64`** and **Linux `aarch64`** (including Grace-Blackwell and
+- Supports both **Linux x86_64** and **Linux aarch64** (including Grace-Blackwell and
   Vera-Rubin ARM nodes) with CUDA 13. The library lands in Cargo's data directory under
   `cuda-oxide/toolchains/cutlass/4.8.1/{x86_64-cu13,aarch64-cu13}`.
 - `CUDA_OXIDE_CUTLASS_COMPILER=/abs/path/libCutlassCompiler.so` overrides discovery. The
@@ -34,13 +34,13 @@ CUTLASS's internal MLIR ops are not a stable public IR: minor CUTLASS releases r
 rename op properties (such as `mmaKind` to `kind` or `scaleVecSize` to `blockScale`).
 
 That is why `cargo oxide` pairs the SHA-pinned compiler with an **exporter profile** in
-`cuda-oxide-mlir-export`:
-- Your Rust kernel compiles into `dialect-cute` and `dialect-nvvm`, which are owned by
-  `cuda-oxide` and stay stable across CUTLASS bumps.
+cuda-oxide-mlir-export:
+- Your Rust kernel compiles into dialect-cute and dialect-nvvm, which are owned by
+  cuda-oxide and stay stable across CUTLASS bumps.
 - All CUTLASS-version-specific MLIR spelling lives inside the exporter profile, so moving
   from CUTLASS 4.7 to 4.8.1 requires **zero edits** to existing Rust kernels.
-- Host crates (`cuda-core`, `cuda-bindings`, `cuda-async`) have zero dependency on
-  `cute-rs` or the CUTLASS compiler and are versioned independently.
+- Host crates (cuda-core, cuda-bindings, cuda-async) have zero dependency on
+  cute-rs or the CUTLASS compiler and are versioned independently.
 
 ## Build and run
 
@@ -52,25 +52,25 @@ CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir cargo oxide run sm107_mxfp8_gemm_cute --a
 
 - Every CuTe kernel needs `CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir`. The native backend
   has no CuTe lowering and stops with a verification error.
-- Four validated targets: `sm_100a` (Blackwell B200), `sm_103a` (Blackwell Ultra B300),
-  `sm_107a` (Vera Rubin), and `sm_120a` (RTX 50 series). Anything else is rejected before
-  compilation with an error naming the target. Within that set, `tcgen05` operations need
-  `sm_100a`, `sm_103a`, or `sm_107a`; SM107 `MXF8F6F4` block-scaled MMA needs `sm_107a`;
-  and MXF4 register MMA needs `sm_120a`.
+- Four validated targets: sm_100a (Blackwell B200), sm_103a (Blackwell Ultra B300),
+  sm_107a (Vera Rubin), and sm_120a (RTX 50 series). Anything else is rejected before
+  compilation with an error naming the target. Within that set, tcgen05 operations need
+  sm_100a, sm_103a, or sm_107a; SM107 `MXF8F6F4` block-scaled MMA needs sm_107a;
+  and MXF4 register MMA needs sm_120a.
 - `cargo oxide run` without `--arch` uses the detected GPU, so an RTX 5090 selects
-  `sm_120a` and a Vera Rubin GPU selects `sm_107a`. `cargo oxide build` needs `--arch`.
+  sm_120a and a Vera Rubin GPU selects sm_107a. `cargo oxide build` needs `--arch`.
 - Each example README states its device and shape requirements. The
   [support matrix](support-matrix.md) lists what each target covers.
 
 ## Options
 
-| Variable                        | Purpose                                                                          |
-|:--------------------------------|:---------------------------------------------------------------------------------|
-| `CUDA_OXIDE_DEVICE_BACKEND`     | `native` (default) or `cutlass-mlir`; other values fail                          |
-| `CUDA_OXIDE_MLIR_PROFILE`       | `cutlass-full-cute-mlir22` (default) or `cutlass-primitives-mlir22` (`*_ctm`)    |
-| `CUDA_OXIDE_CUTLASS_OPT_LEVEL`  | `2` or `3` (default); included in the build fingerprint                          |
-| `CUDA_OXIDE_MLIR_OUTPUT`        | Path for the prepared MLIR text, for example `$PWD/module.mlir`                  |
-| `CUDA_OXIDE_CUTLASS_COMPILER`   | Absolute path to a `libCutlassCompiler.so` matching the pinned 4.8.1 digest      |
+| Variable                       | Purpose                                                                       |
+|:-------------------------------|:------------------------------------------------------------------------------|
+| `CUDA_OXIDE_DEVICE_BACKEND`    | `native` (default) or `cutlass-mlir`; other values fail                       |
+| `CUDA_OXIDE_MLIR_PROFILE`      | `cutlass-full-cute-mlir22` (default) or `cutlass-primitives-mlir22` (`*_ctm`) |
+| `CUDA_OXIDE_CUTLASS_OPT_LEVEL` | 2 or 3 (default); included in the build fingerprint                           |
+| `CUDA_OXIDE_MLIR_OUTPUT`       | Path for the prepared MLIR text, for example `$PWD/module.mlir`               |
+| `CUDA_OXIDE_CUTLASS_COMPILER`  | Absolute path to a libCutlassCompiler.so matching the pinned 4.8.1 digest     |
 
 `CUDA_OXIDE_BACKEND` selects the rustc backend library, not the device path. Keep MLIR
 dumps and cubins out of version control.

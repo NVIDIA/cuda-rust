@@ -1,15 +1,15 @@
 # Bounds Checks: Pay Once or Opt Out
 
-Every `a[i]` in Rust compiles to a bounds comparison and a conditional trap branch. On a CPU branch predictor you rarely notice; inside a GPU inner loop, two extra checks per multiply-add cut naive `1024^3` SGEMM on RTX 5090 from **7,160 GFLOPS** down to **2,940 GFLOPS**.
+Every `a[i]` in Rust compiles to a bounds comparison and a conditional trap branch. On a CPU branch predictor you rarely notice; inside a GPU inner loop, two extra checks per multiply-add cut naive 1024^3 SGEMM on RTX 5090 from **7,160 GFLOPS** down to **2,940 GFLOPS**.
 
-`cuda-oxide` gives you **four ways** to remove per-element bounds checks, ordered from simplest safe APIs to the unverified escape hatch:
+cuda-oxide gives you **four ways** to remove per-element bounds checks, ordered from simplest safe APIs to the unverified escape hatch:
 
-| Tool                               | How It Removes Hot-Loop Checks                         | Safety                       |
-|:-----------------------------------|:-------------------------------------------------------|:-----------------------------|
-| **Read views (`MatrixView32`)**    | Checks a whole row or column once before the loop      | Safe (pure Rust types)       |
-| **`requires = (...)`**             | Checks buffer sizes once on the CPU before launch      | Safe (host launch check)     |
-| **`#[verify(no_oob_idx(...))]`**   | Proves general global/shared indices in Lean 4         | Safe, preview (check erased) |
-| **`#[kernel(unchecked_indexing)]`**| Deletes slice/shared bounds checks without proof       | Unsafe contract (UB if OOB)  |
+| Tool                                | How It Removes Hot-Loop Checks                    | Safety                       |
+|:------------------------------------|:--------------------------------------------------|:-----------------------------|
+| **Read views (`MatrixView32`)**     | Checks a whole row or column once before the loop | Safe (pure Rust types)       |
+| **`requires = (...)`**              | Checks buffer sizes once on the CPU before launch | Safe (host launch check)     |
+| **`#[verify(no_oob_idx(...))]`**    | Proves general global/shared indices in Lean 4    | Safe, preview (check erased) |
+| **`#[kernel(unchecked_indexing)]`** | Deletes slice/shared bounds checks without proof  | Unsafe contract (UB if OOB)  |
 
 ---
 
@@ -34,7 +34,7 @@ row * k + i < a.len bounds check + branch to trap   (overhead)
 i * n + col < b.len bounds check + branch to trap   (overhead)
 ```
 
-Those extra trap branches also split the loop body across basic blocks and block loop unrolling. Because `a.len()` is an opaque runtime parameter to `rustc`, the compiler cannot erase those checks unless you give it a strip view, a launch precondition, or a `#[verify]` proof.
+Those extra trap branches also split the loop body across basic blocks and block loop unrolling. Because `a.len()` is an opaque runtime parameter to rustc, the compiler cannot erase those checks unless you give it a strip view, a launch precondition, or a `#[verify]` proof.
 
 ---
 
@@ -66,7 +66,7 @@ if let Some(a_row) = a_mat.row(row, k)
 }
 ```
 
-The emitted inner loop (`load a, load b, fma, advance, branch`) has zero trap branches and matches hand-written `unsafe` pointer code on `1024^3` SGEMM (`examples/gemm_views`):
+The emitted inner loop (`load a, load b, fma, advance, branch`) has zero trap branches and matches hand-written `unsafe` pointer code on 1024^3 SGEMM (`examples/gemm_views`):
 
 | Kernel Variant          | RTX 5090 GFLOPS | Bounds Checks in Inner Loop |
 |:------------------------|----------------:|:----------------------------|
@@ -78,7 +78,7 @@ The emitted inner loop (`load a, load b, fma, advance, branch`) has zero trap br
 
 ---
 
-## 3. `requires`: Check Buffer Sizes Once on the Host
+## 3. requires: Check Buffer Sizes Once on the Host
 
 `#[launch_contract(..., requires = (...))]` states buffer-length relations right on the kernel:
 
@@ -108,20 +108,20 @@ pub fn sgemm_naive_views(
 
 ---
 
-## 4. `#[verify(no_oob_idx(...))]` (preview): Erase General & Shared-Memory Checks Safely
+## 4. #[verify(no_oob_idx(...))] (preview): Erase General & Shared-Memory Checks Safely
 
 Read views cover contiguous rows, columns, and fixed 2D tiles, while GPU kernels also index `SharedArray` tiles (`TILE[ty * 16 + i]`), sub-warp bit-splits (`S_X[tid * 4 + w]`), and multi-stage rings.
 
 Adding `#[verify(no_oob_idx(...))]` (preview) proves those index expressions in Lean 4 at compile time and **deletes every proven `mir.assert` check before PTX lowering** with zero `unsafe`:
 
 - On 2D tiled SGEMM (`safe_gemm_views`), Lean 4 erases all 6 global and shared-memory bounds checks (`~9,390 GFLOPS` on RTX 5090).
-- On 2-CTA Blackwell GEMM (`safe_gemm_sol_final`), Lean 4 erases all 36 per-kernel (`95` total across 3 specialized entries) shared-memory and barrier-array checks (`2,120 TFLOPS` on B200, `100%+` of `--unchecked-indexing`).
+- On 2-CTA Blackwell GEMM (`safe_gemm_sol_final`), Lean 4 erases all 36 per-kernel (95 total across 3 specialized entries) shared-memory and barrier-array checks (2,120 TFLOPS on B200, `100%+` of `--unchecked-indexing`).
 
 See [Provably Safe Kernels (preview)](verified-kernels.md) for walkthroughs.
 
 ---
 
-## 5. The Unverified Escape Hatch: `unchecked_indexing`
+## 5. The Unverified Escape Hatch: unchecked_indexing
 
 When you are prototyping an unverified kernel and accept full `get_unchecked` responsibility, `#[kernel(unchecked_indexing)]` (or `--unchecked-indexing` / `CUDA_OXIDE_UNCHECKED_INDEXING=1`) strips slice, array, and `SharedArray` bounds checks without a proof:
 

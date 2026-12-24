@@ -1,12 +1,12 @@
 # Support Matrix (preview)
 
-cute-rs is a **preview**. It compiles Rust CuTe kernels ahead of time through the pinned CUTLASS 4.8.1 compiler for four targets, `sm_100a`, `sm_103a`, `sm_107a` and `sm_120a`, and covers a validated subset of what CuTeDSL 4.8 offers on them. This page lists what the subset holds, what it does not, and what cute-rs adds.
+cute-rs is a **preview**. It compiles Rust CuTe kernels ahead of time through the pinned CUTLASS 4.8.1 compiler for four targets, sm_100a, sm_103a, sm_107a and sm_120a, and covers a validated subset of what CuTeDSL 4.8 offers on them. This page lists what the subset holds, what it does not, and what cute-rs adds.
 
 ```{figure} images/support-matrix.svg
 :align: center
 :width: 100%
 
-One glance: CuTeDSL 4.8 across its architectures against the cute-rs preview on its four targets (`sm_100a`, `sm_103a`, `sm_107a`, and `sm_120a`).
+One glance: CuTeDSL 4.8 across its architectures against the cute-rs preview on its four targets (sm_100a, sm_103a, sm_107a, and sm_120a).
 ```
 
 ## Targets
@@ -34,7 +34,7 @@ The four targets the preview compiles for, and the ones it rejects.
 
 :::
 
-The target check runs before any MLIR is built, and the error names the target. Within the validated set, `tcgen05` operations need `sm_100a`, `sm_103a`, or `sm_107a`; SM107 `MXF8F6F4` block-scaled MMA needs `sm_107a`; and MXF4 register MMA needs `sm_120a`. `cargo oxide run` uses the detected GPU, so an RTX 5090 gets `sm_120a` and a Vera Rubin GPU gets `sm_107a`; `cargo oxide build` needs `--arch`. Every CuTe kernel needs `CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir`; the native backend has no CuTe lowering.
+The target check runs before any MLIR is built, and the error names the target. Within the validated set, tcgen05 operations need sm_100a, sm_103a, or sm_107a; SM107 `MXF8F6F4` block-scaled MMA needs sm_107a; and MXF4 register MMA needs sm_120a. `cargo oxide run` uses the detected GPU, so an RTX 5090 gets sm_120a and a Vera Rubin GPU gets sm_107a; `cargo oxide build` needs `--arch`. Every CuTe kernel needs `CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir`; the native backend has no CuTe lowering.
 
 ## Feature areas
 
@@ -139,7 +139,7 @@ What a CuTeDSL user relies on beyond the per-architecture atoms, and what the pr
 - Ahead-of-time compilation with no Python runtime: one Rust binary carries the cubin.
 - Layouts, swizzles, operand roles and pipeline states are Rust types, decoded by the compiler and checked at compile time.
 - A whole-module verifier runs before any MLIR is built: tensor provenance, pipeline lifecycle, operand roles, TMA encodability and swizzle alignment.
-- Three end-to-end models: Nemotron-3 NVFP4 ReLU² MoE (8-expert and 192-expert on `sm_100a` and `sm_107a`), Qwen3-TTS 1.7B, and Qwen3-8B on `sm_120a`, with reference comparisons. CuTeDSL 4.8 ships component kernels only.
+- Three end-to-end models: Nemotron-3 NVFP4 ReLU² MoE (8-expert and 192-expert on sm_100a and sm_107a), Qwen3-TTS 1.7B, and Qwen3-8B on sm_120a, with reference comparisons. CuTeDSL 4.8 ships component kernels only.
 
 ## What the compiler does not prove
 
@@ -152,6 +152,6 @@ The verifier checks what it can see in types and in the module. These stay with 
 
 ## Sources
 
-- CuTeDSL 4.8 at tag `v4.8.1` of the public CUTLASS repository: the `python/CuTeDSL/cutlass` package, the `examples/python/CuTeDSL` tree and the Python DSL documentation. CuTeDSL calls itself a public beta.
+- CuTeDSL 4.8 at tag v4.8.1 of the public CUTLASS repository: the `python/CuTeDSL/cutlass` package, the `examples/python/CuTeDSL` tree and the Python DSL documentation. CuTeDSL calls itself a public beta.
 - The target gate: `crates/cuda-oxide-mlir-export/src/profile.rs`. The pinned compiler: `cargo oxide toolchain install cutlass` installs CUTLASS 4.8.1 and checks its digest.
 - The figure is generated from the same row data as this table; regenerate both when the compiler surface changes.

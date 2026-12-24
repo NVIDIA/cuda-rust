@@ -1,109 +1,127 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 385" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
-    :root, svg {
-      --bg: #ffffff;
-      --bg-stroke: #e2e8f0;
-      --panel: #f8fafc;
-      --panel-stroke: #cbd5e1;
-      --box: #ffffff;
-      --box-stroke: #cbd5e1;
-      --fg: #0f172a;
-      --text: #334155;
-      --sub: #475569;
-      --muted: #64748b;
-      --green: #15803d;
-      --green-text: #14532d;
-      --green-sub: #166534;
-      --green-soft: #f0fdf4;
-      --green-border: #86efac;
-      --blue: #2563eb;
-      --blue-text: #1e3a8a;
-      --blue-soft: #eff6ff;
-      --blue-border: #93c5fd;
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
     }
     @media (prefers-color-scheme: dark) {
-      :root, svg {
-        --bg: #161b22;
-        --bg-stroke: #30363d;
-        --panel: #1e242c;
-        --panel-stroke: #3d444d;
-        --box: #13171d;
-        --box-stroke: #3d444d;
-        --fg: #f0f6fc;
-        --text: #c9d1d9;
-        --sub: #b1bac4;
-        --muted: #8b949e;
-        --green: #3fb950;
-        --green-text: #7ee787;
-        --green-sub: #56d364;
-        --green-soft: #12261e;
-        --green-border: #2ea043;
-        --blue: #58a6ff;
-        --blue-text: #a5d6ff;
-        --blue-soft: #132238;
-        --blue-border: #388bfd;
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
       }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes stageLocal {
+      0%, 28%  { fill: var(--blue-bg); stroke: var(--blue-border); stroke-width: 1.8px; }
+      34%, 100%{ fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
+    }
+    @keyframes syncLink {
+      0%, 26%, 56%, 100% { fill: var(--surface); stroke: var(--border-strong); }
+      30%, 52%           { fill: var(--violet-soft); stroke: var(--violet-border); }
+    }
+    @keyframes mapPeer {
+      0%, 50%, 100% { fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
+      56%, 92%      { fill: var(--emerald-bg); stroke: var(--emerald-border); stroke-width: 1.8px; }
+    }
+    @keyframes dsmemR { 0%,46%{transform:translate(0px,0px);opacity:0} 50%{opacity:1} 84%{transform:translate(240px,0px);opacity:1} 90%,100%{transform:translate(240px,0px);opacity:0} }
+    @keyframes dsmemL { 0%,46%{transform:translate(0px,0px);opacity:0} 50%{opacity:1} 84%{transform:translate(-240px,0px);opacity:1} 90%,100%{transform:translate(-240px,0px);opacity:0} }
+    @keyframes clcHop { 0%,10%{transform:translate(0px,0px);opacity:0} 20%{opacity:1} 80%{transform:translate(42px,0px);opacity:1} 92%,100%{transform:translate(42px,0px);opacity:0} }
+    .sl  { animation: stageLocal 4.4s infinite; }
+    .sy  { animation: syncLink 4.4s infinite; }
+    .mp  { animation: mapPeer 4.4s infinite; }
+    .dr  { animation: dsmemR 4.4s infinite ease-in-out; }
+    .dl  { animation: dsmemL 4.4s infinite ease-in-out; }
+    .ch  { animation: clcHop 2.2s infinite ease-in-out; }
+    .sl, .mp { fill: var(--well); stroke: var(--border); stroke-width: 1.2px; }
+    .sy { fill: var(--violet-soft); stroke: var(--violet-border); }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
     }
   </style>
   <defs>
     <marker id="arrow-g8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--green)"/>
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--emerald-border)"/>
     </marker>
-    <marker id="arrow-b8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--blue)"/>
+    <marker id="arrow-a8" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--amber-border)"/>
     </marker>
   </defs>
 
-  <rect width="1080" height="385" rx="14" style="fill: var(--bg); stroke: var(--bg-stroke)" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1078" height="383" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <text x="40" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">2-CTA Cluster DSMEM Exchange &amp; Hardware Work-Stealing</text>
-  <text x="40" y="62" font-size="13" style="fill: var(--muted)">Lean 4 proves partner CTA rank bounds (<tspan font-family="'Roboto Mono', monospace">rank ^ 1 &lt; 2</tspan>), cluster sync ordering, and 16-byte CLC responses.</text>
+  <text x="36" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">2-CTA Cluster DSMEM Exchange &amp; Hardware Work-Stealing</text>
+  <text x="36" y="62" font-size="13" style="fill: var(--fg-muted)">Lean 4 proves partner CTA rank bounds (<tspan font-family="'JetBrains Mono', monospace">rank ^ 1 &lt; 2</tspan>), cluster sync ordering, and 16-byte CLC responses.</text>
 
   <!-- CTA 0 -->
   <g transform="translate(36, 86)">
-    <rect width="340" height="178" rx="10" style="fill: var(--panel); stroke: var(--panel-stroke)" stroke-width="1.5"/>
+    <rect width="340" height="178" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
     <text x="170" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Block 0 (CTA Rank 0)</text>
-    <text x="170" y="48" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11.5" style="fill: var(--blue)">peer = 0 ^ 1 = 1 (in bounds &lt; 2)</text>
+    <text x="170" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">peer = 0 ^ 1 = 1 (in bounds &lt; 2)</text>
 
-    <rect x="22" y="64" width="296" height="44" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="170" y="91" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11.5" style="fill: var(--fg)">Stage LOCAL_TILE[tid]</text>
+    <rect x="22" y="64" width="296" height="44" rx="6" class="sl"/>
+    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">1. Stage LOCAL_TILE[tid]</text>
 
-    <rect x="22" y="118" width="296" height="44" rx="6" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
-    <text x="170" y="145" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--blue-text)">map_shared_rank(LOCAL_TILE, 1)</text>
+    <rect x="22" y="118" width="296" height="44" rx="6" class="mp"/>
+    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">2. map_shared_rank(LOCAL_TILE, 1)</text>
   </g>
 
   <!-- Center Cluster Sync + DSMEM Link -->
   <g transform="translate(396, 86)">
-    <rect width="288" height="178" rx="10" style="fill: var(--green-soft); stroke: var(--green)" stroke-width="1.8" stroke-dasharray="6 4"/>
-    <text x="144" y="34" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--green-text)">2-CTA CLUSTER LINK</text>
-    <text x="144" y="58" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11.5" style="fill: var(--green)">cluster::cluster_sync()</text>
+    <rect width="288" height="178" rx="12" stroke-width="2" stroke-dasharray="6 4" class="sy"/>
+    <text x="144" y="34" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--violet-text)">2-CTA CLUSTER LINK</text>
+    <text x="144" y="56" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--violet-text)">cluster::cluster_sync()</text>
 
-    <line x1="24"  y1="96"  x2="264" y2="96"  style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-g8)"/>
-    <line x1="264" y1="120" x2="24"  y2="120" style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-g8)"/>
+    <line x1="20"  y1="96"  x2="268" y2="96"  style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
+    <line x1="268" y1="124" x2="20"  y2="124" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g8)"/>
+    <circle cx="22"  cy="96"  r="4.8" style="fill: var(--emerald-border)" class="dr"/>
+    <circle cx="266" cy="124" r="4.8" style="fill: var(--emerald-border)" class="dl"/>
 
-    <text x="144" y="154" text-anchor="middle" font-size="11.5" style="fill: var(--green-sub)">Required before DSMEM read</text>
+    <text x="144" y="156" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">Verified DSMEM exchange</text>
   </g>
 
   <!-- CTA 1 -->
   <g transform="translate(704, 86)">
-    <rect width="340" height="178" rx="10" style="fill: var(--panel); stroke: var(--panel-stroke)" stroke-width="1.5"/>
+    <rect width="340" height="178" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
     <text x="170" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--fg)">Block 1 (CTA Rank 1)</text>
-    <text x="170" y="48" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11.5" style="fill: var(--blue)">peer = 1 ^ 1 = 0 (in bounds &lt; 2)</text>
+    <text x="170" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--blue-text)">peer = 1 ^ 1 = 0 (in bounds &lt; 2)</text>
 
-    <rect x="22" y="64" width="296" height="44" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="170" y="91" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11.5" style="fill: var(--fg)">Stage LOCAL_TILE[tid]</text>
+    <rect x="22" y="64" width="296" height="44" rx="6" class="sl"/>
+    <text x="170" y="91" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" style="fill: var(--fg)">1. Stage LOCAL_TILE[tid]</text>
 
-    <rect x="22" y="118" width="296" height="44" rx="6" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
-    <text x="170" y="145" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--blue-text)">map_shared_rank(LOCAL_TILE, 0)</text>
+    <rect x="22" y="118" width="296" height="44" rx="6" class="mp"/>
+    <text x="170" y="145" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">2. map_shared_rank(LOCAL_TILE, 0)</text>
   </g>
 
   <!-- Bottom CLC Work-Stealing Bar -->
   <g transform="translate(36, 282)">
-    <rect width="1008" height="76" rx="10" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.5"/>
-    <text x="28" y="31" font-size="13.5" font-weight="700" style="fill: var(--blue-text)">Hardware Work-Stealing (CLC):</text>
-    <text x="28" y="54" font-size="12" style="fill: var(--text)">16-byte response (<tspan font-family="'Roboto Mono', monospace">SharedArray&lt;u64, 2, 16&gt;</tspan>) proved in bounds and awaited before reading.</text>
+    <rect width="1008" height="76" rx="12" style="fill: var(--surface); stroke: var(--amber-border)" stroke-width="2"/>
+    <text x="24" y="31" font-size="13.5" font-weight="700" style="fill: var(--amber-text)">Hardware Work-Stealing (CLC)</text>
+    <text x="24" y="54" font-size="12" style="fill: var(--fg-body)">16-byte response (<tspan font-family="'JetBrains Mono', monospace">SharedArray&lt;u64, 2, 16&gt;</tspan>) proved in bounds and awaited before reading.</text>
 
-    <rect x="692" y="18" width="294" height="40" rx="6" style="fill: var(--box); stroke: var(--green-border)"/>
-    <text x="839" y="43" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" font-weight="600" style="fill: var(--green-text)">expect_tx(16) -&gt; try_cancel -&gt; wait</text>
+    <line x1="636" y1="38" x2="684" y2="38" style="stroke: var(--amber-border)" stroke-width="2" marker-end="url(#arrow-a8)"/>
+    <circle cx="638" cy="38" r="4.2" style="fill: var(--amber-border)" class="ch"/>
+
+    <rect x="690" y="18" width="296" height="40" rx="8" style="fill: var(--well); stroke: var(--emerald-border)" stroke-width="1.6"/>
+    <text x="838" y="43" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">expect_tx(16) -&gt; try_cancel -&gt; wait</text>
   </g>
 </svg>

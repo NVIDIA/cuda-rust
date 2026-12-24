@@ -1,102 +1,161 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 350" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 370" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
   <style>
-    :root, svg {
-      --bg: #ffffff;
-      --bg-stroke: #e2e8f0;
-      --panel: #f8fafc;
-      --panel-stroke: #cbd5e1;
-      --box: #ffffff;
-      --box-stroke: #cbd5e1;
-      --fg: #0f172a;
-      --text: #334155;
-      --sub: #475569;
-      --muted: #64748b;
-      --green: #15803d;
-      --green-text: #14532d;
-      --green-soft: #f0fdf4;
-      --green-border: #86efac;
-      --blue-text: #1e3a8a;
-      --blue-soft: #eff6ff;
-      --blue-border: #93c5fd;
-      --purple-text: #581c87;
-      --purple-soft: #faf5ff;
-      --purple-border: #d8b4fe;
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
     }
     @media (prefers-color-scheme: dark) {
-      :root, svg {
-        --bg: #161b22;
-        --bg-stroke: #30363d;
-        --panel: #1e242c;
-        --panel-stroke: #3d444d;
-        --box: #13171d;
-        --box-stroke: #3d444d;
-        --fg: #f0f6fc;
-        --text: #c9d1d9;
-        --sub: #b1bac4;
-        --muted: #8b949e;
-        --green: #3fb950;
-        --green-text: #7ee787;
-        --green-soft: #12261e;
-        --green-border: #2ea043;
-        --blue-text: #a5d6ff;
-        --blue-soft: #132238;
-        --blue-border: #388bfd;
-        --purple-text: #d2a8ff;
-        --purple-soft: #221633;
-        --purple-border: #8957e5;
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
       }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --amber-bg: #291d0e; --amber-soft: #18202c; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+    }
+    /* High-contrast neutral -> active Blue sweep across S0..S6 */
+    @keyframes ringSweep {
+      0%, 22%  { fill: var(--blue-bg); stroke: var(--blue-border); stroke-width: 2.2px; }
+      28%, 100%{ fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+    }
+    /* High-contrast TMEM Ping-Pong: Stage 0 writes (Amber) while Stage 1 stays neutral, then swaps! */
+    @keyframes pingStage0 {
+      0%, 46%  { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 2.2px; }
+      50%, 96% { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+      100%     { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 2.2px; }
+    }
+    @keyframes pingStage1 {
+      0%, 46%  { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+      50%, 96% { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 2.2px; }
+      100%     { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+    }
+    /* High-contrast Epilogue Warp Unload wave across W0..W3 */
+    @keyframes unloadWave {
+      0%, 100% { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+      20%, 55% { fill: var(--emerald-bg); stroke: var(--emerald-border); stroke-width: 2.2px; }
+    }
+    .rs0 { animation: ringSweep 3.5s infinite 0.0s; }
+    .rs1 { animation: ringSweep 3.5s infinite 0.5s; }
+    .rs2 { animation: ringSweep 3.5s infinite 1.0s; }
+    .rs3 { animation: ringSweep 3.5s infinite 1.5s; }
+    .rs4 { animation: ringSweep 3.5s infinite 2.0s; }
+    .rs5 { animation: ringSweep 3.5s infinite 2.5s; }
+    .rs6 { animation: ringSweep 3.5s infinite 3.0s; }
+    .pa  { animation: pingStage0 3.2s infinite; }
+    .pb  { animation: pingStage1 3.2s infinite; }
+    @keyframes solHop { 0%{transform:translate(0px,0px);opacity:0} 18%{opacity:1} 82%{transform:translate(24px,0px);opacity:1} 96%,100%{transform:translate(24px,0px);opacity:0} }
+    .sh1 { animation: solHop 1.6s infinite ease-in-out 0.0s; }
+    .sh2 { animation: solHop 1.6s infinite ease-in-out 0.8s; }
+    .lw0 { animation: unloadWave 2.4s infinite 0.00s; }
+    .lw1 { animation: unloadWave 2.4s infinite 0.25s; }
+    .lw2 { animation: unloadWave 2.4s infinite 0.50s; }
+    .lw3 { animation: unloadWave 2.4s infinite 0.75s; }
+    .rs0, .rs1, .rs2, .rs3, .rs4, .rs5, .rs6 { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+    .pa { fill: var(--amber-bg); stroke: var(--amber-border); stroke-width: 2.0px; }
+    .pb { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+    .lw0, .lw1, .lw2, .lw3 { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.4px; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
     }
   </style>
   <defs>
     <marker id="arrow-sol" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
-      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--green)"/>
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--emerald-border)"/>
+    </marker>
+    <marker id="arrow-bsol" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--blue-border)"/>
     </marker>
   </defs>
 
-  <rect width="1080" height="350" rx="14" style="fill: var(--bg); stroke: var(--bg-stroke)" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1078" height="368" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <text x="40" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">Verified 2-CTA Blackwell GEMM Pipeline (safe_gemm_sol_final)</text>
-  <text x="40" y="62" font-size="13" style="fill: var(--muted)">6 warps per CTA x 2 CTAs: Lean 4 proves all 224 KiB SMEM, 11 mbarriers, DSMEM, CLC, and 512-column TMEM.</text>
+  <text x="36" y="40" font-size="18" font-weight="700" style="fill: var(--fg)">Verified 2-CTA Blackwell GEMM Pipeline (safe_gemm_sol_final)</text>
+  <text x="36" y="62" font-size="13" style="fill: var(--fg-muted)">6 warps per CTA x 2 CTAs: Lean 4 proves all 224 KiB SMEM, mbarriers, DSMEM, CLC, and 512-column TMEM.</text>
 
-  <!-- Warp 4 Producer -->
-  <g transform="translate(36, 88)">
-    <rect width="312" height="196" rx="10" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.5"/>
-    <text x="156" y="28" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--blue-text)">Warp 4: TMA Ring + CLC Steal</text>
-    <rect x="16" y="44" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="28" y="67" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--fg)">SMEM_BUF (7 stages, 224 KiB)</text>
-    <text x="28" y="88" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--muted)">TMA_BAR[0..7] &lt;-&gt; MMA_BAR[0..7]</text>
-    <rect x="16" y="116" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="28" y="139" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--fg)">CLC_RESPONSE[16] + TILE_INFO[16]</text>
-    <text x="28" y="160" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--green)">Proved: no_oob_idx + no_data_race</text>
+  <!-- Warp 4 Producer (Clean neutral surface card so blue ring sweep pops!) -->
+  <g transform="translate(36, 86)">
+    <rect width="312" height="216" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="20" y="26" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--blue-text)">Warp 4 · Producer + CLC</text>
+    <text x="20" y="48" font-size="14.5" font-weight="700" style="fill: var(--fg)">7-Stage TMA Ring (224 KiB)</text>
+
+    <g transform="translate(20, 62)" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700">
+      <rect x="0"   y="0" width="35" height="26" rx="4" class="rs0"/><text x="17.5" y="17" text-anchor="middle" style="fill: var(--fg)">S0</text>
+      <rect x="40"  y="0" width="35" height="26" rx="4" class="rs1"/><text x="57.5" y="17" text-anchor="middle" style="fill: var(--fg)">S1</text>
+      <rect x="80"  y="0" width="35" height="26" rx="4" class="rs2"/><text x="97.5" y="17" text-anchor="middle" style="fill: var(--fg)">S2</text>
+      <rect x="120" y="0" width="35" height="26" rx="4" class="rs3"/><text x="137.5" y="17" text-anchor="middle" style="fill: var(--fg)">S3</text>
+      <rect x="160" y="0" width="35" height="26" rx="4" class="rs4"/><text x="177.5" y="17" text-anchor="middle" style="fill: var(--fg)">S4</text>
+      <rect x="200" y="0" width="35" height="26" rx="4" class="rs5"/><text x="217.5" y="17" text-anchor="middle" style="fill: var(--fg)">S5</text>
+      <rect x="240" y="0" width="35" height="26" rx="4" class="rs6"/><text x="257.5" y="17" text-anchor="middle" style="fill: var(--fg)">S6</text>
+    </g>
+
+    <rect x="20" y="102" width="272" height="54" rx="8" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="30" y="124" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-body)">CLC_RESPONSE[16] + TILE_INFO[16]</text>
+    <text x="30" y="144" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">TMA_BAR[0..7] &lt;-&gt; MMA_BAR[0..7]</text>
+
+    <text x="20" y="186" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">Proved: no_oob_idx + no_data_race</text>
   </g>
 
-  <line x1="348" y1="186" x2="380" y2="186" style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-sol)"/>
+  <line x1="350" y1="194" x2="380" y2="194" style="stroke: var(--blue-border)" stroke-width="2.2" marker-end="url(#arrow-bsol)"/>
+  <circle cx="352" cy="194" r="4.5" style="fill: var(--blue-border)" class="sh1"/>
 
-  <!-- Warp 5 MMA -->
-  <g transform="translate(384, 88)">
-    <rect width="312" height="196" rx="10" style="fill: var(--panel); stroke: var(--panel-stroke)" stroke-width="1.5"/>
-    <text x="156" y="28" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--fg)">Warp 5: 2-CTA tcgen05.mma</text>
-    <rect x="16" y="44" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="156" y="67" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--fg)">TMEM_0 (0..256) | TMEM_1 (256..512)</text>
-    <text x="156" y="88" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--muted)">cta_group::2 ping-pong stages</text>
-    <rect x="16" y="116" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--box-stroke)"/>
-    <text x="156" y="139" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--fg)">ACCUM_FULL0/1 &lt;-&gt; ACCUM_EMPTY0/1</text>
-    <text x="156" y="160" text-anchor="middle" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--green)">Proved: tmem_lifecycle + 512 cols</text>
+  <!-- Warp 5 MMA (Clean neutral surface card so Stage 0 <-> Stage 1 ping-pong pops!) -->
+  <g transform="translate(384, 86)">
+    <rect width="312" height="216" rx="12" style="fill: var(--surface); stroke: var(--amber-border)" stroke-width="2"/>
+    <text x="20" y="26" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--amber-text)">Warp 5 · 2-CTA Tensor Core</text>
+    <text x="20" y="48" font-size="14.5" font-weight="700" style="fill: var(--fg)">512-Col TMEM Ping-Pong</text>
+
+    <g transform="translate(20, 62)" font-family="'JetBrains Mono', monospace">
+      <rect x="0" y="0" width="130" height="44" rx="6" class="pa"/>
+      <text x="65" y="19" text-anchor="middle" font-size="10.5" font-weight="700" style="fill: var(--fg)">Stage 0</text>
+      <text x="65" y="35" text-anchor="middle" font-size="10" style="fill: var(--fg-muted)">[0..256]</text>
+
+      <rect x="142" y="0" width="130" height="44" rx="6" class="pb"/>
+      <text x="207" y="19" text-anchor="middle" font-size="10.5" font-weight="700" style="fill: var(--fg)">Stage 1</text>
+      <text x="207" y="35" text-anchor="middle" font-size="10" style="fill: var(--fg-muted)">[256..512]</text>
+    </g>
+
+    <rect x="20" y="116" width="272" height="44" rx="8" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="156" y="143" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.3" style="fill: var(--fg-body)">ACCUM_FULL0/1 &lt;-&gt; ACCUM_EMPTY0/1</text>
+
+    <text x="20" y="186" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">Proved: tmem_lifecycle (cta_group::2)</text>
   </g>
 
-  <line x1="696" y1="186" x2="728" y2="186" style="stroke: var(--green)" stroke-width="2" marker-end="url(#arrow-sol)"/>
+  <line x1="698" y1="194" x2="728" y2="194" style="stroke: var(--emerald-border)" stroke-width="2.2" marker-end="url(#arrow-sol)"/>
+  <circle cx="700" cy="194" r="4.5" style="fill: var(--emerald-border)" class="sh2"/>
 
-  <!-- Warps 0..3 Epilogue -->
-  <g transform="translate(732, 88)">
-    <rect width="312" height="196" rx="10" style="fill: var(--green-soft); stroke: var(--green)" stroke-width="1.8"/>
-    <text x="156" y="28" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--green-text)">Warps 0..3: TMA S2G Epilogue</text>
-    <rect x="16" y="44" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--green-border)"/>
-    <text x="28" y="67" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--fg)">tcgen05.ld -&gt; SMEM_EPI -&gt; TMA S2G</text>
-    <text x="28" y="88" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--muted)">map_shared_rank(0) DSMEM arrive</text>
-    <rect x="16" y="116" width="280" height="62" rx="6" style="fill: var(--box); stroke: var(--green-border)"/>
-    <text x="28" y="139" font-family="'Roboto Mono', monospace" font-size="11" style="fill: var(--green-text)">2.120 PFLOP/s on NVIDIA B200</text>
-    <text x="28" y="160" font-family="'Roboto Mono', monospace" font-size="10.5" style="fill: var(--green)">36 checks elided | 0 B spills | 0 unsafe</text>
+  <!-- Warps 0..3 Epilogue (Clean neutral surface card so W0..W3 emerald unload wave pops!) -->
+  <g transform="translate(732, 86)">
+    <rect width="312" height="216" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+    <text x="20" y="26" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--emerald-text)">Warps 0..3 · TMA S2G Epilogue</text>
+    <text x="20" y="48" font-size="14.5" font-weight="700" style="fill: var(--fg)">Parallel TMEM Unload</text>
+
+    <g transform="translate(20, 62)" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700">
+      <rect x="0"   y="0" width="63" height="42" rx="6" class="lw0"/><text x="31.5"  y="18" text-anchor="middle" style="fill: var(--fg)">W0</text><text x="31.5"  y="34" text-anchor="middle" style="fill: var(--fg-muted)">0..32</text>
+      <rect x="69"  y="0" width="63" height="42" rx="6" class="lw1"/><text x="100.5" y="18" text-anchor="middle" style="fill: var(--fg)">W1</text><text x="100.5" y="34" text-anchor="middle" style="fill: var(--fg-muted)">32..64</text>
+      <rect x="138" y="0" width="63" height="42" rx="6" class="lw2"/><text x="169.5" y="18" text-anchor="middle" style="fill: var(--fg)">W2</text><text x="169.5" y="34" text-anchor="middle" style="fill: var(--fg-muted)">64..96</text>
+      <rect x="207" y="0" width="65" height="42" rx="6" class="lw3"/><text x="239.5" y="18" text-anchor="middle" style="fill: var(--fg)">W3</text><text x="239.5" y="34" text-anchor="middle" style="fill: var(--fg-muted)">96..128</text>
+    </g>
+
+    <rect x="20" y="116" width="272" height="44" rx="8" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="156" y="143" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">2.120 PFLOP/s on NVIDIA B200</text>
+
+    <text x="20" y="186" font-family="'JetBrains Mono', monospace" font-size="10.8" font-weight="600" style="fill: var(--emerald-text)">95 checks erased · 0 B spills · 0 unsafe</text>
   </g>
 
-  <text x="540" y="318" text-anchor="middle" font-size="12.5" style="fill: var(--sub)">Matches 100%+ of the unsafe --unchecked-indexing baseline across 4096^3, 8192^3, and 16384^3.</text>
+  <text x="540" y="336" text-anchor="middle" font-size="12.5" style="fill: var(--fg-muted)">Matches 100%+ of the unsafe --unchecked-indexing baseline across 4096^3, 8192^3, and 16384^3.</text>
 </svg>

@@ -1,145 +1,131 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 720" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+      --red-bg: #fee2e2; --red-soft: #fef2f2; --red-border: #dc2626; --red-text: #991b1b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --red-bg: #301419; --red-soft: #24151b; --red-border: #f87171; --red-text: #fecaca;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --red-bg: #301419; --red-soft: #24151b; --red-border: #f87171; --red-text: #fecaca;
+    }
+    @keyframes stepHop1 { 0%,10%{transform:translateX(0);opacity:0} 18%{opacity:1} 36%{transform:translateX(26px);opacity:1} 44%,100%{transform:translateX(26px);opacity:0} }
+    @keyframes stepHop2 { 0%,46%{transform:translateX(0);opacity:0} 54%{opacity:1} 72%{transform:translateX(26px);opacity:1} 80%,100%{transform:translateX(26px);opacity:0} }
+    .sh1 { animation: stepHop1 4.2s infinite ease-in-out; }
+    .sh2 { animation: stepHop2 4.2s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
   <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/>
-    </pattern>
-    <linearGradient id="titleAccent" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#79c0ff"/>
-      <stop offset="50%" stop-color="#d2a8ff"/>
-      <stop offset="100%" stop-color="#e8912d"/>
-    </linearGradient>
+    <marker id="arr-ct" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--fg-muted)"/>
+    </marker>
   </defs>
 
-  <rect width="1260" height="720" fill="#0d1117"/>
-  <rect width="1260" height="720" fill="url(#grid)" opacity="0.5"/>
+  <rect x="1" y="1" width="1078" height="388" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- Title -->
-  <text x="630" y="44" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">Device Code Collector</text>
-  <line x1="390" y1="58" x2="870" y2="58" stroke="url(#titleAccent)" stroke-width="2" opacity="0.8"/>
-  <text x="630" y="84" text-anchor="middle" font-size="16" fill="#b1bac4">How the compiler discovers which functions to compile for the GPU</text>
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">Device Code Collector: Automatic Reachability &amp; Crate Filtering</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">Plain Rust helpers called from a #[kernel] are discovered automatically; std and alloc calls fail closed.</text>
 
-  <!-- ==================== STEP 1: Entry point scan (blue) ==================== -->
-  <g transform="translate(40, 118)">
-    <rect width="360" height="200" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="360" height="200" rx="12" fill="none" stroke="#79c0ff" stroke-width="2"/>
+  <!-- Step 1: Entry Point Scan -->
+  <g transform="translate(32, 82)">
+    <rect width="312" height="190" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="156" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--blue-text)">1. Scan Entry Points</text>
+    <text x="156" y="48" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Inspect post-mono CGUs</text>
 
-    <rect x="2" y="2" width="356" height="44" rx="10" fill="#1c2128"/>
-    <text x="180" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#79c0ff">1. Find entry points</text>
+    <rect x="20" y="64" width="272" height="46" rx="7" style="fill: var(--blue-soft); stroke: var(--blue-border)"/>
+    <text x="156" y="84" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--blue-text)">cuda_oxide_kernel_*</text>
+    <text x="156" y="101" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">from #[kernel]</text>
 
-    <text x="24" y="76" font-size="14" fill="#c9d1d9">Scan CGUs for</text>
-    <text x="24" y="96" font-family="'RobotoMono', monospace" font-size="13" fill="#79c0ff">cuda_oxide_kernel_*</text>
-    <text x="24" y="118" font-size="13" fill="#b1bac4">prefix (from #[kernel])</text>
-
-    <rect x="24" y="140" width="312" height="34" rx="6" fill="rgba(121, 192, 255, 0.12)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="180" y="162" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">cuda_oxide_kernel_vecadd</text>
+    <rect x="20" y="120" width="272" height="46" rx="7" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <text x="156" y="140" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--fg-body)">cuda_oxide_device_*</text>
+    <text x="156" y="157" text-anchor="middle" font-size="10.5" style="fill: var(--fg-muted)">from #[device] / #[tile_export]</text>
   </g>
 
-  <!-- Arrow 1→2 -->
-  <line x1="408" y1="218" x2="448" y2="218" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="446,212 458,218 446,224" fill="#c9d1d9" opacity="0.7"/>
+  <line x1="346" y1="177" x2="378" y2="177" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-ct)"/>
+  <circle cx="348" cy="177" r="4.5" style="fill: var(--blue-border)" class="sh1"/>
 
-  <!-- ==================== STEP 2: Call graph traversal (purple) ==================== -->
-  <g transform="translate(460, 118)">
-    <rect width="360" height="200" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="360" height="200" rx="12" fill="none" stroke="#d2a8ff" stroke-width="2"/>
+  <!-- Step 2: BFS Call Graph -->
+  <g transform="translate(382, 82)">
+    <rect width="316" height="190" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <text x="158" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--violet-text)">2. Walk MIR Call Graph</text>
+    <text x="158" y="48" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">BFS across local &amp; .rmeta MIR</text>
 
-    <rect x="2" y="2" width="356" height="44" rx="10" fill="#1c2128"/>
-    <text x="180" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#d2a8ff">2. Walk call graph</text>
+    <rect x="94" y="62" width="128" height="30" rx="6" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.5"/>
+    <text x="158" y="81" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="700" style="fill: var(--violet-text)">vecadd()</text>
 
-    <!-- Call tree: root -->
-    <rect x="110" y="64" width="140" height="30" rx="6" fill="rgba(210, 168, 255, 0.15)" stroke="#d2a8ff" stroke-width="1.5"/>
-    <text x="180" y="84" text-anchor="middle" font-size="12" font-weight="700" fill="#d2a8ff">vecadd</text>
+    <path d="M 128 92 L 128 106 L 78 106 L 78 118" fill="none" style="stroke: var(--violet-border)" stroke-width="1.5"/>
+    <path d="M 188 92 L 188 106 L 238 106 L 238 118" fill="none" style="stroke: var(--violet-border)" stroke-width="1.5"/>
 
-    <!-- Elbow connectors (90-degree bends) -->
-    <path d="M 140,94 L 140,106 L 81,106 L 81,118" fill="none" stroke="#d2a8ff" stroke-width="1.5" opacity="0.6"/>
-    <path d="M 220,94 L 220,106 L 279,106 L 279,118" fill="none" stroke="#d2a8ff" stroke-width="1.5" opacity="0.6"/>
+    <rect x="18" y="118" width="120" height="30" rx="6" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="78" y="137" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--violet-text)">clamp()</text>
 
-    <!-- Children -->
-    <rect x="16" y="118" width="130" height="28" rx="6" fill="rgba(210, 168, 255, 0.12)" stroke="#d2a8ff" stroke-width="1"/>
-    <text x="81" y="137" text-anchor="middle" font-size="11" font-weight="700" fill="#d2a8ff">clamp()</text>
+    <rect x="166" y="118" width="132" height="30" rx="6" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="232" y="137" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.8" font-weight="600" style="fill: var(--violet-text)">thread::index_1d</text>
 
-    <rect x="214" y="118" width="130" height="28" rx="6" fill="rgba(210, 168, 255, 0.12)" stroke="#d2a8ff" stroke-width="1"/>
-    <text x="279" y="137" text-anchor="middle" font-size="11" font-weight="700" fill="#d2a8ff">thread::index_1d</text>
-
-    <!-- Deeper callee -->
-    <line x1="279" y1="146" x2="279" y2="166" stroke="#d2a8ff" stroke-width="1.5" opacity="0.4"/>
-    <rect x="214" y="166" width="130" height="24" rx="6" fill="rgba(210, 168, 255, 0.08)" stroke="#d2a8ff" stroke-width="1" stroke-dasharray="3,2"/>
-    <text x="279" y="183" text-anchor="middle" font-size="10" font-weight="600" fill="#b1bac4">cuda_device intrinsic</text>
+    <text x="158" y="172" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">Plain helpers auto-discovered</text>
   </g>
 
-  <!-- Arrow 2→3 -->
-  <line x1="828" y1="218" x2="868" y2="218" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="866,212 878,218 866,224" fill="#c9d1d9" opacity="0.7"/>
+  <line x1="700" y1="177" x2="732" y2="177" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-ct)"/>
+  <circle cx="702" cy="177" r="4.5" style="fill: var(--violet-border)" class="sh2"/>
 
-  <!-- ==================== STEP 3: Crate filter (amber) ==================== -->
-  <g transform="translate(880, 118)">
-    <rect width="340" height="200" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="340" height="200" rx="12" fill="none" stroke="#e8912d" stroke-width="2"/>
+  <!-- Step 3: Crate Filter -->
+  <g transform="translate(736, 82)">
+    <rect width="312" height="190" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+    <text x="156" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--emerald-text)">3. Filter &amp; Validate Crates</text>
+    <text x="156" y="48" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">no_std device enforcement</text>
 
-    <rect x="2" y="2" width="336" height="44" rx="10" fill="#1c2128"/>
-    <text x="170" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">3. Filter by crate</text>
+    <rect x="18" y="64" width="134" height="32" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)"/>
+    <text x="85" y="84" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">local / rlib OK</text>
 
-    <!-- Allowed -->
-    <rect x="16" y="60" width="150" height="30" rx="6" fill="rgba(121, 192, 255, 0.12)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="91" y="80" text-anchor="middle" font-size="12" font-weight="600" fill="#79c0ff">local crate &#x2714;</text>
+    <rect x="18" y="102" width="134" height="32" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)"/>
+    <text x="85" y="122" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">cuda_device OK</text>
 
-    <rect x="16" y="98" width="150" height="30" rx="6" fill="rgba(121, 192, 255, 0.12)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="91" y="118" text-anchor="middle" font-size="12" font-weight="600" fill="#79c0ff">cuda_device &#x2714;</text>
+    <rect x="18" y="140" width="134" height="32" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)"/>
+    <text x="85" y="160" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">core OK</text>
 
-    <rect x="16" y="136" width="150" height="30" rx="6" fill="rgba(121, 192, 255, 0.12)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="91" y="156" text-anchor="middle" font-size="12" font-weight="600" fill="#79c0ff">core &#x2714;</text>
+    <rect x="162" y="64" width="132" height="50" rx="6" style="fill: var(--red-bg); stroke: var(--red-border)"/>
+    <text x="228" y="86" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--red-text)">std / alloc X</text>
+    <text x="228" y="104" text-anchor="middle" font-size="10" style="fill: var(--red-text)">compile error</text>
 
-    <!-- Forbidden -->
-    <rect x="180" y="60" width="144" height="30" rx="6" fill="rgba(249, 117, 131, 0.12)" stroke="#f97583" stroke-width="1"/>
-    <text x="252" y="80" text-anchor="middle" font-size="12" font-weight="600" fill="#f97583">std &#x2718;</text>
-
-    <rect x="180" y="98" width="144" height="30" rx="6" fill="rgba(249, 117, 131, 0.12)" stroke="#f97583" stroke-width="1"/>
-    <text x="252" y="118" text-anchor="middle" font-size="12" font-weight="600" fill="#f97583">alloc &#x2718;</text>
-
-    <rect x="180" y="136" width="144" height="30" rx="6" fill="rgba(249, 117, 131, 0.12)" stroke="#f97583" stroke-width="1"/>
-    <text x="252" y="156" text-anchor="middle" font-size="12" font-weight="600" fill="#f97583">compile error</text>
+    <rect x="162" y="122" width="132" height="50" rx="6" style="fill: var(--amber-soft); stroke: var(--amber-border)"/>
+    <text x="228" y="144" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--amber-text)">PTX Emitted</text>
+    <text x="228" y="162" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">.entry + .func</text>
   </g>
 
-  <!-- ==================== BOTTOM: Output ==================== -->
-  <g transform="translate(40, 360)">
-    <rect width="1180" height="320" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="320" rx="12" fill="none" stroke="#30363d" stroke-width="2"/>
+  <!-- Bottom Output Strip -->
+  <g transform="translate(32, 292)">
+    <rect width="1016" height="72" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="1.8"/>
+    <rect x="20" y="14" width="474" height="44" rx="8" style="fill: var(--amber-soft); stroke: var(--amber-border)"/>
+    <text x="257" y="41" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--amber-text)">#[kernel] -&gt; .visible .entry vecadd(...) (host-callable)</text>
 
-    <rect x="2" y="2" width="1176" height="44" rx="10" fill="#1c2128"/>
-    <text x="590" y="32" text-anchor="middle" font-size="15" font-weight="700" fill="#c9d1d9">Output: PTX module</text>
-
-    <!-- .entry (amber — kernel entry points) -->
-    <g transform="translate(60, 70)">
-      <rect width="500" height="100" rx="10" fill="rgba(232, 145, 45, 0.08)" stroke="#e8912d" stroke-width="1.5"/>
-      <rect x="1" y="8" width="3" height="84" rx="1.5" fill="#e8912d" opacity="0.8"/>
-      <text x="256" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#e8912d">.entry (kernel entry points)</text>
-      <text x="256" y="56" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">.entry vecadd(.param .u64 a_ptr, ...)</text>
-      <text x="256" y="82" text-anchor="middle" font-size="12" fill="#b1bac4">Callable from host via cuda_launch!</text>
-    </g>
-
-    <!-- .func (purple — device helpers) -->
-    <g transform="translate(620, 70)">
-      <rect width="500" height="100" rx="10" fill="rgba(210, 168, 255, 0.08)" stroke="#d2a8ff" stroke-width="1.5"/>
-      <rect x="1" y="8" width="3" height="84" rx="1.5" fill="#d2a8ff" opacity="0.8"/>
-      <text x="256" y="28" text-anchor="middle" font-size="15" font-weight="700" fill="#d2a8ff">.func (device helpers)</text>
-      <text x="256" y="56" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">.func clamp(.param .f32 x, ...)</text>
-      <text x="256" y="82" text-anchor="middle" font-size="12" fill="#b1bac4">Auto-discovered or #[device] &#x2014; typically inlined</text>
-    </g>
-
-    <!-- Auto-discovery note -->
-    <g transform="translate(60, 196)">
-      <rect width="1060" height="90" rx="10" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
-      <text x="530" y="30" text-anchor="middle" font-size="14" font-weight="600" fill="#c9d1d9">Auto-discovery vs explicit #[device]</text>
-      <text x="530" y="56" text-anchor="middle" font-size="13" fill="#b1bac4">Functions called from a kernel in the same crate are compiled for the GPU automatically &#x2014; no annotation needed.</text>
-      <text x="530" y="78" text-anchor="middle" font-size="13" fill="#b1bac4">#[device] is only required for standalone device libraries, cross-crate helpers, or device FFI.</text>
-    </g>
+    <rect x="522" y="14" width="474" height="44" rx="8" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="759" y="41" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--violet-text)">helper / #[device] -&gt; .func clamp(...) (device-callable)</text>
   </g>
 </svg>

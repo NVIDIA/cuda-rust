@@ -4,7 +4,7 @@ Calling `.sync()` or `.await` after every individual kernel launch round-trips t
 
 ---
 
-## `.and_then`: Dependent Stages on One Stream
+## .and_then: Dependent Stages on One Stream
 
 `a.and_then(|out| b(out))` runs `a` and `b` back-to-back on the **same** assigned CUDA stream, so CUDA's stream FIFO order guarantees `b` sees `a`'s writes with zero host round-trips in between:
 
@@ -28,7 +28,7 @@ When an intermediate closure needs the raw `CudaStream` directly (for example to
 
 ---
 
-## `zip!`, `.arc()`, and `unzip!`
+## zip!, .arc(), and unzip!
 
 - **`zip!(op_a, op_b)` / `zip!(a, b, c)`**: Sequences two or three independent setup steps on the same stream and returns their outputs as a flat tuple `(A, B)` or `(A, B, C)` without nested closures:
   ```rust
@@ -45,7 +45,7 @@ When an intermediate closure needs the raw `CudaStream` directly (for example to
 
 ---
 
-## Putting It Together: Typed `#[cuda_module]` Pipeline
+## Putting It Together: Typed #[cuda_module] Pipeline
 
 ```{figure} images/combinator-dataflow.svg
 :align: center
@@ -110,12 +110,12 @@ let pipeline = zip!(h2d(batch_data), zeros(DIM * DIM), zeros(DIM))
 
 ## Combinator Reference
 
-| Combinator / Helper         | Purpose                                                  |
-|:----------------------------|:---------------------------------------------------------|
-| `.and_then(f)` / `.apply(f)`| Run `self`, then `f(output)` on the same stream          |
-| `.and_then_with_context(f)` | Like `and_then`, also passing `&ExecutionContext`        |
-| `zip!(a, b)` / `zip!(a, b, c)` | Bundle 2 or 3 operations on one stream into a tuple   |
-| `.arc()`                    | Wrap output in `Arc<T>` for sharing across tasks         |
-| `unzip!(pair_op)`           | Split a pair-producing op into two memoized branches     |
-| `value(x)`                  | Lift a host value into a no-op `DeviceOperation`         |
-| `with_context(f)`           | Build an operation using the assigned `ExecutionContext` |
+| Combinator / Helper            | Purpose                                                  |
+|:-------------------------------|:---------------------------------------------------------|
+| `.and_then(f)` / `.apply(f)`   | Run `self`, then `f(output)` on the same stream          |
+| `.and_then_with_context(f)`    | Like `and_then`, also passing `&ExecutionContext`        |
+| `zip!(a, b)` / `zip!(a, b, c)` | Bundle 2 or 3 operations on one stream into a tuple      |
+| `.arc()`                       | Wrap output in `Arc<T>` for sharing across tasks         |
+| `unzip!(pair_op)`              | Split a pair-producing op into two memoized branches     |
+| `value(x)`                     | Lift a host value into a no-op `DeviceOperation`         |
+| `with_context(f)`              | Build an operation using the assigned `ExecutionContext` |

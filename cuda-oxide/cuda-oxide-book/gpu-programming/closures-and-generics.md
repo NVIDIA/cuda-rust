@@ -29,18 +29,18 @@ pub fn add_const<const DELTA: u32>(mut out: DisjointSlice<u32>) {
 
 Specialize at the host launch call site with standard turbofish syntax (`module.scale::<f32>(...)`, `module.add_const::<4>(...)`):
 
-| Rust Instantiation          | Emitted PTX Entry Name |
-|:----------------------------|:-----------------------|
-| `vecadd` (non-generic)      | `vecadd`               |
-| `scale::<f32>`              | `scale_TID_<hex32>`    |
-| `add_const::<4>`            | `add_const_TID_<hex32>`|
-| `map::<f32, _>` (closure)   | `map_TID_<hex32>`      |
+| Rust Instantiation        | Emitted PTX Entry Name  |
+|:--------------------------|:------------------------|
+| `vecadd` (non-generic)    | `vecadd`                |
+| `scale::<f32>`            | `scale_TID_<hex32>`     |
+| `add_const::<4>`          | `add_const_TID_<hex32>` |
+| `map::<f32, _>` (closure) | `map_TID_<hex32>`       |
 
-`<hex32>` is `rustc`'s 128-bit `FnDef` type-id hash (with borrow lifetimes erased so lifetimes never duplicate PTX). Both host and device compute the same hash from the pinned toolchain, so treat PTX specialization names as build-coupled rather than a stable external symbol ABI.
+`<hex32>` is rustc's 128-bit `FnDef` type-id hash (with borrow lifetimes erased so lifetimes never duplicate PTX). Both host and device compute the same hash from the pinned toolchain, so treat PTX specialization names as build-coupled rather than a stable external symbol ABI.
 
 ---
 
-## 2. Compile-Time Kernel Policies (`cuda_device::config`)
+## 2. Compile-Time Kernel Policies (cuda_device::config)
 
 When tuning a kernel across block sizes, tile shapes, and loop-unroll factors, group those constants on a zero-sized policy trait instead of passing runtime branches:
 

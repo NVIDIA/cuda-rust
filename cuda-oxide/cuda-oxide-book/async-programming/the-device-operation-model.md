@@ -1,4 +1,4 @@
-# The `DeviceOperation` Model
+# The DeviceOperation Model
 
 Synchronous `#[cuda_module]` methods take an explicit `&CudaStream` and enqueue work immediately. Asynchronous methods (`{kernel}_async` and `{kernel}_async_owned`) drop the stream parameter and return a lazy **`DeviceOperation`**, decoupling *what* GPU work to run from *which stream* executes it.
 
@@ -15,7 +15,7 @@ Synchronous `#[cuda_module]` methods take an explicit `&CudaStream` and enqueue 
 
 In CUDA C++, every kernel call and `cudaMemcpyAsync` requires choosing a `cudaStream_t` at the call site, baking your concurrency layout into every helper function.
 
-`cuda-async` works like Rust's `Iterator` or `Future`: a `DeviceOperation` is an inert description of GPU work that does nothing until you run it. You can compose multi-stage chains with `and_then` and `zip!`, return them from functions, and pick the execution mode at the top level:
+cuda-async works like Rust's `Iterator` or `Future`: a `DeviceOperation` is an inert description of GPU work that does nothing until you run it. You can compose multi-stage chains with `and_then` and `zip!`, return them from functions, and pick the execution mode at the top level:
 
 ```rust
 use cuda_async::device_context::init_device_contexts;
@@ -35,7 +35,7 @@ op.await?;
 
 ---
 
-## The `DeviceOperation` Trait and `ExecutionContext`
+## The DeviceOperation Trait and ExecutionContext
 
 ```rust
 pub trait DeviceOperation: Send + Sized + IntoFuture {
@@ -49,14 +49,14 @@ When scheduled, the policy passes an `ExecutionContext` carrying the assigned `d
 
 ---
 
-## Four Ways to Run a `DeviceOperation`
+## Four Ways to Run a DeviceOperation
 
-| Method                      | Stream Selection       | Host Behavior                                     |
-|:----------------------------|:-----------------------|:--------------------------------------------------|
-| `op.sync()?`                | Scheduling policy      | Blocks the calling OS thread until stream finishes|
-| `op.await?`                 | Scheduling policy      | Yields the Tokio task; zero host threads blocked  |
-| `op.sync_on(&stream)?`      | Caller-supplied stream | Runs on `stream` and blocks until complete        |
-| `unsafe { op.async_on(&stream)? }` | Caller-supplied stream | Enqueues on `stream` and returns immediately |
+| Method                             | Stream Selection       | Host Behavior                                      |
+|:-----------------------------------|:-----------------------|:---------------------------------------------------|
+| `op.sync()?`                       | Scheduling policy      | Blocks the calling OS thread until stream finishes |
+| `op.await?`                        | Scheduling policy      | Yields the Tokio task; zero host threads blocked   |
+| `op.sync_on(&stream)?`             | Caller-supplied stream | Runs on `stream` and blocks until complete         |
+| `unsafe { op.async_on(&stream)? }` | Caller-supplied stream | Enqueues on `stream` and returns immediately       |
 
 ---
 
@@ -90,7 +90,7 @@ When scheduled, the policy passes an `ExecutionContext` carrying the assigned `d
 
 ---
 
-## How `.await` Wakes Without Busy-Waiting (`cuLaunchHostFunc`)
+## How .await Wakes Without Busy-Waiting (cuLaunchHostFunc)
 
 Converting a `DeviceOperation` into a `DeviceFuture` (`IntoFuture`) runs a three-state machine with zero polling spin loops:
 

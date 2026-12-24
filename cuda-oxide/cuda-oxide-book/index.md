@@ -26,7 +26,7 @@ If you need a refresher, see [The Rust Programming Language](https://doc.rust-la
 
 ## Project Status
 
-`cuda-oxide` (`v0.5.0`) is an early-stage alpha under active development: **expect rough edges, missing features, and API changes** between releases. Give it a spin on real workloads and let us know what works and what breaks.
+cuda-oxide (v0.5.0) is an early-stage alpha under active development: **expect rough edges, missing features, and API changes** between releases. Give it a spin on real workloads and let us know what works and what breaks.
 
 ---
 

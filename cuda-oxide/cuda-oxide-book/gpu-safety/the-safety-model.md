@@ -1,24 +1,24 @@
 # Safe Kernels Using Rust's Type System
 
-On a CPU, `rustc` prevents data races through single-thread ownership: one mutable reference, zero aliases. On a GPU, thousands of threads execute the same kernel function at once against the same output buffer, so single-thread borrow checking alone is not enough.
+On a CPU, rustc prevents data races through single-thread ownership: one mutable reference, zero aliases. On a GPU, thousands of threads execute the same kernel function at once against the same output buffer, so single-thread borrow checking alone is not enough.
 
-`cuda-oxide` closes that gap in **three layers**, so most kernels need zero `unsafe`:
+cuda-oxide closes that gap in **three layers**, so most kernels need zero `unsafe`:
 
-| Layer       | Mechanism                                          | What It Covers                                               | `unsafe` Needed? |
-|:------------|:---------------------------------------------------|:-------------------------------------------------------------|:-----------------|
-| **Layer 1** | Rust types (`DisjointSlice` + `ThreadIndex`)       | One-thread-per-slot and tiled global writes (`PreparedLaunch`)| No               |
-| **Layer 2** | `#[verify(...)]` (Lean 4 proof, preview)           | `SharedArray`, `&mut [T]`, barriers, TMA, clusters, `TMEM`   | No               |
-| **Layer 3** | Scoped `unsafe` + `// SAFETY:` contract            | Raw pointer casts, custom warp masks, unverified intrinsics  | Yes, scoped      |
+| Layer       | Mechanism                                    | What It Covers                                                 | `unsafe` Needed? |
+|:------------|:---------------------------------------------|:---------------------------------------------------------------|:-----------------|
+| **Layer 1** | Rust types (`DisjointSlice` + `ThreadIndex`) | One-thread-per-slot and tiled global writes (`PreparedLaunch`) | No               |
+| **Layer 2** | `#[verify(...)]` (Lean 4 proof, preview)     | `SharedArray`, `&mut [T]`, barriers, TMA, clusters, TMEM       | No               |
+| **Layer 3** | Scoped `unsafe` + `// SAFETY:` contract      | Raw pointer casts, custom warp masks, unverified intrinsics    | Yes, scoped      |
 
-- **Start in Layer 1** for elementwise, stencil, and view-based kernels (requires only `rustc`).
-- **Reach for Layer 2 (`#[verify]`, preview)** when threads cooperate through shared memory, plain `&mut [T]`, `mbarrier` rings, 2-CTA clusters, or Blackwell `tcgen05` / `TMEM`; see [Provably Safe Kernels (preview)](verified-kernels.md).
+- **Start in Layer 1** for elementwise, stencil, and view-based kernels (requires only rustc).
+- **Reach for Layer 2 (`#[verify]`, preview)** when threads cooperate through shared memory, plain `&mut [T]`, mbarrier rings, 2-CTA clusters, or Blackwell tcgen05 / TMEM; see [Provably Safe Kernels (preview)](verified-kernels.md).
 - **Drop to Layer 3 (`unsafe`)** only for operations outside both layers.
 
 ---
 
-## Layer 1: Safe by Construction (`DisjointSlice` + `ThreadIndex`)
+## Layer 1: Safe by Construction (DisjointSlice + ThreadIndex)
 
-### How `DisjointSlice` prevents cross-thread write races
+### How DisjointSlice prevents cross-thread write races
 
 Layer 1 pairs two types so distinct threads never obtain `&mut T` to the same element:
 
@@ -52,7 +52,7 @@ pub fn vecadd(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
 
 Why this is race-free end to end:
 
-1. **Unique coordinates**: `index_1d()` is unique when grid and block Y/Z dimensions are `1` (enforced on the host by a `domain = 1` `PreparedLaunch`; raw launches with active Y/Z fail closed on device and return `None`).
+1. **Unique coordinates**: `index_1d()` is unique when grid and block Y/Z dimensions are 1 (enforced on the host by a `domain = 1` `PreparedLaunch`; raw launches with active Y/Z fail closed on device and return `None`).
 2. **Bounds-checked**: Out-of-range threads get `None` from `get_mut()`.
 3. **Layout-branded**: `DisjointSlice<T, Index2D<128>>` rejects `ThreadIndex<'_, Index2D<256>>` at compile time.
 4. **Non-transferable**: `!Send + !Sync + !Copy + !Clone` keeps each witness private to the thread that minted it.
@@ -64,13 +64,13 @@ Raw 2D launch (active Y or Z)  ->  invalid witness             ->  None (safe fa
 
 ### Trusted index functions
 
-| Function                   | Formula                                 | Return Type                                    | Role                            |
-|:---------------------------|:----------------------------------------|:-----------------------------------------------|:--------------------------------|
-| `index_1d()`               | `blockIdx.x * blockDim.x + threadIdx.x` | `ThreadIndex<'kernel, Index1D>`                | 1D witness (`Y = Z = 1`)        |
-| `index_2d::<S>()`          | `row * S + col`                         | `Option<ThreadIndex<'kernel, Index2D<S>>>`     | Compile-time 2D stride witness  |
-| `index_2d_runtime(&slice)` | `row * width + col`                     | `Option<ThreadIndex<'kernel, Runtime2DIndex>>` | Host-bound runtime stride       |
-| `index_2d_row()`           | `blockIdx.y * blockDim.y + threadIdx.y` | `usize`                                        | Row coordinate for math         |
-| `index_2d_col()`           | `blockIdx.x * blockDim.x + threadIdx.x` | `usize`                                        | Column coordinate for math      |
+| Function                   | Formula                                 | Return Type                                    | Role                           |
+|:---------------------------|:----------------------------------------|:-----------------------------------------------|:-------------------------------|
+| `index_1d()`               | `blockIdx.x * blockDim.x + threadIdx.x` | `ThreadIndex<'kernel, Index1D>`                | 1D witness (`Y = Z = 1`)       |
+| `index_2d::<S>()`          | `row * S + col`                         | `Option<ThreadIndex<'kernel, Index2D<S>>>`     | Compile-time 2D stride witness |
+| `index_2d_runtime(&slice)` | `row * width + col`                     | `Option<ThreadIndex<'kernel, Runtime2DIndex>>` | Host-bound runtime stride      |
+| `index_2d_row()`           | `blockIdx.y * blockDim.y + threadIdx.y` | `usize`                                        | Row coordinate for math        |
+| `index_2d_col()`           | `blockIdx.x * blockDim.x + threadIdx.x` | `usize`                                        | Column coordinate for math     |
 
 `index_2d_row()` and `index_2d_col()` return plain `usize` values for arithmetic; only the linearized constructors mint a `ThreadIndex`.
 
@@ -121,7 +121,7 @@ pub fn rejected(mut out: DisjointSlice<u32, Index2D<128>>) {
 }
 ```
 
-- **Runtime stride (`Runtime2DIndex` and `RowWidth`)**: When matrix width `n` is only known at launch, two threads must never disagree on the stride (thread `(1, 0)` at stride `5` and thread `(0, 5)` at stride `100` both resolve flat slot `5`). Bind the width once on the host so every thread reads the same value from the slice itself:
+- **Runtime stride (`Runtime2DIndex` and `RowWidth`)**: When matrix width `n` is only known at launch, two threads must never disagree on the stride (thread `(1, 0)` at stride 5 and thread `(0, 5)` at stride 100 both resolve flat slot 5). Bind the width once on the host so every thread reads the same value from the slice itself:
 
 ```rust
 // Host: bind row width `n` into `c` once at launch
@@ -145,7 +145,7 @@ For hoisting *input* slice bounds checks on `a[...]` and `b[...]` out of inner l
 
 ---
 
-## Layer 2: Cooperative & Async Kernels (`#[verify]`, preview)
+## Layer 2: Cooperative & Async Kernels (#[verify], preview)
 
 Layer 1 handles independent per-thread writes, while cooperative GPU kernels share `static mut SharedArray` tiles, stage DMA transfers with `Barrier`, or pass plain `&mut [T]` buffers.
 
@@ -166,24 +166,24 @@ What `#[verify(...)]` unlocks in safe Rust (zero `unsafe`, zero runtime check ov
 
 - **Shared-memory tiling & reductions**: Proves `SharedArray` bounds (`no_oob_idx`), cross-thread race freedom (`no_data_race`), and non-divergent `sync_threads()` (`uniform_barriers`).
 - **Plain `&mut [T]` parameters**: Unverified `&mut [T]` kernel parameters are rejected at compile time; `#[verify(no_oob_idx(c), disjoint_writes(c))]` proves cross-thread exclusivity and unlocks `&mut [T]`.
-- **Async TMA, warp rings, 2-CTA clusters, and Blackwell `TMEM`**: Proves `mbarrier` token ordering, `SharedArray<Barrier, N>` ring back-pressure, 2-CTA `cluster_sync()` + `map_shared_rank` rank bounds, `CLC` responses, and `tcgen05` + `TMEM` lifecycles (`tmem_lifecycle`).
+- **Async TMA, warp rings, 2-CTA clusters, and Blackwell TMEM**: Proves mbarrier token ordering, `SharedArray<Barrier, N>` ring back-pressure, 2-CTA `cluster_sync()` + `map_shared_rank` rank bounds, CLC responses, and tcgen05 + TMEM lifecycles (`tmem_lifecycle`).
 
-See [Provably Safe Kernels (preview)](verified-kernels.md) for the full guide and ten runnable examples from `safe_vecadd` to `2.120 PFLOP/s` Blackwell GEMM.
+See [Provably Safe Kernels (preview)](verified-kernels.md) for the full guide and ten runnable examples from `safe_vecadd` to 2.120 PFLOP/s Blackwell GEMM.
 
 ---
 
-## Layer 3: Scoped `unsafe` (When You Need an Escape Hatch)
+## Layer 3: Scoped unsafe (When You Need an Escape Hatch)
 
 When you write a kernel *without* `#[verify]` (or use a low-level feature outside `#[verify]`'s scope), `unsafe` blocks stay small, explicit, and local:
 
-| Pattern                         | Why It Needs `unsafe` (Without `#[verify]`)          | Safe Alternative / Contract                              |
-|:--------------------------------|:-----------------------------------------------------|:---------------------------------------------------------|
-| Unverified `SharedArray<T, N>`  | `rustc` cannot check 256 threads on `static mut`     | Add `#[verify(no_oob_idx, no_data_race, uniform_barriers)]` |
-| `DynamicSharedArray<T>`         | Size comes from runtime `shared_mem_bytes`           | Match `LaunchConfig` byte size and synchronize phases    |
-| Custom-mask warp shuffles       | Hardware requires lanes in `mask` to be converged    | Prefer full-warp helpers (`u32::MAX`); document masks    |
-| Atomics from raw pointers       | `DeviceAtomicU32::from_ptr` trusts pointer validity  | Ensure pointer is live, aligned, and non-aliasing        |
-| Non-uniform global slot writes  | Leader-only `out.get_unchecked_mut(warp_idx)`        | Document uniqueness or prove with `#[verify]`            |
-| Unverified Hopper/Blackwell ops | Manual proxy fences, `wgmma`, or raw global stores   | Follow PTX ISA ordering or verify TMA/CLC/`tcgen05` in Layer 2 |
+| Pattern                         | Why It Needs `unsafe` (Without `#[verify]`)         | Safe Alternative / Contract                                  |
+|:--------------------------------|:----------------------------------------------------|:-------------------------------------------------------------|
+| Unverified `SharedArray<T, N>`  | rustc cannot check 256 threads on `static mut`      | Add `#[verify(no_oob_idx, no_data_race, uniform_barriers)]`  |
+| `DynamicSharedArray<T>`         | Size comes from runtime `shared_mem_bytes`          | Match `LaunchConfig` byte size and synchronize phases        |
+| Custom-mask warp shuffles       | Hardware requires lanes in `mask` to be converged   | Prefer full-warp helpers (`u32::MAX`); document masks        |
+| Atomics from raw pointers       | `DeviceAtomicU32::from_ptr` trusts pointer validity | Ensure pointer is live, aligned, and non-aliasing            |
+| Non-uniform global slot writes  | Leader-only `out.get_unchecked_mut(warp_idx)`       | Document uniqueness or prove with `#[verify]`                |
+| Unverified Hopper/Blackwell ops | Manual proxy fences, wgmma, or raw global stores    | Follow PTX ISA ordering or verify TMA/CLC/tcgen05 in Layer 2 |
 
 ### Atomics from raw pointers
 
@@ -197,7 +197,7 @@ let atom = unsafe { DeviceAtomicU32::from_ptr(ptr) };
 atom.fetch_add(1, AtomicOrdering::Relaxed);
 ```
 
-### Writing a good `// SAFETY:` comment
+### Writing a good // SAFETY: comment
 
 Every `unsafe` block should state **why the invariant holds**, not repeat what the code does:
 
@@ -214,14 +214,14 @@ if warp::lane_id() == 0 {
 
 ## Summary: What Is Enforced vs. Manual Today
 
-| Safety Property                                        | Status in `cuda-oxide`                                         |
-|:-------------------------------------------------------|:---------------------------------------------------------------|
-| Ownership, lifetimes, and host non-aliasing            | Enforced (`rustc` borrow checker)                              |
-| 1D / 2D disjoint global writes (`DisjointSlice`)       | Enforced (`ThreadIndex` + `PreparedLaunch` / `RowWidth`)       |
-| Plain `&mut [T]` kernel parameters                     | Enforced: rejected unless proved by `#[verify(disjoint_writes)]`|
-| `SharedArray` bounds, phase races, and `sync_threads`  | Enforced when annotated with `#[verify(...)]`                  |
-| Async TMA, `mbarrier` rings, 2-CTA DSMEM, `CLC`, `TMEM`| Enforced when annotated with `#[verify(...)]`                  |
-| Optimizer barrier safety (`convergent`)                | Enforced automatically on barriers, fences, and shuffles       |
-| Arbitrary partial warp-shuffle `mask` convergence      | Manual `unsafe` obligation                                     |
-| Raw pointer arithmetic and `DynamicSharedArray` bounds | Manual `unsafe` obligation                                     |
-| Floating-point rounding and value-level math formulas  | Outside safety scope (test against a reference oracle)         |
+| Safety Property                                         | Status in cuda-oxide                                             |
+|:--------------------------------------------------------|:-----------------------------------------------------------------|
+| Ownership, lifetimes, and host non-aliasing             | Enforced (rustc borrow checker)                                  |
+| 1D / 2D disjoint global writes (`DisjointSlice`)        | Enforced (`ThreadIndex` + `PreparedLaunch` / `RowWidth`)         |
+| Plain `&mut [T]` kernel parameters                      | Enforced: rejected unless proved by `#[verify(disjoint_writes)]` |
+| `SharedArray` bounds, phase races, and `sync_threads`   | Enforced when annotated with `#[verify(...)]`                    |
+| Async TMA, `mbarrier` rings, 2-CTA DSMEM, `CLC`, `TMEM` | Enforced when annotated with `#[verify(...)]`                    |
+| Optimizer barrier safety (`convergent`)                 | Enforced automatically on barriers, fences, and shuffles         |
+| Arbitrary partial warp-shuffle `mask` convergence       | Manual `unsafe` obligation                                       |
+| Raw pointer arithmetic and `DynamicSharedArray` bounds  | Manual `unsafe` obligation                                       |
+| Floating-point rounding and value-level math formulas   | Outside safety scope (test against a reference oracle)           |

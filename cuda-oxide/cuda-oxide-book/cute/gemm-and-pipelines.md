@@ -6,7 +6,7 @@ The Blackwell kernels in this preview combine multi-stage TMA pipelines, swizzle
 
 ## 1. Block-Scaled MXFP4 GEMM in cute-rs (SM120a)
 
-In `blockscale_gemm_cute`, one producer warp (warp 8) fills a 3-stage TMA ring buffer in shared memory while eight compute warps (warps `0..7`) load swizzled FP4 fragments and `Float8E8M0FNU` scales into `Mxf4TiledMma`:
+In `blockscale_gemm_cute`, one producer warp (warp 8) fills a 3-stage TMA ring buffer in shared memory while eight compute warps (warps 0..7) load swizzled FP4 fragments and `Float8E8M0FNU` scales into `Mxf4TiledMma`:
 
 ```{figure} images/blockscale-gemm-pipeline.svg
 :align: center
@@ -46,9 +46,9 @@ consumer = consumer.advance();
 
 ## 2. Two-CTA GEMM and TMEM Epilogues on SM100a
 
-On datacenter Blackwell (`sm_100a`), two CTAs cooperate on a `256×352` output tile (`256×192` + `256×160` N-partitions sharing the A collector) and accumulate into Tensor Memory (TMEM).
+On datacenter Blackwell (sm_100a), two CTAs cooperate on a 256×352 output tile (256×192 + 256×160 N-partitions sharing the A collector) and accumulate into Tensor Memory (TMEM).
 
-`fp16_gemm_256x352_cute` expresses its cluster TMA, 5-stage `PipelineTmaUmma`, accumulator `PipelineUmmaAsync`, paired `Sm100TiledMma`, collective `Sm100Tmem::<512>`, and `Sm100TmemEpilogue` slices directly through **cute-rs** (`dialect-cute`):
+`fp16_gemm_256x352_cute` expresses its cluster TMA, 5-stage `PipelineTmaUmma`, accumulator `PipelineUmmaAsync`, paired `Sm100TiledMma`, collective `Sm100Tmem::<512>`, and `Sm100TmemEpilogue` slices directly through **cute-rs** (dialect-cute):
 
 ```{figure} images/sm100-two-cta-gemm.svg
 :align: center
@@ -84,12 +84,12 @@ if warp_id == 0 {
 
 ---
 
-## 3. Vera Rubin (`sm_107a`): `K = 64` MXFP8, B-Collector Reuse, and PDL
+## 3. Vera Rubin (sm_107a): K = 64 MXFP8, B-Collector Reuse, and PDL
 
-Vera Rubin (`sm_107a`) keeps the same `tcgen05` and `TMEM` programming model as SM100, and adds two hardware upgrades that `cute-rs` exposes directly in types:
+Vera Rubin (sm_107a) keeps the same tcgen05 and TMEM programming model as SM100, and adds two hardware upgrades that cute-rs exposes directly in types:
 
-1. **Deeper `K = 64` `MXFP8` Tensor Cores (`SM107BlockScaledMmaMXF8F6F4Op`):** Every 32 `Float8E4M3FN` values share one power-of-two `UE8M0` scale byte (`Sm1xxBlockScaleKMajor<32>`). One `K = 128` TMA stage holds a single 512-byte scale atom and feeds two `K = 64` MMA instructions (`sub_k = 0` and `1`).
-2. **Hardware B-collector reuse (`CollectorFill` + `CollectorLastUse`):** When a CTA computes a tall `256x128` output tile from two `128x128` `A` halves (`a0`, `a1`) and one shared `128x128` `B` tile, the first MMA stashes `B` inside the Tensor Core's B-collector so the second MMA reuses `B` without touching shared memory again:
+1. **Deeper `K = 64` `MXFP8` Tensor Cores (`SM107BlockScaledMmaMXF8F6F4Op`):** Every 32 `Float8E4M3FN` values share one power-of-two `UE8M0` scale byte (`Sm1xxBlockScaleKMajor<32>`). One `K = 128` TMA stage holds a single 512-byte scale atom and feeds two `K = 64` MMA instructions (`sub_k = 0` and 1).
+2. **Hardware B-collector reuse (`CollectorFill` + `CollectorLastUse`):** When a CTA computes a tall 256x128 output tile from two 128x128 `A` halves (`a0`, `a1`) and one shared 128x128 `B` tile, the first MMA stashes `B` inside the Tensor Core's B-collector so the second MMA reuses `B` without touching shared memory again:
 
 ```rust
 type ATileSmem = ComposedLayout<Swizzle<3, 4, 3>, 0, RowMajor<128, 128>>;
@@ -105,19 +105,19 @@ mma_keep.gemm(tmem,       &a0_tile, &b_tile, sfa0_col, sfb_col, 0, accumulate); 
 mma_reuse.gemm(tmem + 128, &a1_tile, &b_tile, sfa1_col, sfb_col, 0, accumulate); // reuses B
 ```
 
-Both Rubin GEMM examples (`sm107_bf16_gemm_cute` and `sm107_mxfp8_gemm_cute`) also show **Programmatic Dependent Launch (`PDL`)** via `cute_rs::arch::{griddepcontrol_wait, griddepcontrol_launch_dependents}`, which lets the next kernel in a chain start prefetching weights while the previous kernel finishes writing its last output tiles.
+Both Rubin GEMM examples (`sm107_bf16_gemm_cute` and `sm107_mxfp8_gemm_cute`) also show **Programmatic Dependent Launch (PDL)** via `cute_rs::arch::{griddepcontrol_wait, griddepcontrol_launch_dependents}`, which lets the next kernel in a chain start prefetching weights while the previous kernel finishes writing its last output tiles.
 
 ---
 
 ## Where to Go Next
 
-| Workload                           | Location                                                                     | Highlights                                                                  |
-|:-----------------------------------|:-----------------------------------------------------------------------------|:----------------------------------------------------------------------------|
-| **Elementwise / SwiGLU / RMSNorm** | `cuda-oxide/cute-rs-preview/examples/{elementwise,swiglu,rmsnorm}_cute`      | 1D tiling, register transforms, warp reductions, and ragged tails.          |
-| **FFN & RoPE KV-Cache Attention**  | `cuda-oxide/cute-rs-preview/examples/{ffn,rope_cache}_cute`                  | BF16 tensor-core projections, typed weight roles, and 128-wide GQA.         |
-| **MXFP4 GEMV & Block-Scaled GEMM** | `cuda-oxide/cute-rs-preview/examples/{nvfp4_gemv,blockscale_gemm}_cute`      | Packed FP4 + `UE8M0` scales, 3-stage TMA pipelines, and `*_ctm` twins.      |
-| **SM100a 2-CTA GEMM & Attention**  | `cuda-oxide/cute-rs-preview/examples/{fp16_gemm_256x352,sm100_*}_cute`       | Two-CTA cluster TMA, TMEM ping-pong, FMHA/MLA, and fused QKV + FP8 KV.      |
-| **Vera Rubin (`sm_107a`) GEMMs**   | `cuda-oxide/cute-rs-preview/examples/sm107_{bf16,mxfp8}_gemm_cute`           | 2-CTA BF16 (`2.67 PFLOP/s`) and `K=64` MXFP8 + B-collector (`5.17 PFLOP/s`).|
-| **Nemotron-3 NVFP4 ReLU² MoE**     | `cuda-oxide/cute-rs-preview/models/nemotron3_moe_cute`                       | Block-scaled NVFP4 (`mxf4nvf4`) grouped MoE on B200 (`sm_100a`) & Rubin.    |
-| **Qwen3-8B (BF16 & NVFP4)**        | `cuda-oxide/cute-rs-preview/models/qwen3_8b_cute`                            | 36-layer `Qwen/Qwen3-8B` in BF16 and NVFP4 (`SF_VEC = 16`) on RTX 5090.     |
-| **End-to-End Qwen3-TTS Model**     | `cuda-oxide/cute-rs-preview/models/qwen_decoder_cute`                        | Complete Talker + Predictor speech synthesis on SM120a (`visual.md`).       |
+| Workload                           | Location                                                                | Highlights                                                               |
+|:-----------------------------------|:------------------------------------------------------------------------|:-------------------------------------------------------------------------|
+| **Elementwise / SwiGLU / RMSNorm** | `cuda-oxide/cute-rs-preview/examples/{elementwise,swiglu,rmsnorm}_cute` | 1D tiling, register transforms, warp reductions, and ragged tails.       |
+| **FFN & RoPE KV-Cache Attention**  | `cuda-oxide/cute-rs-preview/examples/{ffn,rope_cache}_cute`             | BF16 tensor-core projections, typed weight roles, and 128-wide GQA.      |
+| **MXFP4 GEMV & Block-Scaled GEMM** | `cuda-oxide/cute-rs-preview/examples/{nvfp4_gemv,blockscale_gemm}_cute` | Packed FP4 + `UE8M0` scales, 3-stage TMA pipelines, and `*_ctm` twins.   |
+| **SM100a 2-CTA GEMM & Attention**  | `cuda-oxide/cute-rs-preview/examples/{fp16_gemm_256x352,sm100_*}_cute`  | Two-CTA cluster TMA, TMEM ping-pong, FMHA/MLA, and fused QKV + FP8 KV.   |
+| **Vera Rubin (`sm_107a`) GEMMs**   | `cuda-oxide/cute-rs-preview/examples/sm107_{bf16,mxfp8}_gemm_cute`      | 2-CTA BF16 (2.67 PFLOP/s) and `K=64` MXFP8 + B-collector (5.17 PFLOP/s). |
+| **Nemotron-3 NVFP4 ReLU² MoE**     | `cuda-oxide/cute-rs-preview/models/nemotron3_moe_cute`                  | Block-scaled NVFP4 (`mxf4nvf4`) grouped MoE on B200 (sm_100a) & Rubin.   |
+| **Qwen3-8B (BF16 & NVFP4)**        | `cuda-oxide/cute-rs-preview/models/qwen3_8b_cute`                       | 36-layer `Qwen/Qwen3-8B` in BF16 and NVFP4 (`SF_VEC = 16`) on RTX 5090.  |
+| **End-to-End Qwen3-TTS Model**     | `cuda-oxide/cute-rs-preview/models/qwen_decoder_cute`                   | Complete Talker + Predictor speech synthesis on SM120a (`visual.md`).    |

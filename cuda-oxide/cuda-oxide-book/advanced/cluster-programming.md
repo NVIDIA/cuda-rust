@@ -1,6 +1,6 @@
 # Cluster Programming
 
-Introduced on Hopper (`sm_90+`), a **Thread Block Cluster** is a group of up to 8 (or 16, architecture-dependent) thread blocks guaranteed to be co-scheduled simultaneously onto SMs within the same Graphics Processing Cluster (GPC). All blocks in a cluster share a unified **Distributed Shared Memory (DSMEM)** window, letting threads read and write a neighbor block's shared memory directly at on-chip SRAM latency without touching global HBM.
+Introduced on Hopper (sm_90+), a **Thread Block Cluster** is a group of up to 8 (or 16, architecture-dependent) thread blocks guaranteed to be co-scheduled simultaneously onto SMs within the same Graphics Processing Cluster (GPC). All blocks in a cluster share a unified **Distributed Shared Memory (DSMEM)** window, letting threads read and write a neighbor block's shared memory directly at on-chip SRAM latency without touching global HBM.
 
 ```{figure} images/cluster-dsmem-topology.svg
 :align: center
@@ -38,7 +38,7 @@ Grid dimensions along each axis must be an integer multiple of the declared clus
 
 ## 2. Distributed Shared Memory (DSMEM)
 
-Two APIs access a peer block's shared memory (`sm_90+`):
+Two APIs access a peer block's shared memory (sm_90+):
 
 - **`cluster::map_shared_rank` / `map_shared_rank_mut` (general, any type)**: Maps a local shared-memory pointer to the same offset in target CTA `rank`'s shared memory. Dereferencing or writing through the returned pointer emits `ld.shared::cluster` / `st.shared::cluster` directly.
 - **`cluster::dsmem_read_u32(local_ptr, rank)`**: Maps and reads a single `u32` in one call.
@@ -53,7 +53,7 @@ Cross-block DSMEM reads require **both** a local block sync and a cluster-wide s
 1. Write local SharedArray  ──►  2. thread::sync_threads()  ──►  3. cluster::cluster_sync()  ──►  4. Read peer DSMEM
 ```
 
-`sync_threads()` ensures all threads in your own block have finished writing; `cluster_sync()` ensures all peer blocks in the cluster have reached the handoff (and `mbarrier_arrive_cluster` signals remote `mbarrier`s asynchronously).
+`sync_threads()` ensures all threads in your own block have finished writing; `cluster_sync()` ensures all peer blocks in the cluster have reached the handoff (and `mbarrier_arrive_cluster` signals remote mbarriers asynchronously).
 
 *(For 2-CTA clusters annotated with [`#[verify]`](../gpu-safety/verified-kernels.md), Lean 4 proves peer rank bounds such as `my_rank ^ 1 < 2` and enforces `cluster_sync()` separation at compile time.)*
 
@@ -117,4 +117,4 @@ pub fn stencil_1d(input: &[f32], mut output: DisjointSlice<f32>, n: u32) {
 
 ## 4. TMA Multicast Across Clusters
 
-Clusters also enable **TMA multicast** (`cp_async_bulk_tensor_2d_g2s_multicast`), broadcasting a single global HBM tile read into the shared memory of every CTA selected in `cta_mask: u16` (`0b1111` for all 4 blocks). In 2-CTA Blackwell GEMM (`cta_group::2`), pairing TMA multicast with paired `tcgen05` (`_cg2`) halves global memory traffic for shared operand tiles; see [Tensor Memory Accelerator](tensor-memory-accelerator.md) and [Matrix Multiply Accelerators](matrix-multiply-accelerators.md).
+Clusters also enable **TMA multicast** (`cp_async_bulk_tensor_2d_g2s_multicast`), broadcasting a single global HBM tile read into the shared memory of every CTA selected in `cta_mask: u16` (`0b1111` for all 4 blocks). In 2-CTA Blackwell GEMM (`cta_group::2`), pairing TMA multicast with paired tcgen05 (`_cg2`) halves global memory traffic for shared operand tiles; see [Tensor Memory Accelerator](tensor-memory-accelerator.md) and [Matrix Multiply Accelerators](matrix-multiply-accelerators.md).

@@ -1,6 +1,6 @@
 # Warp-Level Programming
 
-All 32 threads (**lanes `0..31`**) in a hardware warp execute in lockstep and can exchange register values directly in ~1 cycle using **`cuda_device::warp`**, with zero shared-memory traffic and zero `sync_threads()` barriers.
+All 32 threads (**lanes 0..31**) in a hardware warp execute in lockstep and can exchange register values directly in ~1 cycle using **`cuda_device::warp`**, with zero shared-memory traffic and zero `sync_threads()` barriers.
 
 ---
 
@@ -15,18 +15,18 @@ let wid  = warp::warp_id(); // threadIdx.x / 32 (for 1D blocks; use thread_rank(
 
 ---
 
-## 2. Warp Shuffles (`shuffle_*`)
+## 2. Warp Shuffles (shuffle_*)
 
 Shuffles read a register straight from another lane in the same warp (available for `u32`, `_f32`, `_f64`, and `_u64`, plus explicit-mask `*_sync` forms):
 
-| Function                      | Source Lane       | Typical Use                     |
-|:------------------------------|:------------------|:--------------------------------|
-| `warp::shuffle(val, src)`     | `src`             | Broadcast one lane (e.g. `0`)   |
-| `warp::shuffle_xor(val, mask)`| `lane_id ^ mask`  | Butterfly all-reduce            |
-| `warp::shuffle_down(val, d)`  | `lane_id + d`     | Reduction into lane `0`         |
-| `warp::shuffle_up(val, d)`    | `lane_id - d`     | Inclusive prefix sum (scan)     |
+| Function                       | Source Lane      | Typical Use                 |
+|:-------------------------------|:-----------------|:----------------------------|
+| `warp::shuffle(val, src)`      | `src`            | Broadcast one lane (e.g. 0) |
+| `warp::shuffle_xor(val, mask)` | `lane_id ^ mask` | Butterfly all-reduce        |
+| `warp::shuffle_down(val, d)`   | `lane_id + d`    | Reduction into lane 0       |
+| `warp::shuffle_up(val, d)`     | `lane_id - d`    | Inclusive prefix sum (scan) |
 
-### Butterfly reduction (`5` steps, no shared memory)
+### Butterfly reduction (5 steps, no shared memory)
 
 ```{figure} images/warp-shuffle-reduction.svg
 :align: center
@@ -50,7 +50,7 @@ fn warp_sum(mut v: f32) -> f32 {
 
 (`cuda_device::warp::reduce_sum_f32(v)` provides this ready-made, alongside `_max_`, `_min_`, `_f64`, and `_partial(v, n)` for tail warps.)
 
-### Inclusive prefix scan (`shuffle_up`)
+### Inclusive prefix scan (shuffle_up)
 
 ```rust
 fn warp_inclusive_scan(mut val: f32) -> f32 {
@@ -68,22 +68,22 @@ fn warp_inclusive_scan(mut val: f32) -> f32 {
 
 ---
 
-## 3. Single-Instruction Hardware Reductions (`redux.sync`)
+## 3. Single-Instruction Hardware Reductions (redux.sync)
 
-On Ampere+ (`sm_80+`), integer warp reductions collapse all 5 shuffle+ALU steps into **one** hardware `redux.sync` instruction (**4.74x faster** on an A10G microbenchmark: `33.6 us` vs `159.4 us`):
+On Ampere+ (sm_80+), integer warp reductions collapse all 5 shuffle+ALU steps into **one** hardware `redux.sync` instruction (**4.74x faster** on an A10G microbenchmark: 33.6 us vs 159.4 us):
 
-| Function                                      | Operation (requires full converged 32-lane warp) |
-|:----------------------------------------------|:-------------------------------------------------|
-| `warp::redux_sync_add(u32::MAX, v)`           | Wrapping `u32` sum across all 32 lanes           |
-| `warp::redux_sync_min_{u32,i32}(m, v)`        | Signed or unsigned integer minimum               |
-| `warp::redux_sync_max_{u32,i32}(m, v)`        | Signed or unsigned integer maximum               |
-| `warp::redux_sync_{and,or,xor}(m, v)`         | Bitwise AND / OR / XOR                           |
+| Function                               | Operation (requires full converged 32-lane warp) |
+|:---------------------------------------|:-------------------------------------------------|
+| `warp::redux_sync_add(u32::MAX, v)`    | Wrapping `u32` sum across all 32 lanes           |
+| `warp::redux_sync_min_{u32,i32}(m, v)` | Signed or unsigned integer minimum               |
+| `warp::redux_sync_max_{u32,i32}(m, v)` | Signed or unsigned integer maximum               |
+| `warp::redux_sync_{and,or,xor}(m, v)`  | Bitwise AND / OR / XOR                           |
 
-(`cooperative_groups::warp_reduce` selects `redux.sync` automatically on `sm_80+` integer tiles.)
+(`cooperative_groups::warp_reduce` selects `redux.sync` automatically on sm_80+ integer tiles.)
 
-### Blackwell `f32` `redux.sync` (`sm_100a` / `sm_103a`)
+### Blackwell f32 redux.sync (sm_100a / sm_103a)
 
-Datacenter Blackwell (`sm_100a`, `sm_100f`, `sm_103a`, `sm_103f`; not available on `sm_120a`) adds `f32` min/max `redux.sync` with independent `.abs` and `.NaN` modifiers:
+Datacenter Blackwell (sm_100a, sm_100f, sm_103a, sm_103f; not available on sm_120a) adds `f32` min/max `redux.sync` with independent `.abs` and `.NaN` modifiers:
 
 | Function                                                | Behavior on `NaN` Inputs         |
 |:--------------------------------------------------------|:---------------------------------|
@@ -94,14 +94,14 @@ Datacenter Blackwell (`sm_100a`, `sm_100f`, `sm_103a`, `sm_103f`; not available 
 
 ---
 
-## 4. Warp Votes and Stream Compaction (`ballot`)
+## 4. Warp Votes and Stream Compaction (ballot)
 
-| Function             | Returns                                                   |
-|:---------------------|:----------------------------------------------------------|
-| `warp::all(pred)`    | `true` if every active lane has `pred == true`            |
-| `warp::any(pred)`    | `true` if any active lane has `pred == true`              |
-| `warp::ballot(pred)` | `u32` bitmask where bit `i` equals lane `i`'s `pred`      |
-| `warp::popc(pred)`   | Count of active lanes with `pred == true`                 |
+| Function             | Returns                                              |
+|:---------------------|:-----------------------------------------------------|
+| `warp::all(pred)`    | `true` if every active lane has `pred == true`       |
+| `warp::any(pred)`    | `true` if any active lane has `pred == true`         |
+| `warp::ballot(pred)` | `u32` bitmask where bit `i` equals lane `i`'s `pred` |
+| `warp::popc(pred)`   | Count of active lanes with `pred == true`            |
 
 Combining `ballot` with a low-bit mask computes per-lane compaction offsets in two instructions:
 
@@ -117,8 +117,8 @@ let warp_total = mask.count_ones();
 
 ## Warp Shuffles vs. Shared Memory
 
-| Operation                     | Use `warp::*`              | Use `SharedArray`                |
-|:------------------------------|:---------------------------|:---------------------------------|
-| Reduce / scan `<= 32` values  | Yes (~5 cycles, 0 barriers)| No                               |
-| Reduce 256 values (8 warps)   | Warp reduce -> 8-slot `SharedArray` -> 1 barrier -> final warp | Hybrid wins |
-| Cross-warp or random indexing | Not possible               | Yes                              |
+| Operation                     | Use `warp::*`                                                  | Use `SharedArray` |
+|:------------------------------|:---------------------------------------------------------------|:------------------|
+| Reduce / scan `<= 32` values  | Yes (~5 cycles, 0 barriers)                                    | No                |
+| Reduce 256 values (8 warps)   | Warp reduce -> 8-slot `SharedArray` -> 1 barrier -> final warp | Hybrid wins       |
+| Cross-warp or random indexing | Not possible                                                   | Yes               |

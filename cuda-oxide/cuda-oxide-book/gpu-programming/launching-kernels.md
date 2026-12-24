@@ -1,6 +1,6 @@
 # Launching Kernels
 
-`#[cuda_module]` is the standard way to load and launch GPU kernels in `cuda-oxide`: it embeds the compiled `.oxart` bundle into your host binary and generates typed Rust methods for every `#[kernel]` inside the module.
+`#[cuda_module]` is the standard way to load and launch GPU kernels in cuda-oxide: it embeds the compiled .oxart bundle into your host binary and generates typed Rust methods for every `#[kernel]` inside the module.
 
 ```{figure} images/launch-lifecycle.svg
 :align: center
@@ -11,7 +11,7 @@ Host launch flow: create a `CudaContext`, load the embedded module once, validat
 
 ---
 
-## 1. Safe Contracted Launches (`#[launch_contract]` + `PreparedLaunch`)
+## 1. Safe Contracted Launches (#[launch_contract] + PreparedLaunch)
 
 Adding `#[launch_contract(...)]` declares the grid/block rank, exact block shape, and optional buffer-length `requires` invariants that your kernel relies on:
 
@@ -73,12 +73,12 @@ unsafe {
 }
 ```
 
-| Kernel Parameter              | Host Argument             | Notes                                            |
-|:------------------------------|:--------------------------|:-------------------------------------------------|
-| `&[T]`                        | `&DeviceBuffer<T>`        | Splits into `(ptr, len)`                         |
-| `DisjointSlice<T>`            | `&mut DeviceBuffer<T>`    | Safe parallel output (`RowWidth` for runtime 2D) |
-| `&mut [T]`                    | `&mut DeviceBuffer<T>`    | Requires `#[verify(no_oob_idx, disjoint_writes)]`|
-| `T` (`Copy` scalar / struct)  | `T` by value              | Passed directly or as one `byval` slot           |
+| Kernel Parameter             | Host Argument          | Notes                                             |
+|:-----------------------------|:-----------------------|:--------------------------------------------------|
+| `&[T]`                       | `&DeviceBuffer<T>`     | Splits into `(ptr, len)`                          |
+| `DisjointSlice<T>`           | `&mut DeviceBuffer<T>` | Safe parallel output (`RowWidth` for runtime 2D)  |
+| `&mut [T]`                   | `&mut DeviceBuffer<T>` | Requires `#[verify(no_oob_idx, disjoint_writes)]` |
+| `T` (`Copy` scalar / struct) | `T` by value           | Passed directly or as one `byval` slot            |
 
 Remember that `Ok(())` from a launch means the kernel was **enqueued** on `stream`, not that it finished executing; synchronize the stream (or call `to_host_vec`) to observe runtime traps or results.
 
@@ -86,7 +86,7 @@ For tuning one generic kernel across multiple block sizes and unroll factors wit
 
 ---
 
-## 3. `LaunchConfig` Shapes
+## 3. LaunchConfig Shapes
 
 ```rust
 use cuda_core::LaunchConfig;
@@ -106,7 +106,7 @@ See {ref}`Choosing block size <execution-choosing-block-size>` for occupancy rul
 
 ---
 
-## 4. Typed Async Launches (`cuda-async`)
+## 4. Typed Async Launches (cuda-async)
 
 Enabling the `async` feature on `cuda-host` adds `{kernel}_async` (borrowing `&DeviceBuffer` / `&DeviceBox`) and `{kernel}_async_owned` (moving `DeviceBox` ownership for `'static` `tokio::spawn` tasks). Both return a lazy `DeviceOperation` with no stream argument:
 
@@ -133,14 +133,14 @@ See [Async GPU Programming](../async-programming/the-device-operation-model.md) 
 
 ## 5. Cluster and Cooperative Launches
 
-- **Thread Block Clusters (`#[cluster_launch(x, y, z)]`, `sm_90+`)**: Emits `.reqnctapercluster` in PTX and submits via `cuLaunchKernelEx` so blocks in a cluster can exchange data through Distributed Shared Memory (`cuda_device::cluster`).
-- **Grid-Wide Cooperative Sync (`#[cooperative_launch]`, `sm_70+`)**: Submits with `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` so every block is co-resident when calling `cuda_device::grid::sync()`. When paired with `#[launch_contract]`, `prepare_*` queries `cuOccupancyMaxActiveClusters` / SM residency and returns `CooperativeGridTooLarge` up front if the grid exceeds single-wave device capacity.
+- **Thread Block Clusters (`#[cluster_launch(x, y, z)]`, sm_90+)**: Emits `.reqnctapercluster` in PTX and submits via `cuLaunchKernelEx` so blocks in a cluster can exchange data through Distributed Shared Memory (`cuda_device::cluster`).
+- **Grid-Wide Cooperative Sync (`#[cooperative_launch]`, sm_70+)**: Submits with `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` so every block is co-resident when calling `cuda_device::grid::sync()`. When paired with `#[launch_contract]`, `prepare_*` queries `cuOccupancyMaxActiveClusters` / SM residency and returns `CooperativeGridTooLarge` up front if the grid exceeds single-wave device capacity.
 
 ---
 
-## 6. Low-Level Escape Hatch (`cuda_launch!`) and Artifact Policy
+## 6. Low-Level Escape Hatch (cuda_launch!) and Artifact Policy
 
-When loading an external sidecar `.ptx` / `.cubin` / `.ltoir` file by name at runtime without a compile-time `#[cuda_module]`, use `load_kernel_module` + `unsafe { cuda_launch! { ... } }`:
+When loading an external sidecar .ptx / .cubin / .ltoir file by name at runtime without a compile-time `#[cuda_module]`, use `load_kernel_module` + `unsafe { cuda_launch! { ... } }`:
 
 ```rust
 use cuda_host::{cuda_launch, load_kernel_module};
@@ -158,17 +158,17 @@ unsafe {
 }
 ```
 
-Embedded `.oxart` bundles load PTX and cubins directly, and invoke `libNVVM` / `nvJitLink` using recorded target metadata for NVVM IR and LTOIR payloads (see the {ref}`installation guide <installation-toolkit-driver-compatibility>` if the driver reports PTX version error `222`).
+Embedded .oxart bundles load PTX and cubins directly, and invoke libNVVM / nvJitLink using recorded target metadata for NVVM IR and LTOIR payloads (see the {ref}`installation guide <installation-toolkit-driver-compatibility>` if the driver reports PTX version error `222`).
 
 ---
 
 ## Common Launch Errors
 
-| Driver Error                         | Typical Cause                                    | Fix                                                    |
-|:-------------------------------------|:-------------------------------------------------|:-------------------------------------------------------|
-| `CUDA_ERROR_INVALID_VALUE`           | Zero grid/block axis or `> 1024` threads/block   | Check `LaunchConfig` dimensions                        |
-| `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` | Shared memory or per-block registers exceed SM   | Lower `shared_mem_bytes` / block size or add `#[launch_bounds]` |
-| `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` | Grid exceeds single-wave SM residency       | Shrink grid to `active_blocks_per_sm * num_sms`        |
-| `CUDA_ERROR_NO_BINARY_FOR_GPU`       | Cubin/PTX built for incompatible SM              | Rebuild with matching `--arch sm_XX`                   |
-| `CUDA_ERROR_UNSUPPORTED_PTX_VERSION` | Toolkit PTX newer than installed driver (`222`)  | Upgrade driver or point `CUDA_TOOLKIT_PATH` at 13.0    |
-| `CUDA_ERROR_ILLEGAL_INSTRUCTION`     | Kernel hit `trap` (`panic!`, `assert!`, OOB)     | Run `cargo oxide sanitize` or `cargo oxide debug`      |
+| Driver Error                              | Typical Cause                                  | Fix                                                             |
+|:------------------------------------------|:-----------------------------------------------|:----------------------------------------------------------------|
+| `CUDA_ERROR_INVALID_VALUE`                | Zero grid/block axis or `> 1024` threads/block | Check `LaunchConfig` dimensions                                 |
+| `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES`      | Shared memory or per-block registers exceed SM | Lower `shared_mem_bytes` / block size or add `#[launch_bounds]` |
+| `CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` | Grid exceeds single-wave SM residency          | Shrink grid to `active_blocks_per_sm * num_sms`                 |
+| `CUDA_ERROR_NO_BINARY_FOR_GPU`            | Cubin/PTX built for incompatible SM            | Rebuild with matching `--arch sm_XX`                            |
+| `CUDA_ERROR_UNSUPPORTED_PTX_VERSION`      | Toolkit PTX newer than installed driver (222)  | Upgrade driver or point `CUDA_TOOLKIT_PATH` at 13.0             |
+| `CUDA_ERROR_ILLEGAL_INSTRUCTION`          | Kernel hit `trap` (`panic!`, `assert!`, OOB)   | Run `cargo oxide sanitize` or `cargo oxide debug`               |

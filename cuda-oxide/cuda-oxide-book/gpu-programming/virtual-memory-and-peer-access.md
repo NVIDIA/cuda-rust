@@ -15,7 +15,7 @@ Left: the four-step VMM allocation lifecycle and reverse drop order. Right: mapp
 
 ---
 
-## 1. Directional Peer Access (`cuda_core::peer`)
+## 1. Directional Peer Access (cuda_core::peer)
 
 Two GPUs in the same host cannot always access each other's memory directly, and P2P permissions are **directional**. Always query `can_access_peer` first:
 
@@ -46,7 +46,7 @@ Enabling already-enabled access or disabling already-disabled access is a safe n
 
 ---
 
-## 2. Single-GPU VMM Lifecycle (`cuda_core::vmm`)
+## 2. Single-GPU VMM Lifecycle (cuda_core::vmm)
 
 All VMM sizes must be rounded up to the device's hardware allocation granularity (often 2 MiB, never assume 4 KiB), and a mapped range stays inaccessible until `vmm::set_access` grants device permissions:
 
@@ -113,12 +113,12 @@ vmm::set_access(res1.base(), size, &[ctx0.cu_device(), ctx1.cu_device()])?;
 
 ## API Summary
 
-| API                                         | Drop / Effect                                 |
-|:--------------------------------------------|:----------------------------------------------|
-| `vmm::allocation_granularity(device)`       | Queries required byte multiple for VMM sizes  |
-| `vmm::align_size(size, granularity)`        | Rounds `size` up to `granularity`             |
-| `PhysicalAllocation::new(device, size)`     | `cuMemCreate` (`cuMemRelease` on drop)        |
-| `VirtualReservation::new(size, alignment)`  | `cuMemAddressReserve` (`cuMemAddressFree` on drop)|
-| `Mapping::new(va, size, &physical, offset)` | `cuMemMap` (`cuMemUnmap` on drop)             |
-| `vmm::set_access(va, size, devices)`        | Grants read/write page permissions to `devices`|
-| `peer::{can_access,enable,disable}_peer_access` | Queries, enables, or disables directional P2P|
+| API                                             | Drop / Effect                                      |
+|:------------------------------------------------|:---------------------------------------------------|
+| `vmm::allocation_granularity(device)`           | Queries required byte multiple for VMM sizes       |
+| `vmm::align_size(size, granularity)`            | Rounds `size` up to `granularity`                  |
+| `PhysicalAllocation::new(device, size)`         | `cuMemCreate` (`cuMemRelease` on drop)             |
+| `VirtualReservation::new(size, alignment)`      | `cuMemAddressReserve` (`cuMemAddressFree` on drop) |
+| `Mapping::new(va, size, &physical, offset)`     | `cuMemMap` (`cuMemUnmap` on drop)                  |
+| `vmm::set_access(va, size, devices)`            | Grants read/write page permissions to `devices`    |
+| `peer::{can_access,enable,disable}_peer_access` | Queries, enables, or disables directional P2P      |

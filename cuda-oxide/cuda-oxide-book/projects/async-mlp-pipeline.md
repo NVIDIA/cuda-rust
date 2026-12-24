@@ -1,6 +1,6 @@
 # Project: Async MLP Pipeline
 
-This walkthrough traces [`async_mlp`](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide/crates/rustc-codegen-cuda/examples/async_mlp) (`cuda-oxide/crates/rustc-codegen-cuda/examples/async_mlp/`), a single-file multi-kernel pipeline that uploads shared weights once and runs four `GEMM -> MatVec -> ReLU -> D2H` batches concurrently across `cuda-async`'s four-stream pool.
+This walkthrough traces [`async_mlp`](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide/crates/rustc-codegen-cuda/examples/async_mlp) (`cuda-oxide/crates/rustc-codegen-cuda/examples/async_mlp/`), a single-file multi-kernel pipeline that uploads shared weights once and runs four `GEMM -> MatVec -> ReLU -> D2H` batches concurrently across cuda-async's four-stream pool.
 
 ```text
 batch [64x64] ──► sgemm_naive(batch, W0) ──► hidden [64x64]
@@ -12,9 +12,9 @@ batch [64x64] ──► sgemm_naive(batch, W0) ──► hidden [64x64]
 
 ---
 
-## 1. Crate Manifest (`Cargo.toml`)
+## 1. Crate Manifest (Cargo.toml)
 
-All shared host crates (`cuda-core`, `cuda-async`) resolve from the same workspace or git source as `cuda-host` (which enables the `"async"` feature for `*_async_owned` launchers):
+All shared host crates (cuda-core, cuda-async) resolve from the same workspace or git source as `cuda-host` (which enables the `"async"` feature for `*_async_owned` launchers):
 
 ```toml
 [dependencies]
@@ -27,7 +27,7 @@ tokio       = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 
 ---
 
-## 2. Device Kernels (`#[cuda_module]`)
+## 2. Device Kernels (#[cuda_module])
 
 `sgemm_naive` uses `DisjointSlice<f32, Runtime2DIndex>` (whose row width `DIM` is bound once on the host via `RowWidthOwned`), while `matvec_naive` and in-place `relu` use 1D `DisjointSlice<f32>`:
 
@@ -110,7 +110,7 @@ mod kernels {
 
 ---
 
-## 3. Stream-Aware Memory Helpers (`with_context`)
+## 3. Stream-Aware Memory Helpers (with_context)
 
 `ctx.retain(...)` keeps the `Arc<Vec<f32>>` source alive until the stream finishes reading it, and `DeviceBox::from_buffer` converts the allocation for stream-ordered async drop:
 
@@ -143,7 +143,7 @@ fn d2h(dev: DeviceBox<[f32]>) -> impl DeviceOperation<Output = Vec<f32>> {
 
 ---
 
-## 4. Concurrent Host Pipeline (`tokio::spawn`)
+## 4. Concurrent Host Pipeline (tokio::spawn)
 
 ```rust
 const DIM: usize = 64;
@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-*(Note: Explicit tuple type annotations on deeply chained `.and_then` closures help `rustc` resolve nested `Zippable` types; importing `Zippable` is also required by `zip!`.)*
+*(Note: Explicit tuple type annotations on deeply chained `.and_then` closures help rustc resolve nested `Zippable` types; importing `Zippable` is also required by `zip!`.)*
 
 ---
 

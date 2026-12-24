@@ -1,22 +1,22 @@
 # Tile Libraries
 
-A **tile library** packages Rust SIMT functions (`#[tile_export]`) into a `.tilelib` archive so the CUDA Tile compiler (`tileiras`, CUDA 13.5+) can call them from inside a Tile C++ or cuTile Python kernel and link everything into one `cubin` (`cutile-rs` caller support is planned).
+A **tile library** packages Rust SIMT functions (`#[tile_export]`) into a .tilelib archive so the CUDA Tile compiler (tileiras, CUDA 13.5+) can call them from inside a Tile C++ or cuTile Python kernel and link everything into one `cubin` (cutile-rs caller support is planned).
 
-| Mode              | Rust Attribute                   | Packaging Command                           | Tile Size `N`                    |
-|:------------------|:---------------------------------|:--------------------------------------------|:---------------------------------|
-| **Static mode**   | `#[tile_export(tile_shape = N)]` | `cargo oxide tilelib <crate> --arch sm_120` | Fixed `N` compiled ahead of time |
+| Mode              | Rust Attribute                   | Packaging Command                                      | Tile Size `N`                        |
+|:------------------|:---------------------------------|:-------------------------------------------------------|:-------------------------------------|
+| **Static mode**   | `#[tile_export(tile_shape = N)]` | `cargo oxide tilelib <crate> --arch sm_120`            | Fixed `N` compiled ahead of time     |
 | **Provider mode** | `#[tile_export]`                 | `cargo oxide tilelib <crate> --arch sm_120 --provider` | Caller picks `N`; compiled on demand |
 
 ```{figure} images/tilelib-direct-linkage.svg
 :align: center
 :width: 100%
 
-Static `.tilelib` flow: `cargo oxide tilelib` emits `.ltoir` device code and `.tilebc` interface/implementation modules, packaged by `tileiras`.
+Static .tilelib flow: `cargo oxide tilelib` emits .ltoir device code and .tilebc interface/implementation modules, packaged by tileiras.
 ```
 
 ---
 
-## 1. Writing `#[tile_export]` Functions
+## 1. Writing #[tile_export] Functions
 
 Add `#[tile_export]` to a standard Rust function (from [`tilelib_relu`](https://github.com/NVIDIA/cuda-rust/tree/main/cuda-oxide/crates/rustc-codegen-cuda/examples/tilelib_relu)):
 
@@ -56,20 +56,20 @@ pub fn relu_any(x: f32) -> f32 {
 
 ### Attribute options and ABI rules
 
-| Attribute Key               | Default            | Meaning                                          |
-|:----------------------------|:-------------------|:-------------------------------------------------|
-| `tile_shape = N`            | Parametric         | Fixed 1D tile extent (positive integer literal)  |
-| `name = "..."`              | Rust function name | Tile-side declaration name                       |
+| Attribute Key               | Default            | Meaning                                                  |
+|:----------------------------|:-------------------|:---------------------------------------------------------|
+| `tile_shape = N`            | Parametric         | Fixed 1D tile extent (positive integer literal)          |
+| `name = "..."`              | Rust function name | Tile-side declaration name                               |
 | `symbol = "..."`            | `<name>_impl`      | Linker symbol in LTOIR (cannot start with `cuda_oxide_`) |
 | `sync = "none"` or `"warp"` | `"none"`           | Invocation group (`"warp"` requires `N % (32 * F) == 0`) |
-| `arch = ["sm_120", ...]`    | All targets        | Restricts supported compute capabilities         |
+| `arch = ["sm_120", ...]`    | All targets        | Restricts supported compute capabilities                 |
 
-| Rust Parameter        | Tile Access | Footprint `F` | Generated C Wrapper Parameter |
-|:----------------------|:------------|:--------------|:------------------------------|
-| `x: T`                | `in`        | `1`           | `T` by value                  |
-| `x: &T` / `&[T; F]`   | `in`        | `1` / `F`     | `*const T`                    |
-| `x: &mut T` / `&mut [T; F]` | `inout` | `1` / `F`   | `*mut T`                      |
-| `-> T` (return value) | `out`       | `1`           | `*mut T` (appended last)      |
+| Rust Parameter              | Tile Access | Footprint `F` | Generated C Wrapper Parameter |
+|:----------------------------|:------------|:--------------|:------------------------------|
+| `x: T`                      | `in`        | 1             | `T` by value                  |
+| `x: &T` / `&[T; F]`         | `in`        | 1 / `F`       | `*const T`                    |
+| `x: &mut T` / `&mut [T; F]` | `inout`     | 1 / `F`       | `*mut T`                      |
+| `-> T` (return value)       | `out`       | 1             | `*mut T` (appended last)      |
 
 Compile-time rules enforced by `#[tile_export]` and `cargo oxide tilelib`:
 - **Supported element types (`T`)**: `f16`, `f32`, `f64`, `i8`..`i64`, `u8`..`u64` (1D tiles only; no `bf16` or `SharedArray` scratch inside exports).
@@ -91,10 +91,10 @@ cargo oxide tilelib tilelib_relu --arch sm_120 --provider
 :align: center
 :width: 100%
 
-Provider `.tilelib` flow: `tileiras` loads the embedded provider `.so` during Tile compilation and compiles size-specialized wrappers (`relu_any_impl__N128`, `relu_any_impl__N256`) to LTOIR on demand.
+Provider .tilelib flow: tileiras loads the embedded provider .so during Tile compilation and compiles size-specialized wrappers (`relu_any_impl__N128`, `relu_any_impl__N256`) to LTOIR on demand.
 ```
 
-Packaging the final `.tilelib` archive requires `tileiras` from **CUDA 13.5+** (set `OXIDE_TILE_PROVIDER_LOG=1` to trace provider queries). On CUDA 13.4, you can still verify all generated wrappers on the GPU via `nvJitLink`:
+Packaging the final .tilelib archive requires tileiras from **CUDA 13.5+** (set `OXIDE_TILE_PROVIDER_LOG=1` to trace provider queries). On CUDA 13.4, you can still verify all generated wrappers on the GPU via nvJitLink:
 
 ```bash
 cargo oxide run tilelib_relu --emit-nvvm-ir --arch sm_120
@@ -104,7 +104,7 @@ cargo oxide run tilelib_relu --emit-nvvm-ir --arch sm_120
 
 ## 3. Calling Exports from Tile Kernels
 
-### From Tile C++ (`nvcc --enable-tile --tile-preview simt`)
+### From Tile C++ (nvcc --enable-tile --tile-preview simt)
 
 ```cpp
 namespace ct = cuda::tiles;
@@ -125,7 +125,7 @@ nvcc --enable-tile --tile-preview simt -Xtileiras=-l=tilelib_relu.tilelib \
      -std=c++20 -arch=sm_120 -o tile_caller cpp/tile_caller.cu
 ```
 
-### From cuTile Python (`cuda.tile_preview.foreign_call`)
+### From cuTile Python (cuda.tile_preview.foreign_call)
 
 ```python
 import cuda.tile as ct

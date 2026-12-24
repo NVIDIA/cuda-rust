@@ -6,7 +6,7 @@ Let's scaffold a standalone project, write a GPU kernel alongside host code in o
 
 ## 1. Create and Run a Project
 
-Install `cargo-oxide` if you are working outside the `cuda-oxide` repository:
+Install cargo-oxide if you are working outside the cuda-oxide repository:
 
 ```bash
 cargo +1.99.1 install --git https://github.com/NVIDIA/cuda-rust.git cargo-oxide
@@ -101,11 +101,11 @@ How each piece works:
 - **`#[kernel]`**: Marks a GPU entry point (PTX `.entry`). Its body never runs on the CPU.
 - **Auto-discovered helpers**: `add` needs no attribute. Starting from each `#[kernel]`, the backend walks the call graph and compiles every reachable function for the GPU. (`#[device]` is only needed for standalone device libraries without a kernel, cross-crate exports, or `extern "C"` LTOIR FFI.)
 - **`#[cuda_module]` and `#[launch_contract]`**: Generates `kernels::load(&ctx)`, `module.prepare_vecadd(...)`, and `module.vecadd(...)`. Because `#[launch_contract]` declares a 1D launch with 256 threads per block, `prepare_vecadd` checks the geometry once and hands back a branded `PreparedLaunch<vecadd>` so the launch call itself is safe. (Loading remains `unsafe` because the caller vouches that the embedded bundle belongs to this module.)
-- **Transparent ABI**: Slices (`&[f32]`, `DisjointSlice<f32>`) cross the host/device boundary as `(ptr, len)` pairs and are reassembled at kernel entry. By-value structs and closures pass as a single `byval` `.param` using `rustc`'s exact field offsets, so `#[repr(C)]` is not required.
+- **Transparent ABI**: Slices (`&[f32]`, `DisjointSlice<f32>`) cross the host/device boundary as `(ptr, len)` pairs and are reassembled at kernel entry. By-value structs and closures pass as a single `byval` `.param` using rustc's exact field offsets, so `#[repr(C)]` is not required.
 
 ---
 
-## 3. Going Async (`cargo oxide new --async`)
+## 3. Going Async (cargo oxide new --async)
 
 For multi-stream pipelines or Tokio services, pass `--async` when scaffolding:
 
@@ -115,7 +115,7 @@ cd my_async_kernel
 cargo oxide run
 ```
 
-This adds `cuda-async` and `tokio`, keeping the kernel identical while switching host orchestration to lazy `DeviceOperation` values:
+This adds cuda-async and tokio, keeping the kernel identical while switching host orchestration to lazy `DeviceOperation` values:
 
 ```rust
 use cuda_async::device_context::{init_device_contexts, with_cuda_context};
@@ -206,11 +206,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 What changes on the async path:
 
-| Piece                        | Sync (`cuda-core`)          | Async (`cuda-async`)                        |
-|:-----------------------------|:----------------------------|:--------------------------------------------|
-| **Stream selection**         | Explicit `&stream` argument | Lazy `DeviceOperation`; pool picks stream   |
-| **Device buffer**            | `DeviceBuffer<T>`           | `DeviceBox<T>` (`cuMemFreeAsync` on drop)   |
-| **Completion**               | `stream.synchronize()`      | `.sync()` (blocking) or `.await` (Tokio)    |
-| **Multi-stage composition**  | Sequential host calls       | `.and_then(...)` and `zip!(...)`            |
+| Piece                       | Sync (cuda-core)            | Async (cuda-async)                        |
+|:----------------------------|:----------------------------|:------------------------------------------|
+| **Stream selection**        | Explicit `&stream` argument | Lazy `DeviceOperation`; pool picks stream |
+| **Device buffer**           | `DeviceBuffer<T>`           | `DeviceBox<T>` (`cuMemFreeAsync` on drop) |
+| **Completion**              | `stream.synchronize()`      | `.sync()` (blocking) or `.await` (Tokio)  |
+| **Multi-stage composition** | Sequential host calls       | `.and_then(...)` and `zip!(...)`          |
 
 See [Async GPU Programming](../async-programming/the-device-operation-model.md) and `cargo oxide run async_mlp` for multi-kernel pipelines.

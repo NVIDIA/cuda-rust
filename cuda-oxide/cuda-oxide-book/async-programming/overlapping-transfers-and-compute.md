@@ -47,4 +47,4 @@ unsafe {
 completions[slot] = Some(streams[slot].record_event(None)?);
 ```
 
-On an RTX 4090 (`sm_89`) over eight 32 MiB chunks (including host staging copies and event waits), rotating three pinned slots cuts end-to-end wall time from **175.0 ms** (serialized pageable) down to **99.3 ms** (**1.76x**). Because page-locked memory reduces OS pageable RAM, reuse a small ring (2-4 slots) rather than pinning entire datasets.
+On an RTX 4090 (sm_89) over eight 32 MiB chunks (including host staging copies and event waits), rotating three pinned slots cuts end-to-end wall time from **175.0 ms** (serialized pageable) down to **99.3 ms** (**1.76x**). Because page-locked memory reduces OS pageable RAM, reuse a small ring (2-4 slots) rather than pinning entire datasets.

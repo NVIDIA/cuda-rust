@@ -1,6 +1,6 @@
 # Adding New Intrinsics
 
-Nearly all GPU instructions in `cuda-oxide` (~95% of `dialect-nvvm`) are generated from reviewed TOML and JSON inputs by `cuda-intrinsics-gen`; use [Catalog-Generated Intrinsics](catalog-generated-intrinsics.md) whenever an instruction fits that model.
+Nearly all GPU instructions in cuda-oxide (~95% of dialect-nvvm) are generated from reviewed TOML and JSON inputs by cuda-intrinsics-gen; use [Catalog-Generated Intrinsics](catalog-generated-intrinsics.md) whenever an instruction fits that model.
 
 This chapter walks through the **five compiler stages** every GPU intrinsic crosses (whether generated or hand-written) and shows how to wire up a hand-written intrinsic when an operation needs custom verification or multi-instruction lowering that the catalog cannot express.
 
@@ -26,15 +26,15 @@ This chapter walks through the **five compiler stages** every GPU intrinsic cros
 
 At Stage 4, every op lowers to either:
 - **An LLVM NVVM intrinsic call** (`call_intrinsic`) when LLVM's NVPTX backend already defines one (`%tid.x`, shuffles, votes, barriers).
-- **Convergent inline PTX** (`inline_asm_convergent`) when LLVM has no built-in or drops required PTX modifiers (`trap`, `wgmma`, `mbarrier` variants).
+- **Convergent inline PTX** (`inline_asm_convergent`) when LLVM has no built-in or drops required PTX modifiers (`trap`, wgmma, mbarrier variants).
 
 ---
 
-## Walkthrough 1: Zero-Operand Register Read (`threadIdx_x`)
+## Walkthrough 1: Zero-Operand Register Read (threadIdx_x)
 
 *(Note: `threadIdx_x` is catalog-generated today under `ops/generated/sreg.rs`; we use its generated output here because it is the smallest end-to-end example.)*
 
-### 1. Stub in `cuda-device` (`crates/cuda-device/src/thread.rs`)
+### 1. Stub in cuda-device (crates/cuda-device/src/thread.rs)
 
 ```rust
 #[inline(never)]
@@ -43,11 +43,11 @@ pub fn threadIdx_x() -> u32 {
 }
 ```
 
-`#[inline(never)]` keeps the call visible in MIR so `rustc` does not inline `unreachable!()` before `mir-importer` sees it, and the collector skips the stub body automatically.
+`#[inline(never)]` keeps the call visible in MIR so rustc does not inline `unreachable!()` before mir-importer sees it, and the collector skips the stub body automatically.
 
-### 2. Pliron op in `dialect-nvvm` (`crates/dialect-nvvm/src/ops/`)
+### 2. Pliron op in dialect-nvvm (crates/dialect-nvvm/src/ops/)
 
-Hand-written ops live in `asm.rs`, `atomic.rs`, `cluster.rs`, `debug.rs`, `grid.rs`, `memory.rs`, or `wgmma.rs` (never inside `ops/generated/`, which `cuda-intrinsics-gen` overwrites):
+Hand-written ops live in `asm.rs`, `atomic.rs`, `cluster.rs`, `debug.rs`, `grid.rs`, `memory.rs`, or `wgmma.rs` (never inside `ops/generated/`, which cuda-intrinsics-gen overwrites):
 
 ```rust
 #[pliron_op(name = "nvvm.read_ptx_sreg_tid_x", dialect = "nvvm", format)]
@@ -64,9 +64,9 @@ impl Verify for ReadPtxSregTidXOp {
 }
 ```
 
-### 3. Dispatch in `mir-importer` (`crates/mir-importer/src/translator/terminator/`)
+### 3. Dispatch in mir-importer (crates/mir-importer/src/translator/terminator/)
 
-`try_dispatch_intrinsic` matches the callee's fully qualified name (`CrateDef::name()`), emits the `dialect-nvvm` op, writes its result into the prepared MIR destination slot, and branches to the target block:
+`try_dispatch_intrinsic` matches the callee's fully qualified name (`CrateDef::name()`), emits the dialect-nvvm op, writes its result into the prepared MIR destination slot, and branches to the target block:
 
 ```rust
 "cuda_intrinsics::__cuda_oxide_intrinsic_abi_v1::i0001"
@@ -81,7 +81,7 @@ impl Verify for ReadPtxSregTidXOp {
 }
 ```
 
-### 4. Lower in `mir-lower` (`crates/mir-lower/src/convert/`)
+### 4. Lower in mir-lower (crates/mir-lower/src/convert/)
 
 Implement `MirToLlvmConversion` using underscore-separated intrinsic names (Pliron identifiers do not allow dots):
 
@@ -105,13 +105,13 @@ impl MirToLlvmConversion for ReadPtxSregTidXOp {
 }
 ```
 
-### 5. Export in `llvm-export`
+### 5. Export in llvm-export
 
-`llvm-export` automatically rewrites `llvm_nvvm_*` underscores back to dots (`@llvm.nvvm.read.ptx.sreg.tid.x`), and `llc` emits `mov.u32 %r1, %tid.x;`. Because `%tid.x` is a per-lane register read rather than a cross-lane collective, it does not need `convergent`.
+llvm-export automatically rewrites `llvm_nvvm_*` underscores back to dots (`@llvm.nvvm.read.ptx.sreg.tid.x`), and llc emits `mov.u32 %r1, %tid.x;`. Because `%tid.x` is a per-lane register read rather than a cross-lane collective, it does not need `convergent`.
 
 ---
 
-## Walkthrough 2: Convergent Multi-Operand Intrinsic (`shuffle_xor`)
+## Walkthrough 2: Convergent Multi-Operand Intrinsic (shuffle_xor)
 
 Warp shuffles add two twists: a safe full-warp wrapper in Rust, an extra mode-specific clamp constant in LLVM, and the `convergent` attribute.
 
@@ -121,12 +121,12 @@ Warp shuffles add two twists: a safe full-warp wrapper in Rust, an extra mode-sp
    Compiler stub:   warp::shuffle_xor_sync(u32::MAX, val, lane_mask) (3 args, matched in MIR)
    LLVM intrinsic:  @llvm.nvvm.shfl.sync.bfly.i32(mask, val, lane_mask, 31) #0
    ```
-2. **Lowering (`mir-lower/src/convert/intrinsics/warp.rs`)**: Appends the warp-width clamp `31` as the fourth `i32` operand.
+2. **Lowering (`mir-lower/src/convert/intrinsics/warp.rs`)**: Appends the warp-width clamp 31 as the fourth `i32` operand.
 3. **Convergence (`llvm-export/src/export/`)**: `is_convergent_intrinsic` matches `"llvm.nvvm.shfl"` and attaches `#0` (`attributes #0 = { convergent }`) so LLVM never hoists the shuffle out of control flow.
 
 ### Inline PTX alternative
 
-When an instruction has no LLVM intrinsic, emit inline PTX via `inline_asm_convergent` in `mir-lower`:
+When an instruction has no LLVM intrinsic, emit inline PTX via `inline_asm_convergent` in mir-lower:
 
 ```rust
 // One 32-bit shared pointer input (`r`), one 64-bit token output (`=l`)

@@ -1,6 +1,6 @@
 # Kernel Families
 
-Real GPU workloads often ship multiple ahead-of-time compiled specializations of the same operation (for example a `256x256` GEMM tile for medium matrices, a `512x256` tile for large matrices, and a short-`K` kernel for skinny shapes). `cuda_host::KernelFamily` dispatches across a fixed array of compiled variants on the CPU while keeping **safety/eligibility** strictly separate from **performance preference**.
+Real GPU workloads often ship multiple ahead-of-time compiled specializations of the same operation (for example a 256x256 GEMM tile for medium matrices, a 512x256 tile for large matrices, and a short-`K` kernel for skinny shapes). `cuda_host::KernelFamily` dispatches across a fixed array of compiled variants on the CPU while keeping **safety/eligibility** strictly separate from **performance preference**.
 
 ```{figure} images/kernel-family-selection.svg
 :align: center
@@ -13,13 +13,13 @@ Real GPU workloads often ship multiple ahead-of-time compiled specializations of
 
 ## Core Design: Eligibility vs. Preference
 
-| Trait / Type                               | Role                                                                |
-|:-------------------------------------------|:--------------------------------------------------------------------|
-| `KernelFamily<Id, Entry, Meta, const N: usize>` | Owns `N` compiled variants under a versioned `name@revision` ID|
-| `KernelVariant<Id, Entry, Meta>`           | Pairs a semantic `Id`, launcher `Entry`, and tuning/limit `Meta`    |
-| `KernelProblem<Variant>`                   | **Eligibility (correctness)**: `validate(&self, variant)` rejects unsafe shapes |
-| `KernelSelector<Problem, Variant, Id>`     | **Preference (speed)**: picks an `Id` from the non-empty `eligible` slice |
-| `KernelSelectionCache<Problem, Id>`        | Optional cache (`NoKernelSelectionCache` disables caching)          |
+| Trait / Type                                    | Role                                                                            |
+|:------------------------------------------------|:--------------------------------------------------------------------------------|
+| `KernelFamily<Id, Entry, Meta, const N: usize>` | Owns `N` compiled variants under a versioned `name@revision` ID                 |
+| `KernelVariant<Id, Entry, Meta>`                | Pairs a semantic `Id`, launcher `Entry`, and tuning/limit `Meta`                |
+| `KernelProblem<Variant>`                        | **Eligibility (correctness)**: `validate(&self, variant)` rejects unsafe shapes |
+| `KernelSelector<Problem, Variant, Id>`          | **Preference (speed)**: picks an `Id` from the non-empty `eligible` slice       |
+| `KernelSelectionCache<Problem, Id>`             | Optional cache (`NoKernelSelectionCache` disables caching)                      |
 
 Three rules keep dispatch sound as tuning evolves:
 

@@ -1,20 +1,20 @@
 # Building from Source
 
-Setting up a contributor checkout of `NVIDIA/cuda-rust` to hack on `cuda-oxide`, run the test suites, or build this book locally. If you only want to write and run kernels in your own project, start with [Installation](../getting-started/installation.md) and [Writing Your First Kernel](../getting-started/hello-gpu.md).
+Setting up a contributor checkout of `NVIDIA/cuda-rust` to hack on cuda-oxide, run the test suites, or build this book locally. If you only want to write and run kernels in your own project, start with [Installation](../getting-started/installation.md) and [Writing Your First Kernel](../getting-started/hello-gpu.md).
 
 ---
 
 ## Requirements
 
-| Dependency       | Version                     | Purpose                                                  |
-|:-----------------|:----------------------------|:---------------------------------------------------------|
-| **OS**           | Linux (`x86_64` / `aarch64`) or Windows 10/11 (`x86_64` MSVC) | See [Windows Setup](../getting-started/windows.md) for MSVC steps |
-| **Rust**         | `1.99.1` (pinned stable)    | Compiler + `rustc-dev` and `llvm-tools` (LLVM 23 NVPTX)  |
-| **CUDA Toolkit** | 13.0+ (with `curand.h`)     | Driver headers, `nvcc`, `ptxas`, `libNVVM`, `nvJitLink`  |
-| **Clang**        | 21+ (`clang-21` + headers)  | Required by `bindgen` when building `cuda-bindings`      |
-| **Lean 4**       | `v4.33.1` (optional)        | Needed only for `#[verify]` kernels and `just check-lean`|
+| Dependency       | Version                                                 | Purpose                                                           |
+|:-----------------|:--------------------------------------------------------|:------------------------------------------------------------------|
+| **OS**           | Linux (x86_64 / aarch64) or Windows 10/11 (x86_64 MSVC) | See [Windows Setup](../getting-started/windows.md) for MSVC steps |
+| **Rust**         | 1.99.1 (pinned stable)                                  | Compiler + rustc-dev and llvm-tools (LLVM 23 NVPTX)               |
+| **CUDA Toolkit** | 13.0+ (with `curand.h`)                                 | Driver headers, nvcc, ptxas, libNVVM, nvJitLink                   |
+| **Clang**        | 21+ (`clang-21` + headers)                              | Required by `bindgen` when building cuda-bindings                 |
+| **Lean 4**       | v4.33.1 (optional)                                      | Needed only for `#[verify]` kernels and `just check-lean`         |
 
-Both `cuda-oxide/.devcontainer/` and `nix develop` (inside `cuda-oxide/`) preinstall the exact Rust, CUDA, Clang, LLVM, and Lean 4 versions automatically.
+Both `cuda-oxide/.devcontainer/` and `nix develop` (inside cuda-oxide/) preinstall the exact Rust, CUDA, Clang, LLVM, and Lean 4 versions automatically.
 
 ---
 
@@ -25,7 +25,7 @@ git clone https://github.com/NVIDIA/cuda-rust.git
 cd cuda-rust/cuda-oxide
 ```
 
-`cuda-oxide/rust-toolchain.toml` pins the exact stable release and components, which `rustup` installs automatically when you run any `cargo` command inside `cuda-oxide/`:
+`cuda-oxide/rust-toolchain.toml` pins the exact stable release and components, which rustup installs automatically when you run any cargo command inside cuda-oxide/:
 
 ```toml
 # cuda-oxide/rust-toolchain.toml
@@ -53,7 +53,7 @@ export PATH="$HOME/.elan/bin:$PATH"
 
 ## Workspace Layout
 
-`NVIDIA/cuda-rust` has three separate Cargo workspaces (plus `rustc-codegen-cuda`, which has its own `[workspace]` because it links `rustc_private`):
+`NVIDIA/cuda-rust` has three separate Cargo workspaces (plus rustc-codegen-cuda, which has its own `[workspace]` because it links rustc_private):
 
 ```text
 cuda-rust/
@@ -76,7 +76,7 @@ cuda-rust/
 
 ## Building, Testing, and Checking
 
-Run all SIMT commands from `cuda-oxide/` (where the workspace alias for `cargo oxide` and `rust-toolchain.toml` apply):
+Run all SIMT commands from cuda-oxide/ (where the workspace alias for `cargo oxide` and rust-toolchain.toml apply):
 
 ```bash
 cd cuda-oxide

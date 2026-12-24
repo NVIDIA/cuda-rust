@@ -7,13 +7,13 @@ Stream 0:  [──── Kernel A ────]
 Stream 1:       [──── Kernel B ────]    (overlaps when SMs / copy engines have capacity)
 ```
 
-Instead of hardcoding stream handles into every function, `cuda-async` routes `DeviceOperation` graphs through a **`SchedulingPolicy`**.
+Instead of hardcoding stream handles into every function, cuda-async routes `DeviceOperation` graphs through a **`SchedulingPolicy`**.
 
 ---
 
 ## Built-In Scheduling Policies
 
-### `StreamPoolRoundRobin` (default)
+### StreamPoolRoundRobin (default)
 
 Calling `init_device_contexts(default_device, num_devices)` registers a thread-local context map that lazily creates a pool of **four non-blocking streams** per GPU. Each scheduled `DeviceOperation` advances an atomic counter (`fetch_add`) to pick the next stream:
 
@@ -32,13 +32,13 @@ Pipeline 3  ->  Stream 3  ──►       ████████████
 
 Because an entire `and_then` pipeline is scheduled as a single `DeviceOperation`, all stages within one batch stay ordered on one stream while separate batches overlap across the pool.
 
-### `SingleStream` (strict global order & debugging)
+### SingleStream (strict global order & debugging)
 
-`SingleStream::from_stream(stream.clone())` routes every scheduled operation onto one stream. Use it to share a stream between `cutile-rs` Tile kernels and `cuda-oxide` SIMT kernels, or as a quick diagnostic: if a suspected pipeline bug disappears under `SingleStream`, you have a missing cross-stream dependency.
+`SingleStream::from_stream(stream.clone())` routes every scheduled operation onto one stream. Use it to share a stream between cutile-rs Tile kernels and cuda-oxide SIMT kernels, or as a quick diagnostic: if a suspected pipeline bug disappears under `SingleStream`, you have a missing cross-stream dependency.
 
 ---
 
-## From `DeviceOperation` to Completion
+## From DeviceOperation to Completion
 
 ```{figure} images/device-future-polling.svg
 :align: center
@@ -49,7 +49,7 @@ Left: `DeviceFuture` submits work on the first poll, parks via `cuLaunchHostFunc
 
 ---
 
-## Manual Stream & Event Control (`cuda-core`)
+## Manual Stream & Event Control (cuda-core)
 
 When interoperating with external CUDA libraries, timing kernels, or building explicit fork/join graphs on the synchronous API, use `CudaStream` and `CudaEvent` directly:
 
@@ -91,10 +91,10 @@ println!("GPU elapsed: {:.3} ms", start.elapsed_ms(&stop)?);
 
 ## Choosing an Execution Path
 
-| Workload                                  | Recommended Path                                     |
-|:------------------------------------------|:-----------------------------------------------------|
-| Single-stream CLI or test                 | `CudaStream` + `module.k(&stream, &prepared, ...)`   |
-| Multi-stage pipeline (`GEMM -> ReLU`)     | `and_then` chain + `.await` or `.sync()`             |
-| Concurrent independent requests / batches | `tokio::spawn(pipeline.into_future())` per batch     |
-| Suspected cross-stream ordering bug       | Test with `SingleStream::from_stream(...)`           |
-| External library stream interop           | `op.sync_on(&stream)`                                |
+| Workload                                  | Recommended Path                                   |
+|:------------------------------------------|:---------------------------------------------------|
+| Single-stream CLI or test                 | `CudaStream` + `module.k(&stream, &prepared, ...)` |
+| Multi-stage pipeline (`GEMM -> ReLU`)     | `and_then` chain + `.await` or `.sync()`           |
+| Concurrent independent requests / batches | `tokio::spawn(pipeline.into_future())` per batch   |
+| Suspected cross-stream ordering bug       | Test with `SingleStream::from_stream(...)`         |
+| External library stream interop           | `op.sync_on(&stream)`                              |

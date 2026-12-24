@@ -1,17 +1,17 @@
 # Tensor Memory Accelerator (TMA)
 
-On Hopper (`sm_90+`) and Blackwell (`sm_100a`, `sm_120a`), the **Tensor Memory Accelerator (TMA)** copies 1D-5D tiles asynchronously between global HBM and 128-byte-aligned shared memory in hardware. Instead of all 128 or 256 threads computing addresses and issuing loads, **one elected thread** launches the bulk copy while compute warps work on earlier stages.
+On Hopper (sm_90+) and Blackwell (sm_100a, sm_120a), the **Tensor Memory Accelerator (TMA)** copies 1D-5D tiles asynchronously between global HBM and 128-byte-aligned shared memory in hardware. Instead of all 128 or 256 threads computing addresses and issuing loads, **one elected thread** launches the bulk copy while compute warps work on earlier stages.
 
 ```{figure} images/tma-async-pipeline.svg
 :align: center
 :width: 100%
 
-TMA async pipeline: the host encodes a 128-byte `TmaDescriptor`, one device thread issues the copy and arms an `mbarrier` byte count, and threads wait on the barrier before reading the swizzled tile.
+TMA async pipeline: the host encodes a 128-byte `TmaDescriptor`, one device thread issues the copy and arms an mbarrier byte count, and threads wait on the barrier before reading the swizzled tile.
 ```
 
 ---
 
-## 1. Host `TmaDescriptor` + `#[grid_constant]`
+## 1. Host TmaDescriptor + #[grid_constant]
 
 A `TmaDescriptor` is a 128-byte, 64-byte-aligned hardware tensor map built on the host via `cuTensorMapEncodeTiled` (encoding base pointer, dimensions, strides, box tile shape, and bank-conflict-free `SWIZZLE_128B` layout) and passed by value into the kernel with `#[grid_constant]`:
 
@@ -26,11 +26,11 @@ pub fn tma_stage(#[grid_constant] tensor_map: &TmaDescriptor, tile_x: i32, tile_
 
 ---
 
-## 2. Global-to-Shared Copies (`g2s` / `g2s_cta`) and `mbarrier`
+## 2. Global-to-Shared Copies (g2s / g2s_cta) and mbarrier
 
 Shared-memory TMA destinations **must be 128-byte aligned** (`SharedArray<T, N, 128>` or `DynamicSharedArray<T, 128>`).
 
-Prefer `cp_async_bulk_tensor_*d_g2s_cta` when copying into the issuing block's own shared memory (especially on `sm_120`, where `.shared::cta` avoids `ptxas`'s `.shared::cluster` runtime CTA check), and use `_g2s` / `_g2s_multicast` for cluster targets:
+Prefer `cp_async_bulk_tensor_*d_g2s_cta` when copying into the issuing block's own shared memory (especially on sm_120, where `.shared::cta` avoids ptxas's `.shared::cluster` runtime CTA check), and use `_g2s` / `_g2s_multicast` for cluster targets:
 
 ```rust
 use cuda_device::SharedArray;
@@ -72,20 +72,20 @@ pub fn load_2d_tile(#[grid_constant] desc: &TmaDescriptor, tile_x: i32, tile_y: 
 }
 ```
 
-*(With [`#[verify(no_oob_idx(TILE), no_data_race(TILE), uniform_barriers)]`](../gpu-safety/verified-kernels.md), Lean 4 proves single-producer issuance, transfer byte bounds, and `mbarrier` wait-before-read ordering at compile time with zero `unsafe` blocks in the kernel body.)*
+*(With [`#[verify(no_oob_idx(TILE), no_data_race(TILE), uniform_barriers)]`](../gpu-safety/verified-kernels.md), Lean 4 proves single-producer issuance, transfer byte bounds, and mbarrier wait-before-read ordering at compile time with zero `unsafe` blocks in the kernel body.)*
 
 ```{figure} images/mbarrier-thread-election.svg
 :align: center
 :width: 100%
 
-`init_by(count, id)` and `inval_by(id)` elect by block-linear thread rank (`x + blockDim.x * (y + blockDim.y * z)`), so multi-dimensional blocks (`32x4x1`) initialize the barrier on exactly one thread.
+`init_by(count, id)` and `inval_by(id)` elect by block-linear thread rank (`x + blockDim.x * (y + blockDim.y * z)`), so multi-dimensional blocks (32x4x1) initialize the barrier on exactly one thread.
 ```
 
 ---
 
-## 3. Shared-to-Global Stores (`s2g`) and Cluster Multicast
+## 3. Shared-to-Global Stores (s2g) and Cluster Multicast
 
-- **Shared-to-global (`s2g`)**: Tracks completion with commit/wait groups instead of `mbarrier` (fence shared writes with `fence_proxy_async_shared_cta()` before issuing `s2g`):
+- **Shared-to-global (`s2g`)**: Tracks completion with commit/wait groups instead of mbarrier (fence shared writes with `fence_proxy_async_shared_cta()` before issuing `s2g`):
   ```rust
   use cuda_device::tma::{
       cp_async_bulk_commit_group, cp_async_bulk_tensor_2d_s2g, cp_async_bulk_wait_group,

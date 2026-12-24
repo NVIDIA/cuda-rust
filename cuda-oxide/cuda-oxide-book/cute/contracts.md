@@ -13,13 +13,13 @@ Where cutlass-primitives sits: typed carriers select instruction families, one o
 
 ## What is checked
 
-| Layer | Checks |
-| :--- | :--- |
-| Rust types | layout, swizzle, operand role, element format, MMA shape, pipeline stage count, barrier ids; `TensorMut` over `DisjointSlice`; `TmemGuard` typestate; sealed traits |
-| cute-layout proofs | cooperative copy coverage and per-thread contiguity, `ldmatrix` source validity, TMA encodability and swizzle phase alignment |
+| Layer                 | Checks                                                                                                                                                                                            |
+|:----------------------|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Rust types            | layout, swizzle, operand role, element format, MMA shape, pipeline stage count, barrier ids; `TensorMut` over `DisjointSlice`; `TmemGuard` typestate; sealed traits                               |
+| cute-layout proofs    | cooperative copy coverage and per-thread contiguity, `ldmatrix` source validity, TMA encodability and swizzle phase alignment                                                                     |
 | dialect-cute verifier | tensor provenance, one pipeline init with complete producer and consumer state, cursor provenance, scheduler grids, MMA placement, epilogue phases, no compiler-only type reaches runtime storage |
-| Target gate | `sm_100a`, `sm_103a`, `sm_107a`, or `sm_120a`; `tcgen05` on `sm_100a`/`103a`/`107a`; SM107 `MXF8F6F4` on `sm_107a`; MXF4 `mma.sync` on `sm_120a` |
-| Launch ABI | cubin argument sizes and offsets match the exported MLIR; `#[grid_constant] &TensorMap` is a 128-byte by-value argument aligned to 64 |
+| Target gate           | sm_100a, sm_103a, sm_107a, or sm_120a; tcgen05 on sm_100a/`103a`/`107a`; SM107 `MXF8F6F4` on sm_107a; MXF4 mma.sync on sm_120a                                                                    |
+| Launch ABI            | cubin argument sizes and offsets match the exported MLIR; `#[grid_constant] &TensorMap` is a 128-byte by-value argument aligned to 64                                                             |
 
 Any failure stops the build. The importer is closed-world: a `cute_rs::` call it does not
 recognise is an error, not a fallback.

@@ -1,115 +1,101 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 510" width="1240" height="510" role="img"
-  aria-label="cutlass-primitives at a glance: typed carriers on the left select instruction families in the middle, consumed by one of two compiler profiles on the right; the author owns election, phases, completion, collector order and lifetimes">
-<style>
-  :root, svg, svg[data-theme="light"] {
-    --bg: #f8fafc; --panel: #ffffff; --line: #cbd5e1;
-    --fg: #0f172a; --muted: #64748b;
-    --meta: #065f46; --meta-fill: #dcfce7;
-    --code: #92400e; --code-fill: #fef3c7;
-    --rust: #5b21b6; --rust-fill: #ede9fe;
-    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root, svg:not([data-theme="light"]) {
-      --bg: #111827; --panel: #151e2e; --line: #3b4c66;
-      --fg: #f8fafc; --muted: #94a3b8;
-      --meta: #a7f3d0; --meta-fill: #064e3b;
-      --code: #fde68a; --code-fill: #451a03;
-      --rust: #ddd6fe; --rust-fill: #2e1065;
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 370" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
     }
-  }
-  svg[data-theme="dark"] {
-    --bg: #111827; --panel: #151e2e; --line: #3b4c66;
-    --fg: #f8fafc; --muted: #94a3b8;
-    --meta: #a7f3d0; --meta-fill: #064e3b;
-    --code: #fde68a; --code-fill: #451a03;
-    --rust: #ddd6fe; --rust-fill: #2e1065;
-  }
-</style>
-<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" style="fill: var(--fg)"/></marker></defs>
-<rect x="1" y="1" width="1238" height="508" rx="16" style="fill: var(--bg); stroke: var(--line); stroke-width: 2px"/>
-<text x="40" y="34" text-anchor="start" style="font: 600 17px var(--sans); fill: var(--fg)">cutlass-primitives at a glance</text>
-<text x="40" y="56" text-anchor="start" style="font: 400 12.5px var(--sans); fill: var(--muted)">Typed instruction primitives beneath cute-rs. The types check the local contract; the author owns the schedule.</text>
-<text x="40" y="92" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--muted)">TYPED RUST API</text>
-<text x="440" y="92" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--muted)">INSTRUCTION FAMILIES  (dialect-nvvm)</text>
-<text x="900" y="92" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--muted)">COMPILER PROFILES</text>
-<rect x="40" y="106" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="123" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">SharedRegion&lt;F&gt;</text>
-<text x="52" y="138" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">alignment, capacity, address space</text>
-<rect x="40" y="150" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="167" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">TensorMap&lt;f16, F&gt;</text>
-<text x="52" y="182" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">128-byte descriptor, grid-constant ABI</text>
-<rect x="40" y="194" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="211" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">TmemGuard&lt;State, N, CtaGroup2&gt;</text>
-<text x="52" y="226" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">collective alloc, borrowed views</text>
-<rect x="40" y="238" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="255" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">SmemOperand&lt;Role, F&gt;</text>
-<text x="52" y="270" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">operand role and physical format</text>
-<rect x="40" y="282" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="299" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">InstructionDescriptor&lt;S&gt;</text>
-<text x="52" y="314" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">MMA shape, K-major or MN-major</text>
-<rect x="40" y="326" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="343" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">Mxf4A, Mxf4B, ScalePairA/B</text>
-<text x="52" y="358" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">A4 B2 C4 registers, UE8M0 pairs</text>
-<rect x="40" y="370" width="340" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="52" y="387" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--meta)">CtaMask&lt;G&gt;, ManagedBarrier</text>
-<text x="52" y="402" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">nonzero mask, ready barrier</text>
-<rect x="440" y="106" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="123" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">tcgen05</text>
-<text x="838" y="123" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">sm_100a, sm_103a, sm_107a</text>
-<text x="452" y="138" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">alloc, dealloc, F16 two-CTA MMA, 32x32b ld/st, commit, fences</text>
-<rect x="440" y="150" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="167" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">TMA</text>
-<text x="838" y="167" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">both</text>
-<text x="452" y="182" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">2D load, two-CTA multicast load, 2D store, prefetch, bulk wait</text>
-<rect x="440" y="194" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="211" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">mbarrier, cluster</text>
-<text x="838" y="211" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">both</text>
-<text x="452" y="226" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">init, arrive, expect_tx, parity wait, mapa, remote arrive</text>
-<rect x="440" y="238" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="255" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">mma.sync</text>
-<text x="838" y="255" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">MXF4: sm_120a</text>
-<text x="452" y="270" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">m16n8k16 F16 and BF16; m16n8k64 MXF4 with UE8M0 scales</text>
-<rect x="440" y="282" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="299" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">ldmatrix, stmatrix</text>
-<text x="838" y="299" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">both</text>
-<text x="452" y="314" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">x4 loads for A and B, x2 FP16 stores</text>
-<rect x="440" y="326" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="343" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">cp.async</text>
-<text x="838" y="343" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">both</text>
-<text x="452" y="358" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">4-byte copies, noinc barrier arrive, commit and wait groups</text>
-<rect x="440" y="370" width="410" height="38" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="452" y="387" text-anchor="start" style="font: 600 12px var(--mono); fill: var(--code)">warp, numerics</text>
-<text x="838" y="387" text-anchor="end" style="font: 600 10.5px var(--mono); fill: var(--muted)">both</text>
-<text x="452" y="402" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">shuffle, elect, vote, reduce; bf16 convert, f32x2, approx math</text>
-<line x1="382" y1="257.0" x2="438" y2="257.0" marker-end="url(#arrow)" style="stroke: var(--fg); stroke-width: 1.4"/>
-<text x="410" y="249.0" text-anchor="middle" style="font: 400 10px var(--sans); fill: var(--muted)">selects</text>
-<rect x="900" y="106" width="300" height="102" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.6"/>
-<text x="912" y="125" text-anchor="start" style="font: 600 11.5px var(--mono); fill: var(--fg)">cutlass-primitives-mlir22</text>
-<text x="912" y="142" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--meta)">cutlass-primitives alone</text>
-<circle cx="918" cy="156" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="160" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">no CuTe operations, types or attributes</text>
-<circle cx="918" cy="174" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="178" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">the *_ctm GEMM examples</text>
-<circle cx="918" cy="192" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="196" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">CUDA_OXIDE_MLIR_PROFILE selects it</text>
-<rect x="900" y="222" width="300" height="102" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.6"/>
-<text x="912" y="241" text-anchor="start" style="font: 600 11.5px var(--mono); fill: var(--fg)">cutlass-full-cute-mlir22</text>
-<text x="912" y="258" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--meta)">cutlass-primitives beside cute-rs</text>
-<circle cx="918" cy="272" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="276" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">one Pliron module, two dialects</text>
-<circle cx="918" cy="290" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="294" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">the SM100 attention examples</text>
-<circle cx="918" cy="308" r="2.5" style="fill: var(--line)"/>
-<text x="928" y="312" text-anchor="start" style="font: 400 11px var(--sans); fill: var(--muted)">default profile</text>
-<line x1="852" y1="257.0" x2="898" y2="257.0" marker-end="url(#arrow)" style="stroke: var(--fg); stroke-width: 1.4"/>
-<text x="875" y="249.0" text-anchor="middle" style="font: 400 10px var(--sans); fill: var(--muted)">feeds</text>
-<rect x="900" y="338" width="300" height="62" rx="6" style="fill: var(--panel); stroke: var(--line); stroke-width: 1.2"/>
-<text x="912" y="357" text-anchor="start" style="font: 600 11px var(--sans); fill: var(--meta)">targets</text>
-<text x="912" y="374" text-anchor="start" style="font: 400 10.5px var(--mono); fill: var(--muted)">sm_100a, sm_103a, sm_107a or sm_120a</text>
-<text x="912" y="390" text-anchor="start" style="font: 400 10.5px var(--sans); fill: var(--muted)">tcgen05: sm_100a/103a/107a; MXF4: sm_120a</text>
-<rect x="40" y="430" width="1160" height="56" rx="6" style="fill: var(--code-fill); stroke: var(--code); stroke-width: 1.2"/>
-<text x="52" y="452" text-anchor="start" style="font: 600 12px var(--sans); fill: var(--fg)">The author still owns, at every unsafe boundary:</text>
-<text x="52" y="472" text-anchor="start" style="font: 400 11.5px var(--sans); fill: var(--muted)">election and lane participation · barrier phases and arrival counts · asynchronous completion before reuse · collector fill and release order · pointer lifetimes</text>
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #131f38; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #1b1638; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #0f2420; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #131f38; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #1b1638; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #0f2420; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes cpHop1 { 0%,10%{transform:translateX(0);opacity:0} 20%{opacity:1} 40%{transform:translateX(28px);opacity:1} 48%,100%{transform:translateX(28px);opacity:0} }
+    @keyframes cpHop2 { 0%,48%{transform:translateX(0);opacity:0} 58%{opacity:1} 78%{transform:translateX(28px);opacity:1} 86%,100%{transform:translateX(28px);opacity:0} }
+    .ch1 { animation: cpHop1 4.2s infinite ease-in-out; }
+    .ch2 { animation: cpHop2 4.2s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
+  <defs>
+    <marker id="arr-cp" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--fg-muted)"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1078" height="368" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
+
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">cutlass-primitives: Typed Instruction Layer Beneath cute-rs</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">Type-state handles validate local instruction contracts while keeping warp scheduling explicit.</text>
+
+  <!-- Col 1: Typed Carriers -->
+  <g transform="translate(32, 82)">
+    <rect width="320" height="258" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="160" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--blue-text)">1. Typed Rust Handles</text>
+
+    <g transform="translate(16, 44)" font-family="'JetBrains Mono', monospace" font-size="10.8">
+      <rect x="0" y="0"   width="288" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="24" font-weight="600" style="fill: var(--blue-text)">SharedRegion&lt;F&gt; · TensorMap&lt;T, F&gt;</text>
+      <rect x="0" y="46"  width="288" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="70" font-weight="600" style="fill: var(--blue-text)">TmemGuard&lt;State, N, CtaGroup2&gt;</text>
+      <rect x="0" y="92"  width="288" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="116" font-weight="600" style="fill: var(--blue-text)">SmemOperand&lt;Role, F&gt; · InstrDesc</text>
+      <rect x="0" y="138" width="288" height="38" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="162" font-weight="600" style="fill: var(--blue-text)">CtaMask&lt;G&gt; · ManagedBarrier</text>
+    </g>
+    <text x="160" y="242" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">Checked alignment, roles &amp; phases</text>
+  </g>
+
+  <line x1="354" y1="211" x2="388" y2="211" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cp)"/>
+  <circle cx="356" cy="211" r="4.5" style="fill: var(--violet-border)" class="ch1"/>
+
+  <!-- Col 2: Hardware Instruction Families -->
+  <g transform="translate(392, 82)">
+    <rect width="316" height="258" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <text x="158" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--violet-text)">2. dialect-nvvm Families</text>
+
+    <g transform="translate(16, 44)">
+      <rect x="0" y="0"   width="284" height="44" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="20" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--violet-text)">tcgen05 + TMEM</text><text x="270" y="20" text-anchor="end" font-family="'JetBrains Mono', monospace" font-size="9.8" style="fill: var(--fg-muted)">sm_100a/103a/107a</text><text x="14" y="36" font-size="10.2" style="fill: var(--fg-body)">2-CTA MMA, ld/st, commit, fences</text>
+      <rect x="0" y="52"  width="284" height="44" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="72" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--amber-text)">TMA + mbarrier + cluster</text><text x="14" y="88" font-size="10.2" style="fill: var(--fg-body)">2D load/store, multicast, parity wait</text>
+      <rect x="0" y="104" width="284" height="44" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="124" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--emerald-text)">mma.sync + ldmatrix / stmatrix</text><text x="14" y="140" font-size="10.2" style="fill: var(--fg-body)">FP16/BF16 + sm_120a MXF4 UE8M0</text>
+      <rect x="0" y="156" width="284" height="44" rx="6" style="fill: var(--well); stroke: var(--border)"/><text x="14" y="176" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--blue-text)">cp.async + warp + numerics</text><text x="14" y="192" font-size="10.2" style="fill: var(--fg-body)">Shuffle, vote, elect, fast math</text>
+    </g>
+  </g>
+
+  <line x1="710" y1="211" x2="744" y2="211" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-cp)"/>
+  <circle cx="712" cy="211" r="4.5" style="fill: var(--emerald-border)" class="ch2"/>
+
+  <!-- Col 3: Compiler Profiles -->
+  <g transform="translate(748, 82)">
+    <rect width="300" height="258" rx="12" style="fill: var(--surface); stroke: var(--emerald-border)" stroke-width="2"/>
+    <text x="150" y="28" text-anchor="middle" font-size="14" font-weight="700" style="fill: var(--emerald-text)">3. Backend Profiles</text>
+
+    <rect x="16" y="48" width="268" height="88" rx="8" style="fill: var(--well); stroke: var(--border)"/>
+    <text x="150" y="72" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--fg)">Native SIMT / Primitives</text>
+    <text x="150" y="94" text-anchor="middle" font-size="11" style="fill: var(--fg-body)">Standalone cutlass-primitives</text>
+    <text x="150" y="114" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--fg-muted)">cutlass-primitives-mlir22</text>
+
+    <rect x="16" y="150" width="268" height="88" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="150" y="174" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--emerald-text)">Full CuTe + Primitives</text>
+    <text x="150" y="196" text-anchor="middle" font-size="11" style="fill: var(--fg-body)">Combined with cute-rs layouts</text>
+    <text x="150" y="216" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" style="fill: var(--emerald-text)">cutlass-full-cute-mlir22</text>
+  </g>
 </svg>

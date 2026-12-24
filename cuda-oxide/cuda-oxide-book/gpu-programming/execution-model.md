@@ -1,6 +1,6 @@
 # The CUDA Execution Model
 
-Every CUDA kernel launch runs across a hierarchy of **threads**, **warps**, **blocks**, and a **grid**. This chapter shows how that hardware model works and how `cuda-oxide` exposes each level in Rust.
+Every CUDA kernel launch runs across a hierarchy of **threads**, **warps**, **blocks**, and a **grid**. This chapter shows how that hardware model works and how cuda-oxide exposes each level in Rust.
 
 :::{seealso}
 [CUDA Programming Guide: Programming Model](https://docs.nvidia.com/cuda/cuda-programming-guide/#programming-model) for NVIDIA's hardware specification.
@@ -10,11 +10,11 @@ Every CUDA kernel launch runs across a hierarchy of **threads**, **warps**, **bl
 
 ## Threads, Warps, Blocks, and Grids
 
-| Level     | What It Is                             | Size                         | Key Property                            |
-|:----------|:---------------------------------------|:-----------------------------|:----------------------------------------|
+| Level     | What It Is                             | Size                           | Key Property                                    |
+|:----------|:---------------------------------------|:-------------------------------|:------------------------------------------------|
 | **Grid**  | All blocks launched by one kernel call | Up to $2^{31} - 1$ blocks/axis | Blocks execute independently (unless clustered) |
-| **Block** | Cooperating group of threads           | Up to 1,024 threads          | Shares fast on-chip `SharedArray` SRAM  |
-| **Warp**  | 32 consecutive threads inside a block  | Always 32 lanes              | Executes instructions in lockstep (SIMT)|
+| **Block** | Cooperating group of threads           | Up to 1,024 threads            | Shares fast on-chip `SharedArray` SRAM          |
+| **Warp**  | 32 consecutive threads inside a block  | Always 32 lanes                | Executes instructions in lockstep (SIMT)        |
 
 You specify the **grid dimensions** (blocks per grid) and **block dimensions** (threads per block) at launch; the hardware automatically groups every 32 consecutive threads into warps.
 
@@ -22,12 +22,12 @@ You specify the **grid dimensions** (blocks per grid) and **block dimensions** (
 :align: center
 :width: 100%
 
-A 2x2 grid of thread blocks, each holding 256 threads arranged as 8 warps of 32 lanes, alongside their `cuda-oxide` accessors.
+A 2x2 grid of thread blocks, each holding 256 threads arranged as 8 warps of 32 lanes, alongside their cuda-oxide accessors.
 ```
 
 ---
 
-## Thread Indexing in `cuda-oxide`
+## Thread Indexing in cuda-oxide
 
 Inside a kernel, each thread computes which element(s) it owns using `cuda_device::thread`:
 
@@ -44,14 +44,14 @@ pub fn vecadd(a: &[f32], b: &[f32], mut c: DisjointSlice<f32>) {
 }
 ```
 
-| `cuda-oxide` API          | CUDA C++ Equivalent                     | Returns                             |
-|:--------------------------|:----------------------------------------|:------------------------------------|
-| `thread::index_1d()`      | `blockIdx.x * blockDim.x + threadIdx.x` | Typed 1D `ThreadIndex` witness      |
-| `thread::threadIdx_x()`   | `threadIdx.x`                           | Thread position within its block    |
-| `thread::blockIdx_x()`    | `blockIdx.x`                            | Block position within the grid      |
-| `thread::blockDim_x()`    | `blockDim.x`                            | Threads per block along X           |
+| `cuda-oxide` API        | CUDA C++ Equivalent                     | Returns                          |
+|:------------------------|:----------------------------------------|:---------------------------------|
+| `thread::index_1d()`    | `blockIdx.x * blockDim.x + threadIdx.x` | Typed 1D `ThreadIndex` witness   |
+| `thread::threadIdx_x()` | `threadIdx.x`                           | Thread position within its block |
+| `thread::blockIdx_x()`  | `blockIdx.x`                            | Block position within the grid   |
+| `thread::blockDim_x()`  | `blockDim.x`                            | Threads per block along X        |
 
-`thread::index_1d()` maps threads to distinct elements when grid and block `Y` and `Z` dimensions are `1` (proved on the host by a `domain = 1` `PreparedLaunch`). For 2D and 3D kernels, combine the `_x()`, `_y()`, and `_z()` accessors, or use `thread::index_2d::<STRIDE>()` / `thread::index_2d_runtime(&slice)`.
+`thread::index_1d()` maps threads to distinct elements when grid and block `Y` and `Z` dimensions are 1 (proved on the host by a `domain = 1` `PreparedLaunch`). For 2D and 3D kernels, combine the `_x()`, `_y()`, and `_z()` accessors, or use `thread::index_2d::<STRIDE>()` / `thread::index_2d_runtime(&slice)`.
 
 ---
 
@@ -85,12 +85,12 @@ Eight thread blocks scheduled across four SMs; queued blocks launch automaticall
 
 How many blocks can reside on one SM at the same time (**occupancy**) is bounded by whichever SM pool fills up first:
 
-| SM Resource       | Typical Cap (Ampere / Blackwell) | Controlled By          |
-|:------------------|:---------------------------------|:-----------------------|
-| Resident threads  | 1,536 to 2,048 per SM            | `block_dim`            |
-| 32-bit registers  | 65,536 per SM                    | Kernel register usage  |
-| Shared memory     | Up to 164-228 KB per SM          | `SharedArray` / `shared_mem_bytes` |
-| Resident blocks   | 16 to 32 per SM                  | Grid & block dimensions|
+| SM Resource      | Typical Cap (Ampere / Blackwell) | Controlled By                      |
+|:-----------------|:---------------------------------|:-----------------------------------|
+| Resident threads | 1,536 to 2,048 per SM            | `block_dim`                        |
+| 32-bit registers | 65,536 per SM                    | Kernel register usage              |
+| Shared memory    | Up to 164-228 KB per SM          | `SharedArray` / `shared_mem_bytes` |
+| Resident blocks  | 16 to 32 per SM                  | Grid & block dimensions            |
 
 ---
 

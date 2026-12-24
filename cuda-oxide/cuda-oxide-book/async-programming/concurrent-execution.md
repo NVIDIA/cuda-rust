@@ -37,13 +37,13 @@ See [Project: Async MLP Pipeline](../projects/async-mlp-pipeline.md) for the com
 
 ---
 
-## `.sync()` vs. `.await` vs. `tokio::spawn`
+## .sync() vs. .await vs. tokio::spawn
 
-| Call                              | Concurrency Behavior                                           |
-|:----------------------------------|:---------------------------------------------------------------|
-| `pipeline.sync()?`                | Blocks the calling OS thread (never call inside `async fn`!)   |
-| `pipeline.await?`                 | Yields the current task, but waits before running the next line|
-| `tokio::spawn(pipeline.into_future())` | Runs multiple pipelines concurrently across streams       |
+| Call                                   | Concurrency Behavior                                            |
+|:---------------------------------------|:----------------------------------------------------------------|
+| `pipeline.sync()?`                     | Blocks the calling OS thread (never call inside `async fn`!)    |
+| `pipeline.await?`                      | Yields the current task, but waits before running the next line |
+| `tokio::spawn(pipeline.into_future())` | Runs multiple pipelines concurrently across streams             |
 
 ---
 

@@ -6,20 +6,20 @@ GPUs have a multi-tier memory hierarchy separate from host DRAM. Choosing the ri
 
 ## The GPU Memory Hierarchy
 
-| Tier                    | Scope       | Typical Size       | Latency     | `cuda-oxide` Surface                  |
-|:------------------------|:------------|:-------------------|:------------|:--------------------------------------|
-| **Registers**           | Per thread  | Up to 255 x 32-bit | ~1 cycle    | Local variables                       |
-| **Shared Memory**       | Per block   | 48-228 KB / SM     | ~5 cycles   | `SharedArray`, `DynamicSharedArray`   |
-| **Tensor Memory (TMEM)**| Per SM (`sm_100a`)| 256 KB / SM  | Tensor Core | `TmemGuard` / `tcgen05`               |
-| **Constant Memory**     | Grid-wide   | 64 KB (read-only)  | Broadcast   | `#[constant]` + `ConstantMemory<T>`   |
-| **L1 / L2 Cache**       | SM / Chip   | Up to 50+ MB L2    | ~30 cycles  | Hardware-managed                      |
-| **Global Memory (HBM)** | Grid-wide   | 16-192 GB          | ~400 cycles | `DeviceBuffer<T>`, `DeviceBox<T>`     |
+| Tier                     | Scope            | Typical Size       | Latency     | cuda-oxide Surface                  |
+|:-------------------------|:-----------------|:-------------------|:------------|:------------------------------------|
+| **Registers**            | Per thread       | Up to 255 x 32-bit | ~1 cycle    | Local variables                     |
+| **Shared Memory**        | Per block        | 48-228 KB / SM     | ~5 cycles   | `SharedArray`, `DynamicSharedArray` |
+| **Tensor Memory (TMEM)** | Per SM (sm_100a) | 256 KB / SM        | Tensor Core | `TmemGuard` / tcgen05               |
+| **Constant Memory**      | Grid-wide        | 64 KB (read-only)  | Broadcast   | `#[constant]` + `ConstantMemory<T>` |
+| **L1 / L2 Cache**        | SM / Chip        | Up to 50+ MB L2    | ~30 cycles  | Hardware-managed                    |
+| **Global Memory (HBM)**  | Grid-wide        | 16-192 GB          | ~400 cycles | `DeviceBuffer<T>`, `DeviceBox<T>`   |
 
 ```{figure} images/memory-hierarchy.svg
 :align: center
 :width: 100%
 
-CUDA memory tiers from fastest per-thread registers to high-capacity global HBM, alongside their `cuda-oxide` types.
+CUDA memory tiers from fastest per-thread registers to high-capacity global HBM, alongside their cuda-oxide types.
 ```
 
 ---
@@ -45,7 +45,7 @@ Single-stream FIFO execution (top) versus multi-stream concurrent execution sync
 
 ---
 
-## `DeviceBuffer<T>` vs. `DeviceBox<T>`
+## DeviceBuffer<T> vs. DeviceBox<T>
 
 ```rust
 use cuda_core::{CudaContext, DeviceBuffer};
@@ -59,11 +59,11 @@ let mut c_dev = DeviceBuffer::<f32>::zeroed(&stream, 1024)?;
 let host_out: Vec<f32> = c_dev.to_host_vec(&stream)?;
 ```
 
-| Property            | `DeviceBuffer<T>` (`cuda_core`)     | `DeviceBox<T>` (`cuda_async`)            |
-|:--------------------|:------------------------------------|:-----------------------------------------|
-| **Free on `Drop`**  | `cuMemFree` (syncs device if busy)  | `cuMemFreeAsync` (stream-ordered, no stall)|
-| **Launch surface**  | Typed sync launches (`&stream`)     | Typed `*_async` / `*_async_owned` graphs |
-| **Best for**        | Single-stream and blocking programs | Multi-stream concurrent pipelines        |
+| Property           | `DeviceBuffer<T>` (`cuda_core`)     | `DeviceBox<T>` (`cuda_async`)               |
+|:-------------------|:------------------------------------|:--------------------------------------------|
+| **Free on `Drop`** | `cuMemFree` (syncs device if busy)  | `cuMemFreeAsync` (stream-ordered, no stall) |
+| **Launch surface** | Typed sync launches (`&stream`)     | Typed `*_async` / `*_async_owned` graphs    |
+| **Best for**       | Single-stream and blocking programs | Multi-stream concurrent pipelines           |
 
 `DeviceBuffer::from_host` and `DeviceBuffer::zeroed` synchronize `stream` before returning; in hot loops, allocate once up front and clear with `buf.zero_async(&stream)` or stage async DMA copies through `PinnedHostBuffer<T>` (see [Overlapping Transfers and Compute](../async-programming/overlapping-transfers-and-compute.md)).
 
@@ -73,7 +73,7 @@ let host_out: Vec<f32> = c_dev.to_host_vec(&stream)?;
 
 ## Kernel Argument Scalarization
 
-Host `x86_64` / `aarch64` and device `nvptx64` do not share a fat-pointer ABI, so `#[cuda_module]` and `mir-lower` decompose slice views automatically at the kernel boundary:
+Host x86_64 / aarch64 and device `nvptx64` do not share a fat-pointer ABI, so `#[cuda_module]` and mir-lower decompose slice views automatically at the kernel boundary:
 
 ```{figure} images/scalarization-abi.svg
 :align: center
@@ -82,17 +82,17 @@ Host `x86_64` / `aarch64` and device `nvptx64` do not share a fat-pointer ABI, s
 Host launchers split `&DeviceBuffer<T>` into `(ptr, len)` kernel parameters, and the kernel prologue reassembles `&[T]` or `DisjointSlice<T>`.
 ```
 
-| Kernel Parameter            | Host Argument             | Wire `.param` Representation              |
-|:----------------------------|:--------------------------|:------------------------------------------|
-| `&[T]`                      | `&DeviceBuffer<T>`        | `ptr: u64` + `len: u64`                   |
-| `DisjointSlice<T>`          | `&mut DeviceBuffer<T>`    | `ptr: u64` + `len: u64` (+ width if 2D rt)|
-| `&mut [T]` (with `#[verify]`)| `&mut DeviceBuffer<T>`   | `ptr: u64` + `len: u64`                   |
-| Scalar / struct / closure   | `T` by value              | Scalar or single `byval` aggregate slot   |
-| `#[grid_constant] &T`       | `T` by value (`unsafe`)   | Single `byval` `T` borrowed by all threads|
+| Kernel Parameter              | Host Argument           | Wire `.param` Representation               |
+|:------------------------------|:------------------------|:-------------------------------------------|
+| `&[T]`                        | `&DeviceBuffer<T>`      | `ptr: u64` + `len: u64`                    |
+| `DisjointSlice<T>`            | `&mut DeviceBuffer<T>`  | `ptr: u64` + `len: u64` (+ width if 2D rt) |
+| `&mut [T]` (with `#[verify]`) | `&mut DeviceBuffer<T>`  | `ptr: u64` + `len: u64`                    |
+| Scalar / struct / closure     | `T` by value            | Scalar or single `byval` aggregate slot    |
+| `#[grid_constant] &T`         | `T` by value (`unsafe`) | Single `byval` `T` borrowed by all threads |
 
 ---
 
-## Safe Parallel Writes (`DisjointSlice`)
+## Safe Parallel Writes (DisjointSlice)
 
 Raw mutable pointers let two GPU threads silently overwrite the same output slot. `DisjointSlice<T, IndexSpace>` pairs with an unforgeable `!Send + !Sync + !Copy + !Clone` `ThreadIndex<'kernel, IndexSpace>` witness (plus a matching `PreparedLaunch`) so each thread can only obtain `&mut T` to its own unique element:
 
@@ -111,7 +111,7 @@ See [Safe Kernels Using Rust's Type System](../gpu-safety/the-safety-model.md) f
 
 ---
 
-## Shared Memory (`SharedArray` & `DynamicSharedArray`)
+## Shared Memory (SharedArray & DynamicSharedArray)
 
 Shared memory is per-block on-chip SRAM (`addrspace(3)`):
 
@@ -139,7 +139,7 @@ pub fn neighbor_sum(input: &[f32], mut out: DisjointSlice<f32>) {
 
 ---
 
-## Constant Memory (`#[constant]`)
+## Constant Memory (#[constant])
 
 Constant memory is a 64 KB read-only broadcast cache written from the host between launches (`module.set_<name>(&stream, &val)?`):
 
@@ -161,7 +161,7 @@ mod kernels {
 }
 ```
 
-**Always prefer `get_ref()` over `get()` for arrays or structs**: `get()` copies the whole value onto every thread's `.local` stack before indexing, whereas `get_ref()` emits a direct `ld.const`. On an A10G (`sm_86`) 256-float lookup benchmark (`constant_memory_table`), `get_ref()` is **62x faster** than `get()` (`258 us` vs `16,065 us`) when warp lanes read the same index. When lanes read *divergent* indices, a plain `const T: [f32; 256]` (promoted to an L1-cached global) beats constant memory (`322 us` vs `7,616 us`) because the constant cache serializes distinct addresses within a warp.
+**Always prefer `get_ref()` over `get()` for arrays or structs**: `get()` copies the whole value onto every thread's `.local` stack before indexing, whereas `get_ref()` emits a direct `ld.const`. On an A10G (sm_86) 256-float lookup benchmark (`constant_memory_table`), `get_ref()` is **62x faster** than `get()` (258 us vs 16,065 us) when warp lanes read the same index. When lanes read *divergent* indices, a plain `const T: [f32; 256]` (promoted to an L1-cached global) beats constant memory (322 us vs 7,616 us) because the constant cache serializes distinct addresses within a warp.
 
 ---
 
@@ -169,8 +169,8 @@ mod kernels {
 
 On Linux (kernel 6.1.24+, Turing+ GPU with open kernel modules, `nvidia-smi -q | grep Addressing` showing `HMM` or `ATS` on Grace Hopper), **Heterogeneous Memory Management (HMM)** lets the GPU fault in ordinary host stack or heap addresses on demand:
 
-| Approach                     | Best For                                                    |
-|:-----------------------------|:------------------------------------------------------------|
-| **`DeviceBuffer` / `DeviceBox`** | Bulk arrays and bandwidth-sensitive kernels (always fastest)|
-| **`move` closures**          | Small scalar/struct captures (copied in `.param`, portable) |
-| **HMM (`&T` captures)**      | Prototyping or rarely-read host structs on Linux Turing+    |
+| Approach                         | Best For                                                     |
+|:---------------------------------|:-------------------------------------------------------------|
+| **`DeviceBuffer` / `DeviceBox`** | Bulk arrays and bandwidth-sensitive kernels (always fastest) |
+| **`move` closures**              | Small scalar/struct captures (copied in `.param`, portable)  |
+| **HMM (`&T` captures)**          | Prototyping or rarely-read host structs on Linux Turing+     |

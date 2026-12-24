@@ -212,9 +212,9 @@ just -f cuda-oxide/Justfile check
 ```
 
 It needs a CUDA toolkit (13.0 or newer, with the cuRAND headers), `cargo-deny`,
-and `python3` on `PATH`; it does not need a GPU or a driver: the shared
-`cuda-bindings` crate loads `libcuda` at run time, so test binaries load without
-one. Individual recipes exist for each piece, and
+and Python 3.11 or newer on `PATH`; it does not need a GPU or a driver: the
+shared `cuda-bindings` crate loads `libcuda` at run time, so test binaries load
+without one. Individual recipes exist for each piece, and
 `just -f cuda-oxide/Justfile --list` shows them with a one-line description
 each.
 

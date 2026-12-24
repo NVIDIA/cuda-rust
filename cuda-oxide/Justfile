@@ -222,9 +222,10 @@ check-errors:
 # workflows -- the crate-inventory and toolchain-parity jobs were added to CI
 # without being added here, which is the same drift this recipe exists to
 # prevent. Prerequisites: `cargo-deny` on PATH (`cargo install cargo-deny
-# --locked`) and `python3` (most of the scripts drive it). The scripts are
-# invoked via `bash` as CI does, since not all of them carry an exec bit.
-# Run the status-guard, naming-guard and cargo-deny CI jobs (needs cargo-deny, python3)
+# --locked`) and Python 3.11 or newer (several guards use `tomllib`). The
+# scripts are invoked via `bash` as CI does, since not all of them carry an
+# exec bit.
+# Run the status-guard, naming-guard and cargo-deny CI jobs (needs cargo-deny, Python 3.11+)
 check-guards:
     bash scripts/check-error-example-status.sh
     bash scripts/check-example-smoketest-contract.sh

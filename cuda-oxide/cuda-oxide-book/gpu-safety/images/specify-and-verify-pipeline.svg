@@ -52,9 +52,24 @@
       72%, 96% { opacity: 0.22; }
       100%     { opacity: 1; }
     }
-    @keyframes vp1 { 0%,17%,28%,100%{opacity:0} 19%,26%{opacity:1} }
-    @keyframes vp2 { 0%,42%,53%,100%{opacity:0} 44%,51%{opacity:1} }
-    @keyframes vp3 { 0%,67%,78%,100%{opacity:0} 69%,76%{opacity:1} }
+    @keyframes vp1 {
+      0%, 17%   { transform: translate(0px, 0px); opacity: 0; }
+      19%       { opacity: 1; }
+      26%       { transform: translate(28px, 0px); opacity: 1; }
+      28%, 100% { transform: translate(28px, 0px); opacity: 0; }
+    }
+    @keyframes vp2 {
+      0%, 42%   { transform: translate(0px, 0px); opacity: 0; }
+      44%       { opacity: 1; }
+      51%       { transform: translate(28px, 0px); opacity: 1; }
+      53%, 100% { transform: translate(28px, 0px); opacity: 0; }
+    }
+    @keyframes vp3 {
+      0%, 67%   { transform: translate(0px, 0px); opacity: 0; }
+      69%       { opacity: 1; }
+      76%       { transform: translate(28px, 0px); opacity: 1; }
+      78%, 100% { transform: translate(28px, 0px); opacity: 0; }
+    }
     .c1 { animation: st1 6.0s infinite; }
     .c2 { animation: st2 6.0s infinite; }
     .c3 { animation: st3 6.0s infinite; }
@@ -103,7 +118,7 @@
   </g>
 
   <line x1="258" y1="189" x2="290" y2="189" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-m)"/>
-  <circle r="4.5" style="fill: var(--blue-border)" class="p1"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.18;0.27;1" calcMode="linear" path="M258,189 L290,189"/></circle>
+  <circle cx="259" cy="189" r="4.5" style="fill: var(--blue-border)" class="p1"/>
 
   <!-- Step 2: PostMem2Reg MIR -->
   <g transform="translate(294, 88)">
@@ -128,7 +143,7 @@
   </g>
 
   <line x1="530" y1="189" x2="562" y2="189" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arr-m)"/>
-  <circle r="4.5" style="fill: var(--violet-border)" class="p2"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.43;0.52;1" calcMode="linear" path="M530,189 L562,189"/></circle>
+  <circle cx="531" cy="189" r="4.5" style="fill: var(--violet-border)" class="p2"/>
 
   <!-- Step 3: Lean 4 Verifier -->
   <g transform="translate(566, 88)">
@@ -147,7 +162,7 @@
   </g>
 
   <line x1="808" y1="189" x2="840" y2="189" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arr-e)"/>
-  <circle r="4.5" style="fill: var(--emerald-border)" class="p3"><animateMotion dur="6.0s" begin="0s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.68;0.77;1" calcMode="linear" path="M808,189 L840,189"/></circle>
+  <circle cx="809" cy="189" r="4.5" style="fill: var(--emerald-border)" class="p3"/>
 
   <!-- Step 4: Emitted PTX -->
   <g transform="translate(844, 88)">

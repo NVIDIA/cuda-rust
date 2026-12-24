@@ -35,9 +35,9 @@
     @keyframes c2 { 0%,24%,50%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 27%,48%{fill:var(--blue-soft);stroke:var(--blue-border);stroke-width:2.4px} }
     @keyframes c3 { 0%,49%,75%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 52%,73%{fill:var(--amber-soft);stroke:var(--amber-border);stroke-width:2.4px} }
     @keyframes c4 { 0%,74%,100%{fill:var(--surface);stroke:var(--border-strong);stroke-width:1.8px} 77%,98%{fill:var(--emerald-soft);stroke:var(--emerald-border);stroke-width:2.4px} }
-    @keyframes v1 { 0%,18%,29%,100%{opacity:0} 20%,27%{opacity:1} }
-    @keyframes v2 { 0%,43%,54%,100%{opacity:0} 45%,52%{opacity:1} }
-    @keyframes v3 { 0%,68%,79%,100%{opacity:0} 70%,77%{opacity:1} }
+    @keyframes v1 { 0%,18%{transform:translate(0px,0px);opacity:0} 20%{opacity:1} 27%{transform:translate(22px,0px);opacity:1} 29%,100%{transform:translate(22px,0px);opacity:0} }
+    @keyframes v2 { 0%,43%{transform:translate(0px,0px);opacity:0} 45%{opacity:1} 52%{transform:translate(22px,0px);opacity:1} 54%,100%{transform:translate(22px,0px);opacity:0} }
+    @keyframes v3 { 0%,68%{transform:translate(0px,0px);opacity:0} 70%{opacity:1} 77%{transform:translate(22px,0px);opacity:1} 79%,100%{transform:translate(22px,0px);opacity:0} }
     .st1 { animation: c1 5.6s infinite; }
     .st2 { animation: c2 5.6s infinite; }
     .st3 { animation: c3 5.6s infinite; }
@@ -81,7 +81,7 @@
   </g>
 
   <line x1="266" y1="201" x2="292" y2="201" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arrow-s5)"/>
-  <circle r="4.5" style="fill: var(--violet-border)" class="p1"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.19;0.28;1" calcMode="linear" path="M266,201 L292,201"/></circle>
+  <circle cx="267" cy="201" r="4.5" style="fill: var(--violet-border)" class="p1"/>
 
   <!-- Step 2 -->
   <g transform="translate(296, 88)">
@@ -101,7 +101,7 @@
   </g>
 
   <line x1="526" y1="201" x2="552" y2="201" style="stroke: var(--fg-muted)" stroke-width="2" marker-end="url(#arrow-s5)"/>
-  <circle r="4.5" style="fill: var(--blue-border)" class="p2"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.44;0.53;1" calcMode="linear" path="M526,201 L552,201"/></circle>
+  <circle cx="527" cy="201" r="4.5" style="fill: var(--blue-border)" class="p2"/>
 
   <!-- Step 3 -->
   <g transform="translate(556, 88)">
@@ -118,7 +118,7 @@
   </g>
 
   <line x1="786" y1="201" x2="812" y2="201" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g5)"/>
-  <circle r="4.5" style="fill: var(--emerald-border)" class="p3"><animateMotion dur="5.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.69;0.78;1" calcMode="linear" path="M786,201 L812,201"/></circle>
+  <circle cx="787" cy="201" r="4.5" style="fill: var(--emerald-border)" class="p3"/>
 
   <!-- Step 4 -->
   <g transform="translate(816, 88)">

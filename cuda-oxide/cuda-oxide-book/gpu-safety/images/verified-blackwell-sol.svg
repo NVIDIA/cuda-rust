@@ -58,6 +58,9 @@
     .rs6 { animation: ringSweep 3.5s infinite 3.0s; }
     .pa  { animation: pingStage0 3.2s infinite; }
     .pb  { animation: pingStage1 3.2s infinite; }
+    @keyframes solHop { 0%{transform:translate(0px,0px);opacity:0} 18%{opacity:1} 82%{transform:translate(24px,0px);opacity:1} 96%,100%{transform:translate(24px,0px);opacity:0} }
+    .sh1 { animation: solHop 1.6s infinite ease-in-out 0.0s; }
+    .sh2 { animation: solHop 1.6s infinite ease-in-out 0.8s; }
     .lw0 { animation: unloadWave 2.4s infinite 0.00s; }
     .lw1 { animation: unloadWave 2.4s infinite 0.25s; }
     .lw2 { animation: unloadWave 2.4s infinite 0.50s; }
@@ -108,7 +111,7 @@
   </g>
 
   <line x1="350" y1="194" x2="380" y2="194" style="stroke: var(--blue-border)" stroke-width="2.2" marker-end="url(#arrow-bsol)"/>
-  <circle r="4.5" style="fill: var(--blue-border)"><animateMotion dur="1.6s" repeatCount="indefinite" path="M350,194 L378,194"/></circle>
+  <circle cx="352" cy="194" r="4.5" style="fill: var(--blue-border)" class="sh1"/>
 
   <!-- Warp 5 MMA (Clean neutral surface card so Stage 0 <-> Stage 1 ping-pong pops!) -->
   <g transform="translate(384, 86)">
@@ -133,7 +136,7 @@
   </g>
 
   <line x1="698" y1="194" x2="728" y2="194" style="stroke: var(--emerald-border)" stroke-width="2.2" marker-end="url(#arrow-sol)"/>
-  <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="1.6s" begin="0.8s" repeatCount="indefinite" path="M698,194 L726,194"/></circle>
+  <circle cx="700" cy="194" r="4.5" style="fill: var(--emerald-border)" class="sh2"/>
 
   <!-- Warps 0..3 Epilogue (Clean neutral surface card so W0..W3 emerald unload wave pops!) -->
   <g transform="translate(732, 86)">

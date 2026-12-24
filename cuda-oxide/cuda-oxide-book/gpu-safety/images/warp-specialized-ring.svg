@@ -32,11 +32,23 @@
       30%, 58% { fill: var(--emerald-bg); stroke: var(--emerald-border); stroke-width: 2.2px; }
       64%      { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.5px; }
     }
+    @keyframes hopFill { 0%{transform:translate(0px,0px);opacity:0} 15%{opacity:1} 80%{transform:translate(46px,0px);opacity:1} 95%,100%{transform:translate(46px,0px);opacity:0} }
+    @keyframes hopRet  {
+      0%   { transform: translate(0px, 0px); opacity: 0; }
+      6%   { opacity: 1; }
+      18%  { transform: translate(0px, 38px); opacity: 1; }
+      82%  { transform: translate(-732px, 38px); opacity: 1; }
+      94%  { transform: translate(-732px, 4px); opacity: 1; }
+      100% { transform: translate(-732px, 4px); opacity: 0; }
+    }
     @keyframes dashReturn { to { stroke-dashoffset: -24; } }
     .sl0 { animation: ringSlot 4.0s infinite 0.0s; }
     .sl1 { animation: ringSlot 4.0s infinite 1.0s; }
     .sl2 { animation: ringSlot 4.0s infinite 2.0s; }
     .sl3 { animation: ringSlot 4.0s infinite 3.0s; }
+    .hf1 { animation: hopFill 1.4s infinite ease-in-out; }
+    .hf2 { animation: hopFill 1.4s infinite ease-in-out 0.5s; }
+    .hr  { animation: hopRet 3.0s infinite linear; }
     .ret-flow { animation: dashReturn 1.2s linear infinite; }
     .sl0, .sl1, .sl2, .sl3 { fill: var(--well); stroke: var(--border-strong); stroke-width: 1.5px; }
     @media (prefers-reduced-motion: reduce) {
@@ -74,7 +86,7 @@
   </g>
 
   <line x1="314" y1="172" x2="366" y2="172" style="stroke: var(--blue-border)" stroke-width="2" marker-end="url(#arrow-b7)"/>
-  <circle r="4.5" style="fill: var(--blue-border)"><animateMotion dur="1.4s" repeatCount="indefinite" path="M314,172 L364,172"/></circle>
+  <circle cx="316" cy="172" r="4.5" style="fill: var(--blue-border)" class="hf1"/>
   <text x="340" y="158" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--blue-text)">fill[s]</text>
 
   <!-- Center 4-Stage Ring -->
@@ -94,7 +106,7 @@
   </g>
 
   <line x1="712" y1="172" x2="764" y2="172" style="stroke: var(--emerald-border)" stroke-width="2" marker-end="url(#arrow-g7)"/>
-  <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="1.4s" begin="0.5s" repeatCount="indefinite" path="M712,172 L762,172"/></circle>
+  <circle cx="714" cy="172" r="4.5" style="fill: var(--emerald-border)" class="hf2"/>
   <text x="738" y="158" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--emerald-text)">FULL[s]</text>
 
   <!-- Consumer Warps 0..3 -->
@@ -114,7 +126,7 @@
   </g>
 
   <path d="M 906 310 L 906 348 L 174 348 L 174 314" fill="none" style="stroke: var(--blue-border)" stroke-width="2" stroke-dasharray="6 6" marker-end="url(#arrow-b7)" class="ret-flow"/>
-  <circle r="4.5" style="fill: var(--blue-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M 906 310 L 906 348 L 174 348 L 174 314"/></circle>
+  <circle cx="906" cy="310" r="4.5" style="fill: var(--blue-border)" class="hr"/>
   <rect x="320" y="334" width="440" height="28" rx="14" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="1.6"/>
   <text x="540" y="352" text-anchor="middle" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">Cyclic Back-Pressure: EMPTY_BAR[s] frees slot for next lap</text>
 </svg>

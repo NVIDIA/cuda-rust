@@ -36,6 +36,16 @@
       0%, 48%, 100% { fill: var(--well); stroke: var(--border-strong); }
       62%, 88%      { fill: var(--amber-bg); stroke: var(--amber-border); }
     }
+    @keyframes pktDown { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(0px,58px);opacity:1} 90%,100%{transform:translate(0px,58px);opacity:0} }
+    @keyframes pktOob  { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(38px,58px);opacity:1} 90%,100%{transform:translate(38px,58px);opacity:0} }
+    @keyframes pktRL   { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(48px,58px);opacity:1} 90%,100%{transform:translate(48px,58px);opacity:0} }
+    @keyframes pktRR   { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(-48px,58px);opacity:1} 90%,100%{transform:translate(-48px,58px);opacity:0} }
+    @keyframes pktExit { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 45%{transform:translate(14px,24px);opacity:1} 76%{transform:translate(40px,35px);opacity:1} 90%,100%{transform:translate(40px,35px);opacity:0} }
+    .pd { animation: pktDown 3.0s infinite ease-in-out; }
+    .po { animation: pktOob 3.0s infinite ease-in-out; }
+    .rl { animation: pktRL 3.0s infinite ease-in-out; }
+    .rr { animation: pktRR 3.0s infinite ease-in-out; }
+    .pe { animation: pktExit 3.0s infinite ease-in-out; }
     .danger-box { animation: dangerFlash 3.0s infinite ease-in-out; }
     .stall-box  { animation: stallFlash 3.0s infinite ease-in-out; }
     .danger-box { fill: var(--red-bg); stroke: var(--red-border); }
@@ -75,10 +85,10 @@
     <line x1="164" y1="131" x2="164" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
     <line x1="220" y1="130" x2="258" y2="194" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
 
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M72,131 L72,192"/></circle>
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M118,131 L118,192"/></circle>
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M164,131 L164,192"/></circle>
-    <circle r="4.8" style="fill: var(--red-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M220,130 L258,192"/></circle>
+    <circle cx="72"  cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="118" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="164" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="220" cy="131" r="4.8" style="fill: var(--red-border)" class="po"/>
 
     <rect x="46" y="200" width="144" height="36" rx="6" style="fill: var(--well); stroke: var(--slate-outline)" stroke-width="1.8"/>
     <rect x="50"  y="204" width="42" height="28" rx="4" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.2"/>
@@ -117,8 +127,8 @@
     <text x="82"  y="168" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--red-text)">write</text>
     <text x="246" y="168" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--red-text)">read</text>
 
-    <circle r="4.8" style="fill: var(--red-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M104,130 L152,192"/></circle>
-    <circle r="4.8" style="fill: var(--red-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M220,130 L172,192"/></circle>
+    <circle cx="104" cy="131" r="4.8" style="fill: var(--red-border)" class="rl"/>
+    <circle cx="220" cy="131" r="4.8" style="fill: var(--red-border)" class="rr"/>
 
     <rect x="68"  y="200" width="188" height="36" rx="6" style="fill: var(--well); stroke: var(--slate-outline)" stroke-width="1.8"/>
     <rect x="73"  y="204" width="56" height="28" rx="4" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.2"/>
@@ -151,10 +161,10 @@
     <line x1="168" y1="131" x2="168" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
     <path d="M 222 130 Q 232 158 264 166" fill="none" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
 
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M72,131 L72,192"/></circle>
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M120,131 L120,192"/></circle>
-    <circle r="4.5" style="fill: var(--emerald-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M168,131 L168,192"/></circle>
-    <circle r="4.8" style="fill: var(--red-border)"><animateMotion dur="3.0s" repeatCount="indefinite" path="M 222 130 Q 232 158 264 166"/></circle>
+    <circle cx="72"  cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="120" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="168" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="222" cy="131" r="4.8" style="fill: var(--red-border)" class="pe"/>
 
     <text x="272" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--red-text)">return;</text>
 

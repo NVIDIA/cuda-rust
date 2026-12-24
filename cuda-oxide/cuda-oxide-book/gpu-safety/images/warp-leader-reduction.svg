@@ -28,34 +28,63 @@
       --violet-bg: #231942; --violet-soft: #1b1738; --violet-border: #a78bfa; --violet-text: #ddd6fe;
       --emerald-bg: #0d2e28; --emerald-soft: #102624; --emerald-border: #34d399; --emerald-text: #a7f3d0;
     }
+
+    /* Phase 0 leader writes (0%..34%) */
+    @keyframes wDot0 {
+      0%        { transform: translate(0px, 0px); opacity: 0; }
+      5%        { opacity: 1; }
+      28%       { transform: translate(50px, 42px); opacity: 1; }
+      34%, 100% { transform: translate(50px, 42px); opacity: 0; }
+    }
+    @keyframes wDot1 {
+      0%        { transform: translate(0px, 0px); opacity: 0; }
+      5%        { opacity: 1; }
+      28%       { transform: translate(24px, 42px); opacity: 1; }
+      34%, 100% { transform: translate(24px, 42px); opacity: 0; }
+    }
     @keyframes w0Slot {
-      0%, 16%  { fill: var(--well); stroke: var(--border-strong); }
-      24%, 44% { fill: var(--emerald-bg); stroke: var(--emerald-border); }
-      48%, 100%{ fill: var(--well); stroke: var(--border-strong); }
+      0%, 22%   { fill: var(--well); stroke: var(--border-strong); }
+      26%, 46%  { fill: var(--emerald-bg); stroke: var(--emerald-border); }
+      50%, 100% { fill: var(--well); stroke: var(--border-strong); }
     }
+    /* Barrier flash (34%..50%) */
     @keyframes barWall {
-      0%, 34%, 56%, 100% { fill: var(--surface); stroke: var(--border-strong); }
-      38%, 52%           { fill: var(--violet-bg); stroke: var(--violet-border); }
+      0%, 33%, 52%, 100% { fill: var(--surface); stroke: var(--border-strong); }
+      36%, 49%           { fill: var(--violet-bg); stroke: var(--violet-border); }
     }
-    @keyframes rSlot0 { 0%,48%,68%,100%{fill:var(--well);stroke:var(--border-strong)} 53%,65%{fill:var(--blue-bg);stroke:var(--blue-border)} }
-    @keyframes rSlot1 { 0%,64%,84%,100%{fill:var(--well);stroke:var(--border-strong)} 69%,81%{fill:var(--blue-bg);stroke:var(--blue-border)} }
-    @keyframes rSlot2 { 0%,80%,98%,100%{fill:var(--well);stroke:var(--border-strong)} 85%,95%{fill:var(--blue-bg);stroke:var(--blue-border)} }
-    @keyframes visW0  { 0%,34%{opacity:1} 36%,100%{opacity:0} }
-    @keyframes visR0  { 0%,51%,67%,100%{opacity:0} 53%,65%{opacity:1} }
-    @keyframes visR1  { 0%,67%,83%,100%{opacity:0} 69%,81%{opacity:1} }
-    @keyframes visR2  { 0%,83%,98%,100%{opacity:0} 85%,96%{opacity:1} }
-    .ws { animation: w0Slot 4.6s infinite; }
-    .bw { animation: barWall 4.6s infinite; }
-    .rs0 { animation: rSlot0 4.6s infinite; }
-    .rs1 { animation: rSlot1 4.6s infinite; }
-    .rs2 { animation: rSlot2 4.6s infinite; }
-    .vw0 { animation: visW0 4.6s infinite; }
-    .vr0 { animation: visR0 4.6s infinite; }
-    .vr1 { animation: visR1 4.6s infinite; }
-    .vr2 { animation: visR2 4.6s infinite; }
-    .ws { fill: var(--emerald-bg); stroke: var(--emerald-border); }
-    .bw { fill: var(--violet-bg); stroke: var(--violet-border); }
-    .rs0, .rs1, .rs2 { fill: var(--well); stroke: var(--border-strong); }
+    /* Phase 1 sequential upward reads into centered [ t0 ] pill (50%..96%) */
+    @keyframes rUp0 {
+      0%, 50%   { transform: translate(0px, 0px); opacity: 0; }
+      53%       { opacity: 1; }
+      65%       { transform: translate(88px, -46px); opacity: 1; }
+      68%, 100% { transform: translate(88px, -46px); opacity: 0; }
+    }
+    @keyframes rUp1 {
+      0%, 66%   { transform: translate(0px, 0px); opacity: 0; }
+      69%       { opacity: 1; }
+      81%       { transform: translate(0px, -46px); opacity: 1; }
+      84%, 100% { transform: translate(0px, -46px); opacity: 0; }
+    }
+    @keyframes rUp2 {
+      0%, 82%   { transform: translate(0px, 0px); opacity: 0; }
+      85%       { opacity: 1; }
+      95%       { transform: translate(-88px, -46px); opacity: 1; }
+      98%, 100% { transform: translate(-88px, -46px); opacity: 0; }
+    }
+    @keyframes rSlot0 { 0%,50%,68%,100%{fill:var(--well);stroke:var(--border-strong)} 52%,66%{fill:var(--blue-bg);stroke:var(--blue-border)} }
+    @keyframes rSlot1 { 0%,66%,84%,100%{fill:var(--well);stroke:var(--border-strong)} 68%,82%{fill:var(--blue-bg);stroke:var(--blue-border)} }
+    @keyframes rSlot2 { 0%,82%,98%,100%{fill:var(--well);stroke:var(--border-strong)} 84%,96%{fill:var(--blue-bg);stroke:var(--blue-border)} }
+
+    .wd0 { animation: wDot0 4.8s infinite ease-in-out; }
+    .wd1 { animation: wDot1 4.8s infinite ease-in-out; }
+    .ws  { fill: var(--emerald-bg); stroke: var(--emerald-border); animation: w0Slot 4.8s infinite; }
+    .bw  { fill: var(--violet-bg); stroke: var(--violet-border); animation: barWall 4.8s infinite; }
+    .ru0 { animation: rUp0 4.8s infinite ease-in-out; }
+    .ru1 { animation: rUp1 4.8s infinite ease-in-out; }
+    .ru2 { animation: rUp2 4.8s infinite ease-in-out; }
+    .rs0 { fill: var(--well); stroke: var(--border-strong); animation: rSlot0 4.8s infinite; }
+    .rs1 { fill: var(--well); stroke: var(--border-strong); animation: rSlot1 4.8s infinite; }
+    .rs2 { fill: var(--well); stroke: var(--border-strong); animation: rSlot2 4.8s infinite; }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; }
     }
@@ -97,10 +126,8 @@
     <line x1="68"  y1="114" x2="118" y2="156" style="stroke: var(--emerald-border)" stroke-width="2" stroke-dasharray="3 3" marker-end="url(#arrow-g)"/>
     <line x1="254" y1="114" x2="278" y2="156" style="stroke: var(--emerald-border)" stroke-width="2" stroke-dasharray="3 3" marker-end="url(#arrow-g)"/>
 
-    <g class="vw0">
-      <circle r="4.8" style="fill: var(--emerald-border)"><animateMotion dur="4.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.32;1" calcMode="linear" path="M68,114 L118,155"/></circle>
-      <circle r="4.8" style="fill: var(--emerald-border)"><animateMotion dur="4.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.32;1" calcMode="linear" path="M254,114 L278,155"/></circle>
-    </g>
+    <circle cx="68"  cy="114" r="4.8" style="fill: var(--emerald-border)" class="wd0"/>
+    <circle cx="254" cy="114" r="4.8" style="fill: var(--emerald-border)" class="wd1"/>
 
     <rect x="64"  y="162" width="116" height="36" rx="5" stroke-width="1.8" class="ws"/><text x="122" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">WARP_SUMS[0]</text>
     <rect x="224" y="162" width="116" height="36" rx="5" stroke-width="1.8" class="ws"/><text x="282" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" style="fill: var(--emerald-text)">WARP_SUMS[1]</text>
@@ -116,24 +143,23 @@
     <text x="60" y="160" text-anchor="middle" font-size="10.2" style="fill: var(--fg-muted)">Phase 0 != Phase 1</text>
   </g>
 
-  <!-- Right Box: Phase 1 (Sequential Read Arrows UP from WARP_SUMS[0..7] into t0!) -->
+  <!-- Right Box: Phase 1 (Centered t0 pill at x=212, symmetric 3-arrow fan spaced 28px apart: 184, 212, 240!) -->
   <g transform="translate(620, 86)">
     <rect width="424" height="258" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
     <text x="24" y="30" font-size="15" font-weight="700" style="fill: var(--fg)">Phase 1: Block Sum Scan</text>
     <text x="24" y="50" font-family="'JetBrains Mono', monospace" font-size="11.2" style="fill: var(--blue-text)">while w &lt; 8 { block_sum += WARP_SUMS[w] }</text>
 
-    <circle cx="128" cy="92" r="15" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="2"/>
-    <text x="128" y="96" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--blue-text)">t0</text>
-    <text x="156" y="96" font-size="12" style="fill: var(--fg-muted)">scans <tspan font-family="'JetBrains Mono', monospace">w = 0 .. 7</tspan> across warps</text>
+    <rect x="156" y="72" width="112" height="32" rx="16" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="212" y="92" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="700" style="fill: var(--blue-text)">t0 (w=0..7)</text>
 
-    <!-- Read arrows flow UP from WARP_SUMS[0..7] into t0 -->
-    <line x1="96"  y1="158" x2="120" y2="111" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
-    <line x1="212" y1="158" x2="130" y2="111" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
-    <line x1="328" y1="158" x2="140" y2="111" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
+    <!-- 3 symmetric upward read arrows: (96,158)->(184,110), (212,158)->(212,110), (328,158)->(240,110) -->
+    <line x1="96"  y1="158" x2="184" y2="110" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
+    <line x1="212" y1="158" x2="212" y2="110" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
+    <line x1="328" y1="158" x2="240" y2="110" style="stroke: var(--blue-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-b)"/>
 
-    <circle r="4.8" style="fill: var(--blue-border)" class="vr0"><animateMotion dur="4.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.53;0.65;1" calcMode="linear" path="M96,158 L120,112"/></circle>
-    <circle r="4.8" style="fill: var(--blue-border)" class="vr1"><animateMotion dur="4.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.69;0.81;1" calcMode="linear" path="M212,158 L130,112"/></circle>
-    <circle r="4.8" style="fill: var(--blue-border)" class="vr2"><animateMotion dur="4.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.85;0.96;1" calcMode="linear" path="M328,158 L140,112"/></circle>
+    <circle cx="96"  cy="158" r="4.8" style="fill: var(--blue-border)" class="ru0"/>
+    <circle cx="212" cy="158" r="4.8" style="fill: var(--blue-border)" class="ru1"/>
+    <circle cx="328" cy="158" r="4.8" style="fill: var(--blue-border)" class="ru2"/>
 
     <rect x="44"  y="162" width="104" height="36" rx="5" stroke-width="1.8" class="rs0"/><text x="96"  y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" font-weight="600" style="fill: var(--blue-text)">WARP_SUMS[0]</text>
     <rect x="160" y="162" width="104" height="36" rx="5" stroke-width="1.8" class="rs1"/><text x="212" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" font-weight="600" style="fill: var(--blue-text)">WARP_SUMS[1]</text>

@@ -1,0 +1,24 @@
+[package]
+name = "zst_enum_return"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Standalone crate, not part of the parent workspace.
+[workspace]
+
+# Regression for issue #1890: a device function that returns a zero-sized
+# enum (one variant, no fields). Its return local has no stack slot, and the
+# importer used to emit `mir.return` with no operand while the `mir.func`
+# signature kept the enum result, so verification failed with
+# "MirReturnOp operand count must match function result count".
+# `#[repr(u8)]` and `#[repr(C)]` single-variant enums are not zero-sized but
+# also lost their slot, with the same error; `run_tagged` covers them.
+#
+# Build with:
+#   cargo oxide run zst_enum_return
+
+[dependencies]
+cuda-device = { path = "../../../cuda-device" }
+cuda-host = { path = "../../../cuda-host" }
+cuda-core = { path = "../../../../../cuda-core" }

@@ -785,10 +785,21 @@ fn convert_rust_float_to_int_unchecked(
         // Signless lowers as unsigned, matching the saturating cast.
         (int_ty.signedness() == Signedness::Signed, int_ty.width())
     };
+    if width == super::wide_int_float::WIDE_INT_BITS {
+        // Out-of-range input is UB for the unchecked intrinsic, so the
+        // saturating expansion is a valid (and the only libcall-free) lowering.
+        let value_ty = value.get_type(ctx);
+        let llvm_op = super::wide_int_float::emit_float_to_wide_int(
+            ctx, rewriter, op, value, value_ty, is_signed,
+        )?;
+        rewriter.insert_operation(ctx, llvm_op);
+        rewriter.replace_operation(ctx, op, llvm_op);
+        return Ok(());
+    }
     if width > 64 {
         return pliron::input_err!(
             loc,
-            "float_to_int_unchecked: integer destinations wider than 64 bits are not yet supported on the device"
+            "float_to_int_unchecked: {width}-bit integer destinations are not supported on the device"
         );
     }
 

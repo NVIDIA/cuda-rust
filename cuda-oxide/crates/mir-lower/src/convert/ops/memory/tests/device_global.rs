@@ -730,3 +730,476 @@ fn relocated_global_rejects_overlapping_slots() {
         .expect_err("overlapping relocations must fail closed");
     assert!(error.to_string().contains("overlaps"), "{error}");
 }
+
+/// Regression helper for issue #1902: materialize an initialized device static
+/// with `global_ty`, read it as a whole value via `mir.load`, lower the module,
+/// and return the lowered `(global_op, load_op, exported_ir)`.
+fn lower_whole_value_initialized_global(
+    ctx: &mut Context,
+    global_key: &str,
+    global_ty: TypeHandle,
+    initializer_hex: &str,
+    alignment: u64,
+) -> (llvm::GlobalOp, llvm::LoadOp, String) {
+    let (module_ptr, block) = build_kernel(ctx, vec![], vec![]);
+    let alloc_op = append_global_alloc_typed(ctx, block, global_key, false, false, global_ty);
+    let alloc = mir::MirGlobalAllocOp::new(alloc_op);
+    alloc.set_alignment_value(ctx, alignment);
+    alloc.mark_immutable(ctx);
+    alloc_op.deref_mut(ctx).attributes.set(
+        "global_initializer_hex".try_into().unwrap(),
+        StringAttr::new(initializer_hex.to_string()),
+    );
+    let global_ptr = alloc_op.deref(ctx).get_result(0);
+    let load_op = Operation::new(
+        ctx,
+        mir::MirLoadOp::get_concrete_op_info(),
+        vec![global_ty],
+        vec![global_ptr],
+        vec![],
+        0,
+    );
+    load_op.insert_at_back(block, ctx);
+    append_mir_return(ctx, block, vec![]);
+
+    crate::lower_mir_to_llvm(ctx, module_ptr).expect("lowering failed");
+
+    let top = module_top_block(ctx, module_ptr);
+    let global = top
+        .deref(ctx)
+        .iter(ctx)
+        .find_map(|op| Operation::get_op::<llvm::GlobalOp>(op, ctx))
+        .expect("expected lowered device global");
+    let body = kernel_blocks(ctx, module_ptr);
+    let load = find_first::<llvm::LoadOp>(ctx, &body).expect("expected lowered llvm.load");
+    let module_op = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module_ptr, ctx)
+        .expect("expected module op");
+    let ir = llvm_export::export::export_module_to_string(ctx, &module_op)
+        .expect("LLVM IR export failed");
+    (global, load, ir)
+}
+
+/// Assert that the exported LLVM IR contains a `load <llvm_ty>, ptr addrspace(1) ..., align <align>` line.
+fn assert_load_line(ir: &str, llvm_ty: &str, align: u32) {
+    let prefix = format!("load {llvm_ty}, ptr addrspace(1)");
+    let suffix = format!(", align {align}");
+    assert!(
+        ir.lines()
+            .any(|line| line.contains(&prefix) && line.trim_end().ends_with(&suffix)),
+        "expected load `{prefix} ...{suffix}` in IR:\n{ir}"
+    );
+}
+
+#[test]
+fn packed_struct_of_scalars_static_lowers_whole_value_load() {
+    let mut ctx = make_ctx();
+    let u16_ty: TypeHandle = IntegerType::get(&ctx, 16, Signedness::Unsigned).into();
+    let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+    // G_PS shape from #1902: #[repr(packed)] struct PS { a: u16, b: u32 }
+    // field 1 sits at byte 2 (natural LLVM offset would be 4), size 6, align 1.
+    let ps: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+        &mut ctx,
+        "PS".into(),
+        vec!["a".into(), "b".into()],
+        vec![u16_ty, u32_ty],
+        vec![0, 1],
+        vec![0, 2],
+        6,
+        1,
+    )
+    .into();
+
+    let (global, load, ir) =
+        lower_whole_value_initialized_global(&mut ctx, "g_ps", ps, "111122220000", 1);
+
+    assert_eq!(global.get_alignment(&ctx), Some(1));
+    assert_eq!(
+        llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+        Some(1)
+    );
+    let load_ty = load
+        .get_operation()
+        .deref(&ctx)
+        .get_result(0)
+        .get_type(&ctx);
+    let load_ty_ref = load_ty.deref(&ctx);
+    let struct_ty = load_ty_ref
+        .downcast_ref::<StructType>()
+        .expect("packed static load result must be an LLVM struct");
+    assert_eq!(struct_ty.layout(), StructLayout::Packed);
+    drop(load_ty_ref);
+    assert_eq!(
+        crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+        Some((6, 1))
+    );
+    assert!(
+        ir.contains("[6 x i8] c\"\\11\\11\\22\\22\\00\\00\", align 1"),
+        "unexpected global IR:\n{ir}"
+    );
+    assert_load_line(&ir, "<{ i16, i32 }>", 1);
+}
+
+#[test]
+fn packed_struct_with_array_field_static_lowers_whole_value_load() {
+    let mut ctx = make_ctx();
+    let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+    let u64_arr: TypeHandle = MirArrayType::get(&mut ctx, u64_ty, 1).into();
+    // G_PA shape from #1902: #[repr(packed)] struct PA { f0: [u64; 1], f1: u64 }
+    // offsets [0, 8] and size 16 match natural layout, only align differs (1 vs 8).
+    let pa: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+        &mut ctx,
+        "PA".into(),
+        vec!["f0".into(), "f1".into()],
+        vec![u64_arr, u64_ty],
+        vec![0, 1],
+        vec![0, 8],
+        16,
+        1,
+    )
+    .into();
+
+    let (global, load, ir) = lower_whole_value_initialized_global(
+        &mut ctx,
+        "g_pa",
+        pa,
+        "11110000000000002222000000000000",
+        1,
+    );
+
+    assert_eq!(global.get_alignment(&ctx), Some(1));
+    assert_eq!(
+        llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+        Some(1)
+    );
+    let load_ty = load
+        .get_operation()
+        .deref(&ctx)
+        .get_result(0)
+        .get_type(&ctx);
+    let load_ty_ref = load_ty.deref(&ctx);
+    let struct_ty = load_ty_ref
+        .downcast_ref::<StructType>()
+        .expect("packed static load result must be an LLVM struct");
+    assert_eq!(struct_ty.layout(), StructLayout::Packed);
+    drop(load_ty_ref);
+    assert_eq!(
+        crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+        Some((16, 1))
+    );
+    assert_load_line(&ir, "<{ [1 x i64], i64 }>", 1);
+}
+
+#[test]
+fn array_of_packed_structs_static_lowers_whole_value_load() {
+    let mut ctx = make_ctx();
+    let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+    // [P1; 1] shape from #1902: #[repr(packed)] struct P1 { f0: u64 }
+    let p1: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+        &mut ctx,
+        "P1".into(),
+        vec!["f0".into()],
+        vec![u64_ty],
+        vec![0],
+        vec![0],
+        8,
+        1,
+    )
+    .into();
+    let p1_arr: TypeHandle = MirArrayType::get(&mut ctx, p1, 1).into();
+
+    let (global, load, ir) =
+        lower_whole_value_initialized_global(&mut ctx, "g_p1", p1_arr, "1111000000000000", 1);
+
+    assert_eq!(global.get_alignment(&ctx), Some(1));
+    assert_eq!(
+        llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+        Some(1)
+    );
+    let load_ty = load
+        .get_operation()
+        .deref(&ctx)
+        .get_result(0)
+        .get_type(&ctx);
+    assert_eq!(
+        crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+        Some((8, 1))
+    );
+    assert_load_line(&ir, "[1 x <{ i64 }>]", 1);
+}
+
+#[test]
+fn repr_rust_reordered_static_stays_unpacked_control() {
+    let mut ctx = make_ctx();
+    let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+    let u16_ty: TypeHandle = IntegerType::get(&ctx, 16, Signedness::Unsigned).into();
+    let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+    // G_R1 control from #1902: repr(Rust) struct rustc reorders to [b, c, a].
+    let r1: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+        &mut ctx,
+        "R1".into(),
+        vec!["a".into(), "b".into(), "c".into()],
+        vec![u8_ty, u64_ty, u16_ty],
+        vec![1, 2, 0],
+        vec![10, 0, 8],
+        16,
+        8,
+    )
+    .into();
+
+    let (global, load, ir) = lower_whole_value_initialized_global(
+        &mut ctx,
+        "g_r1",
+        r1,
+        "01000000000000000200030000000000",
+        8,
+    );
+
+    assert_eq!(global.get_alignment(&ctx), Some(8));
+    assert_eq!(
+        llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+        Some(8)
+    );
+    let load_ty = load
+        .get_operation()
+        .deref(&ctx)
+        .get_result(0)
+        .get_type(&ctx);
+    let load_ty_ref = load_ty.deref(&ctx);
+    let struct_ty = load_ty_ref
+        .downcast_ref::<StructType>()
+        .expect("repr(Rust) static load result must be an LLVM struct");
+    assert_eq!(struct_ty.layout(), StructLayout::Unpacked);
+    drop(load_ty_ref);
+    assert_eq!(
+        crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+        Some((16, 8))
+    );
+    assert_load_line(&ir, "{ i64, i16, i8, [5 x i8] }", 8);
+}
+
+#[test]
+fn packed_n_statics_preserve_rust_alignment_and_trailing_padding() {
+    // #[repr(packed(2))] struct P2 { a: u32, b: u32 }: rustc 8/2 vs LLVM <{ i32, i32 }> 8/1.
+    {
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let p2: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P2".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u32_ty],
+            vec![0, 1],
+            vec![0, 4],
+            8,
+            2,
+        )
+        .into();
+        let (global, load, ir) =
+            lower_whole_value_initialized_global(&mut ctx, "g_p2", p2, "0100000002000000", 2);
+        assert_eq!(global.get_alignment(&ctx), Some(2));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(2)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((8, 1))
+        );
+        assert_load_line(&ir, "<{ i32, i32 }>", 2);
+    }
+
+    // [P2; 2]: size 16, align 2.
+    {
+        let mut ctx = make_ctx();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let p2: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P2".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u32_ty],
+            vec![0, 1],
+            vec![0, 4],
+            8,
+            2,
+        )
+        .into();
+        let p2_arr: TypeHandle = MirArrayType::get(&mut ctx, p2, 2).into();
+        let (global, load, ir) = lower_whole_value_initialized_global(
+            &mut ctx,
+            "g_p2_arr",
+            p2_arr,
+            "01000000020000000300000004000000",
+            2,
+        );
+        assert_eq!(global.get_alignment(&ctx), Some(2));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(2)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((16, 1))
+        );
+        assert_load_line(&ir, "[2 x <{ i32, i32 }>]", 2);
+    }
+
+    // Enclosing #[repr(C)] struct Outer { tag: u8, p2: P2 }: offsets [0, 2], size 10, align 2.
+    {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let p2: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P2".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u32_ty],
+            vec![0, 1],
+            vec![0, 4],
+            8,
+            2,
+        )
+        .into();
+        let outer: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "OuterP2".into(),
+            vec!["tag".into(), "p2".into()],
+            vec![u8_ty, p2],
+            vec![0, 1],
+            vec![0, 2],
+            10,
+            2,
+        )
+        .into();
+        let (global, load, ir) = lower_whole_value_initialized_global(
+            &mut ctx,
+            "g_outer_p2",
+            outer,
+            "aa000100000002000000",
+            2,
+        );
+        assert_eq!(global.get_alignment(&ctx), Some(2));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(2)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((10, 1))
+        );
+        assert_load_line(&ir, "{ i8, [1 x i8], <{ i32, i32 }> }", 2);
+    }
+
+    // #[repr(packed(4))] struct P4 { a: u64, b: u64 }: rustc 16/4 vs LLVM <{ i64, i64 }> 16/1.
+    {
+        let mut ctx = make_ctx();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let p4: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P4".into(),
+            vec!["a".into(), "b".into()],
+            vec![u64_ty, u64_ty],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            4,
+        )
+        .into();
+        let (global, load, ir) = lower_whole_value_initialized_global(
+            &mut ctx,
+            "g_p4",
+            p4,
+            "01000000000000000200000000000000",
+            4,
+        );
+        assert_eq!(global.get_alignment(&ctx), Some(4));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(4)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((16, 1))
+        );
+        assert_load_line(&ir, "<{ i64, i64 }>", 4);
+    }
+
+    // #[repr(C, packed(2))] struct P2Pad { a: u32, b: u8 }: size 6, align 2, 1 trailing pad byte,
+    // and [P2Pad; 2]: stride 6, total size 12, align 2.
+    {
+        let mut ctx = make_ctx();
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let p2_pad: TypeHandle = dialect_mir::types::MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P2Pad".into(),
+            vec!["a".into(), "b".into()],
+            vec![u32_ty, u8_ty],
+            vec![0, 1],
+            vec![0, 4],
+            6,
+            2,
+        )
+        .into();
+        let (global, load, ir) =
+            lower_whole_value_initialized_global(&mut ctx, "g_p2_pad", p2_pad, "010000000200", 2);
+        assert_eq!(global.get_alignment(&ctx), Some(2));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(2)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((6, 1))
+        );
+        assert_load_line(&ir, "<{ i32, i8, [1 x i8] }>", 2);
+
+        let p2_pad_arr: TypeHandle = MirArrayType::get(&mut ctx, p2_pad, 2).into();
+        let (global, load, ir) = lower_whole_value_initialized_global(
+            &mut ctx,
+            "g_p2_pad_arr",
+            p2_pad_arr,
+            "010000000200030000000400",
+            2,
+        );
+        assert_eq!(global.get_alignment(&ctx), Some(2));
+        assert_eq!(
+            llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+            Some(2)
+        );
+        let load_ty = load
+            .get_operation()
+            .deref(&ctx)
+            .get_result(0)
+            .get_type(&ctx);
+        assert_eq!(
+            crate::convert::types::llvm_type_size_align(&ctx, load_ty),
+            Some((12, 1))
+        );
+        assert_load_line(&ir, "[2 x <{ i32, i8, [1 x i8] }>]", 2);
+    }
+}

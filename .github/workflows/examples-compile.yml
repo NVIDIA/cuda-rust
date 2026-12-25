@@ -95,8 +95,8 @@ jobs:
         cuda:
           - image: nvidia/cuda:13.3.1-devel-ubuntu24.04
             suffix: ""
-          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
-            suffix: " (CUDA 13.5.1)"
+          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 # renovate: track
+            suffix: " (latest CUDA)"
     steps:
       # $/ installs git before checkout. The CUDA image has no git; without
       # it checkout stores a tarball. The same step installs python3 for

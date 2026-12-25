@@ -40,6 +40,18 @@ pub(crate) mod primary_ctx {
     pub unsafe fn release(dev: cuda_bindings::CUdevice) -> Result<(), DriverError> {
         cuda_bindings::cuDevicePrimaryCtxRelease_v2(dev).result()
     }
+
+    /// Returns whether the primary context for `dev` is currently active.
+    ///
+    /// # Safety
+    /// `dev` must be a valid CUDA device handle.
+    pub unsafe fn is_active(dev: cuda_bindings::CUdevice) -> Result<bool, DriverError> {
+        let mut flags = MaybeUninit::uninit();
+        let mut active = MaybeUninit::uninit();
+        cuda_bindings::cuDevicePrimaryCtxGetState(dev, flags.as_mut_ptr(), active.as_mut_ptr())
+            .result()?;
+        Ok(active.assume_init() != 0)
+    }
 }
 
 /// Low-level device query operations.
@@ -184,6 +196,20 @@ pub(crate) mod ctx {
     /// Sets flags on the current context.
     pub fn set_flags(flags: cuda_bindings::CUctx_flags) -> Result<(), DriverError> {
         unsafe { cuda_bindings::cuCtxSetFlags(flags as _).result() }
+    }
+
+    /// Returns the driver-assigned process-unique identifier for `ctx`.
+    ///
+    /// Per CUDA (`cuCtxGetId`), the returned ID is unique for the life of the
+    /// program for this instance of CUDA and changes whenever a primary context
+    /// is destroyed and later recreated or reset.
+    ///
+    /// # Safety
+    /// `ctx` must be a valid context handle (or null when a context is current).
+    pub unsafe fn get_id(ctx: cuda_bindings::CUcontext) -> Result<u64, DriverError> {
+        let mut id = MaybeUninit::uninit();
+        cuda_bindings::cuCtxGetId(ctx, id.as_mut_ptr()).result()?;
+        Ok(id.assume_init())
     }
 
     /// Blocks until all work in the current context is complete.

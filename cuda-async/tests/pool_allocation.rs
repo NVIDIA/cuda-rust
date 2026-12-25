@@ -541,3 +541,77 @@ fn rejected_reinit_keeps_device_contexts_alive() {
         assert_eq!(retrieved.cu_pool(), pool_ptr);
     });
 }
+
+/// Both public callback variants restore live handles during panic unwinding.
+#[test]
+fn context_callback_panics_restore_live_device_state() {
+    use cuda_async::device_context::{with_global_device_context, with_global_device_context_mut};
+    use cuda_async::error::DeviceError;
+    use std::panic::{catch_unwind, panic_any};
+    use std::sync::Arc;
+
+    on_fresh_thread(|| {
+        let pool = with_device(0, |device| device.new_mem_pool())
+            .expect("get context")
+            .expect("create pool");
+        set_device_pool(0, pool.clone()).unwrap();
+        let policy = global_policy(0).unwrap();
+
+        let callbacks: [(fn() -> Result<(), DeviceError>, &str); 2] = [
+            (
+                || with_global_device_context(0, |_| panic_any("read-only callback failed")),
+                "read-only callback failed",
+            ),
+            (
+                || with_global_device_context_mut(0, |_| panic_any("mutable callback failed")),
+                "mutable callback failed",
+            ),
+        ];
+        for (callback, expected_message) in callbacks {
+            let panic = catch_unwind(callback).expect_err("context callback should panic");
+            assert_eq!(
+                panic.downcast_ref::<&str>().copied(),
+                Some(expected_message)
+            );
+            assert!(Arc::ptr_eq(&global_policy(0).unwrap(), &policy));
+            assert!(Arc::ptr_eq(&get_device_pool(0).unwrap().unwrap(), &pool));
+        }
+        clear_device_pool(0).unwrap();
+        assert!(get_device_pool(0).unwrap().is_none());
+    });
+}
+
+/// Scheduling callbacks release the map before selecting a stream or
+/// constructing an ExecutionContext, whose constructor looks up the pool.
+#[test]
+fn scheduling_callbacks_can_query_pools_without_reentry() {
+    use cuda_async::device_context::{
+        with_deallocator_stream, with_default_device_policy, with_device_policy,
+    };
+    use cuda_async::device_operation::ExecutionContext;
+    use std::sync::Arc;
+
+    on_fresh_thread(|| {
+        let pool = with_device(0, |device| device.new_mem_pool())
+            .expect("get context")
+            .expect("create pool");
+        set_device_pool(0, pool.clone()).unwrap();
+
+        let check = |policy: &Arc<dyn cuda_async::scheduling_policies::SchedulingPolicy>| {
+            let stream = policy.next_stream()?;
+            let ctx = ExecutionContext::new(stream);
+            assert!(Arc::ptr_eq(ctx.get_pool().unwrap(), &pool));
+            with_device_policy(0, |_| get_device_pool(0))??;
+            Ok::<(), cuda_async::error::DeviceError>(())
+        };
+        with_device_policy(0, check).unwrap().unwrap();
+        with_default_device_policy(check).unwrap().unwrap();
+
+        // SAFETY: the callback only queries the pool; it submits or frees nothing.
+        let retrieved = unsafe { with_deallocator_stream(0, |_| get_device_pool(0)) }
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&retrieved, &pool));
+    });
+}

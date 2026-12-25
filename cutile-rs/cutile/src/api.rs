@@ -397,6 +397,15 @@ pub fn copy_device_to_host_vec<T: DType>(
     }
 }
 
+fn checked_host_vec_len(len: usize) -> Result<i32, DeviceError> {
+    i32::try_from(len).map_err(|_| {
+        DeviceError::Internal(format!(
+            "copy_host_vec_to_device: length {len} exceeds the 1D tensor limit ({})",
+            i32::MAX
+        ))
+    })
+}
+
 struct CopyHostVecToDevice<T: DType> {
     vec: Arc<Vec<T>>,
 }
@@ -411,7 +420,7 @@ impl<T: DType> DeviceOp for CopyHostVecToDevice<T> {
         let vec = self.vec;
         let element_size = std::mem::size_of::<T>();
         let num_elements = vec.len();
-        let shape = vec![num_elements as i32];
+        let shape = vec![checked_host_vec_len(num_elements)?];
         let strides = vec![1];
         let dptr = ctx.alloc_async(element_size * num_elements)?;
         let tensor = Tensor::from_raw_parts(
@@ -443,6 +452,10 @@ impl<T: DType> IntoFuture for CopyHostVecToDevice<T> {
     }
 }
 
+/// Copies a host vector into a one-dimensional device tensor.
+///
+/// Lengths above `i32::MAX` return a device error before allocation because
+/// each tensor dimension must fit in an `i32`.
 pub fn copy_host_vec_to_device<T: DType>(vec: &Arc<Vec<T>>) -> impl DeviceOp<Output = Tensor<T>> {
     CopyHostVecToDevice { vec: vec.clone() }
 }
@@ -1004,6 +1017,23 @@ pub trait DeviceOpReshapeShared<T: DType + Send>:
 }
 
 impl<T: DType + Send, DI: DeviceOp<Output = Arc<Tensor<T>>>> DeviceOpReshapeShared<T> for DI {}
+
+#[cfg(test)]
+mod host_vec_tests {
+    use super::{checked_host_vec_len, DeviceError};
+
+    #[test]
+    fn host_vec_length_must_fit_one_dimension() {
+        let max = i32::MAX as usize;
+        assert_eq!(checked_host_vec_len(max).unwrap(), i32::MAX);
+        for len in [max + 1, 262_144 * 8_960, usize::MAX] {
+            assert!(matches!(
+                checked_host_vec_len(len),
+                Err(DeviceError::Internal(message)) if message.contains(&len.to_string())
+            ));
+        }
+    }
+}
 
 #[cfg(test)]
 mod full_shape_tests {

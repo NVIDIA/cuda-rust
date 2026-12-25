@@ -185,6 +185,18 @@ nix develop
 nix run 'github:NVIDIA/cuda-rust?dir=cuda-oxide#new' -- my-project
 ```
 
+To check the toolkit inside the development shell, run:
+
+```bash
+"$CUDA_HOME/bin/nvcc" --version
+```
+
+The [flake](flake.nix) builds `CUDA_HOME` from `pkgs.cudaPackages_13`.
+Querying `pkgs.cudaPackages.cudaMajorMinorVersion` in a downstream flake
+reports the default toolkit in that nixpkgs revision, which may still be
+CUDA 12. To compare like for like, evaluate
+`pkgs.cudaPackages_13.cudaMajorMinorVersion` using the same nixpkgs input.
+
 #### Rust
 
 ```bash

@@ -19,6 +19,14 @@ pub(super) fn anyhow_to_pliron(e: anyhow::Error) -> pliron::result::Error {
     pliron::input_error_noloc!("{e}")
 }
 
+/// Return the alignment previously stamped on `ptr`'s defining op, or fall
+/// back to `fallback_align` when the pointer carries no recorded alignment.
+pub(super) fn proven_pointer_align(ctx: &Context, ptr: Value, fallback_align: u64) -> u64 {
+    ptr.defining_op()
+        .and_then(|def_op| llvm_export::ops::address_alignment(ctx, def_op).map(u64::from))
+        .unwrap_or(fallback_align)
+}
+
 /// Copy an enum value into a fresh stack slot and return the pointer.
 ///
 /// This is how we reach a payload field that has no struct slot of its

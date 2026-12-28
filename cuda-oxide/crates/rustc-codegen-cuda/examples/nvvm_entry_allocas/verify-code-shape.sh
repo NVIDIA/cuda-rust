@@ -51,42 +51,68 @@ import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_bytes().decode("utf-8", errors="ignore")
-branch = re.search(r"\.visible \.entry branch_scratch\b.*?\n\}", text, re.DOTALL)
+branch = re.search(r"\.visible\s+\.entry\s+branch_scratch\b[^;{]*\{", text)
 if not branch:
     sys.exit("error: missing branch_scratch entry in nvvm_entry_allocas.ptx")
-body = re.sub(r"//[^\n]*|/\*.*?\*/", "", branch.group(0), flags=re.DOTALL)
-calls = list(
-    re.finditer(
-        r"\bcall(?:\.uni)?\s+(?:\([^()]*\)\s*,\s*)?"
-        r"[\w.$]*nvvm_entry_allocas__consume[\w.$]*\s*,\s*"
-        r"\(\s*[\w.$]+\s*,\s*(?P<argument>[\w.$]+)\s*\)\s*;",
-        body,
-    )
+consume_call = re.compile(
+    r"call(?:\.uni)?\s+(?:\([^()]*\)\s*,\s*)?"
+    r"[\w.$]*nvvm_entry_allocas__consume[\w.$]*\s*,\s*"
+    r"\(\s*[\w.$]+\s*,\s*(?P<argument>[\w.$]+)\s*\)\s*;"
 )
-if not calls:
-    sys.exit("error: missing aggregate consume call in branch_scratch")
+tokens = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"'
+    r"|(?P<scope>[{}])"
+    r"|\bst\.param(?:::func)?\.(?P<encoding>[\w.]+)\s+"
+    r"\[\s*(?P<slot>[\w.$]+)(?P<offset>[^\]]*)\]\s*,[^;]+;"
+    r"|(?P<call>\bcall(?:\.uni)?\s+[^;]+;)"
+)
 
-# Device argument stores immediately precede their call. Track the slot
-# passed as the second argument, since the first argument also has a store.
-param_store = (
-    r"\bst\.param(?:::func)?\.([\w.]+)\s+"
-    r"\[\s*([\w.$]+)\s*(?:\+\s*(\d+)\s*)?\]\s*,[^;]+;"
-)
-vector_writes = [("v4.b32", 0)]
-scalar_writes = [("b32", offset) for offset in (0, 4, 8, 12)]
-for call in calls:
-    argument = call["argument"]
-    stores = re.search(rf"(?:{param_store}\s*)+\Z", body[:call.start()])
-    writes = sorted(
-        (kind, int(offset or 0))
-        for kind, slot, offset in re.findall(param_store, stores[0] if stores else "")
-        if slot == argument
-    )
-    if writes != vector_writes and writes != scalar_writes:
+
+def check_argument_stores(argument, stores):
+    ranges = []
+    for store in stores:
+        if store["slot"] != argument:
+            continue
+        kind = re.fullmatch(r"(?:v([248])\.)?[bsuf](8|16|32|64|128)", store["encoding"])
+        offset = re.sub(r"\s+", "", store["offset"])
+        if not kind or (offset and not re.fullmatch(r"[+-](?:\d+|0[xX][\da-fA-F]+)", offset)):
+            sys.exit(
+                f"error: unsupported parameter store for consume argument {argument}: {store[0]}"
+            )
+        start = int(offset or "0", 16 if "x" in offset.lower() else 10)
+        width = int(kind[1] or 1) * int(kind[2]) // 8
+        ranges.append((start, start + width))
+    written = sorted(byte for start, end in ranges for byte in range(start, end))
+    if written != list(range(16)):
         sys.exit(
-            f"error: consume argument {argument} needs one 16-byte store or four "
-            f"4-byte stores at offsets 0, 4, 8, and 12, got {writes}"
+            f"error: consume argument {argument} needs non-overlapping store coverage "
+            f"of bytes [0, 16), got byte ranges {sorted(ranges)}"
         )
+
+
+# Keep stores within their PTX call scope. Declarations and other instructions
+# can appear between the argument writes and the call.
+scopes = [[]]
+found_consume = False
+for token in tokens.finditer(text, branch.end()):
+    if token["scope"] == "{":
+        scopes.append([])
+    elif token["scope"] == "}":
+        scopes.pop()
+        if not scopes:
+            break
+    elif token["slot"] is not None:
+        scopes[-1].append(token)
+    elif token["call"] is not None:
+        call = consume_call.fullmatch(token["call"])
+        if call:
+            check_argument_stores(call["argument"], scopes[-1])
+            found_consume = True
+        scopes[-1].clear()
+if scopes:
+    sys.exit("error: unterminated branch_scratch entry in nvvm_entry_allocas.ptx")
+if not found_consume:
+    sys.exit("error: missing aggregate consume call in branch_scratch")
 
 match = re.search(r"\.visible \.entry core_zip\b.*?\n\}", text, re.DOTALL)
 if not match:

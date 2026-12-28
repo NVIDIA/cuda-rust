@@ -11,7 +11,7 @@
 //! The companion `verify-code-shape.sh` checks that every `alloca` in
 //! `nvvm_entry_allocas.ll` sits in `entry:`, that extended split compilation
 //! emits no dynamic-stack instructions while retaining `branch_scratch`'s
-//! aggregate `consume` call and 128-bit parameter stores, and that `core_zip`
+//! aggregate `consume` call and its complete 16-byte argument, and that `core_zip`
 //! inlines `<ZipImpl as Iterator>::next` with zero `call` instructions and
 //! zero `.local` stack frame.
 //!
@@ -96,7 +96,7 @@ fn compile_split_cubin() -> Vec<u8> {
 }
 
 /// Four lanes passed together as an outgoing device argument.
-/// This keeps the aggregate call and its 128-bit parameter stores observable.
+/// This keeps the aggregate call and its 16-byte argument stores observable.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Lanes {

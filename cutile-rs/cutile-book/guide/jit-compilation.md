@@ -1,6 +1,6 @@
 # Compilation
 
-cuTile Rust supports launch-time JIT compilation for normal kernel launches and compile-only APIs for tooling and pre-compilation pipelines. In both paths, the compiler resolves a kernel specialization, lowers it to Tile IR bytecode, and invokes the CUDA Tile IR assembler to produce code for the target GPU. A specialization is the concrete compiled variant for one entry function, target architecture, and set of values that affect generated GPU code.
+cuTile Rust supports launch-time JIT compilation for normal kernel launches and compile-only APIs for tooling and pre-compilation pipelines. The compiler resolves a kernel specialization and lowers it to Tile IR bytecode. By default, launches use the CUDA Tile IR assembler (`tileiras`) to produce a CUBIN for the target GPU. A specialization is the concrete compiled variant for one entry function, target architecture, and set of values that affect generated GPU code.
 
 ![The cuTile Rust compilation pipeline from Rust to GPU execution](../_static/images/compilation-pipeline.svg)
 
@@ -8,7 +8,18 @@ cuTile Rust supports launch-time JIT compilation for normal kernel launches and 
 Rust AST -> Tile IR bytecode -> cubin
 ```
 
-For launch-time JIT, the compiled kernel is cached in the host process. Launching the same specialization again reuses the cached cubin.
+For launch-time JIT, the compiled kernel is cached in the host process. Launching the same specialization again reuses the loaded function.
+
+## Choosing the launch backend
+
+Set `CUTILE_JIT_BACKEND` before the first kernel specialization. The process reads it once.
+
+- `tileiras` (default) uses the standalone assembler. Set `CUTILE_TILEIRAS_PATH` to select an executable. This backend supports the optional persistent CUBIN cache.
+- `driver` sends Tile IR directly to `cuModuleLoadDataEx`. For example, run `CUTILE_JIT_BACKEND=driver ./my_app` on a machine with a compatible CUDA driver and its Tile IR JIT component. This path ignores `CUTILE_TILEIRAS_PATH` and never falls back to an external assembler.
+
+Driver mode selects the newest bytecode format supported by the writer up to the CUDA driver API version. Use `CUTILE_BYTECODE_VERSION` to request a specific compatible version. The driver makes the final compatibility check at module load. Use `tileiras` for tile library linking or memcheck instrumentation.
+
+The driver returns a loaded module. cuTile has no CUBIN bytes to persist, so driver mode bypasses the cuTile disk cache and launcher L2 key queries return an error. Cross-process reuse depends on the driver. CPU preparation stops at bytecode in this mode and driver compilation happens during foreground module loading (stage 3). Compile-only `KernelCompiler` tooling retains its own version selection.
 
 ## Launch-Time JIT
 
@@ -249,8 +260,8 @@ Cache I/O errors are counted but do not fail a launch; compilation continues
 without the disk cache. To inspect cache use:
 
 - `cutile::jit_cache::stats()` — hits, misses, entries written, bytes written, soft I/O errors.
-- `cutile::jit_cache::jit_backend_compile_count()` / `jit_disk_hit_count()` — with `jit_compile_count()`, these satisfy `compiles == backend + disk_hits` absent failures.
-- `CUTILE_JIT_TIMING=1` — the per-kernel timing line includes `stage2_source=disk|tileiras`.
+- `cutile::jit_cache::jit_backend_compile_count()` / `jit_disk_hit_count()` — with `jit_compile_count()`, in assembler mode these satisfy `compiles == backend + disk_hits` absent failures.
+- `CUTILE_JIT_TIMING=1` — the per-kernel timing line includes `stage2_source=disk|tileiras|driver`.
 
 The eviction policy is LRU by file mtime with a high/low watermark pair (defaults: collect above capacity, delete oldest entries down to 80%). The configured capacity is a soft target, not a hard cap: eviction is probabilistically triggered and uses a non-blocking lock, so transient overshoot is possible. Multiple processes can share one cache directory; writes are atomic and eviction is coordinated through a lock file.
 

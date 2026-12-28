@@ -15,6 +15,52 @@ use std::{
 };
 
 impl Context {
+    /// Compile Tile IR with the current device's CUDA driver and own the resulting module.
+    ///
+    /// # Safety
+    ///
+    /// `image` must contain a complete, well-formed Tile IR image. The driver
+    /// receives a pointer without a length and relies on the encoded offsets.
+    pub unsafe fn load_module_from_tile_ir(
+        self: &Arc<Self>,
+        image: &[u8],
+        opt_level: u8,
+        debug: bool,
+        lineinfo: bool,
+    ) -> Result<Arc<Module>, DriverError> {
+        self.bind_to_thread()?;
+        let mut options = [
+            cuda_bindings::CUjit_option_enum_CU_JIT_OPTIMIZATION_LEVEL,
+            cuda_bindings::CUjit_option_enum_CU_JIT_GENERATE_DEBUG_INFO,
+            cuda_bindings::CUjit_option_enum_CU_JIT_GENERATE_LINE_INFO,
+        ];
+        // CUDA encodes scalar option values directly in the pointer slots.
+        let mut values = [
+            usize::from(opt_level) as *mut c_void,
+            usize::from(debug) as *mut c_void,
+            usize::from(lineinfo) as *mut c_void,
+        ];
+        let mut module = MaybeUninit::uninit();
+        // SAFETY: image validity is required above. Both option arrays live
+        // through this call and success initializes the owned module handle.
+        let cu_module = unsafe {
+            cuda_bindings::cuModuleLoadDataEx(
+                module.as_mut_ptr(),
+                image.as_ptr().cast(),
+                options.len() as _,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+            )
+            .result()?;
+            module.assume_init()
+        };
+        Ok(Arc::new(Module {
+            cu_module,
+            context: self.clone(),
+            owned: true,
+        }))
+    }
+
     /// Loads a CUDA module from an in-memory image.
     ///
     /// `image` may be PTX source bytes, a cubin, or a fatbin. PTX text is

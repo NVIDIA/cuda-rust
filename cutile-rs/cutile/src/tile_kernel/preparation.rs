@@ -31,7 +31,7 @@ pub(super) fn compile_shared(
 /// a CUDA module, executes input operations, or synchronizes a CUDA stream.
 pub struct KernelCompileJob<F: Fn() -> Module = ModuleAstFn> {
     specialization: Specialization<F>,
-    capabilities: Arc<ToolkitCapabilities>,
+    capabilities: JitTarget,
     effective_options: CompileOptions,
 }
 
@@ -42,9 +42,9 @@ impl<F: Fn() -> Module> Specialization<F> {
     /// after resolving the launch's actual input metadata with `specialize_on`.
     /// Unlike `compile_on`, the returned job's `compile` method does no GPU work.
     pub fn into_compile_job(self) -> Result<KernelCompileJob<F>, Error> {
-        let capabilities = ToolkitCapabilities::for_device(self.key.device_id)?;
-        if capabilities.tileiras_version != self.key.tileiras_fingerprint
-            || capabilities.target.architecture != self.key.gpu_name
+        let capabilities = JitTarget::for_device(self.key.device_id)?;
+        if backend_fingerprint() != self.key.tileiras_fingerprint
+            || capabilities.target().architecture != self.key.gpu_name
         {
             return Err(
                 anyhow::anyhow!("toolchain changed while resolving compilation job").into(),
@@ -64,7 +64,7 @@ impl<F: Fn() -> Module> KernelCompileJob<F> {
         &self.specialization.key
     }
 
-    /// Compiles the resolved specialization to a host-owned CUBIN.
+    /// Compiles the resolved specialization to a host-owned CUBIN or driver-ready Tile IR bytecode.
     ///
     /// Ordinary launches and other jobs share this compilation by exact key.
     /// Whichever starts first compiles; the other callers wait. Keep the returned
@@ -95,7 +95,7 @@ impl<F: Fn() -> Module> KernelCompileJob<F> {
                 &key.gpu_name,
                 &self.effective_options,
                 &specialization.tile_libraries,
-                Arc::clone(&self.capabilities),
+                self.capabilities.clone(),
                 &key.display_hash(),
                 Some(control),
             )?;
@@ -144,7 +144,13 @@ impl PreparedKernel {
     }
 
     pub fn disk_cache_hit(&self) -> bool {
-        matches!(self.binary.stage2_source, Stage2Source::DiskCache { .. })
+        matches!(
+            self.binary.image,
+            KernelImage::Assembled {
+                source: Stage2Source::DiskCache { .. },
+                ..
+            }
+        )
     }
 
     fn check_environment(&self) -> Result<(), Error> {
@@ -212,7 +218,7 @@ fn check_environment(key: &TileFunctionKey, effective: &CompileOptions) -> Resul
         ..effective.clone()
     };
     if bytecode_override() != key.bytecode_override
-        || tileiras_fingerprint() != key.tileiras_fingerprint
+        || backend_fingerprint() != key.tileiras_fingerprint
         || key.compile_options.with_jit_env_overrides()? != effective_without_libraries
     {
         return Err(

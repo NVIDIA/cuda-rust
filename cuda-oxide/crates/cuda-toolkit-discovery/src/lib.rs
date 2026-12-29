@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Shared CUDA Toolkit discovery for compiler libraries and libdevice.
+//! Shared CUDA Toolkit discovery for compiler executables, libraries, and libdevice.
 //!
 //! These helpers return candidate paths in discovery order. They do not require
 //! the CUDA Toolkit, a driver, or a GPU to be present.
@@ -14,34 +14,78 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Environment variables probed first for explicit CUDA Toolkit roots, in priority order.
+/// Checked before versioned `CUDA_PATH_V*` variables and platform default roots.
 const ROOT_ENV_VARS: &[&str] = &["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"];
+
+/// Parent directory under which the Windows CUDA installer places versioned `vX.Y` toolkits.
+/// Subdirectories are scanned and ordered numerically from newest to oldest.
 const WINDOWS_CUDA_DEFAULT_ROOT: &str = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA";
+
+/// Standard Unix CUDA Toolkit installation prefixes probed after explicit environment roots.
+/// Ordered to match upstream Linux packaging conventions.
 const LINUX_CUDA_DEFAULT_ROOTS: &[&str] = &["/usr/local/cuda", "/opt/cuda"];
+
+/// Filename prefix for versioned Windows libNVVM runtime DLLs (`nvvm64_<ver>.dll`).
+/// Matched case-insensitively and sorted numerically from newest to oldest.
 const LIBNVVM_WINDOWS_PREFIX: &str = "nvvm64_";
+
+/// Filename prefix for versioned Windows nvJitLink runtime DLLs (`nvJitLink_<ver>.dll`).
+/// Matched case-insensitively and sorted numerically from newest to oldest.
 const NVJITLINK_WINDOWS_PREFIX: &str = "nvJitLink_";
 
-/// Candidate paths to the libNVVM dynamic library.
+/// Candidate paths to the libNVVM dynamic library for `target`.
+///
+/// Probes explicit and default CUDA Toolkit roots first, and on Windows also
+/// scans absolute `PATH` directories for versioned `nvvm64_*.dll` files.
 pub fn libnvvm_dll_candidates(target: &str) -> Vec<PathBuf> {
     libnvvm_dll_candidates_from_roots(root_candidates(DefaultRoots::for_target(target)), target)
 }
 
-/// Candidate paths to the nvJitLink dynamic library.
+/// Candidate paths to the nvJitLink dynamic library for `target`.
+///
+/// Probes explicit and default CUDA Toolkit roots first, and on Windows also
+/// scans absolute `PATH` directories for versioned `nvJitLink_*.dll` files.
 pub fn nvjitlink_dll_candidates(target: &str) -> Vec<PathBuf> {
     nvjitlink_dll_candidates_from_roots(root_candidates(DefaultRoots::for_target(target)), target)
 }
 
-/// Candidate paths to CUDA libdevice bitcode.
+/// Candidate paths to CUDA `libdevice.10.bc` bitcode for `target`.
+///
+/// Resolves `<root>/nvvm/libdevice/libdevice.10.bc` across the platform's
+/// explicit and default CUDA Toolkit roots in discovery order.
 pub fn libdevice_candidates(target: &str) -> Vec<PathBuf> {
     libdevice_candidates_from_roots(root_candidates(DefaultRoots::for_target(target)))
 }
 
+/// Candidate paths to a CUDA Toolkit executable (such as `nvcc` or `ptxas`) for `target`.
+///
+/// Searches `PATH` directories first (excluding empty or relative entries so the
+/// current working directory cannot shadow an installed compiler), followed by
+/// discovered CUDA Toolkit roots (`bin` and, on Windows, `bin/x64`), appending
+/// `.exe` on Windows targets when `name` has no file extension.
+pub fn toolkit_executable_candidates(name: &str, target: &str) -> Vec<PathBuf> {
+    toolkit_executable_candidates_from_roots_and_path(
+        name,
+        root_candidates(DefaultRoots::for_target(target)),
+        std::env::var_os("PATH").as_deref(),
+        target,
+    )
+}
+
+/// Platform family selector controlling how default CUDA Toolkit roots are enumerated.
+/// Derived from the target triple so Linux and Windows rules can be unit-tested anywhere.
 #[derive(Clone, Copy)]
 enum DefaultRoots {
+    /// Unix discovery rules (`ROOT_ENV_VARS` followed by `/usr/local/cuda` and `/opt/cuda`).
     Linux,
+    /// Windows discovery rules (`ROOT_ENV_VARS`, `CUDA_PATH_V*`, and `Program Files` `vX.Y`).
     Windows,
 }
 
 impl DefaultRoots {
+    /// Selects the platform root-discovery rule matching `target`.
+    /// Any target triple containing `"windows"` uses Windows toolkit conventions.
     fn for_target(target: &str) -> Self {
         if is_windows_target(target) {
             Self::Windows
@@ -51,10 +95,14 @@ impl DefaultRoots {
     }
 }
 
+/// Enumerates candidate CUDA Toolkit root directories from the ambient process environment.
+/// Delegates to [`root_candidates_from_env`] with `std::env::vars_os()`.
 fn root_candidates(defaults: DefaultRoots) -> Vec<PathBuf> {
     root_candidates_from_env(std::env::vars_os(), defaults)
 }
 
+/// Enumerates candidate CUDA Toolkit root directories from an injected `(key, value)` environment.
+/// Preserves explicit override precedence before versioned and default install locations.
 fn root_candidates_from_env<I>(env: I, defaults: DefaultRoots) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = (OsString, OsString)>,
@@ -97,23 +145,31 @@ where
     dedup(roots)
 }
 
+/// Looks up `key` in an environment snapshot, returning its raw `OsStr` value if present.
+/// Performs an exact key match matching `std::env::var_os` lookup semantics.
 fn env_value<'a>(entries: &'a [(String, OsString)], key: &str) -> Option<&'a OsStr> {
     entries
         .iter()
         .find_map(|(entry_key, value)| (entry_key == key).then_some(value.as_os_str()))
 }
 
+/// Appends `value` as a `PathBuf` onto `roots` when `value` is non-empty.
+/// Prevents unset-or-blank environment overrides from producing relative `.` paths.
 fn push_if_not_empty(roots: &mut Vec<PathBuf>, value: &OsStr) {
     if !value.is_empty() {
         roots.push(PathBuf::from(value));
     }
 }
 
+/// Discovers versioned CUDA Toolkit directories under the standard Windows `Program Files` prefix.
+/// Returns an empty list on non-Windows hosts or when the directory does not exist.
 fn windows_default_roots() -> Vec<PathBuf> {
     let base = PathBuf::from(WINDOWS_CUDA_DEFAULT_ROOT);
     versioned_cuda_roots(&base)
 }
 
+/// Scans `base` for `vX.Y` subdirectories and sorts them from highest to lowest CUDA version.
+/// Non-directories and folders whose names do not start with `v`/`V` + digits are ignored.
 fn versioned_cuda_roots(base: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(base) else {
         return Vec::new();
@@ -141,6 +197,8 @@ fn versioned_cuda_roots(base: &Path) -> Vec<PathBuf> {
     roots.into_iter().map(|(_, _, path)| path).collect()
 }
 
+/// Collects versioned Windows DLL paths matching `file_prefix` from toolkit roots and `PATH`.
+/// Toolkit root subdirectories precede `search_dirs`, with duplicates removed in order.
 fn windows_runtime_library_candidates<F, D>(
     roots: &[PathBuf],
     search_dirs: &[PathBuf],
@@ -163,10 +221,14 @@ where
     dedup(candidates)
 }
 
+/// Reads absolute directories from the ambient `PATH` for Windows runtime searches.
+/// Excludes empty and relative entries so the working directory is never searched.
 fn windows_runtime_search_dirs() -> Vec<PathBuf> {
     windows_path_dirs(std::env::var_os("PATH").as_deref())
 }
 
+/// Splits `path` and retains unique absolute directories only.
+/// Drops `.`, empty segments, and relative paths to prevent working-directory hijacking.
 fn windows_path_dirs(path: Option<&OsStr>) -> Vec<PathBuf> {
     dedup(
         path.into_iter()
@@ -176,6 +238,8 @@ fn windows_path_dirs(path: Option<&OsStr>) -> Vec<PathBuf> {
     )
 }
 
+/// Scans `directory` for files matching `<file_prefix><version>.dll` and sorts newest-first.
+/// Comparison is ASCII case-insensitive on prefix/extension and numeric on version components.
 fn versioned_windows_dlls(directory: &Path, file_prefix: &str) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return Vec::new();
@@ -203,10 +267,14 @@ fn versioned_windows_dlls(directory: &Path, file_prefix: &str) -> Vec<PathBuf> {
     files.into_iter().map(|(_, _, path)| path).collect()
 }
 
+/// Compares two `CUDA_PATH_V*` variable names by their parsed numeric version components.
+/// Ensures `CUDA_PATH_V13_10` sorts ahead of `CUDA_PATH_V13_9`.
 fn compare_cuda_path_version_vars(left: &str, right: &str) -> Ordering {
     numeric_version_parts(left).cmp(&numeric_version_parts(right))
 }
 
+/// Parses a `vX.Y` or `VX.Y` directory name into numeric version components.
+/// Returns `None` if the prefix is missing or any dot-separated segment is non-numeric.
 fn cuda_version_parts(value: &str) -> Option<Vec<u32>> {
     let version = value
         .strip_prefix('v')
@@ -219,6 +287,8 @@ fn cuda_version_parts(value: &str) -> Option<Vec<u32>> {
     (!parts.is_empty()).then_some(parts)
 }
 
+/// Extracts numeric version components from a `<file_prefix><ver>.dll` filename.
+/// Rejects malformed suffixes, non-UTF-8 slices, or filenames without numeric version digits.
 fn windows_dll_version(value: &str, file_prefix: &str) -> Option<Vec<u32>> {
     let prefix = value.get(..file_prefix.len())?;
     if !prefix.eq_ignore_ascii_case(file_prefix) {
@@ -234,6 +304,8 @@ fn windows_dll_version(value: &str, file_prefix: &str) -> Option<Vec<u32>> {
     numeric_version_parts(version)
 }
 
+/// Extracts contiguous ASCII digit runs from `value` as `u32` components.
+/// Returns `None` if `value` contains no digits or a component overflows `u32`.
 fn numeric_version_parts(value: &str) -> Option<Vec<u32>> {
     let parts = value
         .split(|ch: char| !ch.is_ascii_digit())
@@ -244,10 +316,14 @@ fn numeric_version_parts(value: &str) -> Option<Vec<u32>> {
     (!parts.is_empty()).then_some(parts)
 }
 
+/// Returns `true` when `target` names a Windows target triple.
+/// Used to select `.exe` suffixes, DLL naming, and Windows toolkit directory layouts.
 fn is_windows_target(target: &str) -> bool {
     target.contains("windows")
 }
 
+/// Removes duplicate paths while preserving first-seen discovery priority order.
+/// Keeps candidate lists deterministic across overlapping `PATH` and toolkit env vars.
 fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut deduped = Vec::new();
     for path in paths {
@@ -258,6 +334,8 @@ fn dedup(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     deduped
 }
 
+/// Builds candidate `libnvvm` library paths from pre-resolved toolkit `roots` for `target`.
+/// Checks `nvvm/bin/x64` and `nvvm/bin` on Windows, or `nvvm/lib64/libnvvm.so` on Unix.
 fn libnvvm_dll_candidates_from_roots(roots: Vec<PathBuf>, target: &str) -> Vec<PathBuf> {
     if is_windows_target(target) {
         windows_runtime_library_candidates(
@@ -279,6 +357,8 @@ fn libnvvm_dll_candidates_from_roots(roots: Vec<PathBuf>, target: &str) -> Vec<P
     }
 }
 
+/// Builds candidate `nvJitLink` library paths from pre-resolved toolkit `roots` for `target`.
+/// Checks `bin/x64` and `bin` on Windows, or `lib64` and `lib` on Unix.
 fn nvjitlink_dll_candidates_from_roots(roots: Vec<PathBuf>, target: &str) -> Vec<PathBuf> {
     if is_windows_target(target) {
         windows_runtime_library_candidates(
@@ -295,6 +375,8 @@ fn nvjitlink_dll_candidates_from_roots(roots: Vec<PathBuf>, target: &str) -> Vec
     }
 }
 
+/// Builds candidate `libdevice.10.bc` paths under `<root>/nvvm/libdevice/` for each toolkit root.
+/// The relative `nvvm/libdevice/libdevice.10.bc` layout is shared by Linux and Windows toolkits.
 fn libdevice_candidates_from_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     roots
         .into_iter()
@@ -302,11 +384,53 @@ fn libdevice_candidates_from_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Platform-appropriate filename for a CUDA Toolkit executable `name` on `target`.
+/// Appends `.exe` on Windows targets when `name` has no extension; preserves `name` otherwise.
+fn toolkit_executable_filename(name: &str, target: &str) -> OsString {
+    if is_windows_target(target) && Path::new(name).extension().is_none() {
+        OsString::from(format!("{name}.exe"))
+    } else {
+        OsString::from(name)
+    }
+}
+
+/// Builds ordered candidate paths for toolkit executable `name` from `path` and toolkit `roots`.
+/// Rejects empty or relative `PATH` entries and probes both `bin` and `bin/x64` on Windows.
+fn toolkit_executable_candidates_from_roots_and_path(
+    name: &str,
+    roots: Vec<PathBuf>,
+    path: Option<&OsStr>,
+    target: &str,
+) -> Vec<PathBuf> {
+    let exe = toolkit_executable_filename(name, target);
+    let mut candidates = Vec::new();
+    if is_windows_target(target) {
+        for dir in windows_path_dirs(path) {
+            candidates.push(dir.join(&exe));
+        }
+        for root in roots {
+            candidates.push(root.join("bin").join(&exe));
+            candidates.push(root.join("bin").join("x64").join(&exe));
+        }
+    } else {
+        for dir in path
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|dir| dir.is_absolute())
+        {
+            candidates.push(dir.join(&exe));
+        }
+        for root in roots {
+            candidates.push(root.join("bin").join(&exe));
+        }
+    }
+    dedup(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
     const LINUX_TARGET: &str = "x86_64-unknown-linux-gnu";
 
@@ -650,6 +774,87 @@ mod tests {
         assert!(
             libdevice_candidates_from_roots(roots)
                 .contains(&root.join("nvvm").join("libdevice").join("libdevice.10.bc"))
+        );
+    }
+
+    #[test]
+    fn windows_executable_candidates_append_exe_and_exclude_relative_path_entries() {
+        let path_dir = std::env::temp_dir().join("cuda-toolkit-win-path-bin");
+        let toolkit = std::env::temp_dir().join("cuda-toolkit-win-root");
+        let path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative"),
+            path_dir.as_path(),
+        ])
+        .unwrap();
+        let candidates = toolkit_executable_candidates_from_roots_and_path(
+            "nvcc",
+            vec![toolkit.clone()],
+            Some(&path),
+            WINDOWS_TARGET,
+        );
+
+        assert_eq!(
+            candidates,
+            [
+                path_dir.join("nvcc.exe"),
+                toolkit.join("bin").join("nvcc.exe"),
+                toolkit.join("bin").join("x64").join("nvcc.exe"),
+            ]
+        );
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.extension() == Some(OsStr::new("exe")))
+        );
+    }
+
+    #[test]
+    fn windows_executable_candidates_preserve_explicit_exe_extension() {
+        let toolkit = std::env::temp_dir().join("cuda-toolkit-win-explicit-exe");
+        let candidates = toolkit_executable_candidates_from_roots_and_path(
+            "nvcc.exe",
+            vec![toolkit.clone()],
+            None,
+            WINDOWS_TARGET,
+        );
+
+        assert_eq!(
+            candidates,
+            [
+                toolkit.join("bin").join("nvcc.exe"),
+                toolkit.join("bin").join("x64").join("nvcc.exe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_executable_candidates_keep_bare_name_and_exclude_relative_path_entries() {
+        let path_dir = std::env::temp_dir().join("cuda-toolkit-linux-path-bin");
+        let toolkit = PathBuf::from("/usr/local/cuda");
+        let path = std::env::join_paths([
+            Path::new(""),
+            Path::new("."),
+            Path::new("relative"),
+            path_dir.as_path(),
+            toolkit.join("bin").as_path(),
+        ])
+        .unwrap();
+        let candidates = toolkit_executable_candidates_from_roots_and_path(
+            "nvcc",
+            vec![toolkit.clone(), PathBuf::from("/opt/cuda")],
+            Some(&path),
+            LINUX_TARGET,
+        );
+
+        assert_eq!(
+            candidates,
+            [
+                path_dir.join("nvcc"),
+                toolkit.join("bin").join("nvcc"),
+                PathBuf::from("/opt/cuda/bin/nvcc"),
+            ]
         );
     }
 }

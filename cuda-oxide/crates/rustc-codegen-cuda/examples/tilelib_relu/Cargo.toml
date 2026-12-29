@@ -25,5 +25,9 @@ oxide-tile-export = { path = "../../../oxide-tile-export" }
 # two-input LTOIR link into a cubin, the same calls cuda-host makes.
 cuda-artifact-finalizer = { path = "../../../cuda-artifact-finalizer" }
 
+# Shared Linux and Windows CUDA Toolkit discovery so host verification finds
+# `nvcc` (`nvcc.exe` on Windows) under `PATH` and standard Toolkit roots.
+cuda-toolkit-discovery = { path = "../../../cuda-toolkit-discovery" }
+
 # Host-side CUDA runtime: context, device buffers, raw kernel launches.
 cuda-core = { path = "../../../../../cuda-core" }

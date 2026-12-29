@@ -534,6 +534,9 @@ fn launch_contract_marker_values(statement: &Stmt) -> Option<(u8, bool)> {
     Some((domain.base10_parse().ok()?, coordinates.value))
 }
 
+/// Extract the inner call expression from a candidate configuration marker
+/// statement, recording whether it was wrapped in a single-statement `unsafe`
+/// block.
 fn configuration_marker_call(statement: &Stmt) -> Option<(&ExprCall, bool)> {
     match statement {
         Stmt::Expr(Expr::Call(call), Some(_semicolon)) => Some((call, false)),
@@ -551,10 +554,12 @@ fn configuration_marker_call(statement: &Stmt) -> Option<(&ExprCall, bool)> {
 /// Return compiler configuration markers already materialized in a generic
 /// kernel body by attributes that expanded before `#[kernel]`.
 ///
-/// Only exact, zero-argument calls to cuda-oxide's internal marker paths are
-/// forwarded. The launch-contract marker additionally retains its generated
-/// `unsafe` boundary. Nested calls and unrelated top-level calls remain solely
-/// in the helper body.
+/// Only exact calls to cuda-oxide's internal marker paths are forwarded: the
+/// const-generic markers with no arguments, and the launch-bounds marker with
+/// exactly two inline `const { .. }` block arguments and no generic arguments.
+/// The launch-contract marker additionally retains its generated `unsafe`
+/// boundary. Nested calls and unrelated top-level calls remain solely in the
+/// helper body.
 pub(crate) fn top_level_kernel_configuration_markers(input: &ItemFn) -> Vec<Stmt> {
     input
         .block
@@ -565,13 +570,12 @@ pub(crate) fn top_level_kernel_configuration_markers(input: &ItemFn) -> Vec<Stmt
         .collect()
 }
 
+/// Return `true` when `statement` is an exact top-level `::cuda_device`
+/// configuration marker that belongs on a kernel entry wrapper.
 pub(crate) fn is_kernel_configuration_marker(statement: &Stmt) -> bool {
     let Some((call, unsafe_wrapped)) = configuration_marker_call(statement) else {
         return false;
     };
-    if !call.args.is_empty() {
-        return false;
-    }
     let Expr::Path(ExprPath {
         qself: None, path, ..
     }) = &*call.func
@@ -584,20 +588,37 @@ pub(crate) fn is_kernel_configuration_marker(statement: &Stmt) -> bool {
         || segments[0].ident != "cuda_device"
         || !matches!(segments[0].arguments, PathArguments::None)
         || !matches!(segments[1].arguments, PathArguments::None)
-        || !matches!(segments[2].arguments, PathArguments::AngleBracketed(_))
     {
         return false;
     }
 
     let module = &segments[1].ident;
     let marker = &segments[2].ident;
+    // `#[launch_bounds]` passes its values as inline-const arguments; the
+    // other forwarded entry markers carry their configuration as const generic
+    // arguments.
+    if module == "thread" && marker == "__launch_bounds_config" {
+        return !unsafe_wrapped
+            && matches!(segments[2].arguments, PathArguments::None)
+            && call.args.len() == 2
+            && call.args.iter().all(|arg| matches!(arg, Expr::Const(_)));
+    }
+    if !call.args.is_empty() || !matches!(segments[2].arguments, PathArguments::AngleBracketed(_)) {
+        return false;
+    }
     if unsafe_wrapped {
         module == "thread"
             && (marker == "__launch_contract_config" || marker == "__grid_constant_config")
     } else {
         (module == "thread"
-            && (marker == "__launch_bounds_config"
-                || marker == "__launch_contract_block_config"
+            && (marker == "__launch_contract_block_config"
+                || marker == "__launch_contract_requires_step_config"
+                || marker == "__verify_no_oob_idx_config"
+                || marker == "__verify_disjoint_writes_config"
+                || marker == "__verify_writes_all_elems_config"
+                || marker == "__verify_no_oob_shared_config"
+                || marker == "__verify_no_data_race_config"
+                || marker == "__verify_uniform_barriers_config"
                 || marker == "__grid_constant_config"
                 || marker == "__unchecked_indexing_config"))
             || (module == "cluster" && marker == "__cluster_config")
@@ -605,6 +626,8 @@ pub(crate) fn is_kernel_configuration_marker(statement: &Stmt) -> bool {
     }
 }
 
+/// Return `true` when `statement` is a recognized configuration marker whose
+/// final path segment equals `expected`.
 fn is_named_kernel_configuration_marker(statement: &Stmt, expected: &str) -> bool {
     if !is_kernel_configuration_marker(statement) {
         return false;
@@ -620,8 +643,8 @@ fn is_named_kernel_configuration_marker(statement: &Stmt, expected: &str) -> boo
         .is_some_and(|segment| segment.ident == expected)
 }
 
-/// True when `statement` is exactly the `__unchecked_indexing_config` marker
-/// call that `#[kernel(unchecked_indexing)]` injects.
+/// True when `statement` is the `__unchecked_indexing_config` marker call that
+/// `#[kernel(unchecked_indexing)]` injects.
 pub(crate) fn is_unchecked_indexing_config_marker(statement: &Stmt) -> bool {
     is_named_kernel_configuration_marker(statement, "__unchecked_indexing_config")
 }
@@ -629,6 +652,12 @@ pub(crate) fn is_unchecked_indexing_config_marker(statement: &Stmt) -> bool {
 /// True when `statement` is one parameter-local `#[grid_constant]` marker.
 pub(crate) fn is_grid_constant_config_marker(statement: &Stmt) -> bool {
     is_named_kernel_configuration_marker(statement, "__grid_constant_config")
+}
+
+/// True when `statement` is the `__launch_bounds_config` marker injected by
+/// `#[launch_bounds]`.
+pub(crate) fn is_launch_bounds_config_marker(statement: &Stmt) -> bool {
+    is_named_kernel_configuration_marker(statement, "__launch_bounds_config")
 }
 
 /// Remove the `__unchecked_indexing_config` marker from a function body that
@@ -663,6 +692,19 @@ pub(super) fn strip_grid_constant_config_markers(input: &mut ItemFn) {
         .block
         .stmts
         .retain(|statement| !is_grid_constant_config_marker(statement));
+}
+
+/// Remove launch-bounds markers from a generic kernel's callable helper.
+///
+/// The generated entry wrapper already receives the marker via
+/// [`top_level_kernel_configuration_markers`]. Stripping it from the helper
+/// prevents another kernel that calls the helper as device code from
+/// inheriting or conflicting on those launch bounds after MIR inlining.
+pub(super) fn strip_launch_bounds_config_markers(input: &mut ItemFn) {
+    input
+        .block
+        .stmts
+        .retain(|statement| !is_launch_bounds_config_marker(statement));
 }
 
 /// Build the hidden unchecked twin of an opted-in generic kernel's

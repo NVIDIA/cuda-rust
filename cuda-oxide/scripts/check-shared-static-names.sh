@@ -58,7 +58,7 @@ EXAMPLES=crates/rustc-codegen-cuda/examples
 EXAMPLE=shared_static_names
 ARCH="${SHARED_STATIC_NAMES_ARCH:-sm_80}"
 KERNELS=(rotate_128 rotate_256)
-ADDED_KERNELS=(added_a added_b added_c added_d added_e added_f)
+ADDED_KERNELS=(added_g added_h added_i added_j added_k added_l)
 # all on one line, so splicing them over a slot comment moves no other source
 # line
 ADDED_SOURCE="   "
@@ -151,7 +151,10 @@ BLOCK_FUNCTION = re.compile(r"\$L__BB\d+_")
 def canonical_labels(body):
     """Renumber LLVM's module-wide labels and stack depots in first-use order."""
     names = {}
-    return LABEL.sub(lambda match: names.setdefault(match.group(0), f"$L__{len(names)}"), body)
+    body = LABEL.sub(lambda match: names.setdefault(match.group(0), f"$L__{len(names)}"), body)
+    # LLVM pads `$L__BB<fn>_<bb>:` to a fixed column before `// %bb<n>`, so a
+    # two-digit `<fn>` leaves one fewer space after the replacement above.
+    return re.sub(r"^(\$L__\d+:)[ \t]+(// %)", r"\1 \2", body, flags=re.M)
 
 
 def parse(path):

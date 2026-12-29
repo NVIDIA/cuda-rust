@@ -8,8 +8,65 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
+
+/// Return `cute-rs-preview/.venv/bin/python` when it is already populated and up to date.
+/// Incomplete auto-installs (`.setup.lock` without a current `.requirements.sha256` stamp)
+/// return `None` so `setup_venv.py` repairs or updates the shared environment.
+fn prepared_shared_python(preview_dir: &Path) -> Option<PathBuf> {
+    let venv = preview_dir.join(".venv");
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(python);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview_dir.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(python)
+}
+
+/// Select `CUDA_OXIDE_CUTE_PYTHON`, example `.venv`, or shared `cute-rs-preview/.venv`,
+/// provisioning `cute-rs-preview/.venv` automatically when no prepared environment exists.
+fn select_python(directory: &Path, environment: Option<OsString>) -> super::Result<PathBuf> {
+    if let Some(python) = environment {
+        return Ok(PathBuf::from(python));
+    }
+    let local_python = directory.join(".venv/bin/python");
+    if local_python.is_file() {
+        return Ok(local_python);
+    }
+    let preview_dir = directory.join("../..");
+    if let Some(shared_python) = prepared_shared_python(&preview_dir) {
+        return Ok(shared_python);
+    }
+    let setup = preview_dir.join("setup_venv.py");
+    if !setup.is_file() {
+        return Err(format!("missing comparison setup helper: {}", setup.display()).into());
+    }
+    let output = Command::new("python3")
+        .arg(&setup)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("could not start comparison setup with python3: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("comparison environment setup failed ({})", output.status).into());
+    }
+    let python = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    if !python.is_file() {
+        return Err(format!("setup returned an unavailable Python: {}", python.display()).into());
+    }
+    Ok(python)
+}
 
 /// Run help or the Python comparison; return false only for serialized-input adapter mode.
 pub fn dispatch(arguments: &[OsString]) -> super::Result<bool> {
@@ -22,22 +79,12 @@ pub fn dispatch(arguments: &[OsString]) -> super::Result<bool> {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!(
-            "sm100_mla_decode_fp16_cute [--batch 1 --kv-length 1024 --splits 2] [--clusters N]\n  [--warmup 10 --iters 100 --windows 3] [--check-only] [--json RESULT.json]\n  [--softmax-scale 0.0416 --output-scale 1.0] [--seed 1111]\n  [--pattern random|zero-query] [--timing-order cutedsl-first|rust-first] [--timeout 180]\nDefault: validate and compare CuTeDSL and CuTe-RS, then print two timing lines.\n--check-only validates both implementations without timing.\nAliases: --iterations, --rounds, --validation-only.\nPython selection: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, then python3.\nRequires local compare.py and reference/ assets.\n\nAdapter mode: --input-dir DIR --output-dir DIR [--clusters N]\n  [--validation-only] [--warmup 10 --iterations 100 --rounds 3]\nRuns CuTe-RS on serialized inputs and emits JSON for compare.py.\nUse --input-dir DIR --help for the input format."
+            "sm100_mla_decode_fp16_cute [--batch 1 --kv-length 1024 --splits 2] [--clusters N]\n  [--warmup 10 --iters 100 --windows 3] [--check-only] [--json RESULT.json]\n  [--softmax-scale 0.0416 --output-scale 1.0] [--seed 1111]\n  [--pattern random|zero-query] [--timing-order cutedsl-first|rust-first] [--timeout 180]\nDefault: validate and compare CuTeDSL and CuTe-RS, then print two timing lines.\n--check-only validates both implementations without timing.\nAliases: --iterations, --rounds, --validation-only.\nPython selection: CUDA_OXIDE_CUTE_PYTHON, example .venv, cute-rs-preview/.venv, otherwise set up cute-rs-preview/.venv automatically.\nRequires local compare.py and reference/ assets.\n\nAdapter mode: --input-dir DIR --output-dir DIR [--clusters N]\n  [--validation-only] [--warmup 10 --iterations 100 --rounds 3]\nRuns CuTe-RS on serialized inputs and emits JSON for compare.py.\nUse --input-dir DIR --help for the input format."
         );
         return Ok(true);
     }
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let python = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| {
-            [
-                directory.join(".venv/bin/python"),
-                directory.join("../../.venv/bin/python"),
-            ]
-            .into_iter()
-            .find(|path| path.is_file())
-        })
-        .unwrap_or_else(|| PathBuf::from("python3"));
+    let python = select_python(directory, std::env::var_os("CUDA_OXIDE_CUTE_PYTHON"))?;
     let mut command = comparison_command(directory, &python, &std::env::current_exe()?, arguments)?;
     run(&mut command)?;
     Ok(true)

@@ -18,6 +18,19 @@ fn lock_gated_test() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Waits until the context has exactly `expected` strong owners.
+fn wait_for_context_strong_count(ctx: &Arc<CudaContext>, expected: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(ctx) != expected {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "context strong count did not settle at {expected}: {}",
+            Arc::strong_count(ctx)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn device_buffer_from_host_roundtrip() {
     let _gated_test_guard = lock_gated_test();
@@ -90,15 +103,19 @@ fn owned_wrapper_roundtrip_preserves_allocation_and_stream() {
 
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
+    // The live buffer adds exactly one context owner (its allocation) on top of
+    // this context and its stream.
+    let context_refs = Arc::strong_count(&ctx) + 1;
     let values = [1_u32, 7, 42];
     // SAFETY: the following blocking copy initializes the allocation before
     // any read. All accesses use the allocation stream and finish before drop.
     let mut words =
         unsafe { DeviceBuffer::<u32>::uninitialized_async(&stream, values.len()) }.unwrap();
     words.copy_from_host(&stream, &values).unwrap();
+    wait_for_context_strong_count(&ctx, context_refs);
     let ptr = words.cu_deviceptr();
     let stream_refs = Arc::strong_count(&stream);
-    let context_refs = Arc::strong_count(&ctx);
+    assert_eq!(Arc::strong_count(&ctx), context_refs);
 
     let counters = words.wrap_elem::<Counter>();
     assert_eq!(counters.cu_deviceptr(), ptr);

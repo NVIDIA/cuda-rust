@@ -22,11 +22,11 @@
 #                   elsewhere PTX compilation is sufficient (plus the
 #                   ptxas gate).
 #   blackwell-mma -- Blackwell-consumer-only MMA (kind::mxf8f6f4 exists on
-#                   sm_120/sm_121 alone), always compiled with
-#                   `--arch=sm_120a` because the generated target gating
-#                   rejects every other architecture at compile time. On an
-#                   sm_120/121 host require full execution; elsewhere the
-#                   example verifies the generated PTX and exits 0.
+#                   sm_120/sm_121 alone). Target selection uses the detected
+#                   host arch on sm_120/sm_121 (sm_120a / sm_121a) and falls
+#                   back to sm_120a elsewhere. On an sm_120/121 host require
+#                   full execution; elsewhere the example verifies the
+#                   generated PTX and exits 0 (plus the ptxas gate).
 #   ltoir        -- runs with `--emit-nvvm-ir --arch=<host>`; the host
 #                   compute capability is detected via `nvidia-smi` so the
 #                   resulting cubin actually loads. Execution must succeed
@@ -498,11 +498,41 @@ fi
 PTXAS_BIN=""
 for ptxas_candidate in "${CUDA_OXIDE_PTXAS:-}" \
                        "$(command -v ptxas 2>/dev/null)" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/ptxas}" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/ptxas.exe}" \
+                       "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/x64/ptxas.exe}" \
                        "${CUDA_HOME:+${CUDA_HOME}/bin/ptxas}" \
+                       "${CUDA_HOME:+${CUDA_HOME}/bin/ptxas.exe}" \
+                       "${CUDA_HOME:+${CUDA_HOME}/bin/x64/ptxas.exe}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/ptxas}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/ptxas.exe}" \
+                       "${CUDA_PATH:+${CUDA_PATH}/bin/x64/ptxas.exe}" \
                        /usr/local/cuda/bin/ptxas \
                        /usr/local/cuda-*/bin/ptxas; do
-    if [[ -n "${ptxas_candidate}" && -x "${ptxas_candidate}" ]]; then
+    if [[ -n "${ptxas_candidate}" && -f "${ptxas_candidate}" && -x "${ptxas_candidate}" ]]; then
         PTXAS_BIN="${ptxas_candidate}"
+        break
+    fi
+done
+
+# Resolve nvcc (`nvcc.exe` on Windows) across PATH and toolkit roots so
+# verdict_tilelib rejects a false `skipping: nvcc not found` exit when an
+# installed compiler is actually available (NVBug 7216741).
+NVCC_BIN=""
+for nvcc_candidate in "$(command -v nvcc 2>/dev/null)" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/nvcc}" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/nvcc.exe}" \
+                      "${CUDA_TOOLKIT_PATH:+${CUDA_TOOLKIT_PATH}/bin/x64/nvcc.exe}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/nvcc}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/nvcc.exe}" \
+                      "${CUDA_HOME:+${CUDA_HOME}/bin/x64/nvcc.exe}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/nvcc}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/nvcc.exe}" \
+                      "${CUDA_PATH:+${CUDA_PATH}/bin/x64/nvcc.exe}" \
+                      /usr/local/cuda/bin/nvcc \
+                      /opt/cuda/bin/nvcc; do
+    if [[ -n "${nvcc_candidate}" && -f "${nvcc_candidate}" && -x "${nvcc_candidate}" ]]; then
+        NVCC_BIN="${nvcc_candidate}"
         break
     fi
 done
@@ -975,6 +1005,11 @@ verdict_tilelib() {
         return 1
     fi
     if [[ ${ec} -ne 0 ]]; then echo "FAIL (tilelib, exit=${ec})"; return 1; fi
+    if grep -qE '^[[:space:]]*skipping:[[:space:]]*nvcc not found' "${log}" \
+        && [[ -n "${NVCC_BIN:-}" ]]; then
+        echo "FAIL (tilelib, reported nvcc not found although ${NVCC_BIN} is available)"
+        return 1
+    fi
     # The host program opts out without nvcc or a matching GPU; the
     # descriptions still had to be written.
     if grep -qE '^[[:space:]]*skipping:' "${log}"; then
@@ -2247,7 +2282,7 @@ run_cargo() {
         # Build at the instruction floor; the host check skips before module loading.
         args+=("--arch=sm_75")
     fi
-    if [[ "${ex}" == "scalar_math_sm75" ]]; then
+    if [[ "${ex}" == "scalar_math_sm75" || "${ex}" == "scalar_arithmetic_sm75" ]]; then
         # always build at the sm_75 floor, so newer GPUs run JIT-compiled
         # sm_75 PTX and the build keeps proving the Turing floor
         args+=("--arch=sm_75")
@@ -2287,12 +2322,6 @@ run_cargo() {
         # Any concrete arch works: the finalizer (libNVVM + nvJitLink) runs
         # here too, so this lane exercises the full native-artifact path.
         args+=("--arch=sm_90")
-    fi
-    # kind::mxf8f6f4 admits only sm_120/sm_121 in the generated target
-    # gating, so the device build must always pin sm_120a; the example
-    # itself decides at runtime whether the host GPU can execute it.
-    if [[ "${cat}" == "blackwell-mma" ]]; then
-        args+=("--arch=sm_120a")
     fi
     if [[ "${cat}" == "ltoir" || ( "${cat}" == "auto-nvvm" && ${COMPILE_ONLY} -eq 1 ) ]]; then
         args+=("--emit-nvvm-ir" "--arch=${LTOIR_ARCH}")

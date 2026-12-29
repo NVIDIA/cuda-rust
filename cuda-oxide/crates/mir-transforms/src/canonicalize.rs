@@ -128,10 +128,7 @@ fn is_unreachable_block(ctx: &Context, block: Ptr<BasicBlock>) -> bool {
 /// enough to make partial unrolling decline the loop. `mir.unreachable` lowers
 /// to LLVM `unreachable`, so taking that arm is undefined behavior and the
 /// branch always goes the other way; LLVM folds the same branch later.
-pub(crate) fn fold_branches_to_unreachable(
-    ctx: &mut Context,
-    blocks: &FxHashSet<Ptr<BasicBlock>>,
-) -> bool {
+pub(crate) fn fold_branches_to_unreachable(ctx: &mut Context, blocks: &[Ptr<BasicBlock>]) -> bool {
     let mut folds = Vec::new();
     for &block in blocks {
         let Some(term) = block.deref(ctx).get_terminator(ctx) else {

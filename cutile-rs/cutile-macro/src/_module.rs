@@ -1073,6 +1073,9 @@ pub fn kernel_launcher(
                 self._compile_options = options;
                 self
             }
+            fn get_compile_options(&self) -> &CompileOptions {
+                &self._compile_options
+            }
         }
         impl #into_future_impl_type_params IntoFuture for #launcher_ident #struct_args {
             type Output = Result<#returned_args_type, DeviceError>;

@@ -87,22 +87,31 @@ pub fn warp_sum_any(x: f32) -> f32 {
 // Host half: prove the ABI through a generated CUDA C++ caller
 // ============================================================================
 
+/// Crate stem shared by the emitted `.ll`, `.ltoir`, `.target`, `.options`,
+/// and `.tileexports.json` sidecars next to `Cargo.toml`.
 const CRATE: &str = "tilelib_relu";
 
+/// Boxed error result used across the host ABI verification steps.
+/// Keeps filesystem, `nvcc`, `nvJitLink`, and CUDA driver errors uniform.
 type Fallible<T> = Result<T, Box<dyn Error>>;
 
 /// How the run ended when nothing went wrong.
+/// Distinguishes full GPU ABI verification from a clean environment skip.
 enum Outcome {
     /// The exports that were called through the native ABI and checked, plus
     /// the ones the generated caller cannot declare, each with its reason.
     Verified {
+        /// Count of exports compiled, linked, launched, and numerically matched.
         verified: usize,
+        /// `(decl_name, reason)` pairs for exports excluded from C++ mock generation.
         skipped: Vec<(String, String)>,
     },
     /// The check cannot run on this machine; the reason is printed.
     Skipped(String),
 }
 
+/// Entry point that runs the host ABI verification pipeline and prints the
+/// smoketest verdict line (`SUCCESS: ...`, `skipping: ...`, or `FAIL: ...`).
 fn main() {
     match run() {
         Ok(Outcome::Verified { verified, skipped }) => {
@@ -123,6 +132,9 @@ fn main() {
     }
 }
 
+/// Generates the CUDA C++ mock caller from `.tileexports.json`, compiles it to
+/// LTOIR with `nvcc`, links it with the Rust LTOIR via `nvJitLink`, and checks
+/// every callable export on the active GPU.
 fn run() -> Fallible<Outcome> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let (exports, skipped) = partition_callable(read_descriptions(dir)?);
@@ -233,15 +245,15 @@ fn read_descriptions(dir: &Path) -> Fallible<Vec<TileExportDesc>> {
     Ok(exports)
 }
 
-/// The target and compile policy recorded with the NVVM IR. The link must use
-/// the same architecture and FMA setting as the build, or nvJitLink rejects
-/// the input or changes the arithmetic.
 /// The tile extent the mock caller runs an export at: the one it names, or
 /// 128 for a parametric export, whose body is the same at every extent.
 fn demo_extent(desc: &TileExportDesc) -> i64 {
     desc.static_extent().unwrap_or(128)
 }
 
+/// The target and compile policy recorded with the NVVM IR. The link must use
+/// the same architecture and FMA setting as the build, or nvJitLink rejects
+/// the input or changes the arithmetic.
 fn read_build_policy(dir: &Path) -> Fallible<FinalizationOptions> {
     let target_path = dir.join(format!("{CRATE}.target"));
     let text = std::fs::read_to_string(&target_path)
@@ -294,6 +306,8 @@ fn rust_ltoir(dir: &Path, options: &FinalizationOptions) -> Fallible<Vec<u8>> {
     Ok(ltoir)
 }
 
+/// Returns `true` when `file` has a modification timestamp strictly older than
+/// `other`, so stale `.ltoir` artifacts are rebuilt when `.ll` changes.
 fn older_than(file: &Path, other: &Path) -> bool {
     let modified = |path: &Path| std::fs::metadata(path).and_then(|meta| meta.modified());
     match (modified(file), modified(other)) {
@@ -302,21 +316,16 @@ fn older_than(file: &Path, other: &Path) -> bool {
     }
 }
 
-/// nvcc from `PATH`, then from the toolkit roots libNVVM is also looked up in.
+/// Resolves `nvcc` (`nvcc.exe` on Windows) from `PATH`, then from the same
+/// platform CUDA Toolkit roots `libNVVM` and `nvJitLink` are discovered under.
 fn find_nvcc() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default()
+    let target = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    cuda_toolkit_discovery::toolkit_executable_candidates("nvcc", target)
         .into_iter()
-        .map(|dir| dir.join("nvcc"));
-    let in_toolkit = ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .chain([PathBuf::from("/usr/local/cuda"), PathBuf::from("/opt/cuda")])
-        .map(|root| root.join("bin").join("nvcc"));
-    on_path
-        .chain(in_toolkit)
         .find(|candidate| candidate.is_file())
 }
 
@@ -461,6 +470,11 @@ fn compile_caller(nvcc: &Path, caller_cu: &Path, target: &CudaArch) -> Fallible<
     {
         command.arg("-ccbin").arg(ccbin);
     }
+    let object_name = if cfg!(windows) {
+        "caller.obj"
+    } else {
+        "caller.o"
+    };
     let output = command
         .args(["-dc", "--keep", "--keep-dir"])
         .arg(&work)
@@ -468,15 +482,21 @@ fn compile_caller(nvcc: &Path, caller_cu: &Path, target: &CudaArch) -> Fallible<
         .arg(format!("arch={},code=lto_{code}", target.compute()))
         .arg(caller_cu)
         .arg("-o")
-        .arg(work.join("caller.o"))
+        .arg(work.join(object_name))
         .current_dir(&work)
         .output()?;
     if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diagnostics = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+            (false, false) => format!("{stdout}\n{stderr}"),
+            (false, true) => stdout.into_owned(),
+            _ => stderr.into_owned(),
+        };
         return Err(format!(
-            "nvcc failed ({}); intermediates kept in {}\n{}",
+            "nvcc failed ({}); intermediates kept in {}\n{diagnostics}",
             output.status,
             work.display(),
-            String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
@@ -487,13 +507,16 @@ fn compile_caller(nvcc: &Path, caller_cu: &Path, target: &CudaArch) -> Fallible<
 }
 
 /// The data fed to one export and the result expected back.
+/// Pairs input/output device buffer images with the exact host reference vector.
 struct HostCase {
     /// One tile of values per ABI parameter, in description order; result
     /// slots start zeroed.
     buffers: Vec<Vec<f32>>,
-    /// Index of the parameter whose buffer is read back and checked.
+    /// Index of the parameter whose buffer is read back and checked against `expected`.
     checked: usize,
+    /// Exact `f32` reference output over all `n` tile elements.
     expected: Vec<f32>,
+    /// Short summary of the test pattern printed on `PASS`.
     what: &'static str,
 }
 

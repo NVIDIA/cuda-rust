@@ -129,6 +129,12 @@ pub struct TileFunctionKey {
     pub spec_args: Vec<(String, SpecializationBits)>,
     pub scalar_hints: Vec<(String, DivHint)>,
     pub grid: Option<(u32, u32, u32)>,
+    /// The options the kernel compiles with, except the tile libraries:
+    /// `tile_libraries` is empty here, and [`Self::tile_libraries_digest`]
+    /// identifies the libraries instead. Every spelling of one set of
+    /// libraries (a default the launch names again, a path given relative
+    /// or absolute) links the same files, so it must compile once and
+    /// share one loaded module, with one copy of each `Global`.
     pub compile_options: CompileOptions,
     source_hash: String,
     device_id: usize,
@@ -304,6 +310,9 @@ impl FunctionKey for TileFunctionKey {}
 pub struct Specialization<F: Fn() -> Module> {
     module_ast_fn: F,
     key: TileFunctionKey,
+    /// The options the kernel compiles with, the default tile libraries
+    /// included. The key holds them without the libraries.
+    compile_options: CompileOptions,
     /// The tile libraries the key's digest was taken from, which the
     /// compile links.
     tile_libraries: TileLibrarySnapshot,
@@ -354,7 +363,7 @@ impl<F: Fn() -> Module> Specialization<F> {
         .strides(&stride_refs)
         .spec_args(&spec_refs)
         .scalar_hints(&scalar_hint_refs)
-        .options(self.key.compile_options.clone());
+        .options(self.compile_options.clone());
         if let Some(grid) = self.key.grid {
             compiler = compiler.grid(grid);
         }
@@ -394,12 +403,18 @@ pub fn _specialization_from_context<F: Fn() -> Module>(
     let compile_options = compile_options.with_default_tile_libraries();
     let tile_libraries =
         TileLibrarySnapshot::new(tile_library_generation, &compile_options.tile_libraries);
+    // The digest identifies the libraries by their resolved, de-duplicated
+    // set; the list as written would key the same libraries differently.
+    let key_options = CompileOptions {
+        tile_libraries: Vec::new(),
+        ..compile_options.clone()
+    };
     let mut key_builder = TileFunctionKey::builder(module_name, function_name)
         .generics(function_generics)
         .stride_args(stride_args)
         .spec_args(spec_args)
         .scalar_hints(scalar_hints)
-        .compile_options(compile_options)
+        .compile_options(key_options)
         .source_hash(source_hash)
         .device_id(device_id)
         .gpu_name(gpu_name)
@@ -412,6 +427,7 @@ pub fn _specialization_from_context<F: Fn() -> Module>(
     Specialization {
         module_ast_fn,
         key: key_builder.build(),
+        compile_options,
         tile_libraries,
     }
 }
@@ -1163,7 +1179,7 @@ fn compile_for_launch_site<F: Fn() -> Module>(
                 &key.scalar_hints,
                 const_grid,
                 &gpu_name,
-                &key.compile_options,
+                &specialization.compile_options,
                 &specialization.tile_libraries,
                 ToolkitCapabilities::for_device(device_id)?,
                 &key.display_hash(),
@@ -1564,8 +1580,29 @@ where
     fn const_grid(self, grid: (u32, u32, u32)) -> Self;
     /// Sets the runtime launch grid dimensions.
     fn grid(self, grid: (u32, u32, u32)) -> Self;
-    /// Sets the runtime compile options (occupancy, num_cta_in_cga).
+    /// Sets the runtime compile options (occupancy, num_cta_in_cga, tile
+    /// libraries). The options replace the launch's current ones, including
+    /// libraries added with [`Self::add_tile_libraries`]: set them first.
     fn compile_options(self, options: CompileOptions) -> Self;
+    /// Returns the compile options this launch currently uses.
+    fn get_compile_options(&self) -> &CompileOptions;
+    /// Links each of `libraries` into this launch, in addition to the
+    /// process-wide defaults and to the libraries the launch already links.
+    /// The launch's other compile options are kept.
+    ///
+    /// The default implementation appends each library to
+    /// [`Self::get_compile_options`] and sets the result with
+    /// [`Self::compile_options`].
+    fn add_tile_libraries(self, libraries: impl IntoIterator<Item = TileLibrarySpec>) -> Self
+    where
+        Self: Sized,
+    {
+        let options = libraries.into_iter().fold(
+            self.get_compile_options().clone(),
+            CompileOptions::tile_library,
+        );
+        self.compile_options(options)
+    }
     /// Infers the launch grid from partitioned tensor inputs, or uses the explicit grid.
     fn infer_launch_grid(&self, bounds: &[GridBound]) -> Result<(u32, u32, u32), Error> {
         let grid = self.get_launch_grid();
@@ -2350,6 +2387,7 @@ mod tests {
         let specialization = Specialization {
             module_ast_fn: unexpected_ast_provider as ModuleAstFn,
             key: expected.clone(),
+            compile_options: CompileOptions::default(),
             tile_libraries: TileLibrarySnapshot::new(0, &[]),
         };
 

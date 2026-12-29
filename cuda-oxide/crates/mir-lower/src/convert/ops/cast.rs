@@ -59,7 +59,7 @@ use crate::convert::types::{
 use crate::helpers;
 use dialect_mir::attributes::MirCastKindAttr;
 use dialect_mir::ops::MirCastOp;
-use dialect_mir::types::{MirArrayType, MirPtrType, address_space};
+use dialect_mir::types::{MirArrayType, MirPtrType, MirSliceType, address_space};
 use llvm_export::op_interfaces::{CastOpInterface, CastOpWithNNegInterface};
 use llvm_export::ops as llvm;
 use llvm_export::types::{FuncType, PointerType, PointerTypeExt};
@@ -113,10 +113,13 @@ pub fn convert(
 
     // Rust pointer/reference kind is a MIR semantic distinction, not an LLVM
     // representation distinction. With opaque LLVM pointers (and the canonical
-    // `{ptr, i64}` slice layout), changing only pointer kind can therefore
-    // produce identical lowered source/destination types. Forward the value
-    // directly instead of manufacturing a bitcast or a struct memory
-    // round-trip. Address-space-changing casts still take the normal path.
+    // `{ptr, i64}` slice layout), changing ONLY pointer kind or mutability on
+    // the exact same pointee/element type produces identical lowered types and
+    // can be forwarded directly. Pointee-changing or element-changing casts
+    // (such as `read_unaligned`'s `*const S -> *const Unaligned<S>` or
+    // `*const [T; N] -> *const u8`) must NOT alias `val`: forwarding appends
+    // the destination MIR type onto `val`'s `OperandsInfo` history and poisons
+    // sibling uses of `val` (such as `PointerCoercionUnsize`).
     if val_ty == llvm_ty
         && matches!(
             &cast_kind,
@@ -124,6 +127,7 @@ pub fn convert(
                 | MirCastKindAttr::PointerCoercionMutToConst
                 | MirCastKindAttr::Subtype
         )
+        && is_pointer_kind_only_same_mir_shape(ctx, mir_opd_ty, mir_result_ty)
     {
         rewriter.replace_operation_with_values(ctx, op, vec![val]);
         return Ok(());
@@ -186,6 +190,61 @@ pub fn convert(
     rewriter.replace_operation(ctx, op, llvm_op);
 
     Ok(())
+}
+
+/// Return whether two MIR types carry the exact same pointee/element shape and
+/// differ at most in pointer mutability or Rust pointer kind.
+///
+/// Direct value forwarding (`replace_operation_with_values`) merges the cast's
+/// MIR result type into the operand's `OperandsInfo` history. Restricting
+/// forwarding to kind-and-mutability-only coercions ensures pointee-changing or
+/// element-changing casts emit a distinct SSA value and never pollute sibling
+/// users of the original operand.
+fn is_pointer_kind_only_same_mir_shape(
+    ctx: &Context,
+    src_ty: pliron::r#type::TypeHandle,
+    dst_ty: pliron::r#type::TypeHandle,
+) -> bool {
+    if src_ty == dst_ty {
+        return true;
+    }
+    let src_ref = src_ty.deref(ctx);
+    let dst_ref = dst_ty.deref(ctx);
+    if let (Some(src_ptr), Some(dst_ptr)) = (
+        src_ref.downcast_ref::<MirPtrType>(),
+        dst_ref.downcast_ref::<MirPtrType>(),
+    ) {
+        return src_ptr.pointee == dst_ptr.pointee
+            && src_ptr.address_space == dst_ptr.address_space;
+    }
+    if let (Some(src_slice), Some(dst_slice)) = (
+        src_ref.downcast_ref::<MirSliceType>(),
+        dst_ref.downcast_ref::<MirSliceType>(),
+    ) {
+        return src_slice.element_ty == dst_slice.element_ty;
+    }
+    false
+}
+
+/// Copy any proved `cuda_oxide_address_alignment` from `val`'s defining op
+/// onto a pointer-preserving LLVM cast operation.
+///
+/// Same-space `bitcast` and cross-space `addrspacecast` preserve the byte
+/// alignment of the retyped address; forwarding the attribute keeps a
+/// `#[repr(packed)]` `align 1` ceiling (or an `align(N)` guarantee) visible to
+/// downstream loads, stores, and array-element projections.
+fn propagate_pointer_address_alignment(
+    ctx: &mut Context,
+    val: pliron::value::Value,
+    cast_op: Ptr<Operation>,
+) -> Ptr<Operation> {
+    if let Some(align) = val
+        .defining_op()
+        .and_then(|def| llvm_export::ops::address_alignment(ctx, def))
+    {
+        llvm_export::ops::set_address_alignment(ctx, cast_op, align);
+    }
+    cast_op
 }
 
 /// Integer → integer: extension, truncation, or same-width bitcast.
@@ -641,12 +700,13 @@ fn emit_pointer_cast(
             emit_transmute_via_memory(ctx, rewriter, val, val_ty, llvm_ty)
         }
     } else if let (Some(s), Some(d)) = (src_as, dst_as) {
-        if s != d {
+        let cast_op = if s != d {
             let cast_ty = llvm_export::types::PointerType::get(ctx, d).into();
-            Ok(llvm::AddrSpaceCastOp::new(ctx, val, cast_ty).get_operation())
+            llvm::AddrSpaceCastOp::new(ctx, val, cast_ty).get_operation()
         } else {
-            Ok(llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation())
-        }
+            llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation()
+        };
+        Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
     } else if (src_is_int && dst_is_struct)
         || (src_is_struct && llvm_ty.deref(ctx).is::<IntegerType>())
         || src_is_array
@@ -784,9 +844,13 @@ fn emit_transmute(
 
     match (src_ptr_as, dst_ptr_as) {
         (Some(source), Some(destination)) if source != destination => {
-            Ok(llvm::AddrSpaceCastOp::new(ctx, val, llvm_ty).get_operation())
+            let cast_op = llvm::AddrSpaceCastOp::new(ctx, val, llvm_ty).get_operation();
+            Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
         }
-        (Some(_), Some(_)) => Ok(llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation()),
+        (Some(_), Some(_)) => {
+            let cast_op = llvm::BitcastOp::new(ctx, val, llvm_ty).get_operation();
+            Ok(propagate_pointer_address_alignment(ctx, val, cast_op))
+        }
         (Some(_), None) if dst_is_int => Ok(emit_ptr_to_int(ctx, rewriter, val, val_ty, llvm_ty)),
         (None, Some(_)) if src_is_int => Ok(emit_int_to_ptr(ctx, rewriter, val, llvm_ty)),
         (Some(_), None) => {
@@ -838,6 +902,7 @@ fn reject_shared_pointer_memory_transmute(
     )
 }
 
+/// Return the bit width of a lowered LLVM scalar, pointer, or sized aggregate type.
 fn scalar_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Option<u32> {
     let ty_ref = ty.deref(ctx);
     if let Some(integer) = ty_ref.downcast_ref::<IntegerType>() {
@@ -923,6 +988,7 @@ fn emit_int_to_ptr(
     }
 }
 
+/// Insert a 64-bit signless LLVM integer constant `n` at the current rewriter cursor.
 fn const_i64(
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
@@ -1092,6 +1158,7 @@ fn convert_float_to_float(
     }
 }
 
+/// Return the IEEE bit width of a lowered floating-point type, or error if non-float.
 fn float_bit_width(ctx: &Context, ty: pliron::r#type::TypeHandle) -> Result<usize> {
     let ty_ref = ty.deref(ctx);
     let Some(float_ty) = type_cast::<dyn FloatTypeInterface>(&*ty_ref) else {
@@ -2207,5 +2274,812 @@ mod tests {
             2,
             "fat pointer construction must insert data pointer and length"
         );
+    }
+
+    /// Casting an array pointer to a differently-typed pointee (`*const u8` or
+    /// `*const [u32; 8]`) before a sibling `PointerCoercionUnsize` on the
+    /// original array pointer must not poison the array pointer's type history.
+    /// Forwarding pointee-changing `PtrToPtr` directly onto the operand caused
+    /// the subsequent unsize to read the cast's pointee instead of `[u32; 4]`,
+    /// leaving the slice length undef (for `*const u8`) or silently stamping
+    /// the wrong length `8` (for `*const [u32; 8]`).
+    #[test]
+    fn array_unsize_after_pointee_changing_ptr_cast_preserves_array_length() {
+        for label in ["u8", "arr8"] {
+            let mut ctx = make_ctx();
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let arr4_ty: TypeHandle =
+                dialect_mir::types::MirArrayType::get(&mut ctx, u32_ty, 4).into();
+            let poison_pointee: TypeHandle = if label == "u8" {
+                int_ty(&mut ctx, 8, Signedness::Unsigned)
+            } else {
+                dialect_mir::types::MirArrayType::get(&mut ctx, u32_ty, 8).into()
+            };
+            let arr4_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, arr4_ty, true).into();
+            let poison_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, poison_pointee, true).into();
+            let slice_ty: TypeHandle =
+                dialect_mir::types::MirSliceType::get_with_mutability(&mut ctx, u32_ty, true)
+                    .into();
+
+            let (module_ptr, block) = build_kernel(&mut ctx, vec![], vec![slice_ty]);
+            let alloca = Operation::new(
+                &mut ctx,
+                mir::MirAllocaOp::get_concrete_op_info(),
+                vec![arr4_ptr_ty],
+                vec![],
+                vec![],
+                0,
+            );
+            alloca.insert_at_back(block, &ctx);
+            let arr_ptr = alloca.deref(&ctx).get_result(0);
+
+            let poison_cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![poison_ptr_ty],
+                vec![arr_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(poison_cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            poison_cast.insert_at_back(block, &ctx);
+
+            let unsize = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![slice_ty],
+                vec![arr_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(unsize)
+                .set_attr_cast_kind(&ctx, MirCastKindAttr::PointerCoercionUnsize);
+            unsize.insert_at_back(block, &ctx);
+            let slice_val = unsize.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![slice_val]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module_ptr)
+                .expect("unsize after pointee-changing PtrToPtr must lower");
+
+            let body = kernel_blocks(&ctx, module_ptr);
+            let inserts = find_all::<llvm::InsertValueOp>(&ctx, &body);
+            assert_eq!(
+                inserts.len(),
+                2,
+                "{label}: unsize must emit both data-pointer and length insertvalue ops"
+            );
+            let len_operand = inserts[1].get_operation().deref(&ctx).get_operand(1);
+            let len_def = len_operand
+                .defining_op()
+                .expect("slice length must be defined by a constant op");
+            let len_const = Operation::get_op::<llvm::ConstantOp>(len_def, &ctx)
+                .expect("slice length must be an llvm.constant");
+            let len_attr = len_const.get_value(&ctx);
+            let len_val = (&*len_attr as &dyn pliron::attribute::Attribute)
+                .downcast_ref::<pliron::builtin::attributes::IntegerAttr>()
+                .expect("slice length constant must be an integer")
+                .value()
+                .to_u64();
+            assert_eq!(
+                len_val, 4,
+                "{label}: slice length must remain 4, not be poisoned by the sibling cast"
+            );
+        }
+    }
+
+    /// A `PtrToPtr` that changes the pointee emits a distinct `llvm.bitcast`
+    /// so its destination type stays isolated from the source value's history,
+    /// while a pointer-kind-only `PtrToPtr` with the same pointee still
+    /// forwards directly without emitting an extra instruction.
+    #[test]
+    fn pointee_changing_ptr_to_ptr_emits_bitcast_while_same_pointee_forwards() {
+        for addrspace in [
+            dialect_mir::types::address_space::GENERIC,
+            dialect_mir::types::address_space::SHARED,
+        ] {
+            let mut ctx = make_ctx();
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let src_ty: TypeHandle = MirPtrType::get(&mut ctx, u32_ty, true, addrspace).into();
+            let dst_ty: TypeHandle = MirPtrType::get(&mut ctx, u8_ty, true, addrspace).into();
+            let module = lower_single_cast(&mut ctx, src_ty, dst_ty, MirCastKindAttr::PtrToPtr);
+            let body = kernel_blocks(&ctx, module);
+            assert_eq!(
+                count_ops::<llvm::BitcastOp>(&ctx, &body),
+                1,
+                "addrspace {addrspace}: pointee-changing PtrToPtr must emit a distinct llvm.bitcast"
+            );
+            let module_op = Operation::get_op::<pliron::builtin::ops::ModuleOp>(module, &ctx)
+                .expect("lowered module op");
+            let ptx_ir = llvm_export::export::export_module_to_string(&ctx, &module_op)
+                .expect("opaque LLVM IR export must accept same-space pointer bitcast");
+            assert!(
+                ptx_ir.contains("bitcast ptr"),
+                "addrspace {addrspace}: opaque IR must emit bitcast ptr:\n{ptx_ir}"
+            );
+            let legacy_ir = llvm_export::export::export_module_to_string_with_config(
+                &ctx,
+                &module_op,
+                &llvm_export::export::NvvmExportConfig::new(
+                    llvm_export::export::NvvmIrDialect::LegacyLlvm7,
+                ),
+            )
+            .expect("legacy typed-pointer NVVM IR export must accept same-space pointer bitcast");
+            assert!(
+                legacy_ir.contains("getelementptr i8"),
+                "addrspace {addrspace}: legacy NVVM IR must lower opaque pointer bitcast to zero-offset i8 GEP:\n{legacy_ir}"
+            );
+        }
+
+        let mut ctx = make_ctx();
+        let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+        let src_same: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, u32_ty, true, MirPointerKind::RawMut)
+                .into();
+        let dst_same: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, u32_ty, false, MirPointerKind::RawConst)
+                .into();
+        let module_same =
+            lower_single_cast(&mut ctx, src_same, dst_same, MirCastKindAttr::PtrToPtr);
+        let body_same = kernel_blocks(&ctx, module_same);
+        assert_eq!(
+            count_ops::<llvm::BitcastOp>(&ctx, &body_same),
+            0,
+            "same-pointee pointer-kind-only PtrToPtr must forward without emitting a bitcast"
+        );
+    }
+
+    /// Slice fat-pointer `PtrToPtr` / `PointerCoercionMutToConst` casts with
+    /// the exact same element type forward with zero instructions, while a
+    /// slice `PtrToPtr` that changes the element type rebuilds in SSA without
+    /// memory round-trips so the source slice's type history stays isolated.
+    #[test]
+    fn slice_ptr_to_ptr_forwards_same_element_and_isolates_element_change() {
+        let mut ctx = make_ctx();
+        let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+
+        let mut_u32_slice: TypeHandle =
+            dialect_mir::types::MirSliceType::get_with_mutability_and_kind(
+                &mut ctx,
+                u32_ty,
+                true,
+                MirPointerKind::RawMut,
+            )
+            .into();
+        let const_u32_slice: TypeHandle =
+            dialect_mir::types::MirSliceType::get_with_mutability_and_kind(
+                &mut ctx,
+                u32_ty,
+                false,
+                MirPointerKind::RawConst,
+            )
+            .into();
+
+        // Same element type, mutability/kind-only -> zero extra extract/insert/alloca ops
+        // beyond the entry-prologue slice reconstruction (2 insertvalues).
+        let module_same = lower_single_cast(
+            &mut ctx,
+            mut_u32_slice,
+            const_u32_slice,
+            MirCastKindAttr::PointerCoercionMutToConst,
+        );
+        let body_same = kernel_blocks(&ctx, module_same);
+        assert_eq!(count_ops::<llvm::AllocaOp>(&ctx, &body_same), 0);
+        assert_eq!(count_ops::<llvm::ExtractValueOp>(&ctx, &body_same), 0);
+        assert_eq!(count_ops::<llvm::InsertValueOp>(&ctx, &body_same), 2);
+
+        // Different element type (`[u32]` -> `[u8]`) -> rebuilt in SSA with
+        // distinct result value and zero memory round-trip.
+        let mut ctx = make_ctx();
+        let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+        let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+        let const_u32_slice: TypeHandle =
+            dialect_mir::types::MirSliceType::get_with_mutability_and_kind(
+                &mut ctx,
+                u32_ty,
+                false,
+                MirPointerKind::RawConst,
+            )
+            .into();
+        let const_u8_slice: TypeHandle =
+            dialect_mir::types::MirSliceType::get_with_mutability_and_kind(
+                &mut ctx,
+                u8_ty,
+                false,
+                MirPointerKind::RawConst,
+            )
+            .into();
+        let module_diff = lower_single_cast(
+            &mut ctx,
+            const_u32_slice,
+            const_u8_slice,
+            MirCastKindAttr::PtrToPtr,
+        );
+        let body_diff = kernel_blocks(&ctx, module_diff);
+        assert_eq!(count_ops::<llvm::AllocaOp>(&ctx, &body_diff), 0);
+        assert_eq!(count_ops::<llvm::ExtractValueOp>(&ctx, &body_diff), 2);
+        assert_eq!(count_ops::<llvm::InsertValueOp>(&ctx, &body_diff), 4);
+    }
+
+    /// Identity `Subtype` casts (identical MIR type after lifetime erasure)
+    /// forward directly without emitting any extra LLVM instruction.
+    #[test]
+    fn subtype_identity_cast_forwards_without_emitting_ops() {
+        let mut ctx = make_ctx();
+        let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+        let ptr_ty: TypeHandle =
+            MirPtrType::get_generic_with_kind(&mut ctx, u32_ty, false, MirPointerKind::SharedRef)
+                .into();
+        let module = lower_single_cast(&mut ctx, ptr_ty, ptr_ty, MirCastKindAttr::Subtype);
+        let body = kernel_blocks(&ctx, module);
+        assert_eq!(count_ops::<mir::MirCastOp>(&ctx, &body), 0);
+        assert_eq!(count_ops::<llvm::BitcastOp>(&ctx, &body), 0);
+        assert_eq!(count_ops::<llvm::AddrSpaceCastOp>(&ctx, &body), 0);
+    }
+
+    /// Casting a `#[repr(packed)]` field address across a pointee-changing
+    /// `PtrToPtr`, a chained pointer `Transmute`, or a shared-to-generic
+    /// `AddrSpaceCastOp` must preserve the `align 1` ceiling on the resulting
+    /// pointer cast so downstream `load`/`store` ops never over-align to the
+    /// target type's natural ABI alignment.
+    #[test]
+    fn packed_field_pointer_casts_preserve_align_one_across_bitcast_transmute_and_addrspacecast() {
+        use dialect_mir::types::{MirStructType, address_space};
+
+        // Case 1: packed scalar field (`tag: u8, val: u32`, offset 1) cast
+        // `*mut u32 -> *mut f32` via `PtrToPtr`, then stored and loaded.
+        {
+            let mut ctx = make_ctx();
+            let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
+            let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "PackedScalar".into(),
+                vec!["tag".into(), "val".into()],
+                vec![u8_ty, u32_ty],
+                vec![0, 1],
+                vec![0, 1],
+                5,
+                1,
+            )
+            .into();
+            let packed_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, packed_ty, true).into();
+            let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+            let f32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, f32_ty, true).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![packed_ptr_ty, f32_ty], vec![f32_ty]);
+            let base = block.deref(&ctx).get_argument(0);
+            let val_f32 = block.deref(&ctx).get_argument(1);
+
+            let field_addr = mir::MirFieldAddrOp::build(&mut ctx, base, u32_ptr_ty, 1)
+                .expect("packed field_addr");
+            field_addr.insert_at_back(block, &ctx);
+            let u32_ptr = field_addr.deref(&ctx).get_result(0);
+
+            let cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![f32_ptr_ty],
+                vec![u32_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            cast.insert_at_back(block, &ctx);
+            let f32_ptr = cast.deref(&ctx).get_result(0);
+
+            let store = Operation::new(
+                &mut ctx,
+                mir::MirStoreOp::get_concrete_op_info(),
+                vec![],
+                vec![f32_ptr, val_f32],
+                vec![],
+                0,
+            );
+            store.insert_at_back(block, &ctx);
+
+            let load = Operation::new(
+                &mut ctx,
+                mir::MirLoadOp::get_concrete_op_info(),
+                vec![f32_ty],
+                vec![f32_ptr],
+                vec![],
+                0,
+            );
+            load.insert_at_back(block, &ctx);
+            let loaded = load.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![loaded]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module).expect("packed scalar cast lowering failed");
+            let body = kernel_blocks(&ctx, module);
+            let bitcasts = find_all::<llvm::BitcastOp>(&ctx, &body);
+            assert_eq!(bitcasts.len(), 1);
+            assert_eq!(
+                llvm_export::ops::address_alignment(&ctx, bitcasts[0].get_operation()),
+                Some(1),
+                "PtrToPtr bitcast on a packed field address must preserve align 1"
+            );
+            let stores = find_all::<llvm::StoreOp>(&ctx, &body);
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert_eq!(stores.len(), 1);
+            assert_eq!(loads.len(), 1);
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, stores[0].get_operation()),
+                Some(1),
+                "store through bitcast of packed scalar field must stay align 1"
+            );
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+                Some(1),
+                "load through bitcast of packed scalar field must stay align 1"
+            );
+        }
+
+        // Case 2: packed struct field (`abi_align = 4` at offset 1) across a
+        // chained `PtrToPtr` + `Transmute`, then stored and loaded.
+        {
+            let mut ctx = make_ctx();
+            let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
+            let inner4: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "Inner4".into(),
+                vec!["a".into(), "b".into()],
+                vec![u32_ty, u32_ty],
+                vec![0, 1],
+                vec![0, 4],
+                8,
+                4,
+            )
+            .into();
+            let other4: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "Other4".into(),
+                vec!["x".into(), "y".into()],
+                vec![f32_ty, f32_ty],
+                vec![0, 1],
+                vec![0, 4],
+                8,
+                4,
+            )
+            .into();
+            let third4: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "Third4".into(),
+                vec!["p".into(), "q".into()],
+                vec![f32_ty, f32_ty],
+                vec![0, 1],
+                vec![0, 4],
+                8,
+                4,
+            )
+            .into();
+            let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "PackedStruct".into(),
+                vec!["tag".into(), "inner".into()],
+                vec![u8_ty, inner4],
+                vec![0, 1],
+                vec![0, 1],
+                9,
+                1,
+            )
+            .into();
+
+            let packed_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, packed_ty, true).into();
+            let inner_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, inner4, true).into();
+            let other_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, other4, true).into();
+            let third_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, third4, true).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![packed_ptr_ty, third4], vec![third4]);
+            let base = block.deref(&ctx).get_argument(0);
+            let val_third = block.deref(&ctx).get_argument(1);
+
+            let field_addr = mir::MirFieldAddrOp::build(&mut ctx, base, inner_ptr_ty, 1)
+                .expect("packed struct field_addr");
+            field_addr.insert_at_back(block, &ctx);
+            let inner_ptr = field_addr.deref(&ctx).get_result(0);
+
+            let cast1 = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![other_ptr_ty],
+                vec![inner_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(cast1).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            cast1.insert_at_back(block, &ctx);
+            let other_ptr = cast1.deref(&ctx).get_result(0);
+
+            let cast2 = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![third_ptr_ty],
+                vec![other_ptr],
+                vec![],
+                0,
+            );
+            let cast2_op = mir::MirCastOp::new(cast2);
+            cast2_op.set_attr_cast_kind(&ctx, MirCastKindAttr::Transmute);
+            cast2_op.set_pointer_kind_authority(
+                &mut ctx,
+                dialect_mir::attributes::MirPointerKindAuthorityAttr::RustCast,
+            );
+            cast2.insert_at_back(block, &ctx);
+            let third_ptr = cast2.deref(&ctx).get_result(0);
+
+            let store = Operation::new(
+                &mut ctx,
+                mir::MirStoreOp::get_concrete_op_info(),
+                vec![],
+                vec![third_ptr, val_third],
+                vec![],
+                0,
+            );
+            store.insert_at_back(block, &ctx);
+
+            let load = Operation::new(
+                &mut ctx,
+                mir::MirLoadOp::get_concrete_op_info(),
+                vec![third4],
+                vec![third_ptr],
+                vec![],
+                0,
+            );
+            load.insert_at_back(block, &ctx);
+            let loaded = load.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![loaded]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module)
+                .expect("chained packed struct cast lowering failed");
+            let body = kernel_blocks(&ctx, module);
+            let bitcasts = find_all::<llvm::BitcastOp>(&ctx, &body);
+            assert_eq!(bitcasts.len(), 2);
+            for (idx, bc) in bitcasts.iter().enumerate() {
+                assert_eq!(
+                    llvm_export::ops::address_alignment(&ctx, bc.get_operation()),
+                    Some(1),
+                    "chained bitcast #{idx} must transitively preserve align 1"
+                );
+            }
+            let stores = find_all::<llvm::StoreOp>(&ctx, &body);
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, stores[0].get_operation()),
+                Some(1),
+                "store of abi_align=4 struct at packed offset 1 must stay align 1"
+            );
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+                Some(1),
+                "load of abi_align=4 struct at packed offset 1 must stay align 1"
+            );
+        }
+
+        // Case 3: packed field in shared memory (AS3) addrspacecast to generic.
+        {
+            let mut ctx = make_ctx();
+            let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "PackedSharedScalar".into(),
+                vec!["tag".into(), "val".into()],
+                vec![u8_ty, u32_ty],
+                vec![0, 1],
+                vec![0, 1],
+                5,
+                1,
+            )
+            .into();
+            let packed_shared_ptr: TypeHandle =
+                MirPtrType::get(&mut ctx, packed_ty, true, address_space::SHARED).into();
+            let u32_shared_ptr: TypeHandle =
+                MirPtrType::get(&mut ctx, u32_ty, true, address_space::SHARED).into();
+            let u32_generic_ptr: TypeHandle =
+                MirPtrType::get(&mut ctx, u32_ty, true, address_space::GENERIC).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![packed_shared_ptr], vec![u32_ty]);
+            let base = block.deref(&ctx).get_argument(0);
+
+            let field_addr = mir::MirFieldAddrOp::build(&mut ctx, base, u32_shared_ptr, 1)
+                .expect("shared packed field_addr");
+            field_addr.insert_at_back(block, &ctx);
+            let shared_field = field_addr.deref(&ctx).get_result(0);
+
+            let cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![u32_generic_ptr],
+                vec![shared_field],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            cast.insert_at_back(block, &ctx);
+            let generic_field = cast.deref(&ctx).get_result(0);
+
+            let load = Operation::new(
+                &mut ctx,
+                mir::MirLoadOp::get_concrete_op_info(),
+                vec![u32_ty],
+                vec![generic_field],
+                vec![],
+                0,
+            );
+            load.insert_at_back(block, &ctx);
+            let loaded = load.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![loaded]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module)
+                .expect("shared packed addrspacecast lowering failed");
+            let body = kernel_blocks(&ctx, module);
+            let casts = find_all::<llvm::AddrSpaceCastOp>(&ctx, &body);
+            assert_eq!(casts.len(), 1);
+            assert_eq!(
+                llvm_export::ops::address_alignment(&ctx, casts[0].get_operation()),
+                Some(1),
+                "addrspacecast of a packed shared field address must preserve align 1"
+            );
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+                Some(1),
+                "load through addrspacecast of a packed shared field must stay align 1"
+            );
+        }
+    }
+
+    /// Model `mir-importer`'s `emit_array_subslice_addr` chain
+    /// (`field_addr -> array_element_addr -> PtrToPtr(*mut T -> *mut [T; K]) -> array_element_addr -> load`):
+    /// the intermediate `llvm.bitcast` must propagate `address_alignment` so a
+    /// packed parent keeps `align 1` and an over-aligned `align(8)` parent
+    /// keeps `align 8`.
+    #[test]
+    fn array_subslice_ptr_cast_preserves_packed_and_overaligned_gep_alignment() {
+        use dialect_mir::types::{MirArrayType, MirStructType};
+        use pliron::builtin::attributes::IntegerAttr;
+        use pliron::utils::apint::APInt;
+
+        let make_const_u64 = |ctx: &mut Context,
+                              block: pliron::context::Ptr<pliron::basic_block::BasicBlock>,
+                              v: u64| {
+            let u64_ty = IntegerType::get(ctx, 64, Signedness::Unsigned);
+            let attr = IntegerAttr::new(
+                u64_ty,
+                APInt::from_u64(v, std::num::NonZeroUsize::new(64).unwrap()),
+            );
+            let op = Operation::new(
+                ctx,
+                mir::MirConstantOp::get_concrete_op_info(),
+                vec![u64_ty.into()],
+                vec![],
+                vec![],
+                0,
+            );
+            mir::MirConstantOp::new(op).set_attr_value(ctx, attr);
+            op.insert_at_back(block, ctx);
+            op.deref(ctx).get_result(0)
+        };
+
+        // Case 1: #[repr(packed)] struct PackedArr { tag: u8, arr: [u32; 4] } -> p.arr[1..3][0]
+        {
+            let mut ctx = make_ctx();
+            let u8_ty = int_ty(&mut ctx, 8, Signedness::Unsigned);
+            let u32_ty = int_ty(&mut ctx, 32, Signedness::Unsigned);
+            let arr4_ty: TypeHandle = MirArrayType::get(&mut ctx, u32_ty, 4).into();
+            let arr2_ty: TypeHandle = MirArrayType::get(&mut ctx, u32_ty, 2).into();
+            let packed_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "PackedArr".into(),
+                vec!["tag".into(), "arr".into()],
+                vec![u8_ty, arr4_ty],
+                vec![0, 1],
+                vec![0, 1],
+                17,
+                1,
+            )
+            .into();
+
+            let packed_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, packed_ty, true).into();
+            let arr4_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, arr4_ty, true).into();
+            let arr2_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, arr2_ty, true).into();
+            let u32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, u32_ty, true).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![packed_ptr_ty], vec![u32_ty]);
+            let base = block.deref(&ctx).get_argument(0);
+            let idx1 = make_const_u64(&mut ctx, block, 1);
+            let idx0 = make_const_u64(&mut ctx, block, 0);
+
+            let arr_field =
+                mir::MirFieldAddrOp::build(&mut ctx, base, arr4_ptr_ty, 1).expect("field_addr");
+            arr_field.insert_at_back(block, &ctx);
+            let arr_ptr = arr_field.deref(&ctx).get_result(0);
+
+            let elem1 = Operation::new(
+                &mut ctx,
+                mir::MirArrayElementAddrOp::get_concrete_op_info(),
+                vec![u32_ptr_ty],
+                vec![arr_ptr, idx1],
+                vec![],
+                0,
+            );
+            elem1.insert_at_back(block, &ctx);
+            let elem1_ptr = elem1.deref(&ctx).get_result(0);
+
+            let subslice_cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![arr2_ptr_ty],
+                vec![elem1_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(subslice_cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            subslice_cast.insert_at_back(block, &ctx);
+            let subslice_ptr = subslice_cast.deref(&ctx).get_result(0);
+
+            let elem0 = Operation::new(
+                &mut ctx,
+                mir::MirArrayElementAddrOp::get_concrete_op_info(),
+                vec![u32_ptr_ty],
+                vec![subslice_ptr, idx0],
+                vec![],
+                0,
+            );
+            elem0.insert_at_back(block, &ctx);
+            let elem0_ptr = elem0.deref(&ctx).get_result(0);
+
+            let load = Operation::new(
+                &mut ctx,
+                mir::MirLoadOp::get_concrete_op_info(),
+                vec![u32_ty],
+                vec![elem0_ptr],
+                vec![],
+                0,
+            );
+            load.insert_at_back(block, &ctx);
+            let loaded = load.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![loaded]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module).expect("packed subslice lowering failed");
+            let body = kernel_blocks(&ctx, module);
+            let bitcasts = find_all::<llvm::BitcastOp>(&ctx, &body);
+            assert_eq!(bitcasts.len(), 1);
+            assert_eq!(
+                llvm_export::ops::address_alignment(&ctx, bitcasts[0].get_operation()),
+                Some(1),
+                "packed subslice bitcast must carry align 1"
+            );
+            let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+            assert_eq!(geps.len(), 3);
+            for (idx, gep) in geps.iter().enumerate() {
+                assert_eq!(
+                    llvm_export::ops::address_alignment(&ctx, gep.get_operation()),
+                    Some(1),
+                    "packed subslice GEP #{idx} must retain align 1"
+                );
+            }
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+                Some(1),
+                "packed subslice load must stay align 1"
+            );
+        }
+
+        // Case 2: #[repr(C, align(8))] struct Aligned8Arr { arr: [f32; 4] } -> s.arr[0..2][0]
+        {
+            let mut ctx = make_ctx();
+            let f32_ty: TypeHandle = FP32Type::get(&ctx).into();
+            let arr4_ty: TypeHandle = MirArrayType::get(&mut ctx, f32_ty, 4).into();
+            let arr2_ty: TypeHandle = MirArrayType::get(&mut ctx, f32_ty, 2).into();
+            let aligned_ty: TypeHandle = MirStructType::get_with_full_layout(
+                &mut ctx,
+                "Aligned8Arr".into(),
+                vec!["arr".into()],
+                vec![arr4_ty],
+                vec![0],
+                vec![0],
+                16,
+                8,
+            )
+            .into();
+
+            let aligned_ptr_ty: TypeHandle =
+                MirPtrType::get_generic(&mut ctx, aligned_ty, true).into();
+            let arr4_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, arr4_ty, true).into();
+            let arr2_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, arr2_ty, true).into();
+            let f32_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, f32_ty, true).into();
+
+            let (module, block) = build_kernel(&mut ctx, vec![aligned_ptr_ty], vec![f32_ty]);
+            let base = block.deref(&ctx).get_argument(0);
+            let idx0_a = make_const_u64(&mut ctx, block, 0);
+            let idx0_b = make_const_u64(&mut ctx, block, 0);
+
+            let arr_field =
+                mir::MirFieldAddrOp::build(&mut ctx, base, arr4_ptr_ty, 0).expect("field_addr");
+            arr_field.insert_at_back(block, &ctx);
+            let arr_ptr = arr_field.deref(&ctx).get_result(0);
+
+            let elem0 = Operation::new(
+                &mut ctx,
+                mir::MirArrayElementAddrOp::get_concrete_op_info(),
+                vec![f32_ptr_ty],
+                vec![arr_ptr, idx0_a],
+                vec![],
+                0,
+            );
+            elem0.insert_at_back(block, &ctx);
+            let elem0_ptr = elem0.deref(&ctx).get_result(0);
+
+            let subslice_cast = Operation::new(
+                &mut ctx,
+                mir::MirCastOp::get_concrete_op_info(),
+                vec![arr2_ptr_ty],
+                vec![elem0_ptr],
+                vec![],
+                0,
+            );
+            mir::MirCastOp::new(subslice_cast).set_attr_cast_kind(&ctx, MirCastKindAttr::PtrToPtr);
+            subslice_cast.insert_at_back(block, &ctx);
+            let subslice_ptr = subslice_cast.deref(&ctx).get_result(0);
+
+            let elem0_sub = Operation::new(
+                &mut ctx,
+                mir::MirArrayElementAddrOp::get_concrete_op_info(),
+                vec![f32_ptr_ty],
+                vec![subslice_ptr, idx0_b],
+                vec![],
+                0,
+            );
+            elem0_sub.insert_at_back(block, &ctx);
+            let elem0_sub_ptr = elem0_sub.deref(&ctx).get_result(0);
+
+            let load = Operation::new(
+                &mut ctx,
+                mir::MirLoadOp::get_concrete_op_info(),
+                vec![f32_ty],
+                vec![elem0_sub_ptr],
+                vec![],
+                0,
+            );
+            load.insert_at_back(block, &ctx);
+            let loaded = load.deref(&ctx).get_result(0);
+            append_mir_return(&mut ctx, block, vec![loaded]);
+
+            crate::lower_mir_to_llvm(&mut ctx, module)
+                .expect("over-aligned subslice lowering failed");
+            let body = kernel_blocks(&ctx, module);
+            let bitcasts = find_all::<llvm::BitcastOp>(&ctx, &body);
+            assert_eq!(bitcasts.len(), 1);
+            assert_eq!(
+                llvm_export::ops::address_alignment(&ctx, bitcasts[0].get_operation()),
+                Some(8),
+                "align(8) subslice bitcast must carry align 8"
+            );
+            let geps = find_all::<llvm::GetElementPtrOp>(&ctx, &body);
+            assert_eq!(geps.len(), 3);
+            for (idx, gep) in geps.iter().enumerate() {
+                assert_eq!(
+                    llvm_export::ops::address_alignment(&ctx, gep.get_operation()),
+                    Some(8),
+                    "align(8) subslice GEP #{idx} must retain align 8"
+                );
+            }
+            let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, loads[0].get_operation()),
+                Some(8),
+                "align(8) subslice load must preserve align 8 for vectorization"
+            );
+        }
     }
 }

@@ -92,7 +92,7 @@ partition's `iter_indices()` carries bounds from that tensor. Using it to
 index another tensor produces a launch check over tile counts, such as
 `ceil(dim(x, 1)/BK) <= ceil(dim(y, 0)/BK)`.
 
-The persistent GEMM in `cutile-examples/examples/persistent_gemm.rs` uses
+The persistent GEMM in [cutile-kernels](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/linalg.rs) uses
 these derived checks. Its mapped components index `x` and `y`, and its K-loop
 iterates over `num_tiles`. All shape checks run at launch, so it builds with
 `deny_in_kernel_checks = true` without annotations or extra const generics.
@@ -151,8 +151,10 @@ Extra comparisons, selects, or branches between loads and `mma` operations
 inside a loop can disrupt pipelining. A hoisted check before the loop does
 not have that cost.
 
-If the IR matches but performance differs, compare register counts. They
-should match when all checks have left the kernel.
+If the IR matches but performance differs, compare generated instructions,
+register counts and spills under the same target and compiler settings. Moving
+checks out of the kernel removes their device cost; it does not by itself
+guarantee identical backend schedules.
 
 Two ablation knobs let you measure placement with the same binary, no
 rebuild: `CUTILE_DISABLE_CHECK_HOISTING=1` pins every residual check at its

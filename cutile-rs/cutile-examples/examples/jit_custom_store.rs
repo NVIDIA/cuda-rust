@@ -39,6 +39,7 @@
 use cutile::api::{ones, zeros};
 use cutile::jit_cache::{self, JitStore};
 use cutile::prelude::*;
+use cutile_kernels::cutile::pointwise::vector_ops::add;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -82,22 +83,6 @@ impl JitStore for InMemoryJitStore {
     }
 }
 
-#[cutile::module]
-mod custom_store_example_module {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn add<const S: [i32; 1]>(
-        z: &mut Tensor<f32, S>,
-        x: &Tensor<f32, { [-1] }>,
-        y: &Tensor<f32, { [-1] }>,
-    ) {
-        let tile_x = x.load_like(z);
-        let tile_y = y.load_like(z);
-        z.store(tile_x + tile_y);
-    }
-}
-
 fn main() {
     if !cutile_examples::requirements::BASELINE
         .check("jit_custom_store", 0)
@@ -115,7 +100,7 @@ fn main() {
     let y: Arc<Tensor<f32>> = ones(&[1024]).sync().expect("ones").into();
     let z = zeros(&[1024]).sync().expect("zeros").partition([128]);
 
-    let z_host = custom_store_example_module::add(z, x, y)
+    let z_host = add(z, x, y)
         .unzip()
         .0
         .unpartition()

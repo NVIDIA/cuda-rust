@@ -184,7 +184,7 @@ use cutile::tune::pipeline::{BayesianOptions, BayesianSearch, ParameterScale};
 
 let options = BayesianOptions {
     seed: 42,
-    scales: [("BLOCK_SIZE".into(), ParameterScale::Log2)].into(),
+    scales: [("ROWS_PER_BLOCK".into(), ParameterScale::Log2)].into(),
     ..Default::default()
 };
 let mut strategy = BayesianSearch::new(&configs, options)?.with_initial([0])?;
@@ -236,7 +236,8 @@ different selector without changing compilation or measurement.
 
 ## Screening and confirming a replacement
 
-The RMSNorm example uses `Pipeline::run_confirmed` with
+The RMSNorm example tunes `ROWS_PER_BLOCK` in the [shared FP32 kernel](https://github.com/NVIDIA/cuda-rust/blob/main/cutile-rs/cutile-kernels/cutile/rowwise.rs).
+It uses `Pipeline::run_confirmed` with
 `ConfirmationOptions::new(incumbent_index)`. It requires a total `budget` and
 adds a fourth, foreground callback to the preparation pipeline:
 

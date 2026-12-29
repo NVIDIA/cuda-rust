@@ -24,6 +24,15 @@ up or pass one off as the other:
 └─────────────────────────────────────┴────────────────────────────────────────────────────┘
 ```
 
+* **Hard rule for Native SIMT (`cuda_device`) compilation (never route through `cutlass-mlir`):**
+  Native SIMT (`cuda_device`) kernels **must always compile through the native `cuda-oxide` pipeline**
+  (`mir-transforms -> mir-lower -> LLVM / libNVVM -> PTX`). Contributors and coding agents must
+  **refuse** to use `CUDA_OXIDE_DEVICE_BACKEND=cutlass-mlir` as a compilation or benchmark backend
+  for `cuda_device` kernels. The quarantined `CUDA_OXIDE_MLIR_PROFILE=cuda-device-diag-mlir22`
+  profile exists **only** for offline MLIR static-checker analysis (such as `cutlass-opt --nvvm-diag`)
+  and internal cross-checking, while the production CUTLASS profiles (`cutlass-full-cute-mlir22`
+  and `cutlass-primitives-mlir22`) reject raw `cuda_device` operations.
+
 * **Hard rule for `cute-rs` kernels (`cute-rs-preview/`):** CuTe’s layout
   algebra (`RowMajor`, `ComposedLayout`, `Swizzle`, `Sm1xxBlockScaleKMajor`),
   partitions (`StridedTensor`, `RegisterTile`), TMA descriptors and copies

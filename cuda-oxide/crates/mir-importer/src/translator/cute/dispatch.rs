@@ -520,6 +520,13 @@ pub(crate) fn try_translate_cute_call(
             ctx, body, args, destination, target, block_ptr, prev_op, value_map, block_map,
             loc.clone(),
         ),
+        CuteFn::Mxf4TiledMmaGemmRejected => input_err!(
+            loc.clone(),
+            TranslationErr::unsupported(
+                "Mxf4TiledMma::gemm cannot be called directly: it is only lowered inside Mxf4AccumulatorTile2x8::gemm; call Mxf4AccumulatorTile2x8::gemm instead"
+                    .to_owned()
+            )
+        ),
         CuteFn::Nvfp4MmaAtom => smem_mma::emit::emit_nvfp4_mma_atom(
             ctx, body, args, destination, target, block_ptr, prev_op, value_map, block_map,
             loc.clone(),
@@ -558,6 +565,13 @@ pub(crate) fn try_translate_cute_call(
             value_map,
             block_map,
             loc.clone(),
+        ),
+        CuteFn::EpilogueStoreAtomRejected => input_err!(
+            loc.clone(),
+            TranslationErr::unsupported(
+                "Sm120EpilogueWarp128x128::store_atom cannot be called directly: it is only lowered inside Sm120EpilogueWarp128x128::store_tile; call Sm120EpilogueWarp128x128::store_tile instead"
+                    .to_owned()
+            )
         ),
         CuteFn::EpilogueSyncReusable => epilogue::emit::emit_sync(
             ctx,

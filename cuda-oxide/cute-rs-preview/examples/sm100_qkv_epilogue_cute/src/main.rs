@@ -38,7 +38,8 @@ const DEFAULT_M_LIST: [usize; 7] = [128, 256, 512, 1024, 2048, 4096, 8192];
 struct Args {
     /// Run only the `cute-rs` kernels without invoking the Python `CuTeDSL` harness.
     rust_only: bool,
-    /// Optional explicit Python interpreter with `nvidia-cutlass-dsl==4.7.0` and `torch`.
+    /// Optional explicit Python interpreter with `nvidia-cutlass-dsl` and `torch`.
+    /// When omitted, `CUDA_OXIDE_CUTE_PYTHON`, `.venv`, or `cute-rs-preview/.venv` is selected or created.
     python: Option<PathBuf>,
     /// Token counts `M` to verify and benchmark (each must be a positive multiple of `128`).
     m_list: Vec<usize>,
@@ -80,7 +81,9 @@ impl Args {
                     println!(
                         "sm100_qkv_epilogue_cute [--m-list 128,256,512,1024,2048,4096,8192] [--k 4096]\n  \
                          [--q-heads 32] [--kv-heads 8] [--warmup 25] [--replays 1000] [--samples 5]\n  \
-                         [--rust-only] [--python PATH] [--json REPORT.json]"
+                         [--rust-only] [--python PATH] [--json REPORT.json]\n\
+                         Python selection: --python, CUDA_OXIDE_CUTE_PYTHON, example .venv, \
+                         cute-rs-preview/.venv, otherwise set up cute-rs-preview/.venv automatically."
                     );
                     std::process::exit(0);
                 }
@@ -335,29 +338,79 @@ fn verify_outputs(
     Ok(max_err)
 }
 
-/// Locate the Python interpreter with `nvidia-cutlass-dsl` (`--python`, `CUDA_OXIDE_CUTE_PYTHON`, or `.venv`).
-fn find_python(manifest_dir: &Path, explicit: Option<&Path>) -> Result<PathBuf> {
+/// Return `cute-rs-preview/.venv/bin/python` when it is already populated and matches `requirements.txt`.
+/// Incomplete auto-installs (where `.setup.lock` exists without an up-to-date `.requirements.sha256`
+/// stamp) return `None` so `setup_venv.py` automatically repairs or updates the environment.
+fn prepared_shared_python(preview_dir: &Path) -> Option<PathBuf> {
+    let venv = preview_dir.join(".venv");
+    let python = venv.join("bin/python");
+    if !python.is_file() {
+        return None;
+    }
+    if !venv.join(".setup.lock").is_file() {
+        return Some(python);
+    }
+    let stamp_mtime = std::fs::metadata(venv.join(".requirements.sha256"))
+        .and_then(|m| m.modified())
+        .ok()?;
+    if let Ok(req_mtime) =
+        std::fs::metadata(preview_dir.join("requirements.txt")).and_then(|m| m.modified())
+        && req_mtime > stamp_mtime
+    {
+        return None;
+    }
+    Some(python)
+}
+
+/// Select the Python interpreter for `reference/benchmark.py` (`--python`, `CUDA_OXIDE_CUTE_PYTHON`,
+/// example `.venv`, or shared `cute-rs-preview/.venv`), provisioning `cute-rs-preview/.venv`
+/// automatically via `setup_venv.py` when no prepared environment exists yet.
+fn select_python(
+    manifest_dir: &Path,
+    explicit: Option<&Path>,
+    environment: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
     if let Some(p) = explicit {
         return Ok(p.to_path_buf());
     }
-    if let Some(env_p) = std::env::var_os("CUDA_OXIDE_CUTE_PYTHON") {
+    if let Some(env_p) = environment {
         return Ok(PathBuf::from(env_p));
     }
-    for candidate in [
-        manifest_dir.join(".venv/bin/python"),
-        manifest_dir.join("../../.venv/bin/python"),
-    ] {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+    let local_python = manifest_dir.join(".venv/bin/python");
+    if local_python.is_file() {
+        return Ok(local_python);
     }
-    Ok(PathBuf::from("python3"))
+    let preview_dir = manifest_dir.join("../..");
+    if let Some(shared_python) = prepared_shared_python(&preview_dir) {
+        return Ok(shared_python);
+    }
+    let setup = preview_dir.join("setup_venv.py");
+    if !setup.is_file() {
+        return Err(format!("missing comparison setup helper: {}", setup.display()).into());
+    }
+    let output = Command::new("python3")
+        .arg(&setup)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .map_err(|e| format!("could not start comparison setup with python3: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("comparison environment setup failed ({})", output.status).into());
+    }
+    let python = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    if !python.is_file() {
+        return Err(format!("setup returned an unavailable Python: {}", python.display()).into());
+    }
+    Ok(python)
 }
 
 /// Run `reference/benchmark.py` in a child process before initializing the Rust CUDA context.
 fn run_cutedsl_reference(args: &Args) -> Result<BTreeMap<usize, f64>> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let python = find_python(manifest_dir, args.python.as_deref())?;
+    let python = select_python(
+        manifest_dir,
+        args.python.as_deref(),
+        std::env::var_os("CUDA_OXIDE_CUTE_PYTHON"),
+    )?;
     let script = manifest_dir.join("reference/benchmark.py");
     let m_csv = args
         .m_list
@@ -436,7 +489,7 @@ fn time_graph_replays(
 fn main() -> Result<()> {
     let args = Args::parse()?;
     let cutedsl_table = if !args.rust_only {
-        eprintln!("Running Python CuTeDSL 4.7 reference benchmark on B200 (sm_100a)...");
+        eprintln!("Running Python CuTeDSL reference benchmark on B200 (sm_100a)...");
         Some(run_cutedsl_reference(&args)?)
     } else {
         None

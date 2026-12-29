@@ -14,7 +14,31 @@
 
 use cuda_core::LaunchConfig;
 use cuda_core::{CudaContext, DeviceBuffer};
-use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
+use cuda_device::{DisjointSlice, cuda_module, device, kernel, thread};
+
+/// Four-field by-value struct exercising `read_unaligned(addr_of!(p))` followed by `p.f1` (#1901).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct QuadWords {
+    /// First 32-bit word (`f0`).
+    pub f0: u32,
+    /// Second 32-bit word (`f1`), beyond `Unaligned<QuadWords>`'s single field index `0`.
+    pub f1: u32,
+    /// Third 32-bit word (`f2`).
+    pub f2: u32,
+    /// Fourth 32-bit word (`f3`).
+    pub f3: u32,
+}
+
+/// Read `p` through `read_unaligned(addr_of!(p))` (casting `&p` to `*const Unaligned<QuadWords>`)
+/// and then project `p.f1` and `p.f3` directly from the same parameter slot (#1901).
+#[device]
+#[inline(never)]
+pub fn unaligned_copy_then_field_read(p: QuadWords) -> u64 {
+    let copied: QuadWords = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(p)) };
+    let q = p;
+    (copied.f0 as u64) + (p.f1 as u64) + (q.f3 as u64)
+}
 
 #[cuda_module]
 mod kernels {
@@ -102,6 +126,17 @@ mod kernels {
                 let value_ptr = core::ptr::addr_of!((*packet).value);
                 *slot = core::ptr::read_unaligned(value_ptr);
             }
+        }
+    }
+
+    /// Regression kernel for #1901: `read_unaligned(addr_of!(p))` followed by `p.f1` and `q.f3`.
+    #[kernel]
+    pub fn read_unaligned_then_project_fields(p: QuadWords, mut out: DisjointSlice<u64>) {
+        if thread::index_1d().get() != 0 {
+            return;
+        }
+        if let Some(slot) = out.get_mut(thread::index_1d()) {
+            *slot = unaligned_copy_then_field_read(p);
         }
     }
 }
@@ -247,6 +282,24 @@ fn main() {
         "packed(2) field read result"
     );
     println!("PASS: repr(packed(2)) field read at rustc offset 2");
+
+    // ---------------------------------------------------------------------
+    // read_unaligned(addr_of!(p)) followed by direct p.f1 / q.f3 (#1901)
+    // ---------------------------------------------------------------------
+
+    let mut proj_out = DeviceBuffer::<u64>::zeroed(&stream, 1).expect("proj output allocation");
+    let quad = QuadWords {
+        f0: 10,
+        f1: 20,
+        f2: 30,
+        f3: 40,
+    };
+    // SAFETY: one thread executes the kernel; `proj_out` provides one writable `u64`.
+    unsafe { module.read_unaligned_then_project_fields(&stream, cfg, quad, &mut proj_out) }
+        .expect("read_unaligned_then_project_fields launch");
+    let proj_result = proj_out.to_host_vec(&stream).expect("copy proj result");
+    assert_eq!(proj_result, vec![70], "read_unaligned + field_addr result");
+    println!("PASS: read_unaligned(addr_of!(p)) followed by p.f1 and q.f3");
 
     println!("PASS: unaligned_memory");
 }

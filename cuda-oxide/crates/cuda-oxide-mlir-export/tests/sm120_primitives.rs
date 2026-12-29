@@ -146,6 +146,14 @@ impl Fixture {
             .and_then(|m| render_module(&m).map_err(Into::into))
             .map_err(|e| e.to_string())
     }
+    /// Export the fixture with `CudaDeviceDiagMlir22` for quarantined raw `cuda_device` operations.
+    fn translate_diag(&self) -> Result<String, String> {
+        cuda_oxide_mlir_export::CudaDeviceDiagMlir22::new("sm_120a")
+            .unwrap()
+            .translate_module(&self.ctx, &self.module)
+            .and_then(|m| render_module(&m).map_err(Into::into))
+            .map_err(|e| e.to_string())
+    }
     /// Append the canonical reviewed shared matrix-load operation for mutation tests.
     fn load(&mut self) -> Ptr<Operation> {
         let address = self.arg(0);
@@ -267,6 +275,22 @@ fn sm100_rejects_sm120_mxf4() {
         error.contains("MXF4 register MMA requires sm_120a"),
         "{error}"
     );
+}
+
+/// Accept the SM120 MXF4 instruction on GB10 (sm_121a), which shares the SM12x instruction set.
+#[test]
+fn sm121_accepts_sm120_mxf4() {
+    let mut f = Fixture::new();
+    f.mma();
+    f.finish();
+    CutlassPrimitivesMlir22::new("sm_121a")
+        .unwrap()
+        .translate_module(&f.ctx, &f.module)
+        .unwrap();
+    CutlassFullCuteMlir22::new("sm_121a")
+        .unwrap()
+        .translate_module(&f.ctx, &f.module)
+        .unwrap();
 }
 
 /// Check packed FP16 operand lanes and scalar FP32 accumulator positions survive export.
@@ -592,7 +616,7 @@ fn sm120_tma_uses_local_shared_barrier_and_no_multicast() {
         text.contains("operandSegmentSizes = array<i32: 1, 1, 2, 1, 0, 0, 0, 0>"),
         "{text}"
     );
-    assert!(text.contains("useIntrinsic = false"), "{text}");
+    assert!(!text.contains("useIntrinsic"));
     assert!(!text.contains("cta_2"));
 }
 
@@ -617,21 +641,78 @@ fn sm120_tma_rejects_nonzero_multicast_mask_or_cache_hint() {
     }
 }
 
+/// Check the multicast TMA load keeps its CTA mask under `CudaDeviceDiagMlir22` and stays rejected by `CutlassPrimitivesMlir22`.
+#[test]
+fn multicast_tma_keeps_its_cta_mask() {
+    let mut f = Fixture::new();
+    let mask = f.constant(16, 3);
+    let hint = f.constant(64, 0);
+    f.append::<CpAsyncBulkTensorG2sTile2dMulticastOp>(
+        "v1:i0330",
+        vec![f.arg(1), f.arg(2), f.arg(3), f.arg(4), f.arg(5), mask, hint],
+        vec![],
+    );
+    f.finish();
+    assert!(f.translate().is_err());
+    let text = f.translate_diag().unwrap();
+    assert!(
+        text.contains("\"nvvm.cp.async.bulk.tensor.shared.cluster.global\""),
+        "{text}"
+    );
+    assert!(
+        text.contains("operandSegmentSizes = array<i32: 1, 1, 2, 1, 0, 1, 0, 0>"),
+        "{text}"
+    );
+    assert!(!text.contains("isCTAOnly"), "{text}");
+}
+
+/// Reject a cache hint and a foreign catalog identity on the multicast TMA load.
+#[test]
+fn multicast_tma_rejects_cache_hint_and_foreign_identity() {
+    let mut f = Fixture::new();
+    let mask = f.constant(16, 3);
+    let hint = f.constant(64, 1);
+    f.append::<CpAsyncBulkTensorG2sTile2dMulticastOp>(
+        "v1:i0330",
+        vec![f.arg(1), f.arg(2), f.arg(3), f.arg(4), f.arg(5), mask, hint],
+        vec![],
+    );
+    f.finish();
+    assert!(f.translate_diag().unwrap_err().contains("zero cache hint"));
+
+    let mut f = Fixture::new();
+    let mask = f.constant(16, 3);
+    let hint = f.constant(64, 0);
+    f.append::<CpAsyncBulkTensorG2sTile2dMulticastOp>(
+        "v1:i0329",
+        vec![f.arg(1), f.arg(2), f.arg(3), f.arg(4), f.arg(5), mask, hint],
+        vec![],
+    );
+    f.finish();
+    assert!(
+        f.translate_diag()
+            .unwrap_err()
+            .contains("expected intrinsic marker v1:i0330")
+    );
+}
+
 /// Reject SM100-only tensor-memory instructions during source architecture validation.
 #[test]
 fn sm120_rejects_tcgen05_before_translation() {
     let mut f = Fixture::new();
     f.append::<Tcgen05LoadWaitOp>("v1:i0357", vec![], vec![]);
     f.finish();
-    let error = CutlassFullCuteMlir22::new("sm_120a")
-        .unwrap()
-        .translate_module(&f.ctx, &f.module)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("TCGen05 is unsupported on sm_120a"),
-        "{error}"
-    );
+    for arch in ["sm_120a", "sm_121a"] {
+        let error = CutlassFullCuteMlir22::new(arch)
+            .unwrap()
+            .translate_module(&f.ctx, &f.module)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("TCGen05 is unsupported on {arch}")),
+            "{error}"
+        );
+    }
     assert!(
         f.translate()
             .unwrap_err()

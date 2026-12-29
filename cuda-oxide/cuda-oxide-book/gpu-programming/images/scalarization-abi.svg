@@ -1,149 +1,119 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 700" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 410" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes abiHop1 { 0%,10%{transform:translateX(0);opacity:0} 18%{opacity:1} 38%{transform:translateX(26px);opacity:1} 46%,100%{transform:translateX(26px);opacity:0} }
+    @keyframes abiHop2 { 0%,48%{transform:translateX(0);opacity:0} 56%{opacity:1} 76%{transform:translateX(26px);opacity:1} 84%,100%{transform:translateX(26px);opacity:0} }
+    .ah1 { animation: abiHop1 4.2s infinite ease-in-out; }
+    .ah2 { animation: abiHop2 4.2s infinite ease-in-out; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
   <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/>
-    </pattern>
+    <marker id="arr-sa" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--amber-border)"/>
+    </marker>
+    <marker id="arr-sv" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--violet-border)"/>
+    </marker>
   </defs>
 
-  <rect width="1260" height="700" fill="#0d1117"/>
-  <rect width="1260" height="700" fill="url(#grid)" opacity="0.5"/>
+  <rect x="1" y="1" width="1078" height="408" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- Title -->
-  <text x="630" y="44" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">Argument Scalarization</text>
-  <line x1="370" y1="58" x2="890" y2="58" stroke="#76B900" stroke-width="2" opacity="0.6"/>
-  <text x="630" y="84" text-anchor="middle" font-size="16" fill="#b1bac4">How Rust types cross the host &#x2192; device ABI boundary</text>
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">Argument Scalarization Across the Host-Device ABI</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">#[cuda_module] splits slices and structs into flat scalar .param slots and reconstitutes Rust types in the kernel.</text>
 
-  <!-- ==================== LEFT: Host side (Rust signature) ==================== -->
-  <g transform="translate(40, 120)">
-    <rect width="340" height="460" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="340" height="460" rx="12" fill="none" stroke="#79c0ff" stroke-width="2"/>
+  <!-- Left: Host Rust -->
+  <g transform="translate(32, 82)">
+    <rect width="312" height="300" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="156" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--blue-text)">1. Host Rust Call</text>
+    <text x="156" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-muted)">module.vecadd(&amp;stream, ...)</text>
 
-    <rect x="2" y="2" width="336" height="44" rx="10" fill="#1c2128"/>
-    <text x="170" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#79c0ff">Host (Rust)</text>
+    <rect x="20" y="66" width="272" height="54" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.4"/>
+    <text x="32" y="88" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">&amp;a: &amp;DeviceBuffer&lt;f32&gt;</text>
+    <text x="32" y="106" font-size="10.5" style="fill: var(--fg-muted)">immutable slice view (&amp;[f32])</text>
 
-    <!-- Kernel signature -->
-    <text x="24" y="80" font-family="'RobotoMono', monospace" font-size="13" fill="#76B900">#[kernel]</text>
-    <text x="24" y="100" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">fn vecadd(</text>
-    <text x="44" y="124" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">a: <tspan fill="#79c0ff">&amp;[f32]</tspan>,</text>
-    <text x="44" y="148" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">b: <tspan fill="#79c0ff">&amp;[f32]</tspan>,</text>
-    <text x="44" y="172" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">c: <tspan fill="#d2a8ff">DisjointSlice&lt;f32&gt;</tspan>,</text>
-    <text x="24" y="196" font-family="'RobotoMono', monospace" font-size="13" fill="#c9d1d9">)</text>
+    <rect x="20" y="132" width="272" height="54" rx="8" style="fill: var(--blue-soft); stroke: var(--blue-border)" stroke-width="1.4"/>
+    <text x="32" y="154" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--blue-text)">&amp;b: &amp;DeviceBuffer&lt;f32&gt;</text>
+    <text x="32" y="172" font-size="10.5" style="fill: var(--fg-muted)">immutable slice view (&amp;[f32])</text>
 
-    <!-- Launch macro -->
-    <line x1="24" y1="220" x2="316" y2="220" stroke="#30363d" stroke-width="1"/>
-    <text x="170" y="250" text-anchor="middle" font-size="14" font-weight="600" fill="#c9d1d9">cuda_launch! args:</text>
+    <rect x="20" y="198" width="272" height="54" rx="8" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="1.4"/>
+    <text x="32" y="220" font-family="'JetBrains Mono', monospace" font-size="11.5" font-weight="600" style="fill: var(--emerald-text)">&amp;mut c: &amp;mut DeviceBuffer&lt;f32&gt;</text>
+    <text x="32" y="238" font-size="10.5" style="fill: var(--fg-muted)">DisjointSlice&lt;f32&gt; output</text>
 
-    <!-- Arg boxes -->
-    <rect x="24" y="270" width="292" height="40" rx="8" fill="rgba(121, 192, 255, 0.1)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="170" y="296" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#79c0ff">slice(a_dev)</text>
-
-    <rect x="24" y="322" width="292" height="40" rx="8" fill="rgba(121, 192, 255, 0.1)" stroke="#79c0ff" stroke-width="1"/>
-    <text x="170" y="348" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#79c0ff">slice(b_dev)</text>
-
-    <rect x="24" y="374" width="292" height="40" rx="8" fill="rgba(210, 168, 255, 0.1)" stroke="#d2a8ff" stroke-width="1"/>
-    <text x="170" y="400" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#d2a8ff">slice_mut(c_dev)</text>
+    <text x="156" y="278" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">#[grid_constant] passed by value</text>
   </g>
 
-  <!-- ==================== ARROW: Host -> ABI ==================== -->
-  <line x1="392" y1="350" x2="444" y2="350" stroke="#e8912d" stroke-width="2.5" opacity="0.6"/>
-  <polygon points="440,344 452,350 440,356" fill="#e8912d" opacity="0.6"/>
+  <line x1="346" y1="232" x2="378" y2="232" style="stroke: var(--amber-border)" stroke-width="2" marker-end="url(#arr-sa)"/>
+  <circle cx="348" cy="232" r="4.5" style="fill: var(--amber-border)" class="ah1"/>
 
-  <!-- ==================== CENTER: ABI boundary (scalarization) ==================== -->
-  <g transform="translate(460, 120)">
-    <rect width="340" height="460" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="340" height="460" rx="12" fill="none" stroke="#e8912d" stroke-width="2"/>
+  <!-- Center: Scalarized ABI -->
+  <g transform="translate(382, 82)">
+    <rect width="316" height="300" rx="12" style="fill: var(--amber-soft); stroke: var(--amber-border)" stroke-width="2"/>
+    <text x="158" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--amber-text)">2. Scalarized PTX ABI</text>
+    <text x="158" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-muted)">cuLaunchKernel params[0..6]</text>
 
-    <rect x="2" y="2" width="336" height="44" rx="10" fill="#1c2128"/>
-    <text x="170" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">ABI Boundary (scalarized)</text>
+    <g transform="translate(20, 62)" font-family="'JetBrains Mono', monospace" font-size="11">
+      <rect x="0" y="0"   width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--blue-border)"/><text x="12" y="19" style="fill: var(--blue-text)">param[0]</text><text x="264" y="19" text-anchor="end" style="fill: var(--fg)">a_ptr: u64</text>
+      <rect x="0" y="34"  width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--blue-border)"/><text x="12" y="53" style="fill: var(--blue-text)">param[1]</text><text x="264" y="53" text-anchor="end" style="fill: var(--fg)">a_len: u64</text>
+      <rect x="0" y="72"  width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--blue-border)"/><text x="12" y="91" style="fill: var(--blue-text)">param[2]</text><text x="264" y="91" text-anchor="end" style="fill: var(--fg)">b_ptr: u64</text>
+      <rect x="0" y="106" width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--blue-border)"/><text x="12" y="125" style="fill: var(--blue-text)">param[3]</text><text x="264" y="125" text-anchor="end" style="fill: var(--fg)">b_len: u64</text>
+      <rect x="0" y="144" width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--emerald-border)"/><text x="12" y="163" style="fill: var(--emerald-text)">param[4]</text><text x="264" y="163" text-anchor="end" style="fill: var(--fg)">c_ptr: u64</text>
+      <rect x="0" y="178" width="276" height="30" rx="5" style="fill: var(--surface); stroke: var(--emerald-border)"/><text x="12" y="197" style="fill: var(--emerald-text)">param[5]</text><text x="264" y="197" text-anchor="end" style="fill: var(--fg)">c_len: u64</text>
+    </g>
 
-    <text x="170" y="78" text-anchor="middle" font-size="13" font-weight="600" fill="#b1bac4">cuLaunchKernel params[]</text>
-
-    <!-- Param 0: a_ptr -->
-    <rect x="20" y="100" width="300" height="34" rx="6" fill="rgba(121, 192, 255, 0.15)"/>
-    <text x="32" y="122" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">param[0]</text>
-    <text x="290" y="122" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">a_ptr: *const f32</text>
-
-    <!-- Param 1: a_len -->
-    <rect x="20" y="142" width="300" height="34" rx="6" fill="rgba(121, 192, 255, 0.1)"/>
-    <text x="32" y="164" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">param[1]</text>
-    <text x="290" y="164" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">a_len: u64</text>
-
-    <!-- Param 2: b_ptr -->
-    <rect x="20" y="192" width="300" height="34" rx="6" fill="rgba(121, 192, 255, 0.15)"/>
-    <text x="32" y="214" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">param[2]</text>
-    <text x="290" y="214" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">b_ptr: *const f32</text>
-
-    <!-- Param 3: b_len -->
-    <rect x="20" y="234" width="300" height="34" rx="6" fill="rgba(121, 192, 255, 0.1)"/>
-    <text x="32" y="256" font-family="'RobotoMono', monospace" font-size="12" fill="#79c0ff">param[3]</text>
-    <text x="290" y="256" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">b_len: u64</text>
-
-    <!-- Param 4: c_ptr -->
-    <rect x="20" y="284" width="300" height="34" rx="6" fill="rgba(210, 168, 255, 0.15)"/>
-    <text x="32" y="306" font-family="'RobotoMono', monospace" font-size="12" fill="#d2a8ff">param[4]</text>
-    <text x="290" y="306" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">c_ptr: *mut f32</text>
-
-    <!-- Param 5: c_len -->
-    <rect x="20" y="326" width="300" height="34" rx="6" fill="rgba(210, 168, 255, 0.1)"/>
-    <text x="32" y="348" font-family="'RobotoMono', monospace" font-size="12" fill="#d2a8ff">param[5]</text>
-    <text x="290" y="348" text-anchor="end" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">c_len: u64</text>
-
-    <!-- Note -->
-    <line x1="20" y1="380" x2="320" y2="380" stroke="#30363d" stroke-width="1"/>
-    <text x="170" y="408" text-anchor="middle" font-size="13" fill="#e8912d" font-weight="600">Each slice &#x2192; (ptr, len)</text>
-    <text x="170" y="430" text-anchor="middle" font-size="13" fill="#b1bac4">Structs &#x2192; flattened fields</text>
-    <text x="170" y="452" text-anchor="middle" font-size="13" fill="#b1bac4">ZSTs &#x2192; stripped</text>
+    <text x="158" y="286" text-anchor="middle" font-size="11" font-weight="600" style="fill: var(--amber-text)">Structs flattened · ZSTs stripped</text>
   </g>
 
-  <!-- ==================== ARROW: ABI -> Device ==================== -->
-  <line x1="812" y1="350" x2="864" y2="350" stroke="#d2a8ff" stroke-width="2.5" opacity="0.6"/>
-  <polygon points="860,344 872,350 860,356" fill="#d2a8ff" opacity="0.6"/>
+  <line x1="700" y1="232" x2="732" y2="232" style="stroke: var(--violet-border)" stroke-width="2" marker-end="url(#arr-sv)"/>
+  <circle cx="702" cy="232" r="4.5" style="fill: var(--violet-border)" class="ah2"/>
 
-  <!-- ==================== RIGHT: Device side (reconstituted) ==================== -->
-  <g transform="translate(880, 120)">
-    <rect width="340" height="460" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="340" height="460" rx="12" fill="none" stroke="#d2a8ff" stroke-width="2"/>
+  <!-- Right: Device Reconstitution -->
+  <g transform="translate(736, 82)">
+    <rect width="312" height="300" rx="12" style="fill: var(--surface); stroke: var(--violet-border)" stroke-width="2"/>
+    <text x="156" y="28" text-anchor="middle" font-size="14.5" font-weight="700" style="fill: var(--violet-text)">3. Device Kernel Body</text>
+    <text x="156" y="48" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" style="fill: var(--fg-muted)">mir-importer prologue</text>
 
-    <rect x="2" y="2" width="336" height="44" rx="10" fill="#1c2128"/>
-    <text x="170" y="32" text-anchor="middle" font-size="17" font-weight="700" fill="#d2a8ff">Device (PTX kernel)</text>
+    <rect x="20" y="66" width="272" height="114" rx="8" style="fill: var(--bg); stroke: var(--border-strong)"/>
+    <text x="30" y="88" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--violet-text)">#[kernel]</text>
+    <text x="30" y="106" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--fg)">pub fn vecadd(</text>
+    <text x="42" y="124" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--blue-text)">a: &amp;[f32], b: &amp;[f32],</text>
+    <text x="42" y="142" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--emerald-text)">mut c: DisjointSlice&lt;f32&gt;,</text>
+    <text x="30" y="160" font-family="'JetBrains Mono', monospace" font-size="10.8" style="fill: var(--fg)">)</text>
 
-    <!-- PTX code -->
-    <text x="24" y="80" font-family="'RobotoMono', monospace" font-size="13" fill="#d2a8ff">.entry vecadd(</text>
-    <text x="44" y="104" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 a_ptr,</text>
-    <text x="44" y="124" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 a_len,</text>
-    <text x="44" y="148" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 b_ptr,</text>
-    <text x="44" y="168" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 b_len,</text>
-    <text x="44" y="192" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 c_ptr,</text>
-    <text x="44" y="212" font-family="'RobotoMono', monospace" font-size="12" fill="#c9d1d9">.param .u64 c_len</text>
-    <text x="24" y="236" font-family="'RobotoMono', monospace" font-size="13" fill="#d2a8ff">)</text>
-
-    <line x1="24" y1="260" x2="316" y2="260" stroke="#30363d" stroke-width="1"/>
-
-    <!-- Reconstitution note -->
-    <text x="170" y="294" text-anchor="middle" font-size="14" font-weight="600" fill="#d2a8ff">Compiler reconstitutes</text>
-    <text x="170" y="318" text-anchor="middle" font-size="14" fill="#c9d1d9">Kernel code sees normal</text>
-    <text x="170" y="340" text-anchor="middle" font-size="14" fill="#c9d1d9">Rust types:</text>
-
-    <rect x="24" y="362" width="292" height="36" rx="8" fill="rgba(210, 168, 255, 0.1)" stroke="#d2a8ff" stroke-width="1"/>
-    <text x="170" y="386" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#d2a8ff">a: &amp;[f32]</text>
-
-    <rect x="24" y="410" width="292" height="36" rx="8" fill="rgba(210, 168, 255, 0.1)" stroke="#d2a8ff" stroke-width="1"/>
-    <text x="170" y="434" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="13" fill="#d2a8ff">c: DisjointSlice&lt;f32&gt;</text>
-  </g>
-
-  <!-- ==================== BOTTOM: Summary ==================== -->
-  <g transform="translate(40, 610)">
-    <rect width="1180" height="56" rx="10" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="56" rx="10" fill="none" stroke="#30363d" stroke-width="1"/>
-    <text x="590" y="24" text-anchor="middle" font-size="14" fill="#c9d1d9">Scalarization is invisible to kernel authors &#x2014; you write normal</text>
-    <text x="590" y="46" text-anchor="middle" font-size="14" fill="#c9d1d9"><tspan font-family="'RobotoMono', monospace" fill="#79c0ff">&amp;[f32]</tspan> in Rust and the <tspan font-family="'RobotoMono', monospace" fill="#e8912d">cuda_launch!</tspan> macro + compiler handle the rest</text>
+    <rect x="20" y="196" width="272" height="84" rx="8" style="fill: var(--violet-soft); stroke: var(--violet-border)"/>
+    <text x="156" y="220" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--violet-text)">Reconstituted Automatically</text>
+    <text x="156" y="242" text-anchor="middle" font-size="11.5" style="fill: var(--fg-body)">Kernel sees ordinary Rust slices</text>
+    <text x="156" y="262" text-anchor="middle" font-size="11.5" style="fill: var(--fg-body)">with noalias + bounds metadata.</text>
   </g>
 </svg>

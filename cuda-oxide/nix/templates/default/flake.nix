@@ -27,7 +27,7 @@
       in
       {
         devShells.default = pkgs.mkShell {
-          # Inherit CUDA, Rust, and the shellHook that discovers the host driver.
+          # Inherit CUDA, Rust, Lean 4, and the shellHook that discovers the host driver.
           inputsFrom = [ cuda-oxide.devShells.${system}.default ];
           packages = [
             # add project-specific packages here

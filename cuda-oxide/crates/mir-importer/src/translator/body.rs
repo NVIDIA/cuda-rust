@@ -68,7 +68,7 @@ pub struct ClusterDims {
 
 /// Launch bounds extracted from `#[launch_bounds(max, min)]` attribute.
 ///
-/// These are detected by scanning MIR for `cuda_device::thread::__launch_bounds_config::<MAX,MIN>()`
+/// These are detected by scanning MIR for `cuda_device::thread::__launch_bounds_config(MAX, MIN)`
 /// marker calls injected by the `#[launch_bounds]` macro.
 #[derive(Debug, Clone, Copy)]
 pub struct LaunchBounds {
@@ -219,22 +219,22 @@ fn detect_grid_constant_params(
     Ok(indices.into_iter().collect())
 }
 
-/// Scans MIR for `__launch_bounds_config::<MAX, MIN>()` marker and extracts launch bounds.
+/// Scans MIR for the `__launch_bounds_config(MAX, MIN)` marker and extracts launch bounds.
 ///
-/// The `#[launch_bounds(max, min)]` macro injects this call at the start of the kernel.
-/// We scan the MIR to find it and extract the const generic parameters.
+/// The `#[launch_bounds(max, min)]` macro injects this call at the start of the kernel,
+/// with each argument computed in an inline `const` block. The body is a
+/// monomorphized instance, so both arguments are evaluated constants here, also
+/// when they depend on the kernel's generic parameters.
 ///
 /// Returns `Some(LaunchBounds)` if found, `None` otherwise.
 fn detect_launch_bounds_config(
     body: &mir::Body,
     reachable: &std::collections::BTreeSet<usize>,
 ) -> Result<Option<LaunchBounds>, String> {
-    use rustc_public::ty::TyConstKind;
-
     let mut detected: Option<LaunchBounds> = None;
     for &block_idx in reachable {
         let block = &body.blocks[block_idx];
-        let mir::TerminatorKind::Call { func, .. } = &block.terminator.kind else {
+        let mir::TerminatorKind::Call { func, args, .. } = &block.terminator.kind else {
             continue;
         };
         let mir::Operand::Constant(constant) = func else {
@@ -243,7 +243,7 @@ fn detect_launch_bounds_config(
         let ConstantKind::ZeroSized = constant.const_.kind() else {
             continue;
         };
-        let TyKind::RigidTy(RigidTy::FnDef(def_id, args)) = constant.const_.ty().kind() else {
+        let TyKind::RigidTy(RigidTy::FnDef(def_id, _)) = constant.const_.ty().kind() else {
             continue;
         };
 
@@ -255,34 +255,16 @@ fn detect_launch_bounds_config(
             continue;
         }
 
-        if args.0.len() != 2 {
+        if args.len() != 2 {
             return Err(format!(
-                "cuda_device launch-bounds marker has {} generic arguments; expected exactly 2",
-                args.0.len()
+                "cuda_device launch-bounds marker has {} arguments; expected exactly 2",
+                args.len()
             ));
         }
-        let mut values = [0u32; 2];
-        for (index, (name, arg)) in ["maximum threads", "minimum blocks"]
-            .into_iter()
-            .zip(args.0.iter())
-            .enumerate()
-        {
-            let rustc_public::ty::GenericArgKind::Const(value) = arg else {
-                return Err(format!(
-                    "cuda_device launch-bounds {name} argument is not a constant"
-                ));
-            };
-            let raw = match value.kind() {
-                TyConstKind::Value(_, allocation) => allocation.read_uint().map_err(|error| {
-                    format!("could not read launch-bounds {name} constant: {error:?}")
-                })?,
-                _ => u128::from(value.eval_target_usize().map_err(|error| {
-                    format!("could not evaluate launch-bounds {name} constant: {error:?}")
-                })?),
-            };
-            values[index] = u32::try_from(raw)
-                .map_err(|_| format!("launch-bounds {name} value {raw} does not fit in u32"))?;
-        }
+        let values = [
+            facts::u32_const_operand(&args[0], "launch-bounds maximum threads")?,
+            facts::u32_const_operand(&args[1], "launch-bounds minimum blocks")?,
+        ];
         if values[0] == 0 {
             return Err("launch-bounds maximum threads must be greater than zero".to_string());
         }
@@ -2679,6 +2661,8 @@ pub fn translate_body(
                 );
             }
         }
+
+        super::verification::attach_verification_attributes(ctx, mir_func_op, body, &reachable);
     }
 
     // Attribute macros may run before `#[kernel]`. Generic expansion forwards
@@ -4313,5 +4297,165 @@ pub fn closure_host(a: u32, b: u64) -> u32 {
             }
             other => panic!("capture_1 must be a basic u64, got {other:?}"),
         }
+    }
+
+    /// `detect_launch_bounds_config` accepts evaluated `(max_threads, min_blocks)`
+    /// constant operands (including repeated identical markers) and rejects
+    /// wrong arity, runtime operands, zero maximum threads, and conflicting
+    /// marker pairs.
+    #[test]
+    fn detect_launch_bounds_config_validates_arity_constants_zero_and_conflicts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time before unix epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cuda_oxide_launch_bounds_detect_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_cuda_device = root.join("cuda_device.rs");
+        std::fs::write(
+            &fake_cuda_device,
+            r#"
+pub mod thread {
+    #[inline(never)]
+    pub fn __launch_bounds_config(_max_threads: u32, _min_blocks: u32) {}
+}
+pub mod bad_arity {
+    #[inline(never)]
+    pub fn __launch_bounds_config(_only_one: u32) {}
+}
+"#,
+        )
+        .unwrap();
+        let fixture = root.join("fixture.rs");
+        std::fs::write(
+            &fixture,
+            r#"
+extern crate cuda_device;
+
+pub fn valid_pair() {
+    cuda_device::thread::__launch_bounds_config(const { 128 }, const { 2 });
+    cuda_device::thread::__launch_bounds_config(const { 128 }, const { 2 });
+}
+
+pub fn wrong_arity() {
+    cuda_device::bad_arity::__launch_bounds_config(const { 128 });
+}
+
+pub fn runtime_arg(max: u32) {
+    cuda_device::thread::__launch_bounds_config(max, const { 1 });
+}
+
+pub fn zero_max() {
+    cuda_device::thread::__launch_bounds_config(const { 0 }, const { 1 });
+}
+
+pub fn conflicting_pairs() {
+    cuda_device::thread::__launch_bounds_config(const { 128 }, const { 2 });
+    cuda_device::thread::__launch_bounds_config(const { 256 }, const { 1 });
+}
+"#,
+        )
+        .unwrap();
+
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let sysroot_output = std::process::Command::new(&rustc)
+            .args(["--print", "sysroot"])
+            .output()
+            .expect("query rustc sysroot");
+        assert!(sysroot_output.status.success(), "rustc --print sysroot");
+        let sysroot = String::from_utf8(sysroot_output.stdout)
+            .expect("sysroot path is UTF-8")
+            .trim()
+            .to_string();
+
+        let dep_status = std::process::Command::new(&rustc)
+            .args([
+                "--edition=2024",
+                "--crate-type=rlib",
+                "--crate-name=cuda_device",
+                &format!("--out-dir={}", root.display()),
+                fake_cuda_device.to_str().unwrap(),
+            ])
+            .status()
+            .expect("compile stub cuda_device");
+        assert!(dep_status.success(), "stub cuda_device builds");
+
+        let rlib = root.join("libcuda_device.rlib");
+        let args = vec![
+            "rustc".to_string(),
+            "--edition=2024".to_string(),
+            "--crate-type=rlib".to_string(),
+            "--crate-name=launch_bounds_detect_fixture".to_string(),
+            "--emit=metadata".to_string(),
+            "-Zmir-opt-level=0".to_string(),
+            format!("--extern=cuda_device={}", rlib.display()),
+            format!("--out-dir={}", root.display()),
+            format!("--sysroot={sysroot}"),
+            fixture.display().to_string(),
+        ];
+
+        let outcomes = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                rustc_public::run!(&args, || {
+                    let mut map = std::collections::BTreeMap::new();
+                    for item in rustc_public::all_local_items() {
+                        let Ok(instance) = mono::Instance::try_from(item) else {
+                            continue;
+                        };
+                        let Some(body) = instance.body() else {
+                            continue;
+                        };
+                        let reachable: std::collections::BTreeSet<usize> =
+                            (0..body.blocks.len()).collect();
+                        let res = detect_launch_bounds_config(&body, &reachable)
+                            .map(|opt| opt.map(|b| (b.max_threads, b.min_blocks)));
+                        map.insert(item.name(), res);
+                    }
+                    std::ops::ControlFlow::<(), _>::Continue(map)
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .expect("in-process fixture compilation succeeds");
+
+        std::fs::remove_dir_all(&root).ok();
+
+        let find = |suffix: &str| {
+            outcomes
+                .iter()
+                .find_map(|(k, v)| k.ends_with(suffix).then_some(v))
+                .unwrap_or_else(|| panic!("missing {suffix} in {outcomes:?}"))
+        };
+        assert_eq!(find("::valid_pair"), &Ok(Some((128, 2))));
+        assert!(
+            find("::wrong_arity")
+                .as_ref()
+                .unwrap_err()
+                .contains("expected exactly 2")
+        );
+        assert!(
+            find("::runtime_arg")
+                .as_ref()
+                .unwrap_err()
+                .contains("not a constant operand")
+        );
+        assert!(
+            find("::zero_max")
+                .as_ref()
+                .unwrap_err()
+                .contains("greater than zero")
+        );
+        assert!(
+            find("::conflicting_pairs")
+                .as_ref()
+                .unwrap_err()
+                .contains("conflicting cuda_device launch-bounds markers")
+        );
     }
 }

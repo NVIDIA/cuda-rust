@@ -1,0 +1,178 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 390" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --well: #f8fafc; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1; --slate-outline: #475569;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+      --red-bg: #fee2e2; --red-soft: #fef2f2; --red-border: #dc2626; --red-text: #991b1b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --well: #0b0f17; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66; --slate-outline: #64748b;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+        --red-bg: #301419; --red-soft: #24151b; --red-border: #f87171; --red-text: #fecaca;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --well: #0b0f17; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66; --slate-outline: #64748b;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      --red-bg: #301419; --red-soft: #24151b; --red-border: #f87171; --red-text: #fecaca;
+    }
+    @keyframes dangerFlash {
+      0%, 48%, 100% { fill: var(--well); stroke: var(--border-strong); }
+      62%, 88%      { fill: var(--red-bg); stroke: var(--red-border); }
+    }
+    @keyframes stallFlash {
+      0%, 48%, 100% { fill: var(--well); stroke: var(--border-strong); }
+      62%, 88%      { fill: var(--amber-bg); stroke: var(--amber-border); }
+    }
+    @keyframes pktDown { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(0px,58px);opacity:1} 90%,100%{transform:translate(0px,58px);opacity:0} }
+    @keyframes pktOob  { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(38px,58px);opacity:1} 90%,100%{transform:translate(38px,58px);opacity:0} }
+    @keyframes pktRL   { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(48px,58px);opacity:1} 90%,100%{transform:translate(48px,58px);opacity:0} }
+    @keyframes pktRR   { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 76%{transform:translate(-48px,58px);opacity:1} 90%,100%{transform:translate(-48px,58px);opacity:0} }
+    @keyframes pktExit { 0%{transform:translate(0px,0px);opacity:0} 12%{opacity:1} 45%{transform:translate(14px,24px);opacity:1} 76%{transform:translate(40px,35px);opacity:1} 90%,100%{transform:translate(40px,35px);opacity:0} }
+    .pd { animation: pktDown 3.0s infinite ease-in-out; }
+    .po { animation: pktOob 3.0s infinite ease-in-out; }
+    .rl { animation: pktRL 3.0s infinite ease-in-out; }
+    .rr { animation: pktRR 3.0s infinite ease-in-out; }
+    .pe { animation: pktExit 3.0s infinite ease-in-out; }
+    .danger-box { animation: dangerFlash 3.0s infinite ease-in-out; }
+    .stall-box  { animation: stallFlash 3.0s infinite ease-in-out; }
+    .danger-box { fill: var(--red-bg); stroke: var(--red-border); }
+    .stall-box  { fill: var(--amber-bg); stroke: var(--amber-border); }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--red-border)"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--emerald-border)"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="1078" height="388" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
+
+  <!-- Column 1: no_oob_idx -->
+  <g transform="translate(26, 24)">
+    <rect width="324" height="342" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
+    <text x="162" y="32" text-anchor="middle" font-size="15.5" font-weight="700" style="fill: var(--fg)">1. Out-of-Bounds Index</text>
+    <rect x="98" y="42" width="128" height="22" rx="6" style="fill: var(--emerald-bg)"/>
+    <text x="162" y="57" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="600" style="fill: var(--emerald-text)">no_oob_idx(buf)</text>
+
+    <text x="162" y="88" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">4 launched threads, 3-element slice</text>
+    <g font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700">
+      <circle cx="72"  cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="72"  y="120" text-anchor="middle" style="fill: var(--emerald-text)">t0</text>
+      <circle cx="118" cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="118" y="120" text-anchor="middle" style="fill: var(--emerald-text)">t1</text>
+      <circle cx="164" cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="164" y="120" text-anchor="middle" style="fill: var(--emerald-text)">t2</text>
+      <circle cx="216" cy="116" r="13" style="fill: var(--red-soft); stroke: var(--red-border)" stroke-width="2"/><text x="216" y="120" text-anchor="middle" style="fill: var(--red-text)">t3</text>
+    </g>
+
+    <line x1="72"  y1="131" x2="72"  y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <line x1="118" y1="131" x2="118" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <line x1="164" y1="131" x2="164" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <line x1="220" y1="130" x2="258" y2="194" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
+
+    <circle cx="72"  cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="118" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="164" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="220" cy="131" r="4.8" style="fill: var(--red-border)" class="po"/>
+
+    <rect x="46" y="200" width="144" height="36" rx="6" style="fill: var(--well); stroke: var(--slate-outline)" stroke-width="1.8"/>
+    <rect x="50"  y="204" width="42" height="28" rx="4" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.2"/>
+    <rect x="97"  y="204" width="42" height="28" rx="4" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.2"/>
+    <rect x="144" y="204" width="42" height="28" rx="4" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.2"/>
+    <g font-family="'JetBrains Mono', monospace" font-size="10" font-weight="600" style="fill: var(--emerald-text)">
+      <text x="71"  y="222" text-anchor="middle">[0]</text>
+      <text x="118" y="222" text-anchor="middle">[1]</text>
+      <text x="165" y="222" text-anchor="middle">[2]</text>
+    </g>
+
+    <rect x="230" y="202" width="60" height="32" rx="5" stroke-width="2" class="danger-box"/>
+    <text x="260" y="222" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--red-text)">OOB!</text>
+    <text x="118" y="254" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">slice capacity (0 .. len)</text>
+
+    <text x="162" y="294" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">Proves every active thread index</text>
+    <text x="162" y="314" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">stays strictly below <tspan font-family="'JetBrains Mono', monospace" font-size="11.5">buf.len()</tspan>.</text>
+  </g>
+
+  <!-- Column 2: no_data_race -->
+  <g transform="translate(378, 24)">
+    <rect width="324" height="342" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
+    <text x="162" y="32" text-anchor="middle" font-size="15.5" font-weight="700" style="fill: var(--fg)">2. Same-Phase Data Race</text>
+    <rect x="92" y="42" width="140" height="22" rx="6" style="fill: var(--emerald-bg)"/>
+    <text x="162" y="57" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="600" style="fill: var(--emerald-text)">no_data_race(TILE)</text>
+
+    <text x="162" y="88" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">same phase, no barrier between threads</text>
+    <g font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700">
+      <circle cx="98"  cy="116" r="13" style="fill: var(--red-soft); stroke: var(--red-border)" stroke-width="2"/><text x="98"  y="120" text-anchor="middle" style="fill: var(--red-text)">t1</text>
+      <circle cx="162" cy="116" r="13" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.5"/><text x="162" y="120" text-anchor="middle" style="fill: var(--fg-muted)">..</text>
+      <circle cx="226" cy="116" r="13" style="fill: var(--red-soft); stroke: var(--red-border)" stroke-width="2"/><text x="226" y="120" text-anchor="middle" style="fill: var(--red-text)">t2</text>
+    </g>
+
+    <line x1="104" y1="130" x2="152" y2="194" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
+    <line x1="220" y1="130" x2="172" y2="194" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
+    <text x="82"  y="168" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--red-text)">write</text>
+    <text x="246" y="168" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--red-text)">read</text>
+
+    <circle cx="104" cy="131" r="4.8" style="fill: var(--red-border)" class="rl"/>
+    <circle cx="220" cy="131" r="4.8" style="fill: var(--red-border)" class="rr"/>
+
+    <rect x="68"  y="200" width="188" height="36" rx="6" style="fill: var(--well); stroke: var(--slate-outline)" stroke-width="1.8"/>
+    <rect x="73"  y="204" width="56" height="28" rx="4" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.2"/>
+    <rect x="134" y="204" width="56" height="28" rx="4" stroke-width="2" class="danger-box"/>
+    <text x="162" y="222" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--red-text)">RACE!</text>
+    <rect x="195" y="204" width="56" height="28" rx="4" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-width="1.2"/>
+    <text x="162" y="254" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">shared tile without barrier wall</text>
+
+    <text x="162" y="294" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">Proves distinct threads never conflict</text>
+    <text x="162" y="314" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">within the same barrier phase.</text>
+  </g>
+
+  <!-- Column 3: uniform_barriers -->
+  <g transform="translate(730, 24)">
+    <rect width="324" height="342" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
+    <text x="162" y="32" text-anchor="middle" font-size="15.5" font-weight="700" style="fill: var(--fg)">3. Divergent Barrier</text>
+    <rect x="92" y="42" width="140" height="22" rx="6" style="fill: var(--emerald-bg)"/>
+    <text x="162" y="57" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="12" font-weight="600" style="fill: var(--emerald-text)">uniform_barriers</text>
+
+    <text x="162" y="88" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">all CTA threads must arrive</text>
+    <g font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700">
+      <circle cx="72"  cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="72"  y="120" text-anchor="middle" style="fill: var(--emerald-text)">t0</text>
+      <circle cx="120" cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="120" y="120" text-anchor="middle" style="fill: var(--emerald-text)">t1</text>
+      <circle cx="168" cy="116" r="13" style="fill: var(--emerald-soft); stroke: var(--emerald-border)" stroke-width="2"/><text x="168" y="120" text-anchor="middle" style="fill: var(--emerald-text)">t2</text>
+      <circle cx="216" cy="116" r="13" style="fill: var(--red-soft); stroke: var(--red-border)" stroke-width="2"/><text x="216" y="120" text-anchor="middle" style="fill: var(--red-text)">t3</text>
+    </g>
+
+    <line x1="72"  y1="131" x2="72"  y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <line x1="120" y1="131" x2="120" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <line x1="168" y1="131" x2="168" y2="194" style="stroke: var(--emerald-border)" stroke-width="1.6" stroke-dasharray="3 3" marker-end="url(#arrow-green)"/>
+    <path d="M 222 130 Q 232 158 264 166" fill="none" style="stroke: var(--red-border)" stroke-width="1.8" stroke-dasharray="3 3" marker-end="url(#arrow-red)"/>
+
+    <circle cx="72"  cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="120" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="168" cy="132" r="4.5" style="fill: var(--emerald-border)" class="pd"/>
+    <circle cx="222" cy="131" r="4.8" style="fill: var(--red-border)" class="pe"/>
+
+    <text x="272" y="184" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10" font-weight="700" style="fill: var(--red-text)">return;</text>
+
+    <rect x="44" y="200" width="236" height="36" rx="6" stroke-width="2" class="stall-box"/>
+    <text x="162" y="222" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="700" style="fill: var(--amber-text)">sync_threads() · 3/4 stall</text>
+    <text x="162" y="254" text-anchor="middle" font-size="11" style="fill: var(--fg-muted)">thread-dependent early return</text>
+
+    <text x="162" y="294" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">Proves all threads reach every block</text>
+    <text x="162" y="314" text-anchor="middle" font-size="12.5" style="fill: var(--fg-body)">or cluster barrier together.</text>
+  </g>
+</svg>

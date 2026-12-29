@@ -4,22 +4,8 @@
  */
 use cutile::prelude::*;
 
-#[cutile::module]
-mod my_module {
-    use cutile::core::*;
+use cutile_kernels::cutile::pointwise::vector_ops::saxpy;
 
-    #[cutile::entry()]
-    fn saxpy<const S: [i32; 2]>(y: &mut Tensor<f32, S>, a: f32, x: &Tensor<f32, { [-1, -1] }>) {
-        let tile_a = a.broadcast(y.shape());
-        let tile_x = x.load_like(y);
-        let tile_y = y.load();
-        y.store(tile_a * tile_x + tile_y);
-    }
-}
-
-use my_module::saxpy;
-
-// TODO (hme): Answer question about whether main should return Result<(), ...>
 fn main() -> Result<(), Error> {
     if !cutile_examples::requirements::BASELINE.check("saxpy", 0)? {
         return Ok(());
@@ -42,7 +28,7 @@ fn main() -> Result<(), Error> {
         .sync_on(&stream)?
         .reshape(&[4, 8])
         .unwrap()
-        .partition([2, 2]);
+        .partition([1, 8]);
     let y_host: Vec<f32> = saxpy(y, a, x)
         .first()
         .unpartition()

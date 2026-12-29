@@ -147,3 +147,77 @@ fn from_kernel_picks_up_canonical_path_use() {
          resolver has: {resolver_paths:?}",
     );
 }
+
+#[cutile::module]
+mod legacy_spelling {
+    use cutile::core::*;
+
+    #[cutile::entry(deny_in_kernel_checks = true)]
+    fn negate(out: &mut Tensor<f32, { [8] }>) {
+        let tile = out.load();
+        out.store(negf(tile));
+    }
+}
+
+#[cutile::module]
+mod instruction_spelling {
+    use cutile::core::*;
+    use cutile::tileir::negf as negate_lanes;
+
+    #[cutile::entry(deny_in_kernel_checks = true)]
+    fn negate(out: &mut Tensor<f32, { [8] }>) {
+        let tile = out.load();
+        out.store(negate_lanes(tile));
+    }
+}
+
+#[test]
+fn instruction_and_legacy_paths_resolve_to_the_same_bindings_and_ir() {
+    use cutile::compile_api::KernelCompiler;
+    use cutile_ir::bytecode::BytecodeVersion;
+
+    let modules = CUDATileModules::from_kernel(instruction_spelling::__module_ast_self()).unwrap();
+    for name in [
+        "negf",
+        "mmaf",
+        "reduce",
+        "load_view_raw",
+        "store_ptr_tko",
+        "alloca",
+    ] {
+        let resolve = |namespace| {
+            let path = syn::parse_str(&format!("cutile::{namespace}::{name}")).unwrap();
+            modules
+                .resolve_function(&path, "instruction_spelling")
+                .unwrap()
+                .unwrap()
+        };
+        let (owner, raw) = resolve("tileir");
+        let (legacy_owner, legacy) = resolve("core");
+        assert_eq!(owner, legacy_owner);
+        assert!(
+            std::ptr::eq(raw, legacy),
+            "{name} must have a single declaration"
+        );
+    }
+    let compile = |module, ast: fn() -> cutile_compiler::ast::Module| {
+        KernelCompiler::new(ast, module, "negate")
+            .target("sm_100")
+            .bytecode_version(BytecodeVersion::V13_5)
+            .strides(&[("out", &[1])])
+            .compile()
+            .unwrap()
+            .ir_text()
+    };
+    let raw = compile(
+        "instruction_spelling",
+        instruction_spelling::__module_ast_self,
+    );
+    assert!(raw.contains(" = negf "), "{raw}");
+    let legacy = compile("legacy_spelling", legacy_spelling::__module_ast_self);
+    // Each fixture has its own module symbol. Compare the entire entry body.
+    assert_eq!(
+        raw.split_once('{').unwrap().1,
+        legacy.split_once('{').unwrap().1
+    );
+}

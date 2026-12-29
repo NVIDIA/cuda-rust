@@ -313,8 +313,8 @@ def _dimensions(m, n, k):
 
 def _version():
     """Reject unvalidated API versions rather than silently changing code generation."""
-    if importlib.metadata.version('nvidia-cutlass-dsl') != '4.7.0':
-        raise RuntimeError('this reference requires nvidia-cutlass-dsl==4.7.0')
+    if importlib.metadata.version('nvidia-cutlass-dsl') not in ('4.7.0', '4.8.1'):
+        raise RuntimeError('this reference requires nvidia-cutlass-dsl 4.7.0 or 4.8.1')
 
 
 @functools.lru_cache(maxsize=128)

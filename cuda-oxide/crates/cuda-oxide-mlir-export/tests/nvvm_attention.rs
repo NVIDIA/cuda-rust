@@ -160,7 +160,7 @@ fn rsqrt_preserves_subnormals_and_native_intrinsic_identity() {
         "v1:i0802",
     );
     f.finish();
-    for arch in ["sm_100a", "sm_120a"] {
+    for arch in ["sm_100a", "sm_120a", "sm_121a"] {
         let profiles: [&dyn MlirConsumerProfile; 2] = [
             &CutlassPrimitivesMlir22::new(arch).unwrap(),
             &CutlassFullCuteMlir22::new(arch).unwrap(),
@@ -239,7 +239,7 @@ fn sin_preserves_subnormals_and_native_intrinsic_identity() {
         "v1:i0782",
     );
     f.finish();
-    for arch in ["sm_100a", "sm_120a"] {
+    for arch in ["sm_100a", "sm_120a", "sm_121a"] {
         let profiles: [&dyn MlirConsumerProfile; 2] = [
             &CutlassPrimitivesMlir22::new(arch).unwrap(),
             &CutlassFullCuteMlir22::new(arch).unwrap(),
@@ -566,7 +566,7 @@ fn numeric_and_async_packs_coexist_on_both_architectures() {
     f.append(wait, "v1:i0096");
     f.finish();
 
-    for arch in ["sm_100a", "sm_120a"] {
+    for arch in ["sm_100a", "sm_120a", "sm_121a"] {
         let profiles: [&dyn MlirConsumerProfile; 2] = [
             &CutlassPrimitivesMlir22::new(arch).unwrap(),
             &CutlassFullCuteMlir22::new(arch).unwrap(),

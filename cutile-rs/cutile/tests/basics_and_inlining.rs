@@ -1568,7 +1568,7 @@ mod nested_item_shadows {
 fn nested_items_do_not_replace_imported_or_core_items() {
     common::with_test_stack(|| {
         for (entry, nested, other) in [
-            ("calls_core_exp", "`approx::exp`", "`core::exp`"),
+            ("calls_core_exp", "`approx::exp`", "`tileir::exp`"),
             (
                 "calls_imported_scale",
                 "`approx::scale`",

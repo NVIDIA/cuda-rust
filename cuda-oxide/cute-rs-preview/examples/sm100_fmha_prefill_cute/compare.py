@@ -192,8 +192,8 @@ def sm100_fmha_prefill_cutedsl(config, arrays):
     import cuda.bindings.driver as cuda
     import torch
     from cutlass.cute.runtime import from_dlpack
-    if cutlass.__version__ != '4.7.0':
-        raise RuntimeError('reference requires pinned CUTLASS 4.7.0 runtime')
+    if cutlass.__version__ not in ('4.7.0', '4.8.1'):
+        raise RuntimeError('reference requires pinned CUTLASS 4.7.0 or 4.8.1 runtime')
     verify_sources()
     sys.path.insert(0, str(ROOT / 'reference'))
     spec = importlib.util.spec_from_file_location('pinned_sm100_fmha', SOURCE)

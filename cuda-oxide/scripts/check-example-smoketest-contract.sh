@@ -228,6 +228,90 @@ esac
                  f"{r100_result.returncode}, {r100_result.stdout!r}, {r100_result.stderr!r}")
     print("OK: R100 (sm_107) compile-only NVVM code-shape prebuild omits --arch on build and passes --arch=sm_107 to emit-ltoir.")
 
+    # On GB10 (compute capability 12.1), blackwell-mma examples must run via
+    # `cargo oxide run <ex>` without forcing `--arch=sm_120a`, so cargo-oxide's
+    # detected `sm_121a` hint reaches the backend and the module JIT-loads on
+    # `sm_121` instead of failing with DriverError 218 (NVBug 7101256).
+    gb10_ex = simt / "crates/rustc-codegen-cuda/examples/mma_mxf8f6f4"
+    gb10_ex.mkdir(parents=True, exist_ok=True)
+    (gb10_ex / "Cargo.toml").touch()
+    (bin_dir / "nvidia-smi").write_text('#!/usr/bin/env bash\necho "NVIDIA GB10, 12.1"\n')
+    (bin_dir / "cargo").write_text('''#!/usr/bin/env bash
+case "$*" in
+    "oxide --help"|"oxide setup") exit 0 ;;
+    "oxide __debug-policy") echo unset; exit 0 ;;
+    "oxide run mma_mxf8f6f4")
+        echo "GPU Compute Capability: sm_121"
+        echo "SUCCESS"
+        exit 0 ;;
+    "oxide build mma_mxf8f6f4")
+        printf '.version 8.7\n.target sm_120a\n.address_size 64\n' > "crates/rustc-codegen-cuda/examples/mma_mxf8f6f4/mma_mxf8f6f4.ptx"
+        exit 0 ;;
+    *)
+        echo "unexpected cargo invocation: $*" >&2
+        exit 99 ;;
+esac
+''')
+    gb10_assembler = root / "ptxas-gb10"
+    gb10_assembler.write_text('''#!/usr/bin/env bash
+[[ "$*" == "-arch=sm_120a crates/rustc-codegen-cuda/examples/mma_mxf8f6f4/mma_mxf8f6f4.ptx -o /dev/null" ]] || exit 99
+exit 0
+''')
+    gb10_assembler.chmod(0o755)
+    gb10_env = dict(env, CUDA_OXIDE_PTXAS=str(gb10_assembler))
+    for extra_flags, mode_label in (([], "runtime"), (["--compile-only"], "compile-only")):
+        gb10_result = subprocess.run(
+            ["bash", str(script), *extra_flags, "--only", "^mma_mxf8f6f4$", "--no-color"],
+            cwd=root, env=gb10_env, capture_output=True, text=True,
+        )
+        if (gb10_result.returncode != 0
+                or not re.search(r"^Pass:\s+1 / 1$", gb10_result.stdout, re.M)
+                or not re.search(r"^Fail:\s+0 / 1$", gb10_result.stdout, re.M)):
+            sys.exit(f"GB10 {mode_label} blackwell-mma smoketest failed: "
+                     f"{gb10_result.returncode}, {gb10_result.stdout!r}, {gb10_result.stderr!r}")
+    print("OK: GB10 (sm_121) blackwell-mma runtime and compile-only smoketest omit forced --arch=sm_120a.")
+
+    # When nvcc / nvcc.exe is present, tilelib examples must not silently pass
+    # on `skipping: nvcc not found` (NVBug 7216741); genuine skips when no nvcc
+    # is installed remain accepted.
+    tilelib_functions = []
+    for name in ("tilelib_library_written", "grep_failure_markers", "verdict_tilelib"):
+        match = re.search(rf"^{name}\(\) \{{\n.*?^\}}", source, re.M | re.S)
+        if match is None:
+            sys.exit(f"parse self-test failed: could not isolate {name}")
+        tilelib_functions.append(match.group())
+    tilelib_harness = root / "verdict_tilelib.sh"
+    tilelib_harness.write_text("set -uo pipefail\n" + "\n".join(tilelib_functions) + '''
+NVCC_BIN="$1"
+LTOIR_ARCH="sm_89"
+verdict_tilelib tilelib_relu "$2" "$3"
+''')
+    tilelib_log = root / "tilelib_relu.log"
+    descriptions_ok = "Tile library descriptions written to tilelib_relu.tilelib.mlir\n"
+    tilelib_cases = [
+        ("nvcc skip rejected when nvcc exists", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "skipping: nvcc not found\n", 1),
+        ("nvcc skip accepted when nvcc absent", "", 0,
+         descriptions_ok + "skipping: nvcc not found\n", 0),
+        ("gpu mismatch skip accepted with nvcc present", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "skipping: the device code targets sm_120, this GPU is sm_89\n", 0),
+        ("verified host ABI run", "/cuda/bin/nvcc.exe", 0,
+         descriptions_ok + "SUCCESS: 5/5 tile exports verified through the native ABI\n", 0),
+        ("missing descriptions marker", "/cuda/bin/nvcc.exe", 0,
+         "SUCCESS: 5/5 tile exports verified through the native ABI\n", 1),
+    ]
+    for name, nvcc_bin, status, output, expected in tilelib_cases:
+        tilelib_log.write_text(output)
+        tilelib_res = subprocess.run(
+            ["bash", str(tilelib_harness), nvcc_bin, str(tilelib_log), str(status)],
+            cwd=root, capture_output=True, text=True,
+        )
+        marker = "PASS (" if expected == 0 else "FAIL ("
+        if tilelib_res.returncode != expected or not tilelib_res.stdout.startswith(marker):
+            sys.exit(f"tilelib verdict failed for {name}: "
+                     f"{tilelib_res.returncode}, {tilelib_res.stdout!r}, {tilelib_res.stderr!r}")
+    print(f"OK: {len(tilelib_cases)} tilelib verdict cases (NVBug 7216741).")
+
 # Exercise the actual CLI/preflight without building or launching an example.
 # The Rust parser owns aliases and normalization; this checks that the shell
 # trusts its token, honors explicit mode, and refuses a failed/malformed reply.

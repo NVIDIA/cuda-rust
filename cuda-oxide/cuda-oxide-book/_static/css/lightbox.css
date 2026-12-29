@@ -54,10 +54,14 @@
     width: auto !important;
     height: auto !important;
     object-fit: contain;
-    border-radius: 8px;
-    box-shadow: 0 25px 80px rgba(0, 0, 0, 0.6);
-    background: #0d1117;
-    padding: 16px;
+    border-radius: 12px;
+    box-shadow: 0 25px 80px rgba(0, 0, 0, 0.55);
+    background: #f8fafc;
+    padding: 12px;
+}
+
+html[data-theme="dark"] #lightbox-overlay .lightbox-image {
+    background: #0b0f17;
 }
 
 #lightbox-overlay.active .lightbox-image {
@@ -108,8 +112,14 @@ article img[style*="cursor: zoom-in"] {
 .bd-article-container img[style*="cursor: zoom-in"]:hover,
 .bd-content img[style*="cursor: zoom-in"]:hover,
 article img[style*="cursor: zoom-in"]:hover {
-    transform: scale(1.02);
-    box-shadow: 0 4px 20px rgba(118, 185, 0, 0.3);
+    transform: scale(1.01);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="dark"] .bd-article-container img[style*="cursor: zoom-in"]:hover,
+html[data-theme="dark"] .bd-content img[style*="cursor: zoom-in"]:hover,
+html[data-theme="dark"] article img[style*="cursor: zoom-in"]:hover {
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
 }
 
 /* Mobile adjustments */

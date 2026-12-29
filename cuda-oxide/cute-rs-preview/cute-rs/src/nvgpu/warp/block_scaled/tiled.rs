@@ -325,8 +325,12 @@ impl<SharedLayout> Mxf4TiledMma<SharedLayout> {
     /// All 32 lanes must call this together. `a`, `b`, and `c` must use the
     /// SM120 `m16n8k64` lane layout. Each scale pair must contain the first
     /// K=32 scale followed by the second K=32 scale.
+    ///
+    /// This is a building block of
+    /// [`Mxf4AccumulatorTile2x8::gemm`](crate::Mxf4AccumulatorTile2x8::gemm)
+    /// and is only lowered as part of it: the compiler rejects a direct call.
     #[must_use]
-    #[inline(always)]
+    #[inline(never)]
     pub unsafe fn gemm(
         &self,
         a: FragmentA,
@@ -336,7 +340,10 @@ impl<SharedLayout> Mxf4TiledMma<SharedLayout> {
         c: FragmentC,
     ) -> FragmentC {
         let _ = (self, a, scale_a, b, scale_b, c);
-        unreachable!("cute-rs block-scaled MMA executed outside recognized CuTe device compilation")
+        unreachable!(
+            "cute-rs `Mxf4TiledMma::gemm` executed outside recognized CuTe lowering; \
+             call `Mxf4AccumulatorTile2x8::gemm` instead"
+        )
     }
 
     /// Load this lane's `Float8E4M3FN` (`SF_VEC = 16`) scale quad for a 16-row A tile (`tile_m`).

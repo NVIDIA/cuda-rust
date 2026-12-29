@@ -227,12 +227,12 @@ fn array_ptr(a: &[*mut u32; 2], i: usize) -> *mut u32 {
     a[i]
 }
 
-/// The value lane `lane` writes for the kernel identified by `salt`.
+/// The value lane `lane` writes for the kernel identified by `case_id`.
 ///
 /// Distinct per kernel and per lane, so the host can tell which kernel and
 /// which neighbor produced every output.
-fn lane_value(salt: u32, lane: usize) -> u32 {
-    salt * 1000 + lane as u32
+fn lane_value(case_id: u32, lane: usize) -> u32 {
+    case_id * 1000 + lane as u32
 }
 
 /// Exchanges lane values through `shared` and returns the neighbor's value.
@@ -246,13 +246,13 @@ fn lane_value(salt: u32, lane: usize) -> u32 {
 /// `shared` must point at the start of at least `LANES` `u32`s of shared
 /// memory, and every thread of the block must call this together because it
 /// contains a block-wide barrier.
-unsafe fn exchange(shared: *mut u32, salt: u32) -> u32 {
+unsafe fn exchange(shared: *mut u32, case_id: u32) -> u32 {
     let lane = thread::threadIdx_x() as usize;
     let next = (lane + 1) % LANES;
 
     // SAFETY: each lane writes only its own slot and reads its neighbor's
     // slot after the barrier, inside the `LANES`-element shared region
-    unsafe { shared.add(lane).write(lane_value(salt, lane)) };
+    unsafe { shared.add(lane).write(lane_value(case_id, lane)) };
     thread::sync_threads();
     unsafe { shared.add(next).read() }
 }
@@ -490,7 +490,7 @@ fn main() {
     ];
 
     let mut failures = 0;
-    for (name, salt, launch) in cases {
+    for (name, case_id, launch) in cases {
         let mut out = DeviceBuffer::<u32>::zeroed(&stream, LANES).expect("alloc");
         launch(&module, stream.as_ref(), cfg, &mut out).expect("Kernel launch failed");
         stream.synchronize().expect("sync");
@@ -498,7 +498,7 @@ fn main() {
 
         let mut kernel_failures = 0;
         for (lane, &got) in result.iter().enumerate() {
-            let expected = lane_value(salt, (lane + 1) % LANES);
+            let expected = lane_value(case_id, (lane + 1) % LANES);
             if got != expected {
                 eprintln!("✗ {name} lane {lane}: got {got}, expected {expected}");
                 kernel_failures += 1;

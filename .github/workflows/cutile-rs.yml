@@ -73,6 +73,7 @@ jobs:
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.github/workflows/cutile-rs.yml'
+              - '.github/actions/setup-cutile-rs/**'
               - '.github/copy-pr-bot.yaml'
             # `*` covers a root file such as AGENTS.md. `**` covers every nested path.
             any_changed:
@@ -129,15 +130,15 @@ jobs:
           - name: tile-ir-cuda13-2
             image: nvidia/cuda:13.2.0-devel-ubuntu24.04
             newest: false
-          # Same image digest as Docker Hub's nvidia/cuda:13.5.0-devel-ubuntu24.04;
+          # Same image digest as Docker Hub's nvidia/cuda:13.5.1-devel-ubuntu24.04;
           # nvcr.io has no anonymous pull limit.
           - name: tile-ir-cuda13-5
-            image: nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04
+            image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
             newest: true
     steps:
       - uses: actions/checkout@v7
       # The lanes share github.job, so the lane name keeps their caches apart.
-      - uses: ./cutile-rs/.github/actions/setup
+      - uses: ./.github/actions/setup-cutile-rs
         with:
           cache-key: ${{ matrix.lane.name }}
       # The tests test whether CUTILE_TILEIRAS_PATH is set, so only the base lane
@@ -199,7 +200,7 @@ jobs:
           command -v tileiras
           tileiras --help | grep -q "sm_120"
 
-      - uses: $/cutile-rs/.github/actions/setup
+      - uses: $/.github/actions/setup-cutile-rs
       - uses: actions/checkout@v7
 
       - name: Mark checkout as safe
@@ -284,7 +285,7 @@ jobs:
       needs.changes.outputs.any_changed != 'true'
     runs-on: linux-amd64-cpu16
     container:
-      image: nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04
+      image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
       env:
         DEBIAN_FRONTEND: noninteractive
     env:
@@ -294,7 +295,7 @@ jobs:
       # Before checkout, so that checkout finds git and makes a repository, which
       # the submodule step needs. The Rust cache is off: the target directory of
       # this job holds the LLVM build tree.
-      - uses: $/cutile-rs/.github/actions/setup
+      - uses: $/.github/actions/setup-cutile-rs
         with:
           cache: "false"
       - uses: actions/checkout@v7
@@ -371,8 +372,8 @@ jobs:
           - image: nvidia/cuda:13.3.0-devel-ubuntu24.04
             suffix: ""
             require_tilelib: ""
-          - image: nvcr.io/nvidia/cuda:13.5.0-devel-ubuntu24.04
-            suffix: " (CUDA 13.5.0)"
+          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
+            suffix: " (CUDA 13.5.1)"
             require_tilelib: "1"
     container:
       image: ${{ matrix.cuda.image }}
@@ -427,7 +428,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: ./cutile-rs/.github/actions/setup
+      - uses: ./.github/actions/setup-cutile-rs
 
       # Prebuilt binary instead of `cargo install` (which compiled the tool
       # from source on every run).
@@ -466,7 +467,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: ./cutile-rs/.github/actions/setup
+      - uses: ./.github/actions/setup-cutile-rs
 
       - name: Check shared crates against CUDA 13.0
         working-directory: ${{ github.workspace }}
@@ -502,7 +503,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # This nightly must ship clippy, miri, and rust-src on x86_64.
-      - uses: ./cutile-rs/.github/actions/setup
+      - uses: ./.github/actions/setup-cutile-rs
         with:
           components: clippy miri rust-src
 

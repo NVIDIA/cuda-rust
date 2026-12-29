@@ -1,189 +1,145 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 970" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 460" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <style>
+    :root, svg, svg[data-theme="light"] {
+      --bg: #f8fafc; --surface: #ffffff; --surface-alt: #f1f5f9;
+      --border: #e2e8f0; --border-strong: #cbd5e1;
+      --fg: #0f172a; --fg-body: #1e293b; --fg-muted: #64748b;
+      --blue-bg: #dbeafe; --blue-soft: #eff6ff; --blue-border: #3b82f6; --blue-text: #1e40af;
+      --violet-bg: #ede9fe; --violet-soft: #f5f3ff; --violet-border: #8b5cf6; --violet-text: #5b21b6;
+      --emerald-bg: #dcfce7; --emerald-soft: #f0fdf4; --emerald-border: #059669; --emerald-text: #065f46;
+      --amber-bg: #fef3c7; --amber-soft: #fffbeb; --amber-border: #d97706; --amber-text: #92400e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root, svg:not([data-theme="light"]) {
+        --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+        --border: #263348; --border-strong: #3b4c66;
+        --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+        --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+        --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+        --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+        --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+      }
+    }
+    svg[data-theme="dark"] {
+      --bg: #111827; --surface: #151e2e; --surface-alt: #1e293b;
+      --border: #263348; --border-strong: #3b4c66;
+      --fg: #f8fafc; --fg-body: #cbd5e1; --fg-muted: #94a3b8;
+      --blue-bg: #172542; --blue-soft: #141e33; --blue-border: #60a5fa; --blue-text: #bfdbfe;
+      --violet-bg: #231942; --violet-soft: #191833; --violet-border: #a78bfa; --violet-text: #ddd6fe;
+      --emerald-bg: #0d2e28; --emerald-soft: #112424; --emerald-border: #34d399; --emerald-text: #a7f3d0;
+      --amber-bg: #291d0e; --amber-soft: #181c2a; --amber-border: #fbbf24; --amber-text: #fde68a;
+    }
+    @keyframes dropDispatch {
+      0%   { transform: translateY(0px); opacity: 0; }
+      15%  { opacity: 1; }
+      78%  { transform: translateY(68px); opacity: 1; }
+      92%,100% { transform: translateY(68px); opacity: 0; }
+    }
+    .dd0 { animation: dropDispatch 3.2s infinite ease-in-out 0.00s; }
+    .dd1 { animation: dropDispatch 3.2s infinite ease-in-out 0.15s; }
+    .dd2 { animation: dropDispatch 3.2s infinite ease-in-out 0.30s; }
+    .dd3 { animation: dropDispatch 3.2s infinite ease-in-out 0.45s; }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; }
+    }
+  </style>
   <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/>
-    </pattern>
+    <marker id="arr-hm" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M 0 0.8 L 7.5 4 L 0 7.2 Z" style="fill: var(--amber-border)"/>
+    </marker>
   </defs>
 
-  <rect width="1260" height="970" fill="#0d1117"/>
-  <rect width="1260" height="970" fill="url(#grid)" opacity="0.5"/>
+  <rect x="1" y="1" width="1078" height="458" rx="16" style="fill: var(--bg); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- Title -->
-  <text x="630" y="44" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">Hardware Mapping</text>
-  <line x1="400" y1="58" x2="860" y2="58" stroke="#76B900" stroke-width="2" opacity="0.6"/>
-  <text x="630" y="84" text-anchor="middle" font-size="16" fill="#b1bac4">Blocks are assigned to Streaming Multiprocessors (SMs) by the GPU scheduler</text>
+  <text x="36" y="38" font-size="18" font-weight="700" style="fill: var(--fg)">Hardware Mapping: Thread Blocks -&gt; Streaming Multiprocessors (SMs)</text>
+  <text x="36" y="60" font-size="13" style="fill: var(--fg-muted)">You choose Grid and Block dimensions; the GPU hardware scheduler dispatches blocks onto available SMs in waves.</text>
 
-  <!-- ==================== TOP: Grid of Blocks (2 rows x 4 cols, aligned with SMs) ==================== -->
-  <g transform="translate(40, 118)">
-    <rect width="1180" height="186" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="186" rx="12" fill="none" stroke="#ffffff" stroke-width="2"/>
+  <!-- Top: Software Grid -->
+  <g transform="translate(32, 80)">
+    <rect width="1016" height="118" rx="12" style="fill: var(--surface); stroke: var(--blue-border)" stroke-width="2"/>
+    <text x="20" y="26" font-size="13.5" font-weight="700" style="fill: var(--blue-text)">Software Grid (8 Blocks) · Programmer-Controlled</text>
 
-    <rect x="2" y="2" width="1176" height="44" rx="10" fill="#1c2128"/>
-    <text x="590" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#c9d1d9">GRID (8 blocks) &#x2014; <tspan fill="#76B900">programmer controls dimensions</tspan></text>
+    <text x="48" y="58" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600" style="fill: var(--fg-muted)">Wave 0</text>
+    <text x="48" y="96" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" style="fill: var(--fg-muted)">Wave 1</text>
 
-    <!-- Row labels -->
-    <text x="50" y="93" text-anchor="middle" font-size="11" font-weight="600" fill="#b1bac4">wave 0</text>
-    <text x="50" y="151" text-anchor="middle" font-size="11" font-weight="600" fill="#9ca3af">wave 1</text>
+    <!-- Columns centered at x = 180, 424, 668, 912 inside panel (global x = 212, 456, 700, 944) -->
+    <rect x="100" y="38" width="160" height="30" rx="6" style="fill: var(--blue-bg); stroke: var(--blue-border)" stroke-width="1.5"/>
+    <text x="180" y="58" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--blue-text)">Block 0 (active)</text>
+    <rect x="100" y="76" width="160" height="28" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-dasharray="4 2"/>
+    <text x="180" y="94" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Block 4 (queued)</text>
 
-    <!-- Wave 0: immediate dispatch (full opacity, columns aligned with SMs) -->
-    <rect x="95" y="62" width="128" height="50" rx="8" fill="#f97583"/><text x="159" y="93" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Block 0</text>
-    <rect x="385" y="62" width="128" height="50" rx="8" fill="#56d364"/><text x="449" y="93" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Block 1</text>
-    <rect x="675" y="62" width="128" height="50" rx="8" fill="#79c0ff"/><text x="739" y="93" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Block 2</text>
-    <rect x="965" y="62" width="128" height="50" rx="8" fill="#d2a8ff"/><text x="1029" y="93" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Block 3</text>
+    <rect x="344" y="38" width="160" height="30" rx="6" style="fill: var(--emerald-bg); stroke: var(--emerald-border)" stroke-width="1.5"/>
+    <text x="424" y="58" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--emerald-text)">Block 1 (active)</text>
+    <rect x="344" y="76" width="160" height="28" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-dasharray="4 2"/>
+    <text x="424" y="94" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Block 5 (queued)</text>
 
-    <!-- Wave 1: queued (faded, same columns) -->
-    <rect x="95" y="120" width="128" height="50" rx="8" fill="#f97583" opacity="0.45"/><text x="159" y="151" text-anchor="middle" font-size="14" font-weight="700" fill="#fff" opacity="0.8">Block 4</text>
-    <rect x="385" y="120" width="128" height="50" rx="8" fill="#56d364" opacity="0.45"/><text x="449" y="151" text-anchor="middle" font-size="14" font-weight="700" fill="#fff" opacity="0.8">Block 5</text>
-    <rect x="675" y="120" width="128" height="50" rx="8" fill="#79c0ff" opacity="0.45"/><text x="739" y="151" text-anchor="middle" font-size="14" font-weight="700" fill="#fff" opacity="0.8">Block 6</text>
-    <rect x="965" y="120" width="128" height="50" rx="8" fill="#d2a8ff" opacity="0.45"/><text x="1029" y="151" text-anchor="middle" font-size="14" font-weight="700" fill="#fff" opacity="0.8">Block 7</text>
+    <rect x="588" y="38" width="160" height="30" rx="6" style="fill: var(--violet-bg); stroke: var(--violet-border)" stroke-width="1.5"/>
+    <text x="668" y="58" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--violet-text)">Block 2 (active)</text>
+    <rect x="588" y="76" width="160" height="28" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-dasharray="4 2"/>
+    <text x="668" y="94" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Block 6 (queued)</text>
+
+    <rect x="832" y="38" width="160" height="30" rx="6" style="fill: var(--amber-bg); stroke: var(--amber-border)" stroke-width="1.5"/>
+    <text x="912" y="58" text-anchor="middle" font-size="12" font-weight="700" style="fill: var(--amber-text)">Block 3 (active)</text>
+    <rect x="832" y="76" width="160" height="28" rx="6" style="fill: var(--surface-alt); stroke: var(--border-strong)" stroke-dasharray="4 2"/>
+    <text x="912" y="94" text-anchor="middle" font-size="11.5" style="fill: var(--fg-muted)">Block 7 (queued)</text>
   </g>
 
-  <!-- ==================== LEVEL 1 CONNECTORS: Grid bottom to Scheduler top ==================== -->
-  <line x1="199" y1="304" x2="199" y2="370" stroke="#f97583" stroke-width="2.5" opacity="0.6"/>
-  <line x1="489" y1="304" x2="489" y2="370" stroke="#56d364" stroke-width="2.5" opacity="0.6"/>
-  <line x1="779" y1="304" x2="779" y2="370" stroke="#79c0ff" stroke-width="2.5" opacity="0.6"/>
-  <line x1="1069" y1="304" x2="1069" y2="370" stroke="#d2a8ff" stroke-width="2.5" opacity="0.6"/>
+  <!-- Vertical dispatch lines through Scheduler bar -->
+  <line x1="212" y1="198" x2="212" y2="274" style="stroke: var(--amber-border)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-hm)"/>
+  <line x1="456" y1="198" x2="456" y2="274" style="stroke: var(--amber-border)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-hm)"/>
+  <line x1="700" y1="198" x2="700" y2="274" style="stroke: var(--amber-border)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-hm)"/>
+  <line x1="944" y1="198" x2="944" y2="274" style="stroke: var(--amber-border)" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arr-hm)"/>
 
-  <!-- ==================== MIDDLE: GPU Scheduler ==================== -->
-  <g transform="translate(40, 370)">
-    <rect width="1180" height="52" rx="10" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="52" rx="10" fill="none" stroke="#e8912d" stroke-width="2"/>
-    <text x="590" y="33" text-anchor="middle" font-size="16" font-weight="700" fill="#e8912d">GPU Scheduler &#x2014; assigns blocks to SMs</text>
-  </g>
+  <circle cx="212" cy="202" r="4.8" style="fill: var(--blue-border)" class="dd0"/>
+  <circle cx="456" cy="202" r="4.8" style="fill: var(--emerald-border)" class="dd1"/>
+  <circle cx="700" cy="202" r="4.8" style="fill: var(--violet-border)" class="dd2"/>
+  <circle cx="944" cy="202" r="4.8" style="fill: var(--amber-border)" class="dd3"/>
 
-  <!-- ==================== LEVEL 2 CONNECTORS: Scheduler bottom to SM box ==================== -->
-  <line x1="199" y1="422" x2="199" y2="452" stroke="#f97583" stroke-width="2.5" opacity="0.6"/>
-  <line x1="489" y1="422" x2="489" y2="452" stroke="#56d364" stroke-width="2.5" opacity="0.6"/>
-  <line x1="779" y1="422" x2="779" y2="452" stroke="#79c0ff" stroke-width="2.5" opacity="0.6"/>
-  <line x1="1069" y1="422" x2="1069" y2="452" stroke="#d2a8ff" stroke-width="2.5" opacity="0.6"/>
+  <!-- GPU Scheduler Bar -->
+  <rect x="32" y="220" width="1016" height="36" rx="8" style="fill: var(--amber-soft); stroke: var(--amber-border)" stroke-width="1.8"/>
+  <text x="540" y="243" text-anchor="middle" font-size="13" font-weight="700" style="fill: var(--amber-text)">GPU Gigathread Scheduler · Assigns Blocks to SMs as Resources Free Up</text>
 
-  <!-- Small downward arrows -->
-  <polygon points="199,458 193,448 205,448" fill="#f97583" opacity="0.6"/>
-  <polygon points="489,458 483,448 495,448" fill="#56d364" opacity="0.6"/>
-  <polygon points="779,458 773,448 785,448" fill="#79c0ff" opacity="0.6"/>
-  <polygon points="1069,458 1063,448 1075,448" fill="#d2a8ff" opacity="0.6"/>
+  <!-- Bottom: 4 SMs -->
+  <g transform="translate(32, 280)">
+    <rect width="1016" height="154" rx="12" style="fill: var(--surface); stroke: var(--border-strong)" stroke-width="2"/>
 
-  <!-- ==================== BOTTOM: SMs ==================== -->
-  <g transform="translate(40, 464)">
-    <rect width="1180" height="290" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="290" rx="12" fill="none" stroke="#ffffff" stroke-width="2"/>
-
-    <rect x="2" y="2" width="1176" height="44" rx="10" fill="#1c2128"/>
-    <text x="590" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#c9d1d9">GPU HARDWARE &#x2014; <tspan fill="#e8912d">4 Streaming Multiprocessors</tspan></text>
-
-    <!-- SM 0 -->
-    <g transform="translate(22, 64)">
-      <rect width="274" height="200" rx="10" fill="#0d1117" stroke="#e8912d" stroke-width="2"/>
-      <text x="137" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">SM 0</text>
-
-      <g transform="translate(16, 46)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">4 Warp Schedulers</text>
-      </g>
-      <g transform="translate(16, 82)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">128 CUDA Cores</text>
-      </g>
-      <g transform="translate(16, 118)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">256 KB Shared Mem / L1</text>
-      </g>
-      <g transform="translate(16, 160)">
-        <rect width="114" height="26" rx="6" fill="#f97583" opacity="0.3"/><text x="57" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#f97583">Block 0</text>
-        <rect x="122" y="0" width="114" height="26" rx="6" fill="#f97583" opacity="0.15"/><text x="179" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#f97583" opacity="0.7">Block 4</text>
-      </g>
+    <!-- SM 0..3 cards -->
+    <g transform="translate(88, 16)">
+      <rect width="184" height="122" rx="10" style="fill: var(--bg); stroke: var(--blue-border)" stroke-width="1.8"/>
+      <text x="92" y="24" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--blue-text)">SM 0</text>
+      <text x="92" y="46" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">4 Warp Schedulers</text>
+      <text x="92" y="64" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">Shared Mem / Regs</text>
+      <rect x="14" y="80" width="156" height="28" rx="5" style="fill: var(--blue-bg)"/>
+      <text x="92" y="98" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--blue-text)">Block 0 -&gt; Block 4</text>
     </g>
 
-    <!-- SM 1 -->
-    <g transform="translate(312, 64)">
-      <rect width="274" height="200" rx="10" fill="#0d1117" stroke="#e8912d" stroke-width="2"/>
-      <text x="137" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">SM 1</text>
-
-      <g transform="translate(16, 46)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">4 Warp Schedulers</text>
-      </g>
-      <g transform="translate(16, 82)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">128 CUDA Cores</text>
-      </g>
-      <g transform="translate(16, 118)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">256 KB Shared Mem / L1</text>
-      </g>
-      <g transform="translate(16, 160)">
-        <rect width="114" height="26" rx="6" fill="#56d364" opacity="0.3"/><text x="57" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#56d364">Block 1</text>
-        <rect x="122" y="0" width="114" height="26" rx="6" fill="#56d364" opacity="0.15"/><text x="179" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#56d364" opacity="0.7">Block 5</text>
-      </g>
+    <g transform="translate(332, 16)">
+      <rect width="184" height="122" rx="10" style="fill: var(--bg); stroke: var(--emerald-border)" stroke-width="1.8"/>
+      <text x="92" y="24" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--emerald-text)">SM 1</text>
+      <text x="92" y="46" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">4 Warp Schedulers</text>
+      <text x="92" y="64" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">Shared Mem / Regs</text>
+      <rect x="14" y="80" width="156" height="28" rx="5" style="fill: var(--emerald-bg)"/>
+      <text x="92" y="98" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--emerald-text)">Block 1 -&gt; Block 5</text>
     </g>
 
-    <!-- SM 2 -->
-    <g transform="translate(602, 64)">
-      <rect width="274" height="200" rx="10" fill="#0d1117" stroke="#e8912d" stroke-width="2"/>
-      <text x="137" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">SM 2</text>
-
-      <g transform="translate(16, 46)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">4 Warp Schedulers</text>
-      </g>
-      <g transform="translate(16, 82)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">128 CUDA Cores</text>
-      </g>
-      <g transform="translate(16, 118)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">256 KB Shared Mem / L1</text>
-      </g>
-      <g transform="translate(16, 160)">
-        <rect width="114" height="26" rx="6" fill="#79c0ff" opacity="0.3"/><text x="57" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#79c0ff">Block 2</text>
-        <rect x="122" y="0" width="114" height="26" rx="6" fill="#79c0ff" opacity="0.15"/><text x="179" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#79c0ff" opacity="0.7">Block 6</text>
-      </g>
+    <g transform="translate(576, 16)">
+      <rect width="184" height="122" rx="10" style="fill: var(--bg); stroke: var(--violet-border)" stroke-width="1.8"/>
+      <text x="92" y="24" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--violet-text)">SM 2</text>
+      <text x="92" y="46" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">4 Warp Schedulers</text>
+      <text x="92" y="64" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">Shared Mem / Regs</text>
+      <rect x="14" y="80" width="156" height="28" rx="5" style="fill: var(--violet-bg)"/>
+      <text x="92" y="98" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--violet-text)">Block 2 -&gt; Block 6</text>
     </g>
 
-    <!-- SM 3 -->
-    <g transform="translate(892, 64)">
-      <rect width="274" height="200" rx="10" fill="#0d1117" stroke="#e8912d" stroke-width="2"/>
-      <text x="137" y="30" text-anchor="middle" font-size="17" font-weight="700" fill="#e8912d">SM 3</text>
-
-      <g transform="translate(16, 46)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">4 Warp Schedulers</text>
-      </g>
-      <g transform="translate(16, 82)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">128 CUDA Cores</text>
-      </g>
-      <g transform="translate(16, 118)">
-        <rect width="242" height="28" rx="6" fill="#21262d"/>
-        <text x="121" y="19" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="12" font-weight="500" fill="#b1bac4">256 KB Shared Mem / L1</text>
-      </g>
-      <g transform="translate(16, 160)">
-        <rect width="114" height="26" rx="6" fill="#d2a8ff" opacity="0.3"/><text x="57" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#d2a8ff">Block 3</text>
-        <rect x="122" y="0" width="114" height="26" rx="6" fill="#d2a8ff" opacity="0.15"/><text x="179" y="18" text-anchor="middle" font-size="12" font-weight="600" fill="#d2a8ff" opacity="0.7">Block 7</text>
-      </g>
-    </g>
-  </g>
-
-  <!-- ==================== BOTTOM: Callout ==================== -->
-  <g transform="translate(40, 790)">
-    <rect width="1180" height="148" rx="12" fill="#161b22" filter="url(#shadow)"/>
-    <rect width="1180" height="148" rx="12" fill="none" stroke="#30363d" stroke-width="1.5"/>
-
-    <g transform="translate(40, 32)">
-      <rect x="-16" y="-18" width="560" height="30" rx="6" fill="#76B900" opacity="0.1"/>
-      <text x="0" y="0" font-size="15" fill="#c9d1d9"><tspan font-weight="700" fill="#76B900">You control:</tspan>  grid dimensions, block size, shared memory</text>
-
-      <rect x="-16" y="18" width="700" height="30" rx="6" fill="#e8912d" opacity="0.1"/>
-      <text x="0" y="36" font-size="15" fill="#c9d1d9"><tspan font-weight="700" fill="#e8912d">Hardware controls:</tspan>  which SM runs which block, scheduling order, warp dispatch</text>
-
-      <text x="0" y="80" font-size="14" font-weight="500" fill="#b1bac4">More blocks than SMs?  The scheduler queues the surplus and runs them as resources free up.</text>
+    <g transform="translate(820, 16)">
+      <rect width="184" height="122" rx="10" style="fill: var(--bg); stroke: var(--amber-border)" stroke-width="1.8"/>
+      <text x="92" y="24" text-anchor="middle" font-size="13.5" font-weight="700" style="fill: var(--amber-text)">SM 3</text>
+      <text x="92" y="46" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-body)">4 Warp Schedulers</text>
+      <text x="92" y="64" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.2" style="fill: var(--fg-muted)">Shared Mem / Regs</text>
+      <rect x="14" y="80" width="156" height="28" rx="5" style="fill: var(--amber-bg)"/>
+      <text x="92" y="98" text-anchor="middle" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="700" style="fill: var(--amber-text)">Block 3 -&gt; Block 7</text>
     </g>
   </g>
 </svg>

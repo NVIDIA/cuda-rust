@@ -1,126 +1,223 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 980" font-family="'NVIDIA', 'Inter', 'SF Pro Display', Arial, sans-serif">
-  <defs>
-    <style type="text/css">
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Rg.woff2') format('woff2'); }
-      @font-face { font-family: 'NVIDIA'; font-style: normal; font-weight: 700; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/nvidia-sans/GLOBAL/NVIDIASans_W_Bd.woff2') format('woff2'); }
-      @font-face { font-family: 'RobotoMono'; font-style: normal; font-weight: 400; src: url('https://images.nvidia.com/etc/designs/nvidiaGDC/clientlibs_base/fonts/Roboto_Mono/static/RobotoMono-Regular.ttf') format('truetype'); }
-    </style>
-    <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-    <filter id="shadow"><feDropShadow dx="2" dy="4" stdDeviation="4" flood-opacity="0.3"/></filter>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1c2128" stroke-width="0.5"/></pattern>
-    <linearGradient id="titleAccent" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#79c0ff"/><stop offset="50%" stop-color="#e8912d"/><stop offset="100%" stop-color="#d2a8ff"/></linearGradient>
-  </defs>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg class="oxide-pipeline" xmlns="http://www.w3.org/2000/svg" width="1060" height="580" viewBox="0 0 1060 580" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif">
+<title>The cuda-oxide compilation pipeline from Rust source to an embedded GPU bundle</title>
+<style>
+  .oxide-pipeline text { dominant-baseline: central; text-anchor: middle; }
+  .oxide-pipeline .l { text-anchor: start; }
+  .oxide-pipeline .r { text-anchor: end; }
+  .oxide-pipeline .bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 2px; }
+  .oxide-pipeline .card, .oxide-pipeline .k-gray { fill: #ffffff; stroke: #cbd5e1; stroke-width: 2px; }
+  .oxide-pipeline .tx-gray { fill: #0f172a; }
+  .oxide-pipeline .title { font-size: 17px; font-weight: 700; fill: #0f172a; }
+  .oxide-pipeline .sub { font-size: 12.5px; fill: #64748b; }
+  .oxide-pipeline .sec { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; fill: #64748b; }
+  .oxide-pipeline .th { font-size: 13.5px; font-weight: 700; fill: #0f172a; }
+  .oxide-pipeline .t { font-size: 13px; fill: #1e293b; }
+  .oxide-pipeline .ts { font-size: 12px; fill: #64748b; }
+  .oxide-pipeline .tm { font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 500; }
+  .oxide-pipeline .k-box { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1.4px; }
+  .oxide-pipeline .tx-box { fill: #0f172a; }
+  .oxide-pipeline .k-blue { fill: #ffffff; stroke: #3b82f6; stroke-width: 2px; }
+  .oxide-pipeline .tx-blue { fill: #1e40af; }
+  .oxide-pipeline .k-purple { fill: #ffffff; stroke: #8b5cf6; stroke-width: 2px; }
+  .oxide-pipeline .tx-purple { fill: #5b21b6; }
+  .oxide-pipeline .k-teal { fill: #ffffff; stroke: #059669; stroke-width: 2px; }
+  .oxide-pipeline .tx-teal { fill: #065f46; }
+  .oxide-pipeline .k-amber { fill: #ffffff; stroke: #d97706; stroke-width: 2px; }
+  .oxide-pipeline .tx-amber { fill: #92400e; }
+  .oxide-pipeline .k-coral { fill: #ffffff; stroke: #dc2626; stroke-width: 2px; }
+  .oxide-pipeline .tx-coral { fill: #991b1b; }
+  .oxide-pipeline .hair { stroke: #e2e8f0; }
+  .oxide-pipeline .dash { fill: none; stroke: #94a3b8; stroke-dasharray: 5 4; }
+  .oxide-pipeline .arr { fill: none; stroke: #64748b; stroke-width: 1.8; }
+  .oxide-pipeline .arr-teal { fill: none; stroke: #059669; stroke-width: 2; }
+  .oxide-pipeline .head, .oxide-pipeline .arrhead { fill: none; stroke: #64748b; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .oxide-pipeline .head-teal { fill: none; stroke: #059669; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .oxide-pipeline .flow-dot { fill: #3b82f6; }
+  @keyframes dashFlow { to { stroke-dashoffset: -18; } }
+  @keyframes stagePulse { 0%, 100% { opacity: 0.84; } 50% { opacity: 1; } }
+  .oxide-pipeline .dash { animation: dashFlow 1.6s linear infinite; }
+  .oxide-pipeline .st-wave { animation: stagePulse 3s infinite ease-in-out; }
+  @media (prefers-color-scheme: dark) {
+    svg:not([data-theme="light"]).oxide-pipeline .bg { fill: #111827; stroke: #3b4c66; }
+    svg:not([data-theme="light"]).oxide-pipeline .card, svg:not([data-theme="light"]).oxide-pipeline .k-gray { fill: #151e2e; stroke: #3b4c66; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-gray { fill: #f8fafc; }
+    svg:not([data-theme="light"]).oxide-pipeline .title, svg:not([data-theme="light"]).oxide-pipeline .th { fill: #f8fafc; }
+    svg:not([data-theme="light"]).oxide-pipeline .t { fill: #cbd5e1; }
+    svg:not([data-theme="light"]).oxide-pipeline .sub, svg:not([data-theme="light"]).oxide-pipeline .sec, svg:not([data-theme="light"]).oxide-pipeline .ts { fill: #94a3b8; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-box { fill: #0b0f17; stroke: #263348; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-box { fill: #e2e8f0; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-blue { fill: #151e2e; stroke: #60a5fa; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-blue { fill: #93c5fd; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-purple { fill: #151e2e; stroke: #a78bfa; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-purple { fill: #ddd6fe; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-teal { fill: #151e2e; stroke: #34d399; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-teal { fill: #6ee7b7; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-amber { fill: #151e2e; stroke: #fbbf24; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-amber { fill: #fde68a; }
+    svg:not([data-theme="light"]).oxide-pipeline .k-coral { fill: #151e2e; stroke: #f87171; }
+    svg:not([data-theme="light"]).oxide-pipeline .tx-coral { fill: #fecaca; }
+    svg:not([data-theme="light"]).oxide-pipeline .hair { stroke: #263348; }
+    svg:not([data-theme="light"]).oxide-pipeline .dash { stroke: #64748b; }
+    svg:not([data-theme="light"]).oxide-pipeline .arr, svg:not([data-theme="light"]).oxide-pipeline .head, svg:not([data-theme="light"]).oxide-pipeline .arrhead { stroke: #94a3b8; }
+    svg:not([data-theme="light"]).oxide-pipeline .arr-teal, svg:not([data-theme="light"]).oxide-pipeline .head-teal { stroke: #34d399; }
+    svg:not([data-theme="light"]).oxide-pipeline .flow-dot { fill: #60a5fa; }
+  }
+  svg[data-theme="dark"].oxide-pipeline .bg { fill: #111827; stroke: #3b4c66; }
+  svg[data-theme="dark"].oxide-pipeline .card, svg[data-theme="dark"].oxide-pipeline .k-gray { fill: #151e2e; stroke: #3b4c66; }
+  svg[data-theme="dark"].oxide-pipeline .tx-gray { fill: #f8fafc; }
+  svg[data-theme="dark"].oxide-pipeline .title, svg[data-theme="dark"].oxide-pipeline .th { fill: #f8fafc; }
+  svg[data-theme="dark"].oxide-pipeline .t { fill: #cbd5e1; }
+  svg[data-theme="dark"].oxide-pipeline .sub, svg[data-theme="dark"].oxide-pipeline .sec, svg[data-theme="dark"].oxide-pipeline .ts { fill: #94a3b8; }
+  svg[data-theme="dark"].oxide-pipeline .k-box { fill: #0b0f17; stroke: #263348; }
+  svg[data-theme="dark"].oxide-pipeline .tx-box { fill: #e2e8f0; }
+  svg[data-theme="dark"].oxide-pipeline .k-blue { fill: #151e2e; stroke: #60a5fa; }
+  svg[data-theme="dark"].oxide-pipeline .tx-blue { fill: #93c5fd; }
+  svg[data-theme="dark"].oxide-pipeline .k-purple { fill: #151e2e; stroke: #a78bfa; }
+  svg[data-theme="dark"].oxide-pipeline .tx-purple { fill: #ddd6fe; }
+  svg[data-theme="dark"].oxide-pipeline .k-teal { fill: #151e2e; stroke: #34d399; }
+  svg[data-theme="dark"].oxide-pipeline .tx-teal { fill: #6ee7b7; }
+  svg[data-theme="dark"].oxide-pipeline .k-amber { fill: #151e2e; stroke: #fbbf24; }
+  svg[data-theme="dark"].oxide-pipeline .tx-amber { fill: #fde68a; }
+  svg[data-theme="dark"].oxide-pipeline .k-coral { fill: #151e2e; stroke: #f87171; }
+  svg[data-theme="dark"].oxide-pipeline .tx-coral { fill: #fecaca; }
+  svg[data-theme="dark"].oxide-pipeline .hair { stroke: #263348; }
+  svg[data-theme="dark"].oxide-pipeline .dash { stroke: #64748b; }
+  svg[data-theme="dark"].oxide-pipeline .arr, svg[data-theme="dark"].oxide-pipeline .head, svg[data-theme="dark"].oxide-pipeline .arrhead { stroke: #94a3b8; }
+  svg[data-theme="dark"].oxide-pipeline .arr-teal, svg[data-theme="dark"].oxide-pipeline .head-teal { stroke: #34d399; }
+  svg[data-theme="dark"].oxide-pipeline .flow-dot { fill: #60a5fa; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; }
+  }
+</style>
+<defs>
+  <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path class="head" d="M2 1.5L8 5L2 8.5"/>
+  </marker>
+  <marker id="arr-t" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path class="head-teal" d="M2 1.5L8 5L2 8.5"/>
+  </marker>
+</defs>
 
-  <!-- Background -->
-  <rect width="1260" height="980" fill="#0d1117"/>
-  <rect width="1260" height="980" fill="url(#grid)" opacity="0.5"/>
+<rect class="bg" x="1" y="1" width="1058" height="578" rx="12" stroke-width="1.5"/>
+<text class="title l" x="34" y="32">cuda-oxide Compilation Pipeline</text>
+<text class="sub l" x="34" y="54">Pinned stable rustc handles frontend checking; Pliron and cuda-oxide-codegen prepare, verify, and lower GPU code.</text>
 
-  <!-- Title block -->
-  <text x="630" y="40" text-anchor="middle" font-size="28" font-weight="500" fill="#ffffff" letter-spacing="-0.5">Compiler Pipeline</text>
-  <line x1="380" y1="54" x2="880" y2="54" stroke="url(#titleAccent)" stroke-width="2" opacity="0.8"/>
-  <text x="630" y="76" text-anchor="middle" font-size="16" fill="#b1bac4">From Rust source to PTX assembly</text>
+<!-- ROW 1: FRONTEND & IMPORT -->
+<text class="sec l" x="34" y="84">1 · FRONTEND &amp; MIR IMPORT</text>
 
-  <!-- Stage 1: Rust Source (y=100) -->
-  <rect x="270" y="100" width="300" height="52" rx="12" fill="#161b22" stroke="#79c0ff" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="122" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">Rust Source</text>
-  <text x="420" y="140" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#79c0ff">#[kernel]</text>
+<rect class="k-blue" x="34" y="100" width="216" height="62" rx="8"/>
+<text class="th tx-blue" x="142" y="121">Rust Source</text>
+<text class="tm tx-blue" x="142" y="142" style="font-size: 10.2px">#[kernel] · #[verify] · cute-rs</text>
 
-  <!-- Arrow 1 + label: rustc frontend -->
-  <line x1="420" y1="158" x2="420" y2="172" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,168 420,180 426,168" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="355" y="182" width="130" height="22" rx="11" fill="#79c0ff" fill-opacity="0.12" stroke="#79c0ff" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="197" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#79c0ff">rustc frontend</text>
-  <line x1="420" y1="204" x2="420" y2="218" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,214 420,226 426,214" fill="#c9d1d9" opacity="0.7"/>
+<line class="arr" x1="250" y1="131" x2="282" y2="131" marker-end="url(#arr-p)"/>
 
-  <!-- Stage 2: rustc Frontend (y=228) -->
-  <rect x="270" y="228" width="300" height="52" rx="12" fill="#161b22" stroke="#79c0ff" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="259" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">rustc Frontend</text>
+<rect class="k-blue" x="286" y="100" width="228" height="62" rx="8"/>
+<text class="th tx-blue" x="400" y="121">rustc 1.99.1 Frontend</text>
+<text class="ts tx-blue" x="400" y="142">Types, borrows, monomorphization</text>
 
-  <!-- Arrow 2 + label: rustc_public bridge -->
-  <line x1="420" y1="286" x2="420" y2="300" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,296 420,308 426,296" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="341" y="310" width="158" height="22" rx="11" fill="#79c0ff" fill-opacity="0.12" stroke="#79c0ff" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="325" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#79c0ff">rustc_public bridge</text>
-  <line x1="420" y1="332" x2="420" y2="346" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,342 420,354 426,342" fill="#c9d1d9" opacity="0.7"/>
+<line class="arr" x1="514" y1="131" x2="546" y2="131" marker-end="url(#arr-p)"/>
 
-  <!-- Stage 3: Stable MIR (y=356) -->
-  <rect x="270" y="356" width="300" height="52" rx="12" fill="#161b22" stroke="#79c0ff" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="378" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">Stable MIR</text>
-  <text x="420" y="396" text-anchor="middle" font-size="12" fill="#b1bac4">(rustc_public)</text>
+<rect class="k-blue" x="550" y="100" width="216" height="62" rx="8"/>
+<text class="th tx-blue" x="658" y="121">Stable MIR</text>
+<text class="tm tx-blue" x="658" y="142">rustc_public + collector</text>
 
-  <!-- Arrow 3 + label: mir-importer -->
-  <line x1="420" y1="414" x2="420" y2="428" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,424 420,436 426,424" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="362" y="438" width="116" height="22" rx="11" fill="#e8912d" fill-opacity="0.12" stroke="#e8912d" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="453" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#e8912d">mir-importer</text>
-  <line x1="420" y1="460" x2="420" y2="474" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,470 420,482 426,470" fill="#c9d1d9" opacity="0.7"/>
+<line class="arr" x1="766" y1="131" x2="798" y2="131" marker-end="url(#arr-p)"/>
 
-  <!-- Stage 4: MIR Dialect (y=484) -->
-  <rect x="270" y="484" width="300" height="52" rx="12" fill="#161b22" stroke="#e8912d" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="506" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">MIR Dialect</text>
-  <text x="420" y="524" text-anchor="middle" font-size="12" fill="#b1bac4">(pliron)</text>
+<rect class="k-amber" x="802" y="100" width="224" height="62" rx="8"/>
+<text class="th tx-amber" x="914" y="121">mir-importer</text>
+<text class="ts tx-amber" x="914" y="142">Translates to Pliron dialects</text>
 
-  <!-- Arrow 4 + label: mir-lower -->
-  <line x1="420" y1="542" x2="420" y2="556" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,552 420,564 426,552" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="372" y="566" width="96" height="22" rx="11" fill="#e8912d" fill-opacity="0.12" stroke="#e8912d" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="581" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#e8912d">mir-lower</text>
-  <line x1="420" y1="588" x2="420" y2="602" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,598 420,610 426,598" fill="#c9d1d9" opacity="0.7"/>
+<path class="arr" d="M914 162 V203 H168 V224" marker-end="url(#arr-p)"/>
 
-  <!-- Stage 5: LLVM Dialect (y=612) -->
-  <rect x="270" y="612" width="300" height="52" rx="12" fill="#161b22" stroke="#e8912d" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="634" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">LLVM Dialect</text>
-  <text x="420" y="652" text-anchor="middle" font-size="12" fill="#b1bac4">(pliron)</text>
+<!-- ROW 2: PLIRON PREPARATION -->
+<text class="sec l" x="34" y="186">2 · PLIRON IR PREPARATION &amp; FORMAL VERIFICATION (cuda-oxide-codegen)</text>
+<rect class="dash" x="34" y="214" width="992" height="92" rx="10" stroke-width="1.2"/>
 
-  <!-- Arrow 5 + label: textual export -->
-  <line x1="420" y1="670" x2="420" y2="684" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,680 420,692 426,680" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="355" y="694" width="130" height="22" rx="11" fill="#d2a8ff" fill-opacity="0.12" stroke="#d2a8ff" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="709" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#d2a8ff">textual export</text>
-  <line x1="420" y1="716" x2="420" y2="730" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,726 420,738 426,726" fill="#c9d1d9" opacity="0.7"/>
+<rect class="k-amber" x="50" y="228" width="236" height="64" rx="8"/>
+<text class="th tx-amber" x="168" y="249">Pliron Module</text>
+<text class="ts tx-amber" x="168" y="270">dialect-mir · nvvm · cute</text>
 
-  <!-- Stage 6: LLVM IR (y=740) -->
-  <rect x="270" y="740" width="300" height="52" rx="12" fill="#161b22" stroke="#d2a8ff" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="762" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">LLVM IR</text>
-  <text x="420" y="780" text-anchor="middle" font-size="12" fill="#b1bac4">(.ll file)</text>
+<line class="arr" x1="286" y1="260" x2="318" y2="260" marker-end="url(#arr-p)"/>
 
-  <!-- Arrow 6 + label: llc (NVPTX) -->
-  <line x1="420" y1="798" x2="420" y2="812" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,808 420,820 426,808" fill="#c9d1d9" opacity="0.7"/>
-  <rect x="365" y="822" width="110" height="22" rx="11" fill="#d2a8ff" fill-opacity="0.12" stroke="#d2a8ff" stroke-opacity="0.4" stroke-width="0.5"/>
-  <text x="420" y="837" text-anchor="middle" font-family="'RobotoMono', monospace" font-size="11" fill="#d2a8ff">llc (NVPTX)</text>
-  <line x1="420" y1="844" x2="420" y2="858" stroke="#c9d1d9" stroke-width="2" opacity="0.7"/>
-  <polygon points="414,854 420,866 426,854" fill="#c9d1d9" opacity="0.7"/>
+<rect class="k-amber" x="322" y="228" width="186" height="64" rx="8"/>
+<text class="th tx-amber" x="415" y="249">mem2reg</text>
+<text class="ts tx-amber" x="415" y="270">Stack slots to SSA</text>
 
-  <!-- Stage 7: PTX (y=868) -->
-  <rect x="270" y="868" width="300" height="52" rx="12" fill="#161b22" stroke="#d2a8ff" stroke-width="1.5" filter="url(#shadow)"/>
-  <text x="420" y="890" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">PTX</text>
-  <text x="420" y="908" text-anchor="middle" font-size="12" fill="#b1bac4">(.ptx file)</text>
+<line class="arr-teal" x1="508" y1="260" x2="540" y2="260" marker-end="url(#arr-t)"/>
 
-  <!-- Annotation panel: rustc (stages 1 to 3) -->
-  <line x1="780" y1="100" x2="780" y2="408" stroke="#79c0ff" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="100" x2="780" y2="100" stroke="#79c0ff" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="408" x2="780" y2="408" stroke="#79c0ff" stroke-width="1.5" opacity="0.5"/>
-  <text x="800" y="248" font-size="16" font-weight="700" fill="#79c0ff" opacity="0.8">rustc</text>
-  <text x="800" y="268" font-size="12" fill="#79c0ff" opacity="0.5">Frontend + Stable MIR</text>
+<rect class="k-teal" x="544" y="228" width="236" height="64" rx="8"/>
+<text class="th tx-teal" x="662" y="249">Lean 4 Verifier (#[verify])</text>
+<text class="ts tx-teal" x="662" y="270">Proves safety · erases mir.assert</text>
 
-  <!-- Annotation panel: pliron (stages 4 to 5) -->
-  <line x1="780" y1="484" x2="780" y2="664" stroke="#e8912d" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="484" x2="780" y2="484" stroke="#e8912d" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="664" x2="780" y2="664" stroke="#e8912d" stroke-width="1.5" opacity="0.5"/>
-  <text x="800" y="570" font-size="16" font-weight="700" fill="#e8912d" opacity="0.8">pliron</text>
-  <text x="800" y="590" font-size="12" fill="#e8912d" opacity="0.5">MLIR in Rust</text>
+<line class="arr" x1="780" y1="260" x2="812" y2="260" marker-end="url(#arr-p)"/>
 
-  <!-- Annotation panel: LLVM (stages 6 to 7) -->
-  <line x1="780" y1="740" x2="780" y2="920" stroke="#d2a8ff" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="740" x2="780" y2="740" stroke="#d2a8ff" stroke-width="1.5" opacity="0.5"/>
-  <line x1="770" y1="920" x2="780" y2="920" stroke="#d2a8ff" stroke-width="1.5" opacity="0.5"/>
-  <text x="800" y="826" font-size="16" font-weight="700" fill="#d2a8ff" opacity="0.8">LLVM</text>
-  <text x="800" y="846" font-size="12" fill="#d2a8ff" opacity="0.5">NVPTX Backend</text>
+<rect class="k-amber" x="816" y="228" width="194" height="64" rx="8"/>
+<text class="th tx-amber" x="913" y="249">mir-transforms</text>
+<text class="ts tx-amber" x="913" y="270">Loop unroll &amp; forwarding</text>
 
+<!-- Split arrows to Row 3 -->
+<path class="arr" d="M913 292 V322 H316 V350" marker-end="url(#arr-p)"/>
+<path class="arr" d="M913 292 V322 H812 V350" marker-end="url(#arr-p)"/>
+
+<!-- ROW 3: TWO BACKEND PATHS -->
+<text class="sec l" x="34" y="338">3 · CODEGEN BACKENDS</text>
+
+<!-- Left: Native SIMT -->
+<rect class="card" x="34" y="354" width="564" height="110" rx="10"/>
+<text class="th l" x="52" y="376">Native SIMT Path (default: cuda-device)</text>
+
+<rect class="k-purple" x="52" y="394" width="164" height="54" rx="7"/>
+<text class="tm tx-purple" x="134" y="413">mir-lower</text>
+<text class="ts tx-purple" x="134" y="432">pliron-llvm + nvvm</text>
+
+<line class="arr" x1="216" y1="421" x2="238" y2="421" marker-end="url(#arr-p)"/>
+
+<rect class="k-purple" x="242" y="394" width="146" height="54" rx="7"/>
+<text class="tm tx-purple" x="315" y="413">llvm-export</text>
+<text class="ts tx-purple" x="315" y="432">Textual .ll IR</text>
+
+<line class="arr" x1="388" y1="421" x2="410" y2="421" marker-end="url(#arr-p)"/>
+
+<rect class="k-purple" x="414" y="394" width="166" height="54" rx="7"/>
+<text class="tm tx-purple" x="497" y="413">opt + llc / libNVVM</text>
+<text class="ts tx-purple" x="497" y="432">PTX · LTOIR · Cubin</text>
+
+<!-- Right: CUTLASS MLIR -->
+<rect class="card" x="622" y="354" width="404" height="110" rx="10"/>
+<text class="th l" x="640" y="376">CuTe Path (preview: cute-rs)</text>
+
+<rect class="k-teal" x="640" y="394" width="174" height="54" rx="7"/>
+<text class="tm tx-teal" x="727" y="413">mlir-export</text>
+<text class="ts tx-teal" x="727" y="432">cute + nvvm MLIR</text>
+
+<line class="arr" x1="814" y1="421" x2="836" y2="421" marker-end="url(#arr-p)"/>
+
+<rect class="k-teal" x="840" y="394" width="168" height="54" rx="7"/>
+<text class="tm tx-teal" x="924" y="413">CUTLASS 4.8.1</text>
+<text class="ts tx-teal" x="924" y="432">Validated Cubin</text>
+
+<!-- Converge to Row 4 -->
+<path class="arr" d="M316 464 V488 H530 V504" marker-end="url(#arr-p)"/>
+<path class="arr" d="M824 464 V488 H530 V504" marker-end="url(#arr-p)"/>
+
+<!-- ROW 4: EMBEDDED ARTIFACT -->
+<rect class="k-teal" x="230" y="508" width="600" height="52" rx="9"/>
+<text class="th tx-teal" x="530" y="526">oxide-artifacts (.oxart Bundle Embedded in Host Binary)</text>
+<text class="ts tx-teal" x="530" y="545">Loaded by #[cuda_module] via kernels::load(&amp;ctx) · Zero loose runtime files needed</text>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.00s" repeatCount="indefinite" path="M250,131 L282,131"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.35s" repeatCount="indefinite" path="M514,131 L546,131"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.70s" repeatCount="indefinite" path="M766,131 L798,131"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.05s" repeatCount="indefinite" path="M286,260 L318,260"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.40s" repeatCount="indefinite" path="M508,260 L540,260"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.75s" repeatCount="indefinite" path="M780,260 L812,260"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="2.10s" repeatCount="indefinite" path="M216,421 L238,421"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="2.45s" repeatCount="indefinite" path="M388,421 L410,421"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.00s" repeatCount="indefinite" path="M814,421 L836,421"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.35s" repeatCount="indefinite" path="M914 162 V203 H168 V224"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="0.70s" repeatCount="indefinite" path="M913 292 V322 H316 V350"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.05s" repeatCount="indefinite" path="M913 292 V322 H812 V350"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.40s" repeatCount="indefinite" path="M316 464 V488 H530 V504"/></circle>
+  <circle class="flow-dot" r="3.8"><animateMotion dur="2.8s" begin="1.75s" repeatCount="indefinite" path="M824 464 V488 H530 V504"/></circle>
 </svg>

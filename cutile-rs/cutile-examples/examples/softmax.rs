@@ -4,28 +4,7 @@
  */
 use cutile::prelude::*;
 
-#[cutile::module]
-mod my_module {
-    use cutile::core::*;
-
-    #[cutile::entry()]
-    fn softmax<const BM: i32, const BN: i32>(
-        y: &mut Tensor<f32, { [BM, BN] }>,
-        x: &Tensor<f32, { [-1, -1] }>,
-    ) {
-        let tile_x: Tile<f32, { [BM, BN] }> = x.load_like(y);
-        let tile_x_max: Tile<f32, { [BM] }> = reduce_max(tile_x, 1i32);
-        let tile_x_max: Tile<f32, { [BM, BN] }> =
-            tile_x_max.reshape(shape![BM, 1]).broadcast(y.shape());
-        let num: Tile<f32, { [BM, BN] }> = exp(tile_x - tile_x_max);
-        let denom: Tile<f32, { [BM] }> = reduce_sum(num, 1);
-        let denom = denom.reshape(shape![BM, 1]).broadcast(y.shape());
-        y.store(num / denom);
-    }
-}
-
-use cutile::utils::Float;
-use my_module::softmax;
+use cutile_kernels::cutile::rowwise::kernels::softmax;
 
 fn main() -> Result<(), Error> {
     if !cutile_examples::requirements::BASELINE.check("softmax", 0)? {
@@ -36,31 +15,27 @@ fn main() -> Result<(), Error> {
     let device = Context::new(0)?;
     // Create a new stream on which we run CUDA operations.
     let stream = device.new_stream()?;
-    let (m, n) = (4, 8);
-    let (bm, bn) = (2, n);
-    let input: Arc<Tensor<f32>> = api::arange(m * n).sync_on(&stream)?.into();
-    let x: Arc<Tensor<f32>> = input
-        .dup()
-        .sync_on(&stream)?
+    let (m, n) = (5usize, 73usize);
+    let (bm, bn) = (1, n.next_power_of_two());
+    let x = api::arange::<f32>(m * n)
         .reshape(&[m, n])
-        .unwrap()
-        .into();
-    let y = input
-        .dup()
+        .sync_on(&stream)?;
+    let y = api::zeros::<f32>(&[m, n])
         .sync_on(&stream)?
-        .reshape(&[m, n])
-        .unwrap()
         .partition([bm, bn]);
     let y_host: Vec<f32> = softmax(y, x)
+        .generics(vec![bm.to_string(), bn.to_string(), n.to_string()])
         .first()
         .unpartition()
         .to_host_vec()
         .sync_on(&stream)?;
-    for i in (0..y_host.len()).step_by(8) {
-        let x = y_host[i..i + 8].to_vec();
-        let sum: f32 = x.iter().sum();
-        println!("softmax(x).sum(axis=1) = {}", sum);
-        assert!(sum.epsilon_close(1.0));
+    let denom: f64 = (0..n).map(|i| (i as f64 - (n - 1) as f64).exp()).sum();
+    for row in y_host.chunks_exact(n) {
+        for (j, &actual) in row.iter().enumerate() {
+            let expected = (j as f64 - (n - 1) as f64).exp() / denom;
+            assert!((f64::from(actual) - expected).abs() < 1e-6);
+        }
     }
+    println!("Softmax matched the reference on {m} rows of {n} columns");
     Ok(())
 }

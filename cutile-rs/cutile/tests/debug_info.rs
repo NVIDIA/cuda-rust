@@ -345,6 +345,7 @@ fn cubin_has_rust_lines_and_inline_frames() {
             assert!(sass.contains("debug_helpers.rs"), "{sass}");
             assert!(sass.contains("debug_info.rs"), "{sass}");
             assert!(!sass.contains("_core.rs"), "{sass}");
+            assert!(!sass.contains("_tileir.rs"), "{sass}");
             if level == DebugInfoLevel::Full {
                 let dwarf = output(Command::new("readelf").arg("--debug-dump=info").arg(&path));
                 assert!(dwarf.contains("DW_TAG_inlined_subroutine"), "{dwarf}");
@@ -518,8 +519,9 @@ fn cross_file_functions_and_methods_keep_inline_scopes() {
         assert!(dump.contains("debug_helpers.rs"), "{dump}");
         assert_eq!(dump.matches("DICompileUnit(").count(), 1, "{dump}");
         assert!(dump.contains("CallSite(callee=di["), "{dump}");
-        // Builtin expansions should not displace the user's source with _core.rs.
+        // Builtin expansions should preserve the user's source location.
         assert!(!dump.contains("_core.rs"), "{dump}");
+        assert!(!dump.contains("_tileir.rs"), "{dump}");
     });
 }
 

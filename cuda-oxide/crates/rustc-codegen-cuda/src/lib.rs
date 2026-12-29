@@ -393,6 +393,8 @@ pub struct CudaCodegenConfig {
     pub ptx_output_dir: Option<std::path::PathBuf>,
     /// Exact output path for the optional prepared CUTLASS MLIR module.
     pub mlir_output: Option<std::path::PathBuf>,
+    /// Optional explicit MLIR export profile (`CUDA_OXIDE_MLIR_PROFILE`) used when dumping MLIR on the native backend.
+    pub mlir_profile: Option<String>,
     /// Parsed device backend selection, or the configuration error to report.
     pub device_backend: Result<mir_importer::DeviceBackend, String>,
     /// When set, emit device code only for these normalized local crate names.
@@ -425,6 +427,10 @@ impl CudaCodegenConfig {
                 .ok()
                 .map(std::path::PathBuf::from),
             mlir_output: std::env::var_os("CUDA_OXIDE_MLIR_OUTPUT").map(std::path::PathBuf::from),
+            mlir_profile: std::env::var("CUDA_OXIDE_MLIR_PROFILE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             device_backend: device_backend_from_env(),
             device_codegen_crates: parse_device_codegen_crates(
                 std::env::var(reserved_oxide_symbols::DEVICE_CODEGEN_CRATE_ENV)
@@ -450,6 +456,7 @@ impl Default for CudaCodegenConfig {
             dump_llvm_dialect: false,
             ptx_output_dir: None,
             mlir_output: None,
+            mlir_profile: None,
             device_backend: Ok(mir_importer::DeviceBackend::Native),
             device_codegen_crates: None,
         }
@@ -774,12 +781,27 @@ impl CodegenBackend for CudaCodegenBackend {
                         }),
                         output_name: tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string(),
                         mlir_output: self.config.mlir_output.clone(),
+                        mlir_profile: self.config.mlir_profile.clone(),
                         device_backend: device_backend.clone(),
                         verbose: self.config.verbose,
                         dump_rustc_mir: self.config.dump_rustc_mir,
                         dump_mir_dialect: self.config.dump_mir_dialect,
                         dump_llvm_dialect: self.config.dump_llvm_dialect,
                     };
+
+                // Hold the cross-process pipeline lock across `generate_device_code`
+                // and `write_tile_export_descriptions` so parallel `rustc` runs
+                // for one crate (`--lib` and `--test`) serialize every shared
+                // `<output_dir>/<output_name>.*` file write and readback.
+                let _pipeline_output_lock = mir_importer::pipeline::lock_pipeline_output(
+                    &device_config.output_dir,
+                    &device_config.output_name,
+                )
+                .unwrap_or_else(|error| {
+                    tcx.dcx().fatal(format!(
+                        "[rustc_codegen_cuda] Device codegen failed: {error}"
+                    ))
+                });
 
                 // Run the cuda-oxide pipeline, catching backend panics and
                 // re-emitting them as a cuda-oxide diagnostic. A panic

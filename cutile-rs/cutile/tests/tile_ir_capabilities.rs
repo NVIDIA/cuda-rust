@@ -16,7 +16,11 @@ fn raw_op_metadata_matches_the_requirements_registry() {
     use cutile_ir::requirements::{opcode_requirement, Architecture, Feature, OPCODES};
     use syn::visit::Visit;
 
-    struct MetadataCheck(usize);
+    #[derive(Default)]
+    struct MetadataCheck {
+        legacy_core: bool,
+        bindings: usize,
+    }
     impl<'ast> Visit<'ast> for MetadataCheck {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
             if attr.path().segments.len() != 2
@@ -25,16 +29,20 @@ fn raw_op_metadata_matches_the_requirements_registry() {
             {
                 return;
             }
-            self.0 += 1;
             let metadata = SingleMetaList::from_attribute(attr.clone());
             let name = metadata.parse_string("name").expect("op name");
-            // This legacy declaration has no dialect opcode or lowering.
-            // It is not part of the supported Tile IR surface.
-            if name == "cuda_tile.noti" {
+            if self.legacy_core {
+                // This legacy declaration has no dialect opcode or lowering.
+                assert_eq!(
+                    name, "cuda_tile.noti",
+                    "define instruction bindings in tileir"
+                );
                 return;
             }
+            self.bindings += 1;
             let canonical_name = match name.strip_prefix("cuda_tile.").unwrap_or(&name) {
                 "fpowf" => "pow",
+                "load_gather_scatter_view_tko" | "load_strided_view_tko" => "load_view_tko",
                 name => name,
             };
             let opcode = OPCODES
@@ -49,7 +57,11 @@ fn raw_op_metadata_matches_the_requirements_registry() {
                     Feature::FabricPointer.since()
                 }
             } else {
-                requirement.since
+                match name.as_str() {
+                    "cuda_tile.load_gather_scatter_view_tko" => Feature::GatherScatterView.since(),
+                    "cuda_tile.load_strided_view_tko" => Feature::StridedView.since(),
+                    _ => requirement.since,
+                }
             };
             assert_eq!(
                 metadata.parse_string("since"),
@@ -63,10 +75,14 @@ fn raw_op_metadata_matches_the_requirements_registry() {
             assert_eq!(metadata.parse_string("min_arch"), min_arch, "{name}");
         }
     }
-    let file = syn::parse_file(include_str!("../src/_core.rs")).unwrap();
-    let mut check = MetadataCheck(0);
-    check.visit_file(&file);
-    assert!(check.0 > 80, "the test must visit the raw op declarations");
+    let mut check = MetadataCheck::default();
+    check.visit_file(&syn::parse_file(include_str!("../src/_tileir.rs")).unwrap());
+    assert!(
+        check.bindings > 80,
+        "the test must visit the raw op declarations"
+    );
+    check.legacy_core = true;
+    check.visit_file(&syn::parse_file(include_str!("../src/_core.rs")).unwrap());
 }
 
 #[cutile::module]

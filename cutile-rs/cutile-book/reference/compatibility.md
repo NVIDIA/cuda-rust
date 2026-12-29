@@ -109,9 +109,9 @@ The named `simt` preview is separate from this stable surface. cuTile Rust
 supports [foreign tile-library calls](../guide/tile-libraries.md) through that
 preview; see the guide for the supported operands and current limitations.
 
-The raw Rust APIs are exposed as unsafe functions in `cutile::tileir`, defined
-in `cutile/src/_tileir.rs`: `ptr_with_attr_unicast`, `ptr_with_attr_multicast`,
-the three `multimem_*_view_tko` operations, and `atomic_red_view_tko_with_inbounds`.
+The raw 13.5 communication instructions in `cutile::tileir` include
+`ptr_with_attr_unicast`, `ptr_with_attr_multicast`, the three
+`multimem_*_view_tko` operations, and `atomic_red_view_tko_with_inbounds`.
 The `multimem` module provides Add, Min, Max, And,
 Or, Xor, Umin, and Umax reduction markers. These unsafe APIs require live,
 correctly classified mappings and an explicit memory-ordering protocol.

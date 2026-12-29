@@ -14,6 +14,9 @@ mod tile_ir_13_4;
 #[path = "gpu/static_tilelib.rs"]
 mod static_tilelib;
 
+#[path = "gpu/subtensor_mut_ptr.rs"]
+mod subtensor_mut_ptr;
+
 #[path = "gpu/tensor.rs"]
 mod tensor;
 
@@ -43,9 +46,6 @@ mod const_pointers;
 
 #[path = "gpu/program_id.rs"]
 mod program_id;
-
-#[path = "gpu/launch_site.rs"]
-mod launch_site;
 
 #[path = "gpu/add_refs.rs"]
 mod add_refs;
@@ -110,6 +110,9 @@ mod tensor_token;
 // its stream Gates deadlock with any context-wide synchronize elsewhere in the
 // same process (first-use module loads, eviction unloads), so it must not share
 // a process with the rest of the suite. See that file's header.
+// `gpu/launch_site.rs` has its own binary (`tests/launch_site_suite.rs`): it
+// clears the process-global kernel cache, whose quiescence contract cannot hold
+// while other tests in the same process launch without the cache lock.
 // 2026-08 codegen audit regressions, one module per fix; `audit_common`
 // holds the shared compile/transfer/subprocess helpers.
 // ---------------------------------------------------------------------------

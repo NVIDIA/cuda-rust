@@ -599,10 +599,11 @@ fn stream_pool() -> &'static std::sync::Mutex<std::collections::HashMap<usize, V
     POOL.get_or_init(Default::default)
 }
 
-/// Serializes destructive driver teardown (stream destroy, module unload,
-/// context release). Concurrent teardown racing other threads' driver calls
-/// segfaults inside libcuda (observed: cuStreamDestroy_v2 during parallel
-/// test runs); teardown is cold, so one process-wide lock is cheap.
+/// Serializes destructive driver teardown (allocation free, event destroy,
+/// stream destroy, module unload, context release). Concurrent teardown racing
+/// other threads' driver calls segfaults inside libcuda (observed:
+/// cuStreamDestroy_v2 during parallel test runs); teardown is cold, so one
+/// process-wide lock is cheap.
 pub(crate) fn teardown_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
@@ -688,6 +689,7 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
+        let _guard = teardown_lock();
         self.context.record_err(self.context.bind_to_thread());
         // Safety: owned handle; the driver defers destruction while in use.
         let _ = unsafe { crate::cudarc_shim::event::destroy(self.cu_event) };

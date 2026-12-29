@@ -51,6 +51,11 @@ import sys
 from pathlib import Path
 
 text = Path(sys.argv[1]).read_bytes().decode("utf-8", errors="ignore")
+text = re.sub(
+    r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/',
+    lambda m: m[1] or " ",
+    text,
+)
 branch = re.search(r"\.visible\s+\.entry\s+branch_scratch\b[^;{]*\{", text)
 if not branch:
     sys.exit("error: missing branch_scratch entry in nvvm_entry_allocas.ptx")
@@ -60,7 +65,7 @@ consume_call = re.compile(
     r"\(\s*[\w.$]+\s*,\s*(?P<argument>[\w.$]+)\s*\)\s*;"
 )
 tokens = re.compile(
-    r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"'
+    r'"(?:\\.|[^"\\])*"'
     r"|(?P<scope>[{}])"
     r"|\bst\.param(?:::func)?\.(?P<encoding>[\w.]+)\s+"
     r"\[\s*(?P<slot>[\w.$]+)(?P<offset>[^\]]*)\]\s*,[^;]+;"
@@ -69,6 +74,7 @@ tokens = re.compile(
 
 
 def check_argument_stores(argument, stores):
+    """Require exact, non-overlapping byte coverage of [0, 16) for `argument`."""
     ranges = []
     for store in stores:
         if store["slot"] != argument:

@@ -312,6 +312,94 @@ verdict_tilelib tilelib_relu "$2" "$3"
                      f"{tilelib_res.returncode}, {tilelib_res.stdout!r}, {tilelib_res.stderr!r}")
     print(f"OK: {len(tilelib_cases)} tilelib verdict cases (NVBug 7216741).")
 
+    # Compile-only CI builds nvvm_entry_allocas.ll without linked PTX, so test
+    # its PTX byte-coverage verifier directly across CUDA 13.5 vector stores,
+    # CUDA 13.6 scalar stores, CRLF/comments, and negative controls (NVBug 7349197).
+    entry_verifier_src = pathlib.Path(examples_root) / "nvvm_entry_allocas/verify-code-shape.sh"
+    entry_dir = root / "nvvm_entry_allocas_check"
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    entry_verifier = entry_dir / "verify-code-shape.sh"
+    entry_verifier.write_bytes(entry_verifier_src.read_bytes())
+    entry_verifier.chmod(0o755)
+    valid_ll = (
+        "define void @branch_scratch() {\n"
+        "entry:\n"
+        "  %slot = alloca [3 x float], align 4\n"
+        "  ret void\n"
+        "}\n"
+    )
+    def make_entry_ptx(call_body: str) -> str:
+        return (
+            ".version 9.6\n.target sm_107\n.address_size 64\n"
+            ".visible .entry branch_scratch() {\n"
+            f"{call_body}\n"
+            "  ret;\n"
+            "}\n"
+            ".visible .entry core_zip() {\n"
+            "  ret;\n"
+            "}\n"
+        )
+    entry_cases = [
+        ("CUDA 13.5 vector store", valid_ll, make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param.v4.b32 [param1], {%r1, %r2, %r3, %r4};\n"
+            "    call.uni (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }"), 0),
+        ("CUDA 13.6 scalar stores + CRLF + comment", valid_ll.replace("\n", "\r\n"), make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param::func.b32 [param1], %r20;\n"
+            "    st.param::func.b32 [param1+12], %r17;\n"
+            "    st.param::func.b32 [param1+8], %r16;\n"
+            "    st.param::func.b32 [param1+4], %r15;\n"
+            "    call.uni /* comment */ (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }").replace("\n", "\r\n"), 0),
+        ("incomplete 12-byte coverage rejected", valid_ll, make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param::func.b32 [param1], %r20;\n"
+            "    st.param::func.b32 [param1+4], %r15;\n"
+            "    st.param::func.b32 [param1+8], %r16;\n"
+            "    call.uni (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }"), 1),
+        ("duplicate byte store rejected", valid_ll, make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param.v4.b32 [param1], {%r1, %r2, %r3, %r4};\n"
+            "    st.param::func.b32 [param1+4], %r5;\n"
+            "    call.uni (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }"), 1),
+        ("wrong parameter slot rejected", valid_ll, make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param.v4.b32 [param0], {%r1, %r2, %r3, %r4};\n"
+            "    call.uni (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }"), 1),
+        ("second incomplete consume call rejected", valid_ll, make_entry_ptx(
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param.v4.b32 [param1], {%r1, %r2, %r3, %r4};\n"
+            "    call.uni (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }\n"
+            "  {\n"
+            "    .param .align 16 .b8 param1[16];\n"
+            "    st.param::func.b32 [param1], %r1;\n"
+            "    call.uni /* inline */ (retval0), _ZN18nvvm_entry_allocas__consumeE, (param0, param1);\n"
+            "  }"), 1),
+    ]
+    for name, ll_text, ptx_text, expected in entry_cases:
+        (entry_dir / "nvvm_entry_allocas.ll").write_bytes(ll_text.encode("utf-8"))
+        (entry_dir / "nvvm_entry_allocas.ptx").write_bytes(ptx_text.encode("utf-8") + b"\x00")
+        entry_res = subprocess.run(
+            ["bash", str(entry_verifier)],
+            cwd=root, capture_output=True, text=True,
+        )
+        if (entry_res.returncode == 0) != (expected == 0):
+            sys.exit(f"nvvm_entry_allocas verifier failed for {name}: "
+                     f"{entry_res.returncode}, {entry_res.stdout!r}, {entry_res.stderr!r}")
+    print(f"OK: {len(entry_cases)} nvvm_entry_allocas PTX byte-coverage cases (NVBug 7349197).")
+
 # Exercise the actual CLI/preflight without building or launching an example.
 # The Rust parser owns aliases and normalization; this checks that the shell
 # trusts its token, honors explicit mode, and refuses a failed/malformed reply.

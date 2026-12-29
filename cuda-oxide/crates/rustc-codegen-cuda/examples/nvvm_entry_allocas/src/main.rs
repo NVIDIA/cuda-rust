@@ -152,6 +152,7 @@ fn read_packet(packet: Packet, lane: usize) -> f32 {
 }
 
 /// Kernels exercising entry-block scratch placement (#1681 and #1687).
+/// Covers conditional enum scratch in `branch_scratch` and iterator inlining in `core_zip`.
 #[cuda_module]
 mod kernels {
     use super::*;
@@ -262,7 +263,11 @@ fn main() {
         assert_eq!(got, expected, "branch_scratch element {i}");
     }
 
+    /// Row count for the `core_zip` matrix-column dot-product check.
+    /// Kept small so host verification exercises every row per column.
     const ROWS: usize = 16;
+    /// Column count matching `core_zip`'s 64-thread launch block width.
+    /// One thread computes one output column without tail predication.
     const COLS: usize = 64;
     let w_host: Vec<f32> = (0..ROWS).map(|r| (r + 1) as f32 * 0.25).collect();
     let x_host: Vec<f32> = (0..ROWS * COLS)

@@ -6,7 +6,7 @@
 //! `#[device]` functions and extern blocks, plus `#[constant]` statics.
 
 use crate::common::{
-    impl_trait_parameter_error, reject_reserved_name, reserved_name_error,
+    has_attr_named, impl_trait_parameter_error, reject_reserved_name, reserved_name_error,
     track_codegen_environment,
 };
 use crate::cuda_module::constants::extract_constant_inner_ty;
@@ -316,9 +316,14 @@ pub(crate) fn expand_device_function(
         } else {
             call
         };
+        // rustc reports `#[inline]` as ignored on a `#[no_mangle]` function,
+        // but the backend honors it.
+        let allow_inline =
+            has_attr_named(&input.attrs, "inline").then(|| quote! { #[allow(unused_attributes)] });
         // Non-generic device function: simple case.
         Ok(quote! {
             #[allow(non_snake_case)]
+            #allow_inline
             #[unsafe(no_mangle)]
             #input
 

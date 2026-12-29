@@ -41,9 +41,7 @@ pub fn hint_mul(a: f32, b: f32) -> f32 {
 }
 
 /// `#[inline(always)]` on a plain function: `alwaysinline`, so opt leaves no
-/// function behind. A plain function is used because a non-generic `#[device]`
-/// function is an exported symbol, and rustc ignores `#[inline(always)]` on
-/// exported functions.
+/// function behind.
 #[inline(always)]
 pub fn always_sub(a: f32, b: f32) -> f32 {
     a - b
@@ -59,6 +57,15 @@ mod kernels {
     #[device]
     pub fn never_dev(a: f32, b: f32) -> f32 {
         a * 2.0 + b
+    }
+
+    /// `#[inline(always)]` on a non-generic `#[device]` function: also
+    /// `alwaysinline`. The function stays in the PTX because it is an exported
+    /// symbol, but the entry does not call it.
+    #[inline(always)]
+    #[device]
+    pub fn always_dev(a: f32, b: f32) -> f32 {
+        a * 3.0 - b
     }
 
     /// A const-generic `#[device]` function. The macro's own `#[inline(never)]`
@@ -87,6 +94,7 @@ pub fn reference(input: &[f32], i: usize) -> f32 {
     v = hint_mul(v, 2.0);
     v = always_sub(v, 1.0);
     v += kernels::never_dev(x, 1.0);
+    v += kernels::always_dev(x, 1.0);
     v + kernels::scale_by::<4>(x)
 }
 

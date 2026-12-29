@@ -6,6 +6,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required to check oxide-artifacts parity" >&2
+    exit 1
+fi
+
+if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+    py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
+    echo "error: Python 3.11 or newer is required (found ${py_ver}) for stdlib tomllib" >&2
+    exit 1
+fi
+
 python3 - <<'PY'
 from pathlib import Path
 import subprocess

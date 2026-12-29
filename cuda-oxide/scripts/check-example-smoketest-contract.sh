@@ -47,15 +47,21 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! python3 -c '
+if python3 -c '
 import sys
 if sys.version_info < (3, 11):
     print(
         f"error: Python 3.11 or newer is required (found {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}) for stdlib tomllib",
         file=sys.stderr,
     )
-    raise SystemExit(1)
+    raise SystemExit(3)
 '; then
+    :
+else
+    rc=$?
+    if [ "${rc}" -ne 3 ]; then
+        echo "error: failed to run python3 3.11+ version check (exit ${rc})" >&2
+    fi
     echo "       refusing to report success from a check that cannot run" >&2
     exit 1
 fi

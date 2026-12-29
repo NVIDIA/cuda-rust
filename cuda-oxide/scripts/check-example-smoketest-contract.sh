@@ -47,9 +47,15 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
-    py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")')"
-    echo "error: Python 3.11 or newer is required (found ${py_ver}) for stdlib tomllib" >&2
+if ! python3 -c '
+import sys
+if sys.version_info < (3, 11):
+    print(
+        f"error: Python 3.11 or newer is required (found {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}) for stdlib tomllib",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+'; then
     echo "       refusing to report success from a check that cannot run" >&2
     exit 1
 fi

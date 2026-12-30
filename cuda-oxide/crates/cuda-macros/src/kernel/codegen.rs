@@ -223,6 +223,7 @@ pub(crate) fn generic_kernel_no_instantiation_tokens(
         // Original generic kernel implementation
         #(#implementation_attrs)*
         #helper_dead_code
+        #[allow(clippy::inline_always)]
         #[inline(always)]
         #vis #constness #unsafety #abi fn #fn_name #generics (#inputs) #output #where_clause
         #block
@@ -672,6 +673,7 @@ pub(crate) fn generic_kernel_instantiation_tokens(
     quote! {
         #(#implementation_attrs)*
         #helper_dead_code
+        #[allow(clippy::inline_always)]
         #[inline(always)]
         #input
 

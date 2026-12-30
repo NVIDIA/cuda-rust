@@ -10,7 +10,16 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
+
+if sys.version_info < (3, 11):
+    raise SystemExit(
+        f"error: Python 3.11 or newer is required "
+        f"(found {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}) "
+        f"for stdlib tomllib"
+    )
+
 import tomllib
 from functools import cache
 from collections import Counter

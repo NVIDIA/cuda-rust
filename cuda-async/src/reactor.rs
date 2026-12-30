@@ -166,7 +166,8 @@ fn scan_loop() {
             last_probe = Instant::now();
             continue;
         }
-        idle_passes += 1;
+        // A stalled stream can keep the scanner armed indefinitely.
+        idle_passes = idle_passes.saturating_add(1);
         if idle_passes < SPIN_PASSES {
             std::hint::spin_loop();
             continue;

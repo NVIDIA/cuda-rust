@@ -723,11 +723,18 @@ fn run_pipeline(
     target: LaunchTarget<'_>,
     tensors: &MoeTensors,
 ) -> Result<(), cuda_async::error::DeviceError> {
-    run_routing(target, tensors)?;
-    run_quantize(target, tensors)?;
-    run_fc1(target, tensors)?;
-    run_fc2(target, tensors)?;
-    run_finalize(target, tensors)
+    let report = |stage: &str| {
+        let mode = match target {
+            LaunchTarget::Stream(_) => "direct launch",
+            LaunchTarget::Graph(_) => "graph construction",
+        };
+        eprintln!("NVFP4 MoE {mode} failed at {stage}");
+    };
+    run_routing(target, tensors).inspect_err(|_| report("routing"))?;
+    run_quantize(target, tensors).inspect_err(|_| report("quantization"))?;
+    run_fc1(target, tensors).inspect_err(|_| report("FC1"))?;
+    run_fc2(target, tensors).inspect_err(|_| report("FC2"))?;
+    run_finalize(target, tensors).inspect_err(|_| report("finalization"))
 }
 
 fn check_output(

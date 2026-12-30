@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use super::*;
 
@@ -319,39 +319,84 @@ pub(super) fn scaffold_files(name: &str, async_mode: bool) -> ScaffoldFiles {
     }
 }
 
-/// Scaffold a new standalone cuda-oxide project.
-pub fn scaffold_new(name: &str, async_mode: bool) {
-    let project_dir = PathBuf::from(name);
+/// Check that `name` is a valid Cargo package name and a single path segment.
+///
+/// Cargo package names must start with a Unicode XID start character or `_`,
+/// and may continue with XID characters, `-`, or `_`. Rejecting path
+/// separators and `.` also guarantees `parent.join(name)` stays a direct
+/// child of the parent directory.
+pub(super) fn validate_project_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err("invalid project name '': the name must not be empty".to_string());
+    };
+    if first.is_numeric() {
+        return Err(format!(
+            "invalid project name '{name}': the name cannot start with a digit"
+        ));
+    }
+    if first != '_' && !unicode_ident::is_xid_start(first) {
+        return Err(format!(
+            "invalid project name '{name}': the first character must be a Unicode XID start character or '_'"
+        ));
+    }
+    if let Some(ch) =
+        chars.find(|ch| *ch != '-' && *ch != '_' && !unicode_ident::is_xid_continue(*ch))
+    {
+        return Err(format!(
+            "invalid project name '{name}': character '{ch}' is not allowed; use Unicode XID characters, '-', or '_'"
+        ));
+    }
+    Ok(())
+}
+
+/// Create a standalone cuda-oxide project under `parent`.
+///
+/// Validates `name` before creating anything so invalid names never touch an
+/// existing directory, then writes the selected template into `parent/name`.
+pub(super) fn scaffold_project_in(
+    parent: &Path,
+    name: &str,
+    async_mode: bool,
+) -> Result<(), String> {
+    validate_project_name(name)?;
+    let project_dir = parent.join(name);
     if project_dir.exists() {
-        eprintln!("Error: directory '{}' already exists.", name);
-        std::process::exit(1);
+        return Err(format!("directory '{name}' already exists."));
     }
 
     let src_dir = project_dir.join("src");
-    std::fs::create_dir_all(&src_dir).unwrap_or_else(|e| {
-        eprintln!("Error creating directory: {}", e);
-        std::process::exit(1);
-    });
+    std::fs::create_dir_all(&src_dir)
+        .map_err(|e| format!("creating directory '{}': {e}", src_dir.display()))?;
     let cargo_dir = project_dir.join(".cargo");
-    std::fs::create_dir_all(&cargo_dir).unwrap_or_else(|e| {
-        eprintln!("Error creating directory: {}", e);
-        std::process::exit(1);
-    });
+    std::fs::create_dir_all(&cargo_dir)
+        .map_err(|e| format!("creating directory '{}': {e}", cargo_dir.display()))?;
 
     let files = scaffold_files(name, async_mode);
     std::fs::write(project_dir.join("Cargo.toml"), files.cargo_toml)
-        .expect("Failed to write Cargo.toml");
+        .map_err(|e| format!("writing Cargo.toml: {e}"))?;
     std::fs::write(cargo_dir.join("config.toml"), files.cargo_config_toml)
-        .expect("Failed to write .cargo/config.toml");
+        .map_err(|e| format!("writing .cargo/config.toml: {e}"))?;
     std::fs::write(
         project_dir.join("rust-toolchain.toml"),
         files.rust_toolchain_toml,
     )
-    .expect("Failed to write rust-toolchain.toml");
+    .map_err(|e| format!("writing rust-toolchain.toml: {e}"))?;
     std::fs::write(project_dir.join(".gitignore"), files.gitignore)
-        .expect("Failed to write .gitignore");
-    std::fs::write(project_dir.join("README.md"), files.readme).expect("Failed to write README.md");
-    std::fs::write(src_dir.join("main.rs"), files.main_rs).expect("Failed to write src/main.rs");
+        .map_err(|e| format!("writing .gitignore: {e}"))?;
+    std::fs::write(project_dir.join("README.md"), files.readme)
+        .map_err(|e| format!("writing README.md: {e}"))?;
+    std::fs::write(src_dir.join("main.rs"), files.main_rs)
+        .map_err(|e| format!("writing src/main.rs: {e}"))?;
+    Ok(())
+}
+
+/// Scaffold a new standalone cuda-oxide project.
+pub fn scaffold_new(name: &str, async_mode: bool) {
+    if let Err(error) = scaffold_project_in(Path::new("."), name, async_mode) {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
 
     let mode = if async_mode { " (async)" } else { "" };
     println!("✓ Created cuda-oxide project '{}'{}", name, mode);

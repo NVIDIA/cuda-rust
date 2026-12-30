@@ -711,3 +711,52 @@ fn row_reductions_exclude_padding() {
         }
     });
 }
+
+#[test]
+#[ignore = "requires a CUDA GPU and Tile IR assembler; run via run_gpu_tests.sh"]
+fn rope_f16_rotates_each_head_row_in_place() {
+    use cutile_kernels::cutile::positional::rope_f16;
+
+    on_test_thread(|| {
+        const HEADS: usize = 4;
+        const D: usize = 64;
+        const HALF_D: usize = D / 2;
+        const POS: usize = 5;
+        let stream = Context::new(0).unwrap().new_stream().unwrap();
+        let inv_freq_h: Vec<f32> = (0..HALF_D)
+            .map(|i| 10_000.0f32.powf(-(2.0 * i as f32) / D as f32))
+            .collect();
+        let x_h: Vec<f16> = (0..HEADS * D)
+            .map(|i| f16::from_f32(((i * 17 + 29) % 41) as f32 / 41.0 - 0.5))
+            .collect();
+        let inv_freq = api::copy_host_vec_to_device(&Arc::new(inv_freq_h.clone()))
+            .sync_on(&stream)
+            .unwrap();
+        let mut x = upload(&x_h, &[HEADS, D], &stream);
+        rope_f16((&mut x).partition([1, D]), &inv_freq, value(POS as i32))
+            .generics(vec![D.to_string(), HALF_D.to_string()])
+            .sync_on(&stream)
+            .unwrap();
+        let actual = x.to_host_vec().sync_on(&stream).unwrap();
+        for head in 0..HEADS {
+            for i in 0..HALF_D {
+                let theta = POS as f32 * inv_freq_h[i];
+                let (s, c) = theta.sin_cos();
+                let lo = x_h[head * D + i].to_f32();
+                let hi = x_h[head * D + HALF_D + i].to_f32();
+                let exp_lo = lo * c - hi * s;
+                let exp_hi = hi * c + lo * s;
+                let act_lo = actual[head * D + i].to_f32();
+                let act_hi = actual[head * D + HALF_D + i].to_f32();
+                assert!(
+                    act_lo.is_finite() && (act_lo - exp_lo).abs() < 0.003,
+                    "head={head}, i={i} lo: {act_lo} != {exp_lo}"
+                );
+                assert!(
+                    act_hi.is_finite() && (act_hi - exp_hi).abs() < 0.003,
+                    "head={head}, i={i} hi: {act_hi} != {exp_hi}"
+                );
+            }
+        }
+    });
+}

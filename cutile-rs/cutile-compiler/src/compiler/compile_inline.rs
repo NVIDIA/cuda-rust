@@ -190,6 +190,9 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                 } else {
                     Mutability::Immutable
                 };
+                if call_variables.kernel_entry {
+                    param_val.entry_parameter = Some(i);
+                }
                 call_variables.vars.insert(param_name.clone(), param_val);
                 if let Some(call_arg_name) = get_ident_from_expr(&call_expr.args[i]) {
                     if ctx

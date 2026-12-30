@@ -1244,25 +1244,34 @@ fn emit_ast_self_and_registry(
         // `Module` value. Called by the linker-registry entry's `build`
         // closure at JIT time.
         pub fn #self_ast_ident() -> #ast_path::Module {
-            use #ast_path::syn;
+            // The parse of the source text is expensive and gives the
+            // same module each time. Each thread parses the text once,
+            // and each call copies the result. Threads cannot share a
+            // `syn` tree, so each thread has its own copy.
+            ::std::thread_local! {
+                static PARSED: #ast_path::Module = {
+                    use #ast_path::syn;
 
-            let source_text: &str = #source_text;
-            let parsed_mod: syn::ItemMod = syn::parse_str(source_text)
-                .expect("__module_ast_self: failed to re-parse captured source text");
+                    let source_text: &str = #source_text;
+                    let parsed_mod: syn::ItemMod = syn::parse_str(source_text)
+                        .expect("__module_ast_self: failed to re-parse captured source text");
 
-            let span_base = #ast_path::SpanBase::new(
-                #source_file.to_string(),
-                #base_line,
-                #base_col,
-            );
+                    let span_base = #ast_path::SpanBase::new(
+                        #source_file.to_string(),
+                        #base_line,
+                        #base_col,
+                    );
 
-            let mut this_ast = #ast_path::Module::with_span_base(
-                #name_string,
-                parsed_mod,
-                span_base,
-            );
-            this_ast.set_absolute_path(module_path!().to_string());
-            this_ast
+                    let mut this_ast = #ast_path::Module::with_span_base(
+                        #name_string,
+                        parsed_mod,
+                        span_base,
+                    );
+                    this_ast.set_absolute_path(module_path!().to_string());
+                    this_ast
+                };
+            }
+            PARSED.with(::std::clone::Clone::clone)
         }
 
         // Linker-registry entry. Self-registers this module into the

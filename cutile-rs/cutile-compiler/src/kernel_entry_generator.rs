@@ -13,7 +13,7 @@ use crate::generics::{GenericVars, TypeInstance};
 use crate::hints::OptimizationHints;
 use crate::kernel_naming::KernelNaming;
 use crate::syn_utils::{get_fn_arg_var_name, get_ident_from_path_expr, get_ident_generic_args};
-use crate::types::{get_primitives_attrs, get_type_mutability};
+use crate::types::{get_type_mutability, is_element_type};
 use cuda_async::device_context::{
     PointerParamType, ScalarParamType, TensorParamType, ValidParamType, Validator,
 };
@@ -885,7 +885,7 @@ pub fn get_element_type(
     let ident_str = ident.to_string();
     #[allow(unused_assignments)]
     let mut element_type: Option<String> = None;
-    if get_primitives_attrs("ElementType", &ident_str, primitives).is_some() {
+    if is_element_type(&ident_str, primitives) {
         element_type = Some(ident_str);
     } else {
         let Some(element_type_inst) = generic_vars.inst_types.get(&ident_str) else {

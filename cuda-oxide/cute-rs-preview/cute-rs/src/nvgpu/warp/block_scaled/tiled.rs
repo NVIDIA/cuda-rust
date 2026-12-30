@@ -419,6 +419,11 @@ impl<SharedLayout> Mxf4TiledMma<SharedLayout> {
 
     /// Run one 16 x 8 x 64 NVFP4 (`Float4E2M1FN` + `Float8E4M3FN`, `SF_VEC = 16`) Tensor-Core MMA.
     ///
+    /// The result is a single `FragmentC`. The SM120 `store_tile` epilogue requires
+    /// a tile produced by [`Mxf4AccumulatorTile2x8::gemm`](super::Mxf4AccumulatorTile2x8::gemm).
+    /// Packing these fragments by hand cannot establish that shared-MMA origin.
+    /// Use a separate output store path for NVFP4.
+    ///
     /// Emits `cute_nvgpu.arch.mma.SM120.block_scaled` (`m16n8k64.kind::mxf4nvf4.block_scale.scale_vec::4X`).
     ///
     /// # Safety
@@ -524,6 +529,11 @@ impl<SharedLayout> Nvfp4TiledMma<SharedLayout> {
     }
 
     /// Run one 16 x 8 x 64 NVFP4 (`Float4E2M1FN` + `Float8E4M3FN`, `SF_VEC = 16`) Tensor-Core MMA.
+    ///
+    /// The result is a single `FragmentC`. The SM120 `store_tile` epilogue requires
+    /// a tile produced by [`Mxf4AccumulatorTile2x8::gemm`](super::Mxf4AccumulatorTile2x8::gemm).
+    /// Packing these fragments by hand cannot establish that shared-MMA origin.
+    /// Use a separate output store path for NVFP4.
     ///
     /// # Safety
     /// All 32 lanes of the warp must execute this call convergently on SM120a with

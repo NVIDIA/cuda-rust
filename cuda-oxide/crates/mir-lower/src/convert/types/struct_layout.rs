@@ -35,6 +35,8 @@ pub(crate) struct StructLayoutInfo {
     pub field_offsets: Vec<u64>,
     /// Total size in bytes including trailing padding; 0 when unknown.
     pub total_size: u64,
+    /// ABI alignment in bytes from rustc layout; 0 when unknown.
+    pub abi_align: u64,
 }
 
 impl StructLayoutInfo {
@@ -45,6 +47,7 @@ impl StructLayoutInfo {
             mem_to_decl: s.memory_order(),
             field_offsets: s.field_offsets().to_vec(),
             total_size: s.total_size(),
+            abi_align: s.abi_align,
         }
     }
 
@@ -61,6 +64,7 @@ impl StructLayoutInfo {
             mem_to_decl: t.memory_order(),
             field_offsets: t.field_offsets().to_vec(),
             total_size: t.total_size(),
+            abi_align: t.abi_align(),
         }
     }
 }
@@ -264,6 +268,12 @@ pub(crate) fn build_struct_slot_map(
         if natural_size != layout.total_size {
             layout_diverges = true;
         }
+        // A `repr(packed)` struct whose fields already sit at natural offsets
+        // and size (e.g. `{ f0: [u64; 1], f1: u64 }` or `{ f0: u64 }`) still
+        // diverges in alignment; an unpacked LLVM struct would over-align it.
+        if layout.abi_align > 0 && *align > layout.abi_align {
+            layout_diverges = true;
+        }
     }
 
     // A packed LLVM struct is sequential with alignment 1. That faithfully
@@ -342,6 +352,7 @@ mod tests {
             mem_to_decl: vec![1, 0],
             field_offsets: vec![],
             total_size: 0,
+            abi_align: 0,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -364,6 +375,7 @@ mod tests {
             mem_to_decl: vec![0, 1],
             field_offsets: vec![0, 8],
             total_size: 16,
+            abi_align: 0,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -387,6 +399,7 @@ mod tests {
             mem_to_decl: vec![0, 1],
             field_offsets: vec![0, 1],
             total_size: 5,
+            abi_align: 1,
         };
 
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
@@ -411,6 +424,7 @@ mod tests {
             mem_to_decl: vec![0, 1],
             field_offsets: vec![0, 2],
             total_size: 6,
+            abi_align: 2,
         };
 
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
@@ -433,6 +447,82 @@ mod tests {
     }
 
     #[test]
+    fn slot_map_uses_packed_layout_when_only_alignment_is_reduced() {
+        let mut ctx = make_ctx();
+        let u64_ty = mir_uint(&mut ctx, 64);
+        let u64_arr: TypeHandle = dialect_mir::types::MirArrayType::get(&mut ctx, u64_ty, 1).into();
+
+        // #[repr(packed)] struct PA { f0: [u64; 1], f1: u64 }
+        // Natural offsets (0, 8) and size (16) match rustc, but align is 1 vs 8.
+        let pa = StructLayoutInfo {
+            field_types: vec![u64_arr, u64_ty],
+            mem_to_decl: vec![0, 1],
+            field_offsets: vec![0, 8],
+            total_size: 16,
+            abi_align: 1,
+        };
+        let map = build_struct_slot_map(&mut ctx, &pa).unwrap();
+        assert!(map.layout_diverges);
+        assert!(map.by_value_layout_faithful);
+        assert_eq!(map.decl_to_llvm, vec![Some(0), Some(1)]);
+        let ty_ref = map.llvm_struct_ty.deref(&ctx);
+        let struct_ty = ty_ref
+            .downcast_ref::<llvm_types::StructType>()
+            .expect("slot map must produce an LLVM struct");
+        assert_eq!(struct_ty.layout(), llvm_types::StructLayout::Packed);
+        assert_eq!(
+            llvm_type_size_align(&ctx, map.llvm_struct_ty),
+            Some((16, 1))
+        );
+        drop(ty_ref);
+
+        // #[repr(packed)] struct P1 { f0: u64 }
+        let p1 = StructLayoutInfo {
+            field_types: vec![u64_ty],
+            mem_to_decl: vec![0],
+            field_offsets: vec![0],
+            total_size: 8,
+            abi_align: 1,
+        };
+        let map = build_struct_slot_map(&mut ctx, &p1).unwrap();
+        assert!(map.layout_diverges);
+        assert!(map.by_value_layout_faithful);
+        assert_eq!(llvm_type_size_align(&ctx, map.llvm_struct_ty), Some((8, 1)));
+
+        // #[repr(packed(2))] struct P2 { a: u32, b: u32 }
+        let u32_ty = mir_uint(&mut ctx, 32);
+        let p2 = StructLayoutInfo {
+            field_types: vec![u32_ty, u32_ty],
+            mem_to_decl: vec![0, 1],
+            field_offsets: vec![0, 4],
+            total_size: 8,
+            abi_align: 2,
+        };
+        let map = build_struct_slot_map(&mut ctx, &p2).unwrap();
+        assert!(map.layout_diverges);
+        assert!(map.by_value_layout_faithful);
+        assert_eq!(llvm_type_size_align(&ctx, map.llvm_struct_ty), Some((8, 1)));
+
+        // Control: natural alignment equal to rustc stays unpacked.
+        let r1 = StructLayoutInfo {
+            field_types: vec![u32_ty, u32_ty],
+            mem_to_decl: vec![0, 1],
+            field_offsets: vec![0, 4],
+            total_size: 8,
+            abi_align: 4,
+        };
+        let map = build_struct_slot_map(&mut ctx, &r1).unwrap();
+        assert!(!map.layout_diverges);
+        assert!(map.by_value_layout_faithful);
+        let ty_ref = map.llvm_struct_ty.deref(&ctx);
+        let struct_ty = ty_ref
+            .downcast_ref::<llvm_types::StructType>()
+            .expect("slot map must produce an LLVM struct");
+        assert_eq!(struct_ty.layout(), llvm_types::StructLayout::Unpacked);
+        assert_eq!(llvm_type_size_align(&ctx, map.llvm_struct_ty), Some((8, 4)));
+    }
+
+    #[test]
     fn slot_map_reorder_plus_padding() {
         let mut ctx = make_ctx();
         // struct { a: u8 @ 8, b: u64 @ 0 }, memory order [b, a], size 16:
@@ -444,6 +534,7 @@ mod tests {
             mem_to_decl: vec![1, 0],
             field_offsets: vec![8, 0],
             total_size: 16,
+            abi_align: 8,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -470,6 +561,7 @@ mod tests {
             mem_to_decl: vec![0, 1, 2],
             field_offsets: vec![0, 4, 4],
             total_size: 8,
+            abi_align: 4,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -518,6 +610,7 @@ mod tests {
             mem_to_decl: vec![0, 3, 1, 2],
             field_offsets: vec![0, 16, 20, 8],
             total_size: 24,
+            abi_align: 8,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -572,6 +665,7 @@ mod tests {
             mem_to_decl: vec![0, 1],
             field_offsets: vec![0, 16],
             total_size: 24,
+            abi_align: 8,
         };
         let map = build_struct_slot_map(&mut ctx, &layout).unwrap();
 
@@ -595,6 +689,7 @@ mod tests {
             mem_to_decl: vec![0, 0],
             field_offsets: vec![],
             total_size: 0,
+            abi_align: 0,
         };
         assert!(build_struct_slot_map(&mut ctx, &dup).is_err());
 
@@ -604,6 +699,7 @@ mod tests {
             mem_to_decl: vec![0],
             field_offsets: vec![],
             total_size: 0,
+            abi_align: 0,
         };
         assert!(build_struct_slot_map(&mut ctx, &short).is_err());
 
@@ -613,6 +709,7 @@ mod tests {
             mem_to_decl: vec![0, 1],
             field_offsets: vec![0],
             total_size: 16,
+            abi_align: 8,
         };
         assert!(build_struct_slot_map(&mut ctx, &bad_offsets).is_err());
     }

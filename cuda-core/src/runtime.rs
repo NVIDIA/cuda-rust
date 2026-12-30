@@ -135,14 +135,17 @@ impl Drop for Context {
             return;
         }
         let _guard = teardown_lock();
-        // Streams hold an Arc<Context>, so by the time the last device handle
-        // for this ordinal drops, every pooled handle is idle; the context
-        // release below reclaims them. Discard so a later re-retain cannot
-        // pop a handle from a torn-down context.
-        stream_pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&(self.cu_ctx as usize));
+        // Streams hold an Arc<Context>, and sibling owned Context handles for
+        // the same device retain the same primary CUcontext. Only discard the
+        // pooled handles when the last owned Context for this CUcontext drops,
+        // right before primary_ctx::release tears down the context.
+        let ctx_key = self.cu_ctx as usize;
+        if ctx_key != 0 {
+            stream_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release_owner(ctx_key);
+        }
         let _ = self.bind_to_thread();
         let ctx = std::mem::replace(&mut self.cu_ctx, std::ptr::null_mut());
         if !ctx.is_null() {
@@ -177,7 +180,15 @@ impl Context {
         let cu_ordinal = ordinal_to_c_int(ordinal)?;
         unsafe { init(0)? };
         let cu_device = device::get(cu_ordinal)?;
-        let cu_ctx = unsafe { primary_ctx::retain(cu_device) }?;
+        let cu_ctx = {
+            let _guard = teardown_lock();
+            let cu_ctx = unsafe { primary_ctx::retain(cu_device) }?;
+            stream_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .register_owner(cu_ctx as usize);
+            cu_ctx
+        };
         let context = Arc::new(Context {
             cu_device,
             cu_ctx,
@@ -319,8 +330,7 @@ impl Context {
             stream_pool()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_mut(&(self.cu_ctx as usize))
-                .and_then(Vec::pop)
+                .pop(self.cu_ctx as usize)
         } else {
             None
         };
@@ -592,10 +602,55 @@ pub struct Stream {
 /// destroyed: drops return the handle here, `new_stream` reuses it, and the
 /// last `Context` drop for an ordinal discards the pooled handles — the
 /// primary-context release reclaims them.
-fn stream_pool() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>> {
-    static POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
-    > = std::sync::OnceLock::new();
+#[derive(Default)]
+struct ContextStreamPool {
+    entries: std::collections::HashMap<usize, PoolEntry>,
+}
+
+#[derive(Default)]
+struct PoolEntry {
+    owners: usize,
+    streams: Vec<usize>,
+}
+
+impl ContextStreamPool {
+    fn register_owner(&mut self, ctx: usize) {
+        self.entries.entry(ctx).or_default().owners += 1;
+    }
+
+    fn release_owner(&mut self, ctx: usize) -> bool {
+        let should_remove = if let Some(entry) = self.entries.get_mut(&ctx) {
+            entry.owners = entry.owners.saturating_sub(1);
+            entry.owners == 0
+        } else {
+            false
+        };
+        if should_remove {
+            self.entries.remove(&ctx);
+        }
+        should_remove
+    }
+
+    fn push(&mut self, ctx: usize, handle: usize) {
+        self.entries.entry(ctx).or_default().streams.push(handle);
+    }
+
+    fn pop(&mut self, ctx: usize) -> Option<usize> {
+        self.entries.get_mut(&ctx).and_then(|e| e.streams.pop())
+    }
+
+    #[cfg(test)]
+    fn handles(&self, ctx: usize) -> Vec<usize> {
+        self.entries
+            .get(&ctx)
+            .map(|e| e.streams.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn stream_pool() -> &'static std::sync::Mutex<ContextStreamPool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<ContextStreamPool>> =
+        std::sync::OnceLock::new();
     POOL.get_or_init(Default::default)
 }
 
@@ -741,9 +796,7 @@ impl Drop for RetiredStream {
             stream_pool()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(self.context.cu_ctx() as usize)
-                .or_default()
-                .push(self.handle);
+                .push(self.context.cu_ctx() as usize, self.handle);
         } else {
             let _guard = teardown_lock();
             if self.context.bind_to_thread().is_err() {
@@ -1187,9 +1240,25 @@ mod tests {
         stream_pool()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(context.cu_ctx() as usize))
-            .cloned()
-            .unwrap_or_default()
+            .handles(context.cu_ctx() as usize)
+    }
+
+    #[test]
+    fn stream_pool_keeps_handles_until_last_owner_drops() {
+        let mut pool = ContextStreamPool::default();
+        let ctx = 0x1234;
+        pool.register_owner(ctx);
+        pool.register_owner(ctx);
+        pool.push(ctx, 11);
+        pool.push(ctx, 22);
+
+        assert!(!pool.release_owner(ctx));
+        assert_eq!(pool.handles(ctx), vec![11, 22]);
+        assert_eq!(pool.pop(ctx), Some(22));
+
+        assert!(pool.release_owner(ctx));
+        assert!(pool.handles(ctx).is_empty());
+        assert_eq!(pool.pop(ctx), None);
     }
 
     fn borrow(owner: &Arc<Context>) -> Arc<Context> {

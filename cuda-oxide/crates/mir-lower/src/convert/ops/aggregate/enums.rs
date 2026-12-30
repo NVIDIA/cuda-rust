@@ -2202,4 +2202,158 @@ mod tests {
             assert_eq!(count_ops::<llvm::SExtOp>(&ctx, &body) == 1, expects_sext);
         }
     }
+
+    // #1889: End-to-end MIR -> LLVM lowering for `#[repr(i32)] enum EI {
+    // A(u32, bool), B(i32, i32) }` constructing variant A and extracting its
+    // overlapping bool field. Construction must zero-extend i1 -> i8 and store
+    // one byte; extraction must load i8 (never i1) and narrow back to i1.
+    #[test]
+    fn overlapping_scalar_bool_construct_and_payload_round_trip_through_i8_byte() {
+        let mut ctx = make_ctx();
+        let tag: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Signed).into();
+        let u32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Unsigned).into();
+        let i32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Signed).into();
+        let bool_ty: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
+        let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "EI".into(),
+            tag,
+            vec![0, 1],
+            vec![
+                EnumVariant::new_with_layout(
+                    "A".into(),
+                    vec![u32_ty, bool_ty],
+                    vec![4, 8],
+                    vec![4, 1],
+                ),
+                EnumVariant::new_with_layout(
+                    "B".into(),
+                    vec![i32_ty, i32_ty],
+                    vec![4, 8],
+                    vec![4, 4],
+                ),
+            ],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 12,
+                abi_align: 4,
+                layout_kind: EnumLayoutKind::Direct,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 32,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let (module, block) = build_kernel(&mut ctx, vec![u32_ty, bool_ty], vec![bool_ty]);
+        let arg_x = block.deref(&ctx).get_argument(0);
+        let arg_b = block.deref(&ctx).get_argument(1);
+
+        let construct = Operation::new(
+            &mut ctx,
+            mir::MirConstructEnumOp::get_concrete_op_info(),
+            vec![enum_ty],
+            vec![arg_x, arg_b],
+            vec![],
+            0,
+        );
+        mir::MirConstructEnumOp::new(construct)
+            .set_attr_construct_enum_variant_index(&ctx, VariantIndexAttr(0));
+        construct.insert_at_back(block, &ctx);
+        let enum_val = construct.deref(&ctx).get_result(0);
+
+        let payload = Operation::new(
+            &mut ctx,
+            MirEnumPayloadOp::get_concrete_op_info(),
+            vec![bool_ty],
+            vec![enum_val],
+            vec![],
+            0,
+        );
+        let payload_op = MirEnumPayloadOp::new(payload);
+        payload_op.set_attr_payload_variant_index(&ctx, VariantIndexAttr(0));
+        payload_op.set_attr_payload_field_index(&ctx, FieldIndexAttr(1));
+        payload.insert_at_back(block, &ctx);
+        let extracted_bool = payload.deref(&ctx).get_result(0);
+        append_mir_return(&mut ctx, block, vec![extracted_bool]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module).expect("lowering failed");
+        let body = kernel_blocks(&ctx, module);
+        assert_eq!(count_ops::<mir::MirConstructEnumOp>(&ctx, &body), 0);
+        assert_eq!(count_ops::<MirEnumPayloadOp>(&ctx, &body), 0);
+
+        // Construction canonicalizes bool to one i8 byte via zext + store.
+        assert!(find_all::<llvm::ZExtOp>(&ctx, &body).iter().any(|zext| {
+            zext.get_operation()
+                .deref(&ctx)
+                .get_operand(0)
+                .get_type(&ctx)
+                .deref(&ctx)
+                .downcast_ref::<IntegerType>()
+                .is_some_and(|integer| integer.width() == 1)
+                && zext
+                    .get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+                    .deref(&ctx)
+                    .downcast_ref::<IntegerType>()
+                    .is_some_and(|integer| integer.width() == 8)
+        }));
+        assert!(find_all::<llvm::StoreOp>(&ctx, &body).iter().any(|store| {
+            store
+                .get_operand_value(&ctx)
+                .get_type(&ctx)
+                .deref(&ctx)
+                .downcast_ref::<IntegerType>()
+                .is_some_and(|integer| integer.width() == 8)
+        }));
+
+        // Extraction loads one i8 byte (never an LLVM i1 load) and narrows to i1.
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert!(
+            loads.iter().any(|load| {
+                load.get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+                    .deref(&ctx)
+                    .downcast_ref::<IntegerType>()
+                    .is_some_and(|integer| integer.width() == 8)
+            }),
+            "slotless bool extraction must load an i8 byte"
+        );
+        assert!(
+            loads.iter().all(|load| {
+                !load
+                    .get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+                    .deref(&ctx)
+                    .downcast_ref::<IntegerType>()
+                    .is_some_and(|integer| integer.width() == 1)
+            }),
+            "slotless bool extraction must never emit an LLVM i1 load"
+        );
+        assert!(find_all::<llvm::TruncOp>(&ctx, &body).iter().any(|trunc| {
+            trunc
+                .get_operation()
+                .deref(&ctx)
+                .get_operand(0)
+                .get_type(&ctx)
+                .deref(&ctx)
+                .downcast_ref::<IntegerType>()
+                .is_some_and(|integer| integer.width() == 8)
+                && trunc
+                    .get_operation()
+                    .deref(&ctx)
+                    .get_result(0)
+                    .get_type(&ctx)
+                    .deref(&ctx)
+                    .downcast_ref::<IntegerType>()
+                    .is_some_and(|integer| integer.width() == 1)
+        }));
+    }
 }

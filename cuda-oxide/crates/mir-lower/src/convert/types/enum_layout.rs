@@ -500,17 +500,11 @@ pub(crate) fn build_enum_slot_map(
             ));
         }
 
-        let is_scalar_i1 = llvm_ty
-            .deref(ctx)
-            .downcast_ref::<IntegerType>()
-            .is_some_and(|integer| integer.width() == 1);
         // A bool the MIR type promises but the LLVM lowering hides (a union
         // whose storage is a raw byte blob) cannot be canonicalized here:
         // its bytes were written by the union's own stores, not by this
         // enum's construction.
-        if !is_scalar_i1
-            && mir_type_contains_i1(ctx, all_field_types[flat])
-            && !llvm_type_contains_i1(ctx, llvm_ty)
+        if mir_type_contains_i1(ctx, all_field_types[flat]) && !llvm_type_contains_i1(ctx, llvm_ty)
         {
             return Err(anyhow::anyhow!(
                 "enum slot map: `{}` field {} contains bool storage hidden behind a union; cuda-oxide cannot prove those bytes are canonical",
@@ -519,49 +513,19 @@ pub(crate) fn build_enum_slot_map(
             ));
         }
 
-        // Rust bool is a semantic i1 but occupies a complete byte in memory.
-        // Never make i1 the struct's physical storage type: give a standalone
-        // bool an i8 claim, or reuse the exact i8 carrier/field claim already
-        // covering that byte. Construction leaves the bool slotless and the
-        // deferred store below explicitly zero-extends i1 -> i8; extraction
-        // loads i1 from that byte.
-        if is_scalar_i1 {
-            let colliding_claims = claims
-                .iter()
-                .filter(|&&(o, s, _)| offset < o + s && o < offset + size)
-                .collect::<Vec<_>>();
-            if colliding_claims.is_empty() {
-                let byte_ty: TypeHandle = IntegerType::get(ctx, 8, Signedness::Signless).into();
-                claims.push((offset, 1, byte_ty));
-                continue;
-            }
-            let has_exact_i8_storage = colliding_claims.iter().all(|&&(o, s, claim_ty)| {
-                o == offset
-                    && s == 1
-                    && claim_ty
-                        .deref(ctx)
-                        .downcast_ref::<IntegerType>()
-                        .is_some_and(|integer| integer.width() == 8)
-            });
-            if has_exact_i8_storage {
-                continue;
-            }
-            return Err(anyhow::anyhow!(
-                "enum slot map: `{}` scalar bool field {} overlaps storage other than one exact i8 byte; refusing to expose non-canonical bool bits",
-                name,
-                flat
-            ));
-        }
-
-        // Aggregates containing bool claim their byte-faithful twin (every
-        // i1 leaf becomes its canonical i8 memory byte) and stay slotless:
-        // construction canonicalizes the value and writes it at its byte
-        // offset; extraction re-loads the original type from the canonical
-        // bytes, exactly like the scalar-bool path above.
-        // Bool-bearing aggregates remain slotless so their canonical byte view
-        // continues through the established spill path. Pointer-only nested
-        // aggregates may own a slot because construction/extraction now rebuild
-        // them recursively at the semantic/physical boundary.
+        // Rust bool is a semantic i1 but occupies one full byte in memory.
+        // Never make i1 the struct's physical storage type: scalar bools and
+        // bool-bearing aggregates both use their byte-faithful storage twin
+        // (`i8` for scalar bool, every `i1` leaf widened to `i8` for
+        // aggregates) and stay slotless. Construction zero-extends every `i1`
+        // leaf to an `i8` byte at its offset; extraction loads the `i8` byte
+        // and narrows it back to `i1`. When a bool overlaps another variant's
+        // non-pointer byte-faithful storage (for example an `i32` in
+        // `#[repr(i32)]` or `#[repr(C)]` enums), it falls through to the
+        // slotless memory round-trip below; overlapping pointer storage still
+        // fails closed with `ProvenanceLoss`. Pointer-only nested aggregates
+        // may own a slot because construction/extraction rebuild them
+        // recursively at the semantic/physical boundary.
         let field_gets_slot = !llvm_type_contains_i1(ctx, llvm_ty);
 
         // Another variant already placed the same storage type at the same
@@ -2694,5 +2658,201 @@ mod tests {
 
         assert_eq!(filler_array(&ctx, filler), (3, 32));
         assert_eq!(llvm_type_size_align(&ctx, filler), Some((12, 4)));
+    }
+
+    // #1889: A scalar `bool` payload overlapping another variant's wider
+    // non-pointer integer field (for example `#[repr(i32)] enum EI { A(u32,
+    // bool), B(i32, i32) }` or `#[repr(C)]`) must lower cleanly as a slotless
+    // byte-addressed field instead of failing with "refusing to expose
+    // non-canonical bool bits".
+    #[test]
+    fn enum_slot_map_allows_scalar_bool_overlapping_wider_integer_in_either_variant_order() {
+        for bool_first in [true, false] {
+            let mut ctx = make_ctx();
+            let tag = mir_uint(&mut ctx, 32);
+            let u32_ty = mir_uint(&mut ctx, 32);
+            let i32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Signed).into();
+            let boolean: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
+            let bool_variant = EnumVariant::new_with_layout(
+                "A".into(),
+                vec![u32_ty, boolean],
+                vec![4, 8],
+                vec![4, 1],
+            );
+            let int_variant = EnumVariant::new_with_layout(
+                "B".into(),
+                vec![i32_ty, i32_ty],
+                vec![4, 8],
+                vec![4, 4],
+            );
+            let variants = if bool_first {
+                vec![bool_variant, int_variant]
+            } else {
+                vec![int_variant, bool_variant]
+            };
+            let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+                &mut ctx,
+                "EI".into(),
+                tag,
+                vec![0, 1],
+                variants,
+                EnumEncoding {
+                    tag_offset: 0,
+                    total_size: 12,
+                    abi_align: 4,
+                    layout_kind: EnumLayoutKind::Direct,
+                    carrier_kind: EnumCarrierKind::Integer,
+                    carrier_width: 32,
+                    variant_inhabited: vec![1, 1],
+                    ..EnumEncoding::default()
+                },
+            )
+            .into();
+
+            let map = build_enum_slot_map(&mut ctx, enum_ty)
+                .expect("scalar bool overlapping a wider integer must use the byte fallback");
+            assert_eq!(
+                llvm_type_size_align(&ctx, map.llvm_struct_ty),
+                Some((12, 4))
+            );
+            assert!(
+                !llvm_type_contains_i1(&ctx, map.llvm_struct_ty),
+                "bool_first={bool_first}: enum storage must never contain physical i1"
+            );
+            let (bool_flat, wide_flat) = if bool_first { (1, 3) } else { (3, 1) };
+            assert_eq!(
+                map.field_slots[bool_flat], None,
+                "bool_first={bool_first}: overlapping scalar bool stays slotless"
+            );
+            assert!(
+                map.field_slots[wide_flat].is_some(),
+                "bool_first={bool_first}: wider integer keeps its typed SSA slot"
+            );
+        }
+    }
+
+    // #1889: `repr(Rust)` enums can also place a scalar `bool` over bytes
+    // another variant uses for a tuple/nested-enum payload, such as
+    // `enum E { V0((u8, i64), E0), V1(i32, bool), V2 }`.
+    #[test]
+    fn enum_slot_map_allows_scalar_bool_overlapping_repr_rust_tuple_payload() {
+        let mut ctx = make_ctx();
+        let tag = mir_uint(&mut ctx, 8);
+        let u8_ty = mir_uint(&mut ctx, 8);
+        let i32_ty: TypeHandle = IntegerType::get(&ctx, 32, Signedness::Signed).into();
+        let i64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Signed).into();
+        let boolean: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
+        // Rust lays out `(u8, i64)` with `i64` at byte 0 and `u8` at byte 8 (total 16, align 8).
+        let tuple_ty: TypeHandle = MirTupleType::get_with_layout(
+            &mut ctx,
+            vec![u8_ty, i64_ty],
+            vec![1, 0],
+            vec![8, 0],
+            16,
+            8,
+        )
+        .into();
+        let e0_ty: TypeHandle = MirEnumType::get_with_layout(
+            &mut ctx,
+            "E0".into(),
+            u8_ty,
+            vec![0, 1],
+            vec![EnumVariant::unit("X".into()), EnumVariant::unit("Y".into())],
+            0,
+            1,
+            1,
+        )
+        .into();
+        let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "ReprRustBoolOverlap".into(),
+            tag,
+            vec![0, 1, 2],
+            vec![
+                EnumVariant::new_with_layout(
+                    "V0".into(),
+                    vec![tuple_ty, e0_ty],
+                    vec![8, 1],
+                    vec![16, 1],
+                ),
+                EnumVariant::new_with_layout(
+                    "V1".into(),
+                    vec![i32_ty, boolean],
+                    vec![4, 8],
+                    vec![4, 1],
+                ),
+                EnumVariant::unit("V2".into()),
+            ],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 24,
+                abi_align: 8,
+                layout_kind: EnumLayoutKind::Direct,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 8,
+                variant_inhabited: vec![1, 1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let map = build_enum_slot_map(&mut ctx, enum_ty)
+            .expect("scalar bool overlapping a byte-faithful tuple payload must succeed");
+        assert_eq!(
+            llvm_type_size_align(&ctx, map.llvm_struct_ty),
+            Some((24, 8))
+        );
+        assert!(!llvm_type_contains_i1(&ctx, map.llvm_struct_ty));
+        assert_eq!(map.field_slots[3], None, "bool field stays slotless");
+    }
+
+    // #1889 safety boundary: a scalar `bool` overlapping pointer bytes must
+    // still fail closed rather than erasing LLVM pointer provenance.
+    #[test]
+    fn enum_slot_map_rejects_scalar_bool_overlapping_pointer_storage() {
+        for bool_first in [true, false] {
+            let mut ctx = make_ctx();
+            let tag = mir_uint(&mut ctx, 32);
+            let pointee = mir_uint(&mut ctx, 32);
+            let pointer: TypeHandle = MirPtrType::get_generic(&mut ctx, pointee, false).into();
+            let boolean: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
+            let bool_variant =
+                EnumVariant::new_with_layout("A".into(), vec![boolean], vec![8], vec![1]);
+            let ptr_variant =
+                EnumVariant::new_with_layout("B".into(), vec![pointer], vec![8], vec![8]);
+            let variants = if bool_first {
+                vec![bool_variant, ptr_variant]
+            } else {
+                vec![ptr_variant, bool_variant]
+            };
+            let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+                &mut ctx,
+                "BoolOrPtr".into(),
+                tag,
+                vec![0, 1],
+                variants,
+                EnumEncoding {
+                    tag_offset: 0,
+                    total_size: 16,
+                    abi_align: 8,
+                    layout_kind: EnumLayoutKind::Direct,
+                    carrier_kind: EnumCarrierKind::Integer,
+                    carrier_width: 32,
+                    variant_inhabited: vec![1, 1],
+                    ..EnumEncoding::default()
+                },
+            )
+            .into();
+
+            let error = build_enum_slot_map(&mut ctx, enum_ty)
+                .err()
+                .expect("bool overlapping a pointer slot must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("refusing to erase LLVM pointer provenance"),
+                "bool_first={bool_first}: {error}"
+            );
+        }
     }
 }

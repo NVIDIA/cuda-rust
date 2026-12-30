@@ -5917,6 +5917,64 @@ fn scaffold_gitignore_covers_every_clean_artifact_suffix() {
 }
 
 #[test]
+fn scaffold_rejects_invalid_project_names_without_touching_files() {
+    let root = unique_temp_dir("cargo_oxide_scaffold_invalid_names");
+    fs::create_dir_all(&root).unwrap();
+    let manifest = root.join("Cargo.toml");
+    fs::write(&manifest, "sentinel").unwrap();
+
+    for name in [
+        "", "1abc", "my.proj", "sub/demo", "a\"b", "ghost/..", "..", ".", "a\\b", "-abc", "a b",
+    ] {
+        assert!(
+            validate_project_name(name).is_err(),
+            "expected {name:?} to be rejected"
+        );
+        let error = scaffold_project_in(&root, name, false).unwrap_err();
+        assert!(error.contains("invalid project name"), "{name:?}: {error}");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), "sentinel");
+        assert!(!root.join("ghost").exists());
+        assert!(!root.join("sub").exists());
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn scaffold_project_in_creates_valid_project_and_preserves_existing_directory() {
+    let root = unique_temp_dir("cargo_oxide_scaffold_valid_name");
+    fs::create_dir_all(&root).unwrap();
+
+    scaffold_project_in(&root, "demo_kernel", false).unwrap();
+    let project = root.join("demo_kernel");
+    assert!(project.join("Cargo.toml").is_file());
+    assert!(project.join("src/main.rs").is_file());
+    assert!(project.join(".cargo/config.toml").is_file());
+
+    let existing = root.join("existing");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("Cargo.toml"), "keep").unwrap();
+    let error = scaffold_project_in(&root, "existing", true).unwrap_err();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(
+        fs::read_to_string(existing.join("Cargo.toml")).unwrap(),
+        "keep"
+    );
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn scaffold_valid_names_allow_unicode_hyphens_and_underscores() {
+    for name in ["demo_kernel", "my-project", "_private", "crate2", "café"] {
+        assert!(
+            validate_project_name(name).is_ok(),
+            "expected {name:?} to be accepted"
+        );
+    }
+}
+
+#[test]
 fn scaffold_names_the_canonical_repository() {
     // Both templates must name the repository the crates live in now; the
     // pre-move URL resolves only through GitHub's redirect.

@@ -227,10 +227,28 @@ pub fn is_zst_type(ctx: &pliron::context::Context, ty: TypeHandle) -> bool {
     false
 }
 
+/// Checks if a `dialect-mir` type is an enum that occupies no bytes.
+///
+/// A single variant with no fields (`enum E { V }`) is zero-sized. The size
+/// comes from rustc's layout, and a failed layout query is an error rather
+/// than a zero, so `total_size() == 0` is exact. A `#[repr(u8)]` or
+/// `#[repr(C)]` single-variant enum has a tag and is not zero-sized.
+///
+/// [`is_zst_type`] leaves enums out because its callers include constant
+/// synthesis, which has no enum case yet. Use this where a zero-sized value
+/// only needs a placeholder, such as a return from a slot-less local.
+pub fn is_zero_sized_enum(ctx: &pliron::context::Context, ty: TypeHandle) -> bool {
+    ty.deref(ctx)
+        .downcast_ref::<dialect_mir::types::MirEnumType>()
+        .is_some_and(|enum_ty| enum_ty.total_size() == 0)
+}
+
 /// Checks if a Rust type is zero-sized (before translation).
 ///
 /// This checks the Rust type directly before translation. It handles:
 /// - ADTs with no fields (like `PhantomData<T>`, unit structs)
+/// - Field-less single-variant enums whose rustc layout is zero bytes
+///   (`enum E { V }`, but not `#[repr(u8)] enum E { V }`)
 /// - Empty tuples
 /// - Closures with no captures
 ///
@@ -258,7 +276,19 @@ pub fn is_rust_type_zst(rust_ty: &rustc_public::ty::Ty) -> bool {
             // For structs (single variant), check if it has no fields
             if variants.len() == 1 {
                 let variant = &variants[0];
-                variant.fields().is_empty()
+                if !variant.fields().is_empty() {
+                    return false;
+                }
+                if matches!(adt_def.kind(), rustc_public::ty::AdtKind::Enum) {
+                    // A field-less single-variant enum is zero-sized unless a
+                    // `#[repr(u8)]`, `#[repr(C)]` or similar attribute gives
+                    // it a tag: `#[repr(u8)] enum E { V = 7 }` is one byte
+                    // and needs a slot. Use rustc's target layout.
+                    return rust_ty
+                        .layout()
+                        .is_ok_and(|layout| layout.shape().size.bytes() == 0);
+                }
+                true
             } else {
                 // Enums with multiple variants are not ZSTs (they have discriminants)
                 false

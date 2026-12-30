@@ -105,20 +105,20 @@ impl Drop for Allocation {
         // All safe users hold an independent access lease until completion.
         // Driver teardown is retired on a worker, never on the dropping thread.
         crate::completion::defer(move || {
-            if let Err(error) = context.bind_to_thread() {
-                context.record_err(Err::<(), _>(error));
-                std::mem::forget((context, allocation_stream));
-                return;
-            }
-            let result = if let Some(stream) = &allocation_stream {
-                // SAFETY: the allocation is no longer accessed and the retained
-                // stream is the one on which its allocation became valid.
-                unsafe { crate::memory::free_async(ptr, stream.cu_stream()) }
-            } else {
-                // SAFETY: ownership of this synchronous allocation is unique.
-                unsafe { crate::memory::free_sync(ptr) }
+            let teardown_result = {
+                let _guard = crate::runtime::teardown_lock();
+                context.bind_to_thread().and_then(|()| {
+                    if let Some(stream) = &allocation_stream {
+                        // SAFETY: the allocation is no longer accessed and the retained
+                        // stream is the one on which its allocation became valid.
+                        unsafe { crate::memory::free_async(ptr, stream.cu_stream()) }
+                    } else {
+                        // SAFETY: ownership of this synchronous allocation is unique.
+                        unsafe { crate::memory::free_sync(ptr) }
+                    }
+                })
             };
-            if let Err(error) = result {
+            if let Err(error) = teardown_result {
                 context.record_err(Err::<(), _>(error));
                 std::mem::forget((context, allocation_stream));
             }

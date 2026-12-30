@@ -10,6 +10,7 @@ use crate::{
     TranslationConfig, TranslationError, TranslationRegistry,
     translate_module as translate_pliron_module,
 };
+use dialect_cute::smem_mma_ops::{CuteNvfp4MmaAtomOp, CuteTiledGemmOp};
 use pliron::{
     builtin::ops::ModuleOp, context::Context, linked_list::ContainsLinkedList, op::Op,
     operation::Operation,
@@ -211,8 +212,8 @@ pub(crate) fn is_sm12x(gpu_arch: &str) -> bool {
     matches!(gpu_arch, "sm_120a" | "sm_121a")
 }
 
-/// Raw NVVM intrinsics bypass CuTe atom selection, so both profiles must check
-/// their architecture requirements before translating any operation.
+/// Check target requirements for both semantic CuTe operations and raw NVVM
+/// intrinsics before translating any operation.
 pub(crate) fn verify_nvvm_architecture(
     ctx: &Context,
     module: &ModuleOp,
@@ -232,6 +233,16 @@ pub(crate) fn verify_nvvm_architecture(
             return Err(ProfileError::SourceValidation(
                 "SM107 MXF8F6F4 block-scaled MMA requires sm_107a".into(),
             ));
+        }
+        // Both CuTe mappings emit SM120.block_scaled directly, without an
+        // intervening NVVM register MMA for the check below to inspect.
+        if !is_sm12x(gpu_arch)
+            && (id == CuteTiledGemmOp::get_opid_static()
+                || id == CuteNvfp4MmaAtomOp::get_opid_static())
+        {
+            return Err(ProfileError::SourceValidation(format!(
+                "{id} requires sm_120a or sm_121a, got {gpu_arch}"
+            )));
         }
         if !is_sm12x(gpu_arch)
             && id == dialect_nvvm::ops::RegisterMmaOp::get_opid_static()
@@ -397,7 +408,7 @@ mod tests {
     //! Profile manifest, architecture rejection, and immutable-source verification checks.
 
     use super::*;
-    use pliron::identifier::Identifier;
+    use pliron::{builtin::op_interfaces::SingleBlockRegionInterface, identifier::Identifier};
 
     /// Alpha-renaming must not erase changed operands, block references, or string contents.
     #[test]
@@ -454,6 +465,111 @@ mod tests {
             CutlassFullCuteMlir22::new("sm_90a"),
             Err(ProfileError::UnsupportedArchitecture(arch)) if arch == "sm_90a"
         ));
+    }
+
+    /// Both tiled scale formats lower to SM120 block-scaled warp MMA.
+    #[test]
+    fn tiled_gemm_requires_sm12x() {
+        let mut ctx = Context::new();
+        dialect_mir::register(&mut ctx);
+        dialect_cute::register(&mut ctx);
+        let module = ModuleOp::new(&mut ctx, "tiled".try_into().unwrap());
+        // Isolate the architecture walk from the separate shared-MMA provenance
+        // verifier. Only the operation identity is needed for target selection.
+        let gemm = Operation::new(
+            &mut ctx,
+            CuteTiledGemmOp::get_concrete_op_info(),
+            vec![],
+            vec![],
+            vec![],
+            0,
+        );
+        module.append_operation(&mut ctx, gemm, 0);
+        for arch in ["sm_120a", "sm_121a"] {
+            verify_nvvm_architecture(&ctx, &module, arch).unwrap();
+        }
+        for arch in ["sm_100a", "sm_103a", "sm_107a"] {
+            let err = verify_nvvm_architecture(&ctx, &module, arch).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::SourceValidation(ref reason)
+                if reason.contains("cute.tiled_gemm") && reason.contains(arch)),
+                "{err}"
+            );
+        }
+    }
+
+    /// A standalone atom nested in a MIR function must obey the same target
+    /// restriction even though it does not use a shared-memory tiled plan.
+    #[test]
+    fn nvfp4_mma_atom_requires_sm12x() {
+        use dialect_mir::{
+            ops::{MirFuncOp, MirReturnOp},
+            types::MirArrayType,
+        };
+        use pliron::{
+            basic_block::BasicBlock,
+            builtin::{
+                attributes::TypeAttr,
+                op_interfaces::SymbolOpInterface,
+                types::{FP32Type, FunctionType, IntegerType, Signedness},
+            },
+        };
+
+        let ctx = &mut Context::new();
+        dialect_mir::register(ctx);
+        dialect_cute::register(ctx);
+        let module = ModuleOp::new(ctx, "nvfp4".try_into().unwrap());
+        let u32_ty = IntegerType::get(ctx, 32, Signedness::Unsigned).into();
+        let f32_ty = FP32Type::get(ctx).into();
+        let c = MirArrayType::get(ctx, f32_ty, 4).into();
+        let a = MirArrayType::get(ctx, u32_ty, 4).into();
+        let b = MirArrayType::get(ctx, u32_ty, 2).into();
+        let types = vec![c, a, b, u32_ty, u32_ty];
+        let signature = FunctionType::get(ctx, types.clone(), vec![c]);
+        let func = Operation::new(
+            ctx,
+            MirFuncOp::get_concrete_op_info(),
+            vec![],
+            vec![],
+            vec![],
+            1,
+        );
+        MirFuncOp::new(ctx, func, TypeAttr::new(signature.into()))
+            .set_symbol_name(ctx, "atom".try_into().unwrap());
+        module.append_operation(ctx, func, 0);
+        let block = BasicBlock::new(ctx, None, types);
+        block.insert_at_back(func.deref(ctx).get_region(0), ctx);
+        let args = block.deref(ctx).arguments().collect::<Vec<_>>();
+        let atom = CuteNvfp4MmaAtomOp::new(ctx, args[0], args[1], args[2], args[3], args[4]);
+        atom.get_operation().insert_at_back(block, ctx);
+        Operation::new(
+            ctx,
+            MirReturnOp::get_concrete_op_info(),
+            vec![],
+            vec![atom.accumulator(ctx)],
+            vec![],
+            0,
+        )
+        .insert_at_back(block, ctx);
+
+        for arch in ["sm_120a", "sm_121a"] {
+            let profile = CutlassFullCuteMlir22::new(arch).unwrap();
+            let target = profile.translate_module(ctx, &module).unwrap();
+            let text = crate::render_module(&target).unwrap();
+            assert!(
+                text.contains("cute_nvgpu.arch.mma.SM120.block_scaled"),
+                "{text}"
+            );
+        }
+        for arch in ["sm_100a", "sm_103a", "sm_107a"] {
+            let profile = CutlassFullCuteMlir22::new(arch).unwrap();
+            let err = profile.verify_source_module(ctx, &module).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::SourceValidation(ref reason)
+                if reason.contains("cute.nvfp4_mma_atom") && reason.contains(arch)),
+                "{err}"
+            );
+        }
     }
 
     /// Check whole-module verification accepts immutable access without rewriting source IR.

@@ -133,7 +133,7 @@ jobs:
           # Same image digest as Docker Hub's nvidia/cuda:13.5.1-devel-ubuntu24.04;
           # nvcr.io has no anonymous pull limit.
           - name: tile-ir-cuda13-5
-            image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
+            image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 # renovate: track
             newest: true
     steps:
       - uses: actions/checkout@v7
@@ -285,7 +285,7 @@ jobs:
       needs.changes.outputs.any_changed != 'true'
     runs-on: linux-amd64-cpu16
     container:
-      image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
+      image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 # renovate: track
       env:
         DEBIAN_FRONTEND: noninteractive
     env:
@@ -372,8 +372,8 @@ jobs:
           - image: nvidia/cuda:13.3.0-devel-ubuntu24.04
             suffix: ""
             require_tilelib: ""
-          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04
-            suffix: " (CUDA 13.5.1)"
+          - image: nvcr.io/nvidia/cuda:13.5.1-devel-ubuntu24.04 # renovate: track
+            suffix: " (latest CUDA)"
             require_tilelib: "1"
     container:
       image: ${{ matrix.cuda.image }}

@@ -3245,10 +3245,12 @@ fn test_float_to_int_unchecked_lowers_to_plain_fptosi_fptoui() -> Result<(), any
     Ok(())
 }
 
-/// Destinations wider than 64 bits fail with a clear error, as the
-/// saturating `as` cast does, rather than reaching the backend.
+/// A 128-bit destination lowers through the same inline expansion as the
+/// saturating `as` cast (a valid refinement: out-of-range input is UB for
+/// the unchecked intrinsic), with no conversion instruction or call left that
+/// would need a compiler-builtins `__fix*ti` routine on the device.
 #[test]
-fn test_float_to_int_unchecked_rejects_wide_destination() {
+fn test_float_to_int_unchecked_expands_wide_destination() {
     use pliron::builtin::types::{FP32Type, IntegerType, Signedness};
     use pliron::r#type::TypeHandle;
 
@@ -3260,10 +3262,19 @@ fn test_float_to_int_unchecked_rejects_wide_destination() {
     append_float_to_int_unchecked_call(&mut ctx, entry, value, i128_ty);
     append_return(&mut ctx, entry);
 
-    let error = mir_lower::lower_mir_to_llvm(&mut ctx, module_ptr)
-        .expect_err("a 128-bit float_to_int_unchecked destination must not lower")
-        .to_string();
-    assert!(error.contains("wider than 64 bits"), "{error}");
+    mir_lower::lower_mir_to_llvm(&mut ctx, module_ptr)
+        .expect("a 128-bit float_to_int_unchecked destination must lower");
+    for op in lowered_kernel_body(&ctx, module_ptr) {
+        assert!(
+            Operation::get_op::<llvm::FPToSIOp>(op, &ctx).is_none()
+                && Operation::get_op::<llvm::FPToUIOp>(op, &ctx).is_none(),
+            "128-bit float_to_int_unchecked must not emit fpto[su]i on i128"
+        );
+        assert!(
+            Operation::get_op::<llvm::CallOp>(op, &ctx).is_none(),
+            "128-bit float_to_int_unchecked must not lower to a call"
+        );
+    }
 }
 
 /// Rust float `%` is C `fmod`, exact for every finite pair. NVPTX expands

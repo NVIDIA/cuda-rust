@@ -10,7 +10,7 @@
 //!   2. cuda-oxide SIMT kernel thresholds and scales the softmax result.
 //!   3. Both kernels run on the same CUDA stream and share device tensors.
 
-use cuda_async::device_context::load_module_from_ptx;
+use cuda_async::device_context::{get_default_device, load_module_from_ptx, with_device};
 use cuda_async::device_operation::DeviceOp;
 use cuda_async::launch::{AsyncKernelLaunchBuilder, OwnedAsyncKernelLaunch};
 use cuda_core::LaunchConfig;
@@ -84,6 +84,12 @@ async fn run() -> Result<(), Error> {
     const BN: usize = COLS;
     const N: usize = ROWS * COLS;
 
+    let device_id = get_default_device();
+    if !with_device(device_id, |device| device.supports_memory_pools())?? {
+        println!("skipping: device does not support CUDA memory pools");
+        return Ok(());
+    }
+
     let threshold = 0.08f32;
     let scale = 4.0f32;
 
@@ -93,7 +99,7 @@ async fn run() -> Result<(), Error> {
             CUDA_OXIDE_SIMT_PTX_PATH, e
         )
     });
-    let module = load_module_from_ptx(&simt_ptx, 0)?;
+    let module = load_module_from_ptx(&simt_ptx, device_id)?;
     let threshold_scale = Arc::new(module.load_function("threshold_scale_f32")?);
 
     let input_host: Arc<Vec<f32>> = Arc::new(

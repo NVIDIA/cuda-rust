@@ -5,10 +5,10 @@
 #![cfg(feature = "async")]
 
 use cuda_async::{
-    device_operation::DeviceOperation, launch::AsyncKernelLaunchBuilder,
+    device_box::DeviceBox, device_operation::DeviceOperation, launch::AsyncKernelLaunchBuilder,
     scheduling_policies::SingleStream,
 };
-use cuda_core::{Context, DeviceBuffer, LaunchConfig};
+use cuda_core::{Context, DeviceBuffer, LaunchConfig, Stream, memory};
 use std::{
     future::Future,
     pin::Pin,
@@ -155,14 +155,10 @@ fn shared_atomic_arguments_exclude_ordinary_reads_after_drop() {
     pending_launch_keeps_access(false, true);
 }
 
-#[test]
-#[ignore = "requires a live CUDA GPU"]
-fn device_box_preserves_concurrent_read_permissions() {
-    let _guard = HOST_CALLBACK_GATE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let context = Context::new(0).unwrap();
-    let stream = context.new_stream().unwrap();
+/// Checks that two streams can share a read lease on the same device slice.
+/// The caller holds the gate lock so another test cannot park a callback here.
+fn assert_concurrent_device_box_reads(stream: &Arc<Stream>, buffer: &DeviceBox<[u32]>) {
+    let context = stream.context();
     let other = context.new_stream().unwrap();
     let function = Arc::new(
         context
@@ -171,27 +167,18 @@ fn device_box_preserves_concurrent_read_permissions() {
             .load_function("use_slice")
             .unwrap(),
     );
-    let buffer = cuda_async::device_box::DeviceBox::from_buffer(
-        DeviceBuffer::from_host(&stream, &[1u32; 32]).unwrap(),
-    );
-    let raw_ptr = unsafe { cuda_core::memory::malloc_async(stream.cu_stream(), 32 * 4).unwrap() };
-    stream.synchronize().unwrap();
-    let raw_box = unsafe {
-        cuda_async::device_box::DeviceBox::<[u32]>::from_raw_parts(raw_ptr, 32, stream.clone())
-    };
-    assert!(!raw_box.shared_access_writes());
+    assert!(!buffer.shared_access_writes());
     let make_launch = || {
         let mut builder = AsyncKernelLaunchBuilder::new(function.clone());
-        cuda_host::push_async_read_only_device_slice(&mut builder, &buffer);
-        cuda_host::push_async_read_only_device_slice(&mut builder, &raw_box);
-        // SAFETY: the PTX's pointer/length signature matches the first descriptor;
-        // the no-op kernel never dereferences the modeled shared slices.
+        cuda_host::push_async_read_only_device_slice(&mut builder, buffer);
+        // SAFETY: the PTX's pointer/length signature matches the slice descriptor.
+        // The no-op kernel never dereferences the slice.
         unsafe { builder.finalize_unchecked(LaunchConfig::for_num_elems(32)) }
     };
     let mut first = make_launch()
         .schedule(&SingleStream::from_stream(stream.clone()))
         .unwrap();
-    let gate = Gate::arm(&stream);
+    let gate = Gate::arm(stream);
     assert!(
         Pin::new(&mut first)
             .poll(&mut TaskContext::from_waker(Waker::noop()))
@@ -202,4 +189,47 @@ fn device_box_preserves_concurrent_read_permissions() {
     make_launch().sync_on(&other).unwrap();
     drop(gate);
     cuda_async::futures::executor::block_on(first).unwrap();
+}
+
+/// Exercises read sharing for a box made from a synchronously allocated buffer.
+/// This path also runs on devices without CUDA memory pools.
+#[test]
+#[ignore = "requires a live CUDA GPU"]
+fn device_box_preserves_concurrent_read_permissions() {
+    let _guard = HOST_CALLBACK_GATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let context = Context::new(0).unwrap();
+    let stream = context.new_stream().unwrap();
+    let buffer = DeviceBox::from_buffer(DeviceBuffer::from_host(&stream, &[1u32; 32]).unwrap());
+    assert_concurrent_device_box_reads(&stream, &buffer);
+}
+
+/// Exercises read sharing after transferring ownership of a stream-ordered allocation.
+/// Only this test depends on CUDA memory-pool support.
+#[test]
+#[ignore = "requires a live CUDA GPU"]
+fn raw_device_box_preserves_concurrent_read_permissions() {
+    let _guard = HOST_CALLBACK_GATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let context = Context::new(0).unwrap();
+    if !context.supports_memory_pools().unwrap() {
+        println!("skipping: device does not support CUDA memory pools");
+        return;
+    }
+
+    let stream = context.new_stream().unwrap();
+    let len = 32;
+    let bytes = len * size_of::<u32>();
+    let buffer = unsafe {
+        let ptr = memory::malloc_async(stream.cu_stream(), bytes).unwrap();
+        // SAFETY: the allocation is stream-ordered and the box becomes its only
+        // owner. Initialize all u32 elements before handing the box to the test.
+        let buffer = DeviceBox::<[u32]>::from_raw_parts(ptr, len, stream.clone());
+        memory::memset_d8_async(ptr, 0, bytes, stream.cu_stream()).unwrap();
+        buffer
+    };
+    stream.synchronize().unwrap();
+    assert_concurrent_device_box_reads(&stream, &buffer);
 }

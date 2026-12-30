@@ -44,7 +44,7 @@ mod kernels {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use cuda_async::device_box::DeviceBox;
-    use cuda_async::device_context::init_device_contexts;
+    use cuda_async::device_context::{init_device_contexts, with_cuda_context};
     use cuda_async::device_operation::DeviceOperation;
     use cuda_core::LaunchConfig;
     use cuda_core::memory::{malloc_async, memcpy_dtoh_async, memcpy_htod_async};
@@ -54,6 +54,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1. Initialize the async device context (round-robin pool of 4 streams).
     init_device_contexts(0, 1)?;
+    if !with_cuda_context(0, |ctx| ctx.supports_memory_pools())?? {
+        println!("skipping: device does not support CUDA memory pools");
+        return Ok(());
+    }
 
     // 2. Load the embedded CUDA module from the async device context.
     let module = kernels::load_async(0)?;
@@ -68,7 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Allocate device memory and copy host data.
     //    We use cuda_core memory APIs with the context's default stream.
-    let (a_dev, b_dev, mut c_dev) = cuda_async::device_context::with_cuda_context(0, |ctx| {
+    let (a_dev, b_dev, mut c_dev) = with_cuda_context(0, |ctx| {
         let stream = ctx.default_stream();
         let num_bytes = N * mem::size_of::<f32>();
 
@@ -105,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 5. Copy results back.
     let mut c_host = vec![0.0f32; N];
-    cuda_async::device_context::with_cuda_context(0, |ctx| {
+    with_cuda_context(0, |ctx| {
         let stream = ctx.default_stream();
         unsafe {
             memcpy_dtoh_async(

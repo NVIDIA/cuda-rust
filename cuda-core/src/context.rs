@@ -241,6 +241,18 @@ impl Context {
                 .map_err(|_| DriverError(cuda_bindings::cudaError_enum_CUDA_ERROR_INVALID_VALUE))
         }
     }
+
+    /// Reports whether this device supports CUDA memory pools and stream-ordered allocation.
+    ///
+    /// Queries `CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED` on this context's device.
+    /// An unsuccessful query returns the driver error.
+    pub fn supports_memory_pools(&self) -> Result<bool, DriverError> {
+        self.device_attribute(
+            cuda_bindings::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED,
+        )
+        .map(|supported| supported != 0)
+    }
+
     /// Returns the device's meaningful stream priority range.
     ///
     /// Wraps `cuCtxGetStreamPriorityRange`. See [`StreamPriorityRange`] for

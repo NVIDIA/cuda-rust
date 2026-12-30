@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Set `CUTILE_JIT_BACKEND=driver` to launch standalone kernels without installing
+  `tileiras`. The default `tileiras` backend retains persistent CUBIN caching,
+  tile library linking, and memcheck instrumentation.
+
 - Add `TileKernel::add_tile_libraries`: a launch links tile libraries without
   rebuilding its `CompileOptions` (`kernel(args).add_tile_libraries([spec])`).
 - Add strided long-prefill attention entries with independent K/V head strides,

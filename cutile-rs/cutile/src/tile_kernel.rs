@@ -30,14 +30,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod backend;
+use backend::{backend_fingerprint, JitTarget};
+
 /// Capability guard shared by generated launchers, including compile-only warmup.
 #[doc(hidden)]
 pub fn validate_programmatic_dependent_launch(device_id: usize) -> Result<(), DeviceError> {
-    let capabilities = ToolkitCapabilities::for_device(device_id)
-        .map_err(|e| DeviceError::Launch(e.to_string()))?;
+    let capabilities =
+        JitTarget::for_device(device_id).map_err(|e| DeviceError::Launch(e.to_string()))?;
     let location = cutile_ir::ir::Location::Unknown;
     cutile_ir::requirements::Feature::ProgrammaticDependentLaunch
-        .check(&capabilities.target, &location)
+        .check(capabilities.target(), &location)
         .map_err(|e| DeviceError::Launch(e.to_string()))
 }
 
@@ -334,6 +337,7 @@ impl<F: Fn() -> Module> Specialization<F> {
     /// This runs the compiler frontend and canonical bytecode serializer, but
     /// it does not query a JIT store, compile a cubin, or load a CUDA module.
     pub fn l2_cache_key(&self) -> std::result::Result<String, cutile_compiler::error::JITError> {
+        backend::require_disk_backend()?;
         let stride_refs: Vec<(&str, &[i32])> = self
             .key
             .stride_args
@@ -419,7 +423,7 @@ pub fn _specialization_from_context<F: Fn() -> Module>(
         .device_id(device_id)
         .gpu_name(gpu_name)
         .compiler_version(get_compiler_version())
-        .tileiras_fingerprint(tileiras_fingerprint())
+        .tileiras_fingerprint(backend_fingerprint())
         .tile_libraries_digest(tile_libraries.digest());
     if let Some(grid) = const_grid {
         key_builder = key_builder.grid(grid);
@@ -786,17 +790,30 @@ fn write_ir(
 }
 
 // Plain host-owned artifacts. No CUDA module is loaded until load_kernel_binary.
-struct KernelBinary {
-    cubin: Vec<u8>,
+enum KernelImage {
+    Driver,
+    Assembled {
+        cubin: Vec<u8>,
+        capabilities: Arc<ToolkitCapabilities>,
+        source: Stage2Source,
+    },
+}
+
+// Both backends consume the same specialized bytecode. Keep the host-side
+// safety checks with it: a kernel can rely on checks removed by the frontend.
+struct FrontendArtifact {
     bytecode: Vec<u8>,
-    tileiras_opts: TileirasOptions,
-    capabilities: Arc<ToolkitCapabilities>,
-    stage2_source: Stage2Source,
     validator: Arc<Validator>,
+    check_stats: (u32, u32, u32),
+}
+
+struct KernelBinary {
+    image: KernelImage,
+    frontend: FrontendArtifact,
+    tileiras_opts: TileirasOptions,
     links_tile_libraries: bool,
     stage1_ms: f64,
     stage2_ms: f64,
-    check_stats: (u32, u32, u32),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -812,7 +829,7 @@ fn compile_kernel_binary(
     gpu_name: &str,
     compile_options: &CompileOptions,
     tile_libraries: &TileLibrarySnapshot,
-    capabilities: Arc<ToolkitCapabilities>,
+    capabilities: JitTarget,
     key_str: &str,
     control: Option<&CompileControl>,
 ) -> Result<KernelBinary, Error> {
@@ -844,7 +861,7 @@ fn compile_kernel_binary(
             gpu_name.to_string(),
             compile_options,
         )?;
-        let compiler = compiler.with_target_capabilities(capabilities.target.clone())?;
+        let compiler = compiler.with_target_capabilities(capabilities.target().clone())?;
         let tile_module = compiler.compile()?;
         // AFTER compile, not before: the launch-check accumulator fills
         // DURING compilation, and this snapshot is the one the generated
@@ -893,8 +910,10 @@ fn compile_kernel_binary(
             }
         }
     }
-    let (bytecode, _) =
-        serialize_tile_ir_bytecode_for_version(&tile_module, capabilities.target.bytecode_version)?;
+    let (bytecode, _) = serialize_tile_ir_bytecode_for_version(
+        &tile_module,
+        capabilities.target().bytecode_version,
+    )?;
     if let Some(control) = control {
         control.check().map_err(anyhow::Error::from)?;
     }
@@ -903,24 +922,53 @@ fn compile_kernel_binary(
     let links_tile_libraries = !tilelibs.is_empty();
     let tileiras_opts =
         TileirasOptions::from_compile_options(compile_options).with_tilelibs(tilelibs);
-    let (cubin, stage2_source) = if let Some(control) = control {
-        compile_bytecode_cached_with_control(&bytecode, &tileiras_opts, &capabilities, control)?
-    } else {
-        compile_bytecode_cached_with_toolkit(&bytecode, &tileiras_opts, &capabilities)?
+    let image = match capabilities {
+        JitTarget::Driver(_) => {
+            if links_tile_libraries {
+                return Err(anyhow::anyhow!(
+                    "tile library linking requires CUTILE_JIT_BACKEND=tileiras"
+                )
+                .into());
+            }
+            if tileiras_opts.sanitize_memcheck {
+                return Err(anyhow::anyhow!(
+                    "memcheck instrumentation requires CUTILE_JIT_BACKEND=tileiras"
+                )
+                .into());
+            }
+            KernelImage::Driver
+        }
+        JitTarget::Assembler(capabilities) => {
+            let (cubin, source) = if let Some(control) = control {
+                compile_bytecode_cached_with_control(
+                    &bytecode,
+                    &tileiras_opts,
+                    &capabilities,
+                    control,
+                )?
+            } else {
+                compile_bytecode_cached_with_toolkit(&bytecode, &tileiras_opts, &capabilities)?
+            };
+            KernelImage::Assembled {
+                cubin,
+                capabilities,
+                source,
+            }
+        }
     };
     let stage2_ms = stage2_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(KernelBinary {
-        cubin,
-        bytecode,
+        image,
+        frontend: FrontendArtifact {
+            bytecode,
+            validator,
+            check_stats,
+        },
         tileiras_opts,
-        capabilities,
-        stage2_source,
-        validator,
         links_tile_libraries,
         stage1_ms,
         stage2_ms,
-        check_stats,
     })
 }
 
@@ -936,72 +984,107 @@ fn load_kernel_binary(
     control: Option<&CompileControl>,
 ) -> Result<(CompiledKernel, bool), Error> {
     let KernelBinary {
-        cubin,
-        bytecode,
+        image,
+        frontend:
+            FrontendArtifact {
+                bytecode,
+                validator,
+                check_stats,
+            },
         tileiras_opts,
-        capabilities,
-        stage2_source,
-        validator,
         links_tile_libraries,
         stage1_ms,
         stage2_ms,
-        check_stats,
     } = binary;
     let mut stage2_ms = *stage2_ms;
-    let mut from_disk = matches!(stage2_source, Stage2Source::DiskCache { .. });
+    let mut from_disk = matches!(
+        image,
+        KernelImage::Assembled {
+            source: Stage2Source::DiskCache { .. },
+            ..
+        }
+    );
     // A retry recompile (below) runs inside the stage-3 window but is really
     // stage-2 work; track it so the timing line attributes it to stage2 (which
     // then reports source=tileiras) instead of inflating stage3.
     let mut recompile_ms = 0.0;
     let stage3_start = std::time::Instant::now();
-    // SAFETY: `cubin` is a complete image. It either came straight out of
-    // tileiras in this process, or from the disk cache, whose read path
-    // verifies the entry's SHA-256 payload checksum before handing the bytes
-    // back (a torn or corrupt entry is a miss, never a load).
-    let module = match unsafe { load_module_from_bytes(cubin, device_id) } {
-        Ok(module) => module,
-        // A disk-served cubin the driver rejects (partial write the checksum
-        // missed, driver/toolkit skew, …) must not fail the launch: evict that
-        // exact entry and recompile with tileiras, bypassing the cache read so a
-        // still-present bad entry cannot be re-served. Only a second failure is
-        // a real error. The shared CPU artifact itself remains immutable.
-        Err(e) => match stage2_source {
-            Stage2Source::DiskCache { store, key } => {
-                jit_log!(
+    let module = match image {
+        KernelImage::Driver => {
+            let mode = tileiras_opts.codegen;
+            let loaded = with_device(device_id, |ctx| {
+                // SAFETY: the verified module was serialized in full above.
+                unsafe {
+                    ctx.load_module_from_tile_ir(
+                        bytecode,
+                        mode.opt_level(),
+                        matches!(mode, CodegenMode::Debug),
+                        matches!(mode, CodegenMode::Optimized { lineinfo: true, .. }),
+                    )
+                }
+            })?;
+            loaded.map_err(|e| {
+                Error::KernelLaunch(KernelLaunchError(format!(
+                    "CUDA driver JIT failed for {module_name}::{function_name}: {e}. \
+                 Check driver Tile IR support or set CUTILE_JIT_BACKEND=tileiras"
+                )))
+            })?
+        }
+        KernelImage::Assembled {
+            cubin,
+            capabilities,
+            source: stage2_source,
+        } => {
+            // SAFETY: `cubin` is a complete image. It either came straight out of
+            // tileiras in this process, or from the disk cache, whose read path
+            // verifies the entry's SHA-256 payload checksum before handing the bytes
+            // back (a torn or corrupt entry is a miss, never a load).
+            match unsafe { load_module_from_bytes(cubin, device_id) } {
+                Ok(module) => module,
+                // A disk-served cubin the driver rejects (partial write the checksum
+                // missed, driver/toolkit skew, …) must not fail the launch: evict that
+                // exact entry and recompile with tileiras, bypassing the cache read so a
+                // still-present bad entry cannot be re-served. Only a second failure is
+                // a real error. The shared CPU artifact itself remains immutable.
+                Err(e) => match stage2_source {
+                    Stage2Source::DiskCache { store, key } => {
+                        jit_log!(
                     "{module_name}::{function_name} → cached cubin rejected by the driver ({e}); \
                      evicting and recompiling"
                 );
-                let recompile_start = std::time::Instant::now();
-                let cubin = if let Some(control) = control {
-                    recompile_after_disk_rejection_with_control(
-                        store.as_ref(),
-                        key,
-                        bytecode,
-                        tileiras_opts,
-                        capabilities,
-                        control,
-                    )?
-                } else {
-                    recompile_after_disk_rejection_with_toolkit(
-                        store.as_ref(),
-                        key,
-                        bytecode,
-                        tileiras_opts,
-                        capabilities,
-                    )?
-                };
-                from_disk = false;
-                recompile_ms = recompile_start.elapsed().as_secs_f64() * 1000.0;
-                stage2_ms += recompile_ms;
-                // SAFETY: a fresh tileiras compile, complete by construction.
-                unsafe { load_module_from_bytes(&cubin, device_id) }?
+                        let recompile_start = std::time::Instant::now();
+                        let cubin = if let Some(control) = control {
+                            recompile_after_disk_rejection_with_control(
+                                store.as_ref(),
+                                key,
+                                bytecode,
+                                tileiras_opts,
+                                capabilities,
+                                control,
+                            )?
+                        } else {
+                            recompile_after_disk_rejection_with_toolkit(
+                                store.as_ref(),
+                                key,
+                                bytecode,
+                                tileiras_opts,
+                                capabilities,
+                            )?
+                        };
+                        from_disk = false;
+                        recompile_ms = recompile_start.elapsed().as_secs_f64() * 1000.0;
+                        stage2_ms += recompile_ms;
+                        // SAFETY: a fresh tileiras compile, complete by construction.
+                        unsafe { load_module_from_bytes(&cubin, device_id) }?
+                    }
+                    Stage2Source::Tileiras => return Err(e.into()),
+                },
             }
-            Stage2Source::Tileiras => return Err(e.into()),
-        },
+        }
     };
     let function = Arc::new(module.load_function(function_entry).map_err(|e| {
         Error::KernelLaunch(KernelLaunchError(format!(
-            "failed to load '{function_entry}' from compiled cubin: {e}"
+            "failed to load '{function_entry}' from compiled module: {e}"
         )))
     })?);
     // Exclude the retry recompile: it was moved into stage2_ms above, so the
@@ -1013,7 +1096,13 @@ fn load_kernel_binary(
         std::time::Duration::from_secs_f64((stage1_ms + stage2_ms + stage3_ms) / 1000.0)
     );
     if std::env::var_os("CUTILE_JIT_TIMING").is_some() {
-        let stage2_source = if from_disk { "disk" } else { "tileiras" };
+        let stage2_source = if matches!(image, KernelImage::Driver) {
+            "driver"
+        } else if from_disk {
+            "disk"
+        } else {
+            "tileiras"
+        };
         eprintln!(
             "CUTILE_JIT_TIMING module={module_name} function={function_name} key={key_str} stage1_ms={stage1_ms:.3} stage2_ms={stage2_ms:.3} stage2_source={stage2_source} stage3_ms={stage3_ms:.3} checks_discharged={} checks_hoisted={} checks_in_place={} generics={}",
             check_stats.0,
@@ -1181,7 +1270,7 @@ fn compile_for_launch_site<F: Fn() -> Module>(
                 &gpu_name,
                 &specialization.compile_options,
                 &specialization.tile_libraries,
-                ToolkitCapabilities::for_device(device_id)?,
+                JitTarget::for_device(device_id)?,
                 &key.display_hash(),
                 None,
             )

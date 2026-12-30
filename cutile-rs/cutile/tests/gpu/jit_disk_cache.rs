@@ -324,3 +324,54 @@ fn disk_cache_recompiles_after_driver_rejection() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// Run in a clean process so backend selection and cache counters are isolated.
+#[test]
+fn driver_jit_reuses_loaded_kernel_without_cubin_store() {
+    const CHILD: &str = "CUTILE_TEST_DRIVER_JIT_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        common::with_test_stack(move || {
+            enable_at(Path::new(&dir));
+            launch_and_check(64);
+            let first = cutile::tile_kernel::jit_compile_count();
+            assert!(first > 0);
+            launch_and_check(64);
+            assert_eq!(cutile::tile_kernel::jit_compile_count(), first);
+            assert_eq!(jit_backend_compile_count(), 0);
+            assert_eq!(jit_disk_hit_count(), 0);
+            assert_eq!(jit_cache::stats().misses, 0);
+            assert_eq!(jit_cache::stats().puts, 0);
+        });
+        return;
+    }
+    use cuda_core::IntoResult;
+    let mut version = 0;
+    // SAFETY: the output pointer is valid for one integer.
+    unsafe { cuda_core::sys::cuDriverGetVersion(&mut version) }
+        .result()
+        .unwrap();
+    if version < 13020 {
+        eprintln!("driver JIT requires CUDA 13.2 or newer");
+        return;
+    }
+    let dir = fresh_dir("driver");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "jit_disk_cache::driver_jit_reuses_loaded_kernel_without_cubin_store",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, &dir)
+        .env("CUTILE_JIT_BACKEND", "driver")
+        .env("CUTILE_TILEIRAS_PATH", dir.join("missing-tileiras"))
+        .env_remove("CUTILE_BYTECODE_VERSION")
+        .env("CUTILE_JIT_TIMING", "1")
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && log.contains("stage2_source=driver"),
+        "{log}"
+    );
+}

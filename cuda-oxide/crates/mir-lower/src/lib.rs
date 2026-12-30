@@ -127,6 +127,7 @@ pub mod context;
 pub mod conversion_interface;
 pub mod convert;
 pub mod entry_allocas;
+mod enum_payload_leaf_addresses;
 pub mod helpers;
 pub mod lowering;
 mod packed_shared_local_storage;
@@ -424,6 +425,11 @@ pub fn lower_mir_to_llvm_with_options(
     // lowering capabilities, not inferred provenance: calls, block arguments,
     // casts, nested projections, returns, and unknown uses fail closed here.
     packed_shared_local_storage::prepare_packed_shared_local_storage(ctx, module_op)?;
+    // A `&mut` to a field of an enum payload that holds a `bool` passes
+    // through the payload's address. Prove, on the complete MIR use graph,
+    // which of those payload addresses only reach fields whose bytes need no
+    // coercion; conversion hands out only those.
+    enum_payload_leaf_addresses::prepare_enum_payload_leaf_addresses(ctx, module_op)?;
     let mut conversion = MirToLlvmConversionDriver {
         shared_globals: FxHashMap::default(),
         device_globals: FxHashMap::default(),

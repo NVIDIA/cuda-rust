@@ -370,6 +370,7 @@ cargo oxide run gemm_sol_final
 | `oxide-tile-provider`     | Runtime of a tile library that is a linkage provider: answers the assembler's callbacks from embedded descriptions and device code |
 | `reserved-oxide-symbols`  | Workspace-private `cuda_oxide_*` symbol-name contract          |
 | `fuzzer`                  | Differential codegen fuzzer support (rustlantis adapter)       |
+| `fuzzer-derive`           | `#[derive(TraceValue)]` for structs and enums in the fuzzer    |
 | `ptx-schedule`            | PTX schedule-perturbation fuzzing (nanosleep injection campaigns) |
 
 ### Documentation

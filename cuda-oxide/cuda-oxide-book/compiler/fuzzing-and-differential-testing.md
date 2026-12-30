@@ -16,7 +16,7 @@ generated #[custom_mir] seed
   └──► cuda-oxide -> PTX <<<1, 1>>>  ──► 64-bit trace hash B   (must match A!)
 ```
 
-Instead of copying every intermediate local back to host memory, `fuzzer::dump_var(...)` folds scalars, arrays, and tuples (up to 5 elements, nested arbitrarily) into a single `u64` byte hash at multiple points across basic blocks.
+Instead of copying every intermediate local back to host memory, `fuzzer::dump_var(...)` folds scalars, arrays, tuples (up to 5 elements), structs, and enums, nested arbitrarily, into a single `u64` byte hash at multiple points across basic blocks.
 
 ---
 
@@ -58,6 +58,6 @@ Useful flags: `--keep-logs` (save passing seed logs too), `--no-build` (reuse an
 | `COMPILE_FAIL [backend]` | Valid scalar case rejected by cuda-oxide (missing MIR/type arm)     |
 | `UNSUPPORTED [adapter]`  | Seed uses raw pointers/refs or `>5`-element tuples in its signature |
 
-Raw pointers and references are skipped by design at the trace boundary because CPU and GPU virtual addresses differ (`[u128; 4]` and `(u32, f64)` hash cleanly; `*const i8` is declined by the adapter).
+Raw pointers and references are skipped by design at the trace boundary because CPU and GPU virtual addresses differ (`[u128; 4]` and `(u32, f64)` hash cleanly; `*const i8` is declined by the adapter). Structs and enums that hold a pointer or a float are not traced either.
 
 Every failing seed writes its command, compiler output, and exact `generated_case.rs` snapshot under `cuda-oxide/crates/fuzzer/artifacts/` so you can reproduce and fix the compiler gap directly.

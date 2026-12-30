@@ -23,4 +23,5 @@
 
 pub mod trace;
 
+pub use fuzzer_derive::TraceValue;
 pub use trace::{TraceDump, TraceValue, dump_var, trace_finish, trace_reset};

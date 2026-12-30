@@ -12,11 +12,12 @@ rustlantis' `dump_var(...)` terminators into calls to the cuda-oxide harness'
 generic `dump_var`.
 
 Composites reach the device, and the trace boundary now takes them: a dump site
-or return position holding a tuple or an array folds as its leaves. What is
-still refused there is a shape with no leaf reading, such as a reference, a
-slice, or a tuple wider than the arity the trace API implements. An aggregate
-in an argument position is refused separately, by `literal_for_type`, which has
-no literal to construct for one.
+or return position holding a tuple or an array folds as its leaves. The adapter
+adds `#[derive(fuzzer::TraceValue)]` only to structs and enums that already
+derive `Hash`.
+References, slices, and tuples wider than the trace API supports are refused.
+`literal_for_type` also rejects aggregate arguments because it has no literal
+for them.
 
 By default it emits a complete `generated_case.rs` module for the
 `rustlantis-smoke` example: imports, adapted MIR function, deterministic call
@@ -50,7 +51,7 @@ array_max_len = 2
 struct_max_fields = 2
 adt_max_variants = 2
 composite_count = 3
-adt_count = 0
+adt_count = {adt_count}
 
 [backends.llvm]
 type = "llvm"
@@ -75,7 +76,7 @@ def run(cmd: list[str], *, cwd: Path) -> str:
 
 
 def generate_source(
-    rustlantis_dir: Path, seed: int, *, build: bool, static_count: int = 0
+    rustlantis_dir: Path, seed: int, *, build: bool, static_count: int = 0, adt_count: int = 0
 ) -> str:
     if build:
         run(["cargo", "build", "-q", "-p", "generate"], cwd=rustlantis_dir)
@@ -86,7 +87,9 @@ def generate_source(
 
     with tempfile.TemporaryDirectory(prefix="rustlantis-cuda-oxide-") as tmp:
         tmpdir = Path(tmp)
-        (tmpdir / "config.toml").write_text(TINY_CONFIG.format(static_count=static_count))
+        (tmpdir / "config.toml").write_text(
+            TINY_CONFIG.format(static_count=static_count, adt_count=adt_count)
+        )
         return run([str(generator), str(seed)], cwd=tmpdir)
 
 
@@ -98,6 +101,41 @@ GENERATED_STATIC_RE = re.compile(
 def generated_static_decls(source: str, *, before: int | None = None) -> list[str]:
     prefix = source if before is None else source[:before]
     return [match.group(0).strip() for match in GENERATED_STATIC_RE.finditer(prefix)]
+
+
+GENERATED_ADT_RE = re.compile(
+    r"(?m)^(?:[ \t]*#\[.*\][ \t]*\r?\n)*[ \t]*pub\s+(?:struct|enum)\s+Adt\d+\s*\{"
+)
+
+
+def generated_adt_decls(source: str) -> list[str]:
+    """Copy all Rustlantis structs and enums in source order, including their attributes."""
+    declarations = []
+    for match in GENERATED_ADT_RE.finditer(source):
+        depth = 1
+        for idx in range(match.end(), len(source)):
+            if source[idx] == "{":
+                depth += 1
+            elif source[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    declarations.append(source[match.start() : idx + 1])
+                    break
+        else:
+            raise SystemExit("unterminated ADT declaration")
+    return declarations
+
+
+def with_trace_derive(adt: str) -> str:
+    def replace_derive(match: re.Match[str]) -> str:
+        derives = [d.strip() for d in match.group(1).split(",")]
+        derives = [d for d in derives if d not in ("Hash")]
+        derives.append("fuzzer::TraceValue")
+        return f"#[derive({', '.join(derives)})]"
+
+    if re.search(r"#\[derive\s*\([^)]*\bHash\b", adt):
+        return re.sub(r"#\[derive\s*\(([^)]*)\)\]", replace_derive, adt)
+    return adt
 
 
 def extract_first_custom_mir_fn(source: str) -> str:
@@ -303,12 +341,11 @@ MAX_TRACE_TUPLE_ARITY = 5
 def supported_trace_type(ty: str) -> bool:
     """Report whether the harness can fold a value of this type into the trace.
 
-    A scalar folds directly. An aggregate folds as its leaves, so it is
-    supported exactly when every leaf is, which makes this a recursive
-    question rather than a set membership one.
+    Rustlantis only dumps structs and enums that derive Hash. Tuples and arrays
+    are supported when their elements are supported.
     """
     ty = ty.strip()
-    if ty in SCALAR_TRACE_TYPES:
+    if ty in SCALAR_TRACE_TYPES or ty.startswith("Adt"):
         return True
 
     if ty.startswith("[") and ty.endswith("]"):
@@ -403,11 +440,15 @@ def adapt_function(fn_src: str, fn_name: str) -> str:
     return format_rust_block(adapted)
 
 
-def generated_module(fn_src: str, fn_name: str, seed: int) -> str:
+def generated_module(
+    fn_src: str, fn_name: str, seed: int, adts: list[str]
+) -> str:
     adapted = adapt_function(fn_src, fn_name)
     generated_lints = "unused_assignments, unused_parens, overflowing_literals"
     if generated_static_decls(fn_src):
         generated_lints += ", non_upper_case_globals"
+    if adts:
+        generated_lints += ", dead_code"
     args = [literal_for_type(ty, idx) for idx, (_, ty) in enumerate(function_args(fn_src))]
     call_args = ", ".join(args)
     ret_ty = return_type(fn_src)
@@ -448,6 +489,7 @@ def generated_module(fn_src: str, fn_name: str, seed: int) -> str:
             "use core::intrinsics::mir::*;",
             "use fuzzer::{dump_var, trace_finish, trace_reset};",
             "",
+            *(with_trace_derive(adt) for adt in adts),
             adapted,
             "",
             "#[inline(never)]",
@@ -472,6 +514,15 @@ def main() -> int:
             "RUSTLANTIS_STATIC_COUNT or 0"
         ),
     )
+    parser.add_argument(
+        "--adt-count",
+        type=int,
+        default=int(os.environ.get("RUSTLANTIS_ADT_COUNT", "0")),
+        help=(
+            "number of structs and enums to mint; defaults to "
+            "RUSTLANTIS_ADT_COUNT or 0"
+        ),
+    )
     parser.add_argument("--rustlantis-dir", type=Path, default=DEFAULT_RUSTLANTIS_DIR)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--no-build", action="store_true")
@@ -483,18 +534,21 @@ def main() -> int:
     args = parser.parse_args()
     if args.static_count < 0:
         parser.error("--static-count must be non-negative")
+    if args.adt_count < 0:
+        parser.error("--adt-count must be non-negative")
 
     source = generate_source(
         args.rustlantis_dir,
         args.seed,
         build=not args.no_build,
         static_count=args.static_count,
+        adt_count=args.adt_count,
     )
     fn_src = extract_first_custom_mir_fn(source)
     adapted = (
         adapt_function(fn_src, args.fn_name)
         if args.function_only
-        else generated_module(fn_src, args.fn_name, args.seed)
+        else generated_module(fn_src, args.fn_name, args.seed, generated_adt_decls(source))
     )
 
     if args.output:

@@ -43,6 +43,7 @@ members = [
     "crates/reserved-oxide-symbols",
     # Differential codegen fuzzer support
     "crates/fuzzer",
+    "crates/fuzzer-derive",
 ]
 
 [workspace.package]

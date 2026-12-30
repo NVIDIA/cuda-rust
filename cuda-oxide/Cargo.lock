@@ -822,6 +822,17 @@ dependencies = [
 [[package]]
 name = "fuzzer"
 version = "0.5.0"
+dependencies = [
+ "fuzzer-derive",
+]
+
+[[package]]
+name = "fuzzer-derive"
+version = "0.5.0"
+dependencies = [
+ "quote",
+ "syn 2.0.117",
+]
 
 [[package]]
 name = "generic-array"

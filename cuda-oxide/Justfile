@@ -69,7 +69,7 @@ test:
         -p oxide-tile-provider-sys -p oxide-tile-provider \
         -p cuda-artifact-finalizer -p cuda-toolkit-discovery -p cargo-oxide \
         -p dialect-iket -p iket-lower -p ptx-parse -p dialect-ptx \
-        -p ptx-schedule -p cute-layout -p dialect-cute \
+        -p ptx-schedule -p fuzzer -p cute-layout -p dialect-cute \
         -p cuda-oxide-mlir-export
     # `default = []`, but every consumer turns the object features on, and the
     # default set alone skips the eight ELF emit/extract tests.

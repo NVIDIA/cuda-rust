@@ -4,6 +4,8 @@
 codegen testing:
 
 - `src/trace.rs`: the `no_std` trace API used by both CPU and GPU runs.
+- `../fuzzer-derive/`: the `TraceValue` derive that lets structs and enums into
+  the trace.
 - `rustlantis/`: vendored upstream rustlantis, used as a MIR program generator.
 - `tools/mir_generator.py`: adapts one rustlantis seed into a cuda-oxide smoke case.
 - `tools/run_seed.py`: generates a seed, injects it into `rustlantis-smoke`, and runs it.
@@ -68,6 +70,17 @@ python3 cuda-oxide/crates/fuzzer/tools/run_seed.py --start 0 --count 20 --keep-g
 The seed controls rustlantis' pseudo-random generator. Same seed plus same
 rustlantis config produces the same custom-MIR program, which makes failures
 reproducible.
+
+Structs and enums are off by default, so existing seeds keep their programs.
+Set `RUSTLANTIS_ADT_COUNT` to the number of types to generate. With two, seed
+`120` dumps a struct:
+
+```bash
+RUSTLANTIS_ADT_COUNT=2 python3 cuda-oxide/crates/fuzzer/tools/run_seed.py --seed 120
+```
+
+`mir_generator.py` also takes the count as `--adt-count`. The count changes the
+program a seed generates, so report it along with the seed.
 
 ## What gets compared
 
@@ -139,6 +152,18 @@ It also hashes an array or a tuple of anything in that list, to any nesting
 depth, by folding the leaves. A tuple is hashed up to arity 5, matching the
 `TraceDump` implementations. An aggregate's padding is never read, so a dumped
 `(u8, u32)` hashes as the two fields and nothing else.
+
+Structs and enums, when turned on, are hashed the same way through
+`#[derive(fuzzer::TraceValue)]`. A struct folds its fields in declaration
+order. An enum folds its zero-based variant index as a `u32`, then the active
+variant's fields, so two variants with equal payloads hash differently. The
+adapter adds the derive only where rustlantis derives `Hash`, which leaves out
+any struct or enum that holds a float or a pointer.
+
+Rustlantis never dumps one of those, but a seed with no dump site can still
+return one. That case does not compile, and it is reported as
+`COMPILE_FAIL [backend]` even though the backend is not at fault. With a count
+of two, seed `0` does this.
 
 What remains refused at a dump site is a shape with no leaf reading, such as a
 reference or a slice. An aggregate in an *argument* position is refused

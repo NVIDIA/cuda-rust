@@ -14,3 +14,4 @@ readme = "README.md"
 exclude = ["rustlantis/"]
 
 [dependencies]
+fuzzer-derive = { path = "../fuzzer-derive" }

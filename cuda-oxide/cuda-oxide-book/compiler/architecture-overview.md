@@ -92,6 +92,7 @@ Here is every crate in the workspace and its role:
 | `ptx-schedule`            | PTX `nanosleep` schedule-perturbation fuzzer                         |
 | `reserved-oxide-symbols`  | Shared `cuda_oxide_*` symbol and env-var naming contract             |
 | `fuzzer`                  | Differential CPU/GPU MIR fuzzing harness (`rustlantis` adapter)      |
+| `fuzzer-derive`           | `#[derive(TraceValue)]` for structs and enums in the fuzzer          |
 
 ### Dependency flow
 

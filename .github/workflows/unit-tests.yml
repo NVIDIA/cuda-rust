@@ -32,7 +32,8 @@ jobs:
         # `--all-targets` where a crate needs a narrower set.
         #
         # Crates intentionally not in this matrix:
-        #   * `fuzzer` — differential-testing infra with no unit tests.
+        #   * `fuzzer-derive` — proc macro with no tests of its own; the tests
+        #     in `fuzzer` cover it.
         #   * `rustc-codegen-cuda` — its own [workspace] that links against
         #     `rustc-private` dylibs; covered by the separate job below.
         #
@@ -55,6 +56,9 @@ jobs:
           # Schedule-perturbation campaigns over that PTX stack: seeded
           # nanosleep injection plus run classification. Pure Rust, no CUDA.
           - package: ptx-schedule
+          # The differential fuzzer's trace hash and its `TraceValue` derive.
+          # Pure Rust, no CUDA.
+          - package: fuzzer
           - package: cuda-intrinsics-gen
           - package: cuda-target-spec
           - package: cuda-intrinsics

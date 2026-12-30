@@ -1153,27 +1153,14 @@ mod tests {
         }
     }
 
-    /// Locates a POSIX utility the tests drive as a stand-in for a real tool.
-    ///
-    /// The location is not portable: Linux ships `true` and `false` in `/bin`,
-    /// while macOS ships them only in `/usr/bin`. Hardcoding either directory
-    /// makes a `#[cfg(unix)]` test fail on a platform that predicate covers, so
-    /// resolve the path instead of assuming one.
-    #[cfg(unix)]
-    fn posix_utility(name: &str) -> String {
-        ["/bin", "/usr/bin"]
-            .iter()
-            .map(|directory| format!("{directory}/{name}"))
-            .find(|path| Path::new(path).exists())
-            .unwrap_or_else(|| panic!("no `{name}` utility in /bin or /usr/bin"))
-    }
-
     #[test]
     #[cfg(unix)]
     fn legacy_opt_failure_warns_but_standalone_mode_fails() {
-        let opt_path = posix_utility("false");
+        // Bare names: the OS finds them on `PATH`, which NixOS needs because it
+        // ships neither utility in `/bin` or `/usr/bin`.
+        let opt_path = "false".to_string();
         let toolchain = LlvmToolchain {
-            llc_path: posix_utility("true"),
+            llc_path: "true".to_string(),
             llc_major: Some(21),
             llc_from_env: false,
             opt: Some(crate::llvm_tools::OptTool {
@@ -1624,7 +1611,7 @@ mod tests {
         std::fs::write(&ll_path, "define void @kernel() { ret void }\n").unwrap();
         write_debug_dropping_tool(&opt_path, "define void @kernel() { ret void }\n");
         let toolchain = LlvmToolchain {
-            llc_path: posix_utility("true"),
+            llc_path: "true".to_string(),
             llc_major: Some(23),
             llc_from_env: false,
             opt: Some(crate::llvm_tools::OptTool {

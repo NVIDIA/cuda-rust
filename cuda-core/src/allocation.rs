@@ -7,6 +7,7 @@
 
 use crate::{Context, DriverError, Stream};
 use cuda_bindings::CUdeviceptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A foreign allocation whose owner keeps both its memory and CUDA context alive.
@@ -40,17 +41,20 @@ struct Accesses {
 }
 
 impl Accesses {
+    /// Drops accesses whose event has fired. The worker may not have released
+    /// their leases yet. On a query error the access is kept.
+    fn retire_completed(&mut self) {
+        self.active
+            .retain(|a| !matches!(a.completion.as_ref().map(|e| e.query()), Some(Ok(true))));
+    }
+
     fn register(
         &mut self,
         stream: usize,
         write: bool,
         recording: bool,
     ) -> Result<u64, DriverError> {
-        // A synchronous wait on another thread may have completed a retired
-        // operation before the worker got to its lease. Do not report a stale
-        // conflict in that case. Errors leave the exclusion intact.
-        self.active
-            .retain(|a| !matches!(a.completion.as_ref().map(|e| e.query()), Some(Ok(true))));
+        self.retire_completed();
         if !recording
             && self
                 .active
@@ -88,12 +92,18 @@ struct Allocation {
     bytes: usize,
     context: Arc<Context>,
     owner: Owner,
+    // The caller took the memory with `into_owned_parts`, so `drop` must not
+    // free it. A finished lease can still be alive at that point.
+    detached: AtomicBool,
     accesses: Mutex<Accesses>,
 }
 
 impl Drop for Allocation {
     fn drop(&mut self) {
-        if self.ptr == 0 || matches!(self.owner, Owner::Borrowed | Owner::Foreign(_)) {
+        if self.ptr == 0
+            || *self.detached.get_mut()
+            || matches!(self.owner, Owner::Borrowed | Owner::Foreign(_))
+        {
             return;
         }
         let ptr = self.ptr;
@@ -160,6 +170,7 @@ impl RawDeviceBuffer {
                 bytes,
                 context,
                 owner,
+                detached: AtomicBool::new(false),
                 accesses: Mutex::default(),
             }),
             views: Arc::new(()),
@@ -317,15 +328,30 @@ impl RawDeviceBuffer {
             self.len, self.allocation.bytes,
             "cannot detach a partial allocation"
         );
-        let mut allocation = Arc::try_unwrap(self.allocation)
-            .unwrap_or_else(|_| panic!("cannot detach a shared or in-flight allocation"));
+        let allocation = &self.allocation;
         let stream = match &allocation.owner {
             Owner::Synchronous => None,
             Owner::StreamOrdered(stream) => Some(stream.clone()),
             _ => panic!("cannot detach an allocation owned externally"),
         };
-        let ptr = std::mem::replace(&mut allocation.ptr, 0);
-        (ptr, allocation.bytes, allocation.context.clone(), stream)
+        // Don't require a unique `Arc`: finished leases stay on the retirement
+        // queue for a short while. Only other views and unfinished work count.
+        let mut accesses = allocation
+            .accesses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        accesses.retire_completed();
+        assert!(
+            self.is_unique() && accesses.active.is_empty(),
+            "cannot detach a shared or in-flight allocation"
+        );
+        allocation.detached.store(true, Ordering::Release);
+        (
+            allocation.ptr,
+            allocation.bytes,
+            allocation.context.clone(),
+            stream,
+        )
     }
 }
 

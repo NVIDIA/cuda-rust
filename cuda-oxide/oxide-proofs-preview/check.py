@@ -107,6 +107,7 @@ def main():
     require_success("env", "lean", "tests/vecadd/Counterexamples.lean")
     require_success("env", "lean", "tests/program/UnknownGuard.lean")
     require_success("env", "lean", "tests/program/OrSplitAfterIteFuel.lean")
+    require_success("env", "lean", "tests/program/EarlyReturnDividedIndex.lean")
     require_success("env", "lean", "tests/program/DeriveCfgSoundness.lean")
     print("PASS: scalar semantics, vecadd access model, typed indices, and counterexamples.", flush=True)
     for filename, label in REJECTED:

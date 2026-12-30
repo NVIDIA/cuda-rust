@@ -10,7 +10,6 @@
 
 use crate::error::{TranslationErr, TranslationResult};
 use crate::translator::rvalue::translate_operand;
-use crate::translator::terminator::helpers::emit_goto;
 use crate::translator::types::translate_type;
 use crate::translator::values::ValueMap;
 use dialect_cute::attributes::CuteTensorAccessAttr;
@@ -33,67 +32,8 @@ use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use rustc_public::mir;
 
+use super::super::smem_mma::emit::{finish, finish_value, insert};
 use super::super::tensor::{decode_register_tile, decode_tensor_view};
-
-/// Insert an operation after the current anchor, or at the start of the block.
-fn insert(
-    ctx: &mut Context,
-    op: Ptr<Operation>,
-    block: Ptr<BasicBlock>,
-    prev: Option<Ptr<Operation>>,
-) {
-    if let Some(prev) = prev {
-        op.insert_after(ctx, prev);
-    } else {
-        op.insert_at_front(block, ctx);
-    }
-}
-
-/// Branch from the last emitted effect to the call continuation; reject diverging calls.
-fn finish(
-    ctx: &mut Context,
-    effect: Ptr<Operation>,
-    target: &Option<usize>,
-    block_map: &[Ptr<BasicBlock>],
-    loc: Location,
-    what: &str,
-) -> TranslationResult<Ptr<Operation>> {
-    let Some(target) = target else {
-        return input_err!(
-            loc,
-            TranslationErr::unsupported(format!("{what} call without target is not supported"))
-        );
-    };
-    Ok(emit_goto(ctx, *target, effect, block_map, loc))
-}
-
-/// Store a result in the unprojected MIR destination, then emit the continuation branch.
-#[allow(clippy::too_many_arguments)]
-fn finish_value(
-    ctx: &mut Context,
-    producer: Ptr<Operation>,
-    value: Value,
-    destination: &mir::Place,
-    target: &Option<usize>,
-    block: Ptr<BasicBlock>,
-    value_map: &mut ValueMap,
-    block_map: &[Ptr<BasicBlock>],
-    loc: Location,
-    what: &str,
-) -> TranslationResult<Ptr<Operation>> {
-    if !destination.projection.is_empty() {
-        return input_err!(
-            loc,
-            TranslationErr::unsupported(format!(
-                "{what} destination with projections is not supported"
-            ))
-        );
-    }
-    let after_store = value_map
-        .store_local(ctx, destination.local, value, block, Some(producer))
-        .unwrap_or(producer);
-    finish(ctx, after_store, target, block_map, loc, what)
-}
 
 /// Emit one aggregate-field extraction and return its value and insertion anchor.
 fn extract_field(

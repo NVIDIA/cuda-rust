@@ -14,8 +14,6 @@
 
 use crate::error::{TranslationErr, TranslationResult};
 use crate::translator::rvalue::translate_operand;
-use crate::translator::terminator::helpers::emit_goto;
-use crate::translator::types::translate_type;
 use crate::translator::values::ValueMap;
 use dialect_cute::attributes::CuteTileGridAttr;
 use dialect_cute::scheduler_ops::{
@@ -31,7 +29,6 @@ use pliron::input_err;
 use pliron::location::Location;
 use pliron::op::Op;
 use pliron::operation::Operation;
-use pliron::printable::Printable;
 use pliron::r#type::{TypeHandle, Typed};
 use pliron::value::Value;
 use rustc_public::mir;
@@ -39,87 +36,7 @@ use rustc_public::mir;
 use super::super::scheduler::{
     decode_scheduler, decode_scheduler_receiver, decode_work_tile, decode_work_tile_receiver,
 };
-
-/// Insert an operation after the current anchor, or at the start of the block.
-fn insert(
-    ctx: &mut Context,
-    op: Ptr<Operation>,
-    block: Ptr<BasicBlock>,
-    prev: Option<Ptr<Operation>>,
-) {
-    if let Some(prev) = prev {
-        op.insert_after(ctx, prev);
-    } else {
-        op.insert_at_front(block, ctx);
-    }
-}
-
-/// Branch from the last emitted effect to the call continuation; reject diverging calls.
-fn finish(
-    ctx: &mut Context,
-    effect: Ptr<Operation>,
-    target: &Option<usize>,
-    block_map: &[Ptr<BasicBlock>],
-    loc: Location,
-    what: &str,
-) -> TranslationResult<Ptr<Operation>> {
-    let Some(target) = target else {
-        return input_err!(
-            loc,
-            TranslationErr::unsupported(format!("{what} call without target is not supported"))
-        );
-    };
-    Ok(emit_goto(ctx, *target, effect, block_map, loc))
-}
-
-/// Store a result in the unprojected MIR destination, then emit the continuation branch.
-#[allow(clippy::too_many_arguments)]
-fn finish_value(
-    ctx: &mut Context,
-    producer: Ptr<Operation>,
-    value: Value,
-    destination: &mir::Place,
-    target: &Option<usize>,
-    block: Ptr<BasicBlock>,
-    value_map: &mut ValueMap,
-    block_map: &[Ptr<BasicBlock>],
-    loc: Location,
-    what: &str,
-) -> TranslationResult<Ptr<Operation>> {
-    if !destination.projection.is_empty() {
-        return input_err!(
-            loc,
-            TranslationErr::unsupported(format!(
-                "{what} destination with projections is not supported"
-            ))
-        );
-    }
-    let after_store = value_map
-        .store_local(ctx, destination.local, value, block, Some(producer))
-        .unwrap_or(producer);
-    finish(ctx, after_store, target, block_map, loc, what)
-}
-
-/// Translate the MIR destination type into its IR carrier type.
-fn destination_type(
-    ctx: &mut Context,
-    body: &mir::Body,
-    destination: &mir::Place,
-    _loc: &Location,
-    what: &str,
-) -> TranslationResult<TypeHandle> {
-    let ty = destination.ty(body.locals()).map_err(|error| {
-        pliron::input_error_noloc!(TranslationErr::unsupported(format!(
-            "cannot read {what} destination type: {error:?}"
-        )))
-    })?;
-    translate_type(ctx, &ty).map_err(|error| {
-        pliron::input_error_noloc!(TranslationErr::unsupported(format!(
-            "cannot translate {what} destination type: {}",
-            error.disp(ctx)
-        )))
-    })
-}
+use super::super::smem_mma::emit::{destination_type, finish, finish_value, insert};
 
 /// Construct a translated scheduler/work-tile carrier from its scalar fields.
 fn build_aggregate(
@@ -294,7 +211,7 @@ pub(crate) fn emit_new_1d(
     let op = operation.get_operation();
     op.deref_mut(ctx).set_loc(loc.clone());
     insert(ctx, op, block, prev);
-    let result_type = destination_type(ctx, body, destination, &loc, "scheduler_new_1d")?;
+    let result_type = destination_type(ctx, body, destination, "scheduler_new_1d")?;
     let (result, bundle) = build_aggregate(
         ctx,
         result_type,
@@ -468,7 +385,7 @@ pub(crate) fn emit_coordinates(
     let op = operation.get_operation();
     op.deref_mut(ctx).set_loc(loc.clone());
     insert(ctx, op, block, after.or(prev));
-    let result_type = destination_type(ctx, body, destination, &loc, "work_tile_coordinates")?;
+    let result_type = destination_type(ctx, body, destination, "work_tile_coordinates")?;
     let (result, bundle) = build_aggregate(
         ctx,
         result_type,

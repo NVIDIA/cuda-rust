@@ -33,7 +33,7 @@ use pliron::value::Value;
 use rustc_public::mir;
 
 use super::layout::{assume_divisor, tile_elem_and_count};
-use super::smem_mma::emit::aggregate_field;
+use super::smem_mma::emit::{aggregate_field, insert};
 use super::static_config::{
     decode_copy_g2s_callee, decode_copy_tma_callee, decode_copy_tma_s2g_callee,
     decode_load_matrix_callee,
@@ -765,21 +765,6 @@ mod tests {
         let destination_type = destination_type.deref(&ctx);
         let destination_view = destination_type.downcast_ref::<CuteTmaViewType>().unwrap();
         assert_eq!(destination_view.tensor_view(&ctx).unwrap().alignment.0, 512);
-    }
-}
-
-/// Insert `op` after `prev` (or at block front when the call is the block's
-/// first operation).
-fn insert(
-    ctx: &mut Context,
-    op: Ptr<Operation>,
-    block_ptr: Ptr<BasicBlock>,
-    prev: Option<Ptr<Operation>>,
-) {
-    if let Some(prev) = prev {
-        op.insert_after(ctx, prev);
-    } else {
-        op.insert_at_front(block_ptr, ctx);
     }
 }
 

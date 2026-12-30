@@ -60,7 +60,7 @@ use cuda_device::tcgen05::{
     tcgen05_load_wait, tcgen05_mma_f16, tcgen05_mma_f16_cg2, tcgen05_relinquish_alloc_permit_cg2,
 };
 use cuda_device::tma::{
-    TmaDescriptor, cp_async_bulk_tensor_2d_g2s, cp_async_bulk_tensor_2d_g2s_multicast,
+    TmaDescriptor, cp_async_bulk_tensor_2d_g2s_cta, cp_async_bulk_tensor_2d_g2s_multicast,
     cp_async_bulk_tensor_2d_g2s_multicast_cg2,
 };
 use cuda_device::{DisjointSlice, cluster_launch, kernel, thread, warp};
@@ -383,14 +383,16 @@ mod kernels {
                     while g < 8 {
                         let k_offset = k_base + (g * 8) as i32;
                         let smem_off = (g * KGROUP_BYTES) as usize;
-                        cp_async_bulk_tensor_2d_g2s(
+                        // SAFETY: SMEM_A, SMEM_B, and TMA_BAR belong to this CTA
+                        // and outlive the copies, completing before any read.
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             smem_a_ptr.add(smem_off),
                             a_tma,
                             k_offset,
                             m_offset,
                             &raw mut TMA_BAR,
                         );
-                        cp_async_bulk_tensor_2d_g2s(
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             smem_b_ptr.add(smem_off),
                             b_tma,
                             k_offset,
@@ -665,14 +667,16 @@ mod kernels {
                     let smem_a_ptr = &raw mut SMEM_A as *mut u8;
                     let smem_b_ptr = &raw mut SMEM_B as *mut u8;
 
-                    cp_async_bulk_tensor_2d_g2s(
+                    // SAFETY: SMEM_A, SMEM_B, and TMA_BAR belong to this CTA
+                    // and outlive the copies, completing before any read.
+                    cp_async_bulk_tensor_2d_g2s_cta(
                         smem_a_ptr,
                         a_tma,
                         k_base,
                         m_offset,
                         &raw mut TMA_BAR,
                     );
-                    cp_async_bulk_tensor_2d_g2s(
+                    cp_async_bulk_tensor_2d_g2s_cta(
                         smem_b_ptr,
                         b_tma,
                         k_base,
@@ -906,14 +910,16 @@ mod kernels {
 
             // ── Prologue: kick off TMA for k=0 into buffer 0 ──
             if is_thread0 {
-                cp_async_bulk_tensor_2d_g2s(
+                // SAFETY: SMEM_A0, SMEM_B0, and TMA_BAR0 belong to this CTA
+                // and outlive the copies, completing before any read.
+                cp_async_bulk_tensor_2d_g2s_cta(
                     &raw mut SMEM_A0 as *mut u8,
                     a_tma,
                     0,
                     m_offset,
                     &raw mut TMA_BAR0,
                 );
-                cp_async_bulk_tensor_2d_g2s(
+                cp_async_bulk_tensor_2d_g2s_cta(
                     &raw mut SMEM_B0 as *mut u8,
                     b_tma,
                     0,
@@ -989,14 +995,15 @@ mod kernels {
                 if is_thread0 && k_idx + 1 < k_iters {
                     let next_k_base = ((k_idx + 1) * 64) as i32;
                     if buf == 0 {
-                        cp_async_bulk_tensor_2d_g2s(
+                        // SAFETY: SMEM_A1, SMEM_B1, and TMA_BAR1 belong to this CTA.
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             &raw mut SMEM_A1 as *mut u8,
                             a_tma,
                             next_k_base,
                             m_offset,
                             &raw mut TMA_BAR1,
                         );
-                        cp_async_bulk_tensor_2d_g2s(
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             &raw mut SMEM_B1 as *mut u8,
                             b_tma,
                             next_k_base,
@@ -1009,14 +1016,15 @@ mod kernels {
                             A_TILE_BYTES + B_TILE_BYTES,
                         );
                     } else {
-                        cp_async_bulk_tensor_2d_g2s(
+                        // SAFETY: SMEM_A0, SMEM_B0, and TMA_BAR0 belong to this CTA.
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             &raw mut SMEM_A0 as *mut u8,
                             a_tma,
                             next_k_base,
                             m_offset,
                             &raw mut TMA_BAR0,
                         );
-                        cp_async_bulk_tensor_2d_g2s(
+                        cp_async_bulk_tensor_2d_g2s_cta(
                             &raw mut SMEM_B0 as *mut u8,
                             b_tma,
                             next_k_base,
@@ -1262,14 +1270,15 @@ mod kernels {
                     if is_lane0 {
                         let k_base = (k_idx * 64) as i32;
                         if stage == 0 {
-                            cp_async_bulk_tensor_2d_g2s(
+                            // SAFETY: SMEM_{A,B}* and TMA_BAR* belong to this CTA.
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A0 as *mut u8,
                                 a_tma,
                                 k_base,
                                 m_offset,
                                 &raw mut TMA_BAR0,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_B0 as *mut u8,
                                 b_tma,
                                 k_base,
@@ -1282,14 +1291,14 @@ mod kernels {
                                 A_TILE_BYTES + B_TILE_BYTES,
                             );
                         } else {
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A1 as *mut u8,
                                 a_tma,
                                 k_base,
                                 m_offset,
                                 &raw mut TMA_BAR1,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_B1 as *mut u8,
                                 b_tma,
                                 k_base,
@@ -1681,14 +1690,14 @@ mod kernels {
                         if is_lane0 {
                             let k_base = (k_idx * 64) as i32;
                             if stage == 0 {
-                                cp_async_bulk_tensor_2d_g2s(
+                                cp_async_bulk_tensor_2d_g2s_cta(
                                     &raw mut SMEM_A0 as *mut u8,
                                     a_tma,
                                     k_base,
                                     m_offset,
                                     &raw mut TMA_BAR0,
                                 );
-                                cp_async_bulk_tensor_2d_g2s(
+                                cp_async_bulk_tensor_2d_g2s_cta(
                                     &raw mut SMEM_B0 as *mut u8,
                                     b_tma,
                                     k_base,
@@ -1701,14 +1710,14 @@ mod kernels {
                                     A_TILE_BYTES + B_TILE_BYTES,
                                 );
                             } else {
-                                cp_async_bulk_tensor_2d_g2s(
+                                cp_async_bulk_tensor_2d_g2s_cta(
                                     &raw mut SMEM_A1 as *mut u8,
                                     a_tma,
                                     k_base,
                                     m_offset,
                                     &raw mut TMA_BAR1,
                                 );
-                                cp_async_bulk_tensor_2d_g2s(
+                                cp_async_bulk_tensor_2d_g2s_cta(
                                     &raw mut SMEM_B1 as *mut u8,
                                     b_tma,
                                     k_base,
@@ -2203,14 +2212,15 @@ mod kernels {
                                 1,
                                 A_TILE_BYTES + B_TILE_BYTES,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            // SAFETY: SMEM_{A,B}* and TMA_BAR* belong to this CTA.
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A0 as *mut u8,
                                 a_tma,
                                 k_base,
                                 m_offset,
                                 &raw mut TMA_BAR0,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_B0 as *mut u8,
                                 b_tma,
                                 k_base,
@@ -2223,14 +2233,14 @@ mod kernels {
                                 1,
                                 A_TILE_BYTES + B_TILE_BYTES,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A1 as *mut u8,
                                 a_tma,
                                 k_base,
                                 m_offset,
                                 &raw mut TMA_BAR1,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_B1 as *mut u8,
                                 b_tma,
                                 k_base,
@@ -2333,14 +2343,14 @@ mod kernels {
                                         1,
                                         A_TILE_BYTES + B_TILE_BYTES,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_A0 as *mut u8,
                                         a_tma,
                                         k_base,
                                         m_off,
                                         &raw mut TMA_BAR0,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_B0 as *mut u8,
                                         b_tma,
                                         k_base,
@@ -2353,14 +2363,14 @@ mod kernels {
                                         1,
                                         A_TILE_BYTES + B_TILE_BYTES,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_A1 as *mut u8,
                                         a_tma,
                                         k_base,
                                         m_off,
                                         &raw mut TMA_BAR1,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_B1 as *mut u8,
                                         b_tma,
                                         k_base,
@@ -2865,7 +2875,7 @@ mod kernels {
                                 1,
                                 A_TILE_BYTES + B_TILE_BYTES,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A0 as *mut u8,
                                 a_tma,
                                 k_base,
@@ -2880,7 +2890,7 @@ mod kernels {
                                 1,
                                 A_TILE_BYTES + B_TILE_BYTES,
                             );
-                            cp_async_bulk_tensor_2d_g2s(
+                            cp_async_bulk_tensor_2d_g2s_cta(
                                 &raw mut SMEM_A1 as *mut u8,
                                 a_tma,
                                 k_base,
@@ -3033,7 +3043,7 @@ mod kernels {
                                         1,
                                         A_TILE_BYTES + B_TILE_BYTES,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_A0 as *mut u8,
                                         a_tma,
                                         k_base,
@@ -3048,7 +3058,7 @@ mod kernels {
                                         1,
                                         A_TILE_BYTES + B_TILE_BYTES,
                                     );
-                                    cp_async_bulk_tensor_2d_g2s(
+                                    cp_async_bulk_tensor_2d_g2s_cta(
                                         &raw mut SMEM_A1 as *mut u8,
                                         a_tma,
                                         k_base,

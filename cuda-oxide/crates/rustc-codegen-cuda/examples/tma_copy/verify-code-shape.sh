@@ -69,6 +69,11 @@ require_entry_shape tma_copy_2d_cta_test "CTA-local TMA load" \
 forbid_entry_shape tma_copy_2d_cta_test "cluster-window destination" 'shared::cluster'
 forbid_entry_shape tma_copy_2d_cta_test "generic-to-shared address conversion" 'cvta\.to\.shared'
 
+require_entry_shape tma_pipeline_test "CTA-local TMA load" \
+    'cp\.async\.bulk\.tensor\.2d\.shared::cta\.global\.tile\.mbarrier::complete_tx::bytes'
+forbid_entry_shape tma_pipeline_test "cluster-window destination" 'shared::cluster'
+forbid_entry_shape tma_pipeline_test "generic-to-shared address conversion" 'cvta\.to\.shared'
+
 require_entry_shape tma_copy_2d_test "cluster TMA load" \
     'cp\.async\.bulk\.tensor\.2d\.shared::cluster\.global\.tile\.mbarrier::complete_tx::bytes'
 

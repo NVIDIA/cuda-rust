@@ -12,7 +12,8 @@ For TMA multicast (also sm_90+), see the [`tma_multicast`](../tma_multicast/) ex
 1. **tma_copy_2d_test**: Async 2D tile copy from global to shared memory
 2. **tma_copy_2d_cta_test**: The same copy with `cp_async_bulk_tensor_2d_g2s_cta`,
    targeting the issuing CTA's own shared memory (`.shared::cta`)
-3. **tma_pipeline_test**: TMA with mbarrier for completion tracking
+3. **tma_pipeline_test**: TMA with `cp_async_bulk_tensor_2d_g2s_cta` and
+   mbarrier for completion tracking
 
 `cp_async_bulk_tensor_2d_g2s` addresses cluster shared memory, so its
 destination may belong to another CTA of the cluster. The `_cta` form takes a
@@ -61,7 +62,7 @@ fn create_tma_descriptor(
 
 ```rust
 #[kernel]
-pub fn tma_copy_2d_test(
+pub fn tma_copy_2d_cta_test(
     #[grid_constant] tensor_map: &TmaDescriptor,
     mut out: DisjointSlice<f32>,
     tile_x: i32, tile_y: i32,
@@ -79,7 +80,8 @@ pub fn tma_copy_2d_test(
     thread::sync_threads();
 
     if tid == 0 {
-        cp_async_bulk_tensor_2d_g2s(
+        // SAFETY: TILE and BAR belong to this CTA and outlive the copy.
+        cp_async_bulk_tensor_2d_g2s_cta(
             &raw mut TILE as *mut u8,
             tensor_map,
             tile_x, tile_y,
@@ -208,12 +210,12 @@ static mut BUF1: SharedArray<...> = ...;
 static mut BAR0: Barrier = ...;
 static mut BAR1: Barrier = ...;
 
-// Stage 0: Start loading into BUF0
-cp_async_bulk_tensor_2d_g2s(&raw mut BUF0, tensor_map, 0, 0, &raw mut BAR0);
+// Stage 0: Start loading into BUF0 (CTA-local)
+cp_async_bulk_tensor_2d_g2s_cta(&raw mut BUF0, tensor_map, 0, 0, &raw mut BAR0);
 
 for iter in 0..num_iters {
-    // Start loading next tile into alternate buffer
-    cp_async_bulk_tensor_2d_g2s(
+    // Start loading next tile into alternate buffer (CTA-local)
+    cp_async_bulk_tensor_2d_g2s_cta(
         if iter % 2 == 0 { &raw mut BUF1 } else { &raw mut BUF0 },
         tensor_map, next_x, next_y,
         if iter % 2 == 0 { &raw mut BAR1 } else { &raw mut BAR0 },
@@ -245,7 +247,8 @@ for iter in 0..num_iters {
 
 | Function                                 | Description                                                    |
 |------------------------------------------|----------------------------------------------------------------|
-| `cp_async_bulk_tensor_2d_g2s`            | Global → Shared (2D)                                           |
+| `cp_async_bulk_tensor_2d_g2s`            | Global → Shared (2D, cluster window)                           |
+| `cp_async_bulk_tensor_2d_g2s_cta`        | Global → Shared (2D, issuing CTA's `.shared::cta` window)      |
 | `cp_async_bulk_tensor_3d_g2s`            | Global → Shared (3D)                                           |
 | `cp_async_bulk_tensor_2d_s2g`            | Shared → Global (2D)                                           |
 | `cp_async_bulk_tensor_2d_g2s_multicast`  | Global → Shared (2D) + multicast (see `tma_multicast` example) |

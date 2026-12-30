@@ -29,6 +29,12 @@
 //!   importer must fall back to a sound value copy for the read, exactly as
 //!   it did before payload addressing existed. (Mutable borrows of such
 //!   payloads stay rejected; see the `error_enum_bool_payload_addr` fixture.)
+//! - `mutate_nested_payload_field`, `mutate_nested_bool_field` and
+//!   `mutate_deep_payload_field` write a field one or two levels below an
+//!   `Option` payload whose struct holds a `bool`. The payload uses canonical
+//!   storage as a whole, so each write rebuilds the enum around the updated
+//!   payload; the untouched fields must come through intact.
+//!   `call_into_nested_payload_field` stores a call result there.
 //! - `rebuild_payload` is the workaround this replaces, kept as a baseline.
 //!
 //! Each kernel reads its value back after mutating, so a write that landed in
@@ -74,6 +80,21 @@ mod kernels {
         Neither,
     }
 
+    /// A struct payload that holds a bool, so the whole payload uses canonical
+    /// storage even when the field written is not the bool.
+    #[derive(Clone, Copy)]
+    pub struct Tagged {
+        pub value: f32,
+        pub seen: bool,
+    }
+
+    /// Two levels below the payload: a tuple field inside a struct payload.
+    #[derive(Clone, Copy)]
+    pub struct Nested {
+        pub inner: (f32, bool),
+        pub tag: u8,
+    }
+
     /// Array payload used to cover a nested `Downcast -> Field -> Index` store.
     pub enum Bucket {
         Data([u32; 4]),
@@ -93,6 +114,14 @@ mod kernels {
     #[device]
     pub fn read_bool(b: &bool) -> u32 {
         if *b { 1 } else { 0 }
+    }
+
+    /// Double a value in a separate function, so its result is stored into the
+    /// destination after the call returns.
+    #[device]
+    #[inline(never)]
+    pub fn doubled(value: f32) -> f32 {
+        value * 2.0
     }
 
     /// Write through `(slot as Occupied).0 = v`.
@@ -272,6 +301,115 @@ mod kernels {
         }
     }
 
+    /// Write a non-bool field of a struct payload that holds a bool.
+    ///
+    /// The destination is `((tagged as Some).0).0`, one field below the
+    /// payload. The payload's bytes use canonical storage because of `seen`,
+    /// so the write rebuilds the enum around the updated payload. `seen` must
+    /// come through unchanged.
+    #[kernel]
+    pub fn mutate_nested_payload_field(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut tagged = Some(Tagged {
+            value: input[i],
+            seen: false,
+        });
+        if let Some(t) = &mut tagged {
+            t.value *= 2.0;
+        }
+        let result = match tagged {
+            Some(Tagged { value, seen: false }) => value,
+            Some(Tagged { seen: true, .. }) | None => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
+    /// Write the bool field of a struct payload; the `f32` beside it must
+    /// survive the rebuild.
+    #[kernel]
+    pub fn mutate_nested_bool_field(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut tagged = Some(Tagged {
+            value: input[i] * 2.0,
+            seen: false,
+        });
+        if let Some(t) = &mut tagged {
+            t.seen = true;
+        }
+        let result = match tagged {
+            Some(Tagged { value, seen: true }) => value,
+            Some(Tagged { seen: false, .. }) | None => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
+    /// Write two levels below the payload, `(((nested as Some).0).0).0`,
+    /// through a struct and then a tuple. The tuple's bool and the struct's
+    /// `tag` must survive.
+    #[kernel]
+    pub fn mutate_deep_payload_field(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut nested = Some(Nested {
+            inner: (input[i], true),
+            tag: 7,
+        });
+        if let Some(n) = &mut nested {
+            n.inner.0 *= 2.0;
+        }
+        let result = match nested {
+            Some(Nested {
+                inner: (value, true),
+                tag: 7,
+            }) => value,
+            _ => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
+    /// Store a call's result one field below a canonical payload. The call
+    /// path prepares the enum address before the callee runs and rebuilds the
+    /// enum after it returns.
+    #[kernel]
+    pub fn call_into_nested_payload_field(input: &[f32], mut out: DisjointSlice<f32>) {
+        let index = thread::index_1d();
+        let i = index.get();
+        if i >= input.len() {
+            return;
+        }
+        let mut tagged = Some(Tagged {
+            value: input[i],
+            seen: true,
+        });
+        if let Some(t) = &mut tagged {
+            t.value = doubled(t.value);
+        }
+        let result = match tagged {
+            Some(Tagged { value, seen: true }) => value,
+            Some(Tagged { seen: false, .. }) | None => f32::NAN,
+        };
+        if let Some(cell) = out.get_mut(index) {
+            *cell = result;
+        }
+    }
+
     /// Mutate a runtime-indexed element inside an enum's array payload.
     ///
     /// The indexed store exercises the composed `Downcast -> Field -> Index`
@@ -379,6 +517,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     check("mutate_multi_field_payload", &|out| unsafe {
         module.mutate_multi_field_payload(&stream, config, &input, out)
+    })?;
+    check("mutate_nested_payload_field", &|out| unsafe {
+        module.mutate_nested_payload_field(&stream, config, &input, out)
+    })?;
+    check("mutate_nested_bool_field", &|out| unsafe {
+        module.mutate_nested_bool_field(&stream, config, &input, out)
+    })?;
+    check("mutate_deep_payload_field", &|out| unsafe {
+        module.mutate_deep_payload_field(&stream, config, &input, out)
+    })?;
+    check("call_into_nested_payload_field", &|out| unsafe {
+        module.call_into_nested_payload_field(&stream, config, &input, out)
     })?;
     check("rebuild_payload", &|out| unsafe {
         module.rebuild_payload(&stream, config, &input, out)

@@ -7,12 +7,7 @@
 
 pub use crate::runtime::{Function, Module};
 use crate::{Context, DriverError, IntoResult};
-use std::{
-    borrow::Cow,
-    ffi::{c_void, CString},
-    mem::MaybeUninit,
-    sync::Arc,
-};
+use std::{borrow::Cow, ffi::c_void, mem::MaybeUninit, sync::Arc};
 
 impl Context {
     /// Loads a CUDA module from an in-memory image.
@@ -186,15 +181,14 @@ impl Module {
     /// Returns an error if binding fails or if `name` cannot be resolved
     /// in this module.
     ///
-    /// # Panics
-    ///
-    /// Panics if `name` contains interior null bytes.
+    /// Returns `CUDA_ERROR_INVALID_VALUE` if `name` contains an interior null
+    /// byte.
     pub fn get_global(
         self: &Arc<Self>,
         name: &str,
     ) -> Result<(cuda_bindings::CUdeviceptr, usize), DriverError> {
+        let c_name = crate::error::c_string(name)?;
         self.context.bind_to_thread()?;
-        let c_name = CString::new(name).unwrap();
         let mut dptr = MaybeUninit::<cuda_bindings::CUdeviceptr>::uninit();
         let mut size = MaybeUninit::<usize>::uninit();
         unsafe {

@@ -337,19 +337,23 @@ private def rethrowIfAbort (e : Lean.Exception) : TacticM Unit := do
 open Lean Elab Tactic Meta in
 /-- Prune hypotheses that blow up speculative scratch `omega` probes (`ite` and `Or`;
     all `Eq`/`Not` on the fast pass when `dropEq` is `true`, and `/`- or `%`-bearing
-    `Eq`/`Not` hypotheses on the comparison fallback when `dropEq` is `false`). -/
+    `Eq`/`Not` hypotheses on the comparison fallback when `dropEq` is `false`, except
+    negated comparisons). -/
 private def pruneScratchOmegaGoal (mvid : MVarId) (dropEq : Bool) : MetaM MVarId := do
   let mut dropIds : Array FVarId := #[]
   for decl in (← mvid.getDecl).lctx do
     if !decl.isImplementationDetail then
       let dTy ← instantiateMVars decl.type
       let isEqOrNot := dTy.isAppOfArity ``Eq 3 || dTy.isAppOfArity ``Not 1
+      -- `¬ b ≤ a` is what an early return leaves behind, and is as linear as `a < b`
+      let isNotCmp := dTy.not?.any fun p => p.isAppOfArity ``LE.le 4 || p.isAppOfArity ``LT.lt 4
+        || p.isAppOfArity ``GE.ge 4 || p.isAppOfArity ``GT.gt 4
       let mut heavy := dTy.isAppOfArity ``Or 2 || (dropEq && isEqOrNot)
       if !heavy then
         let r ← IO.mkRef false
         dTy.forEach fun sub => do
           if sub.isAppOfArity ``ite 5 then r.set true     -- Drop branchy `if/then/else` terms
-          if isEqOrNot && (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``Nat.mod 2
+          if isEqOrNot && !isNotCmp && (sub.isAppOfArity ``HMod.hMod 6 || sub.isAppOfArity ``Nat.mod 2
               || sub.isAppOfArity ``HDiv.hDiv 6 || sub.isAppOfArity ``Nat.div 2) then
             r.set true                                    -- Never feed `%`/`/` equalities into scratch `omega`
         heavy ← r.get

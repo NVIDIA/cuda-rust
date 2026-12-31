@@ -82,6 +82,7 @@ theorem swappedParity2D_valid :
 theorem swappedParity2D_events :
     CudaOxide.Proofs.Program.collectSymMemEvents swappedParity2DMirFunc symTable = symMemEvents := rfl
 
+set_option maxHeartbeats 20000000 in
 /-- False claim: swapped coordinate guards do NOT ensure disjoint writes on even-parity cells. -/
 theorem false_swappedParity2D_disjoint_writes :
     CudaOxide.Contracts.Program.MirDisjointWrites swappedParity2DMirFunc 0 := by

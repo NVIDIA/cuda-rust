@@ -66,6 +66,12 @@ pub struct Module {
 
     /// Module-level global variables.
     pub globals: Vec<Global>,
+
+    /// Host-side metadata, not serialized: the tile library that implements
+    /// each foreign callee (`preview$call` symbol), as its declaration names
+    /// it (`#[cutile::foreign(tilelib = "..")]`). Callees without an entry
+    /// rely on the libraries the host configures.
+    pub tile_libraries: std::collections::BTreeMap<String, String>,
 }
 
 impl Module {
@@ -79,6 +85,7 @@ impl Module {
             regions: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            tile_libraries: std::collections::BTreeMap::new(),
         }
     }
 

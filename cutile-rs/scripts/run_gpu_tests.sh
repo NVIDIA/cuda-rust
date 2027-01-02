@@ -214,6 +214,11 @@ run_gpu_step \
     "cutile GPU aggregate tests" \
     gpu_test tile cutile gpu
 
+# Sets CUDA_RUST_TILELIB_PATH in its process, so it is a binary of its own.
+run_gpu_step \
+    "cutile GPU tile-library search path" \
+    gpu_test tile cutile tilelib_search_path
+
 # Submission-lifetime tests: their own binary, single-threaded. Each test gates
 # a stream with a blocking host function, and any context-wide synchronize in
 # the same process (a first-use module load, a cache eviction's module unload,

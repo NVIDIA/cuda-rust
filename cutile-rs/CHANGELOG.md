@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Add `#[cutile::foreign(tilelib = "name.tilelib")]`: a kernel links the
+  named tile library, found in `CUDA_RUST_TILELIB_PATH` unless configured.
 - Add `TileKernel::add_tile_libraries`: a launch links tile libraries without
   rebuilding its `CompileOptions` (`kernel(args).add_tile_libraries([spec])`).
 - Add strided long-prefill attention entries with independent K/V head strides,

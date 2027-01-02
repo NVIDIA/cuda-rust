@@ -11,6 +11,9 @@ mod common;
 #[path = "gpu/tile_ir_13_4.rs"]
 mod tile_ir_13_4;
 
+#[path = "gpu/tilelib_build.rs"]
+mod tilelib_build;
+
 #[path = "gpu/static_tilelib.rs"]
 mod static_tilelib;
 

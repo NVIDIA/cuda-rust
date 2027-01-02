@@ -39,11 +39,20 @@
 //!   result is an output-only operand the caller does not pass: the call
 //!   appends a zero-filled operand of each, as a Tile C++
 //!   `__experimental_foreign_decl__` declaration does.
+//! - `tilelib = "solver.tilelib"` names the tile library that implements
+//!   the function. The JIT links it into every kernel that calls the
+//!   function: an explicitly configured library with that file name if
+//!   there is one, else the first match in the directories of
+//!   `CUDA_RUST_TILELIB_PATH` (see [`crate::tile_library`]). An absolute
+//!   path is linked as it is, without a search. Without `tilelib`, the
+//!   host must configure the library.
 //!
 //! The macro parses the declaration to emit a rustc stub; the JIT parses
 //! the same declaration to lower calls. Both use this module.
 
 use proc_macro2::TokenStream;
+
+pub use crate::tile_library::TileLibraryRef;
 use quote::ToTokens;
 use syn::spanned::Spanned;
 use syn::{
@@ -112,6 +121,8 @@ pub struct ForeignFnDecl {
     pub params: Vec<ForeignParam>,
     /// The declared results, in order.
     pub results: Vec<Type>,
+    /// The tile library that implements the function (`tilelib = ".."`).
+    pub tile_library: Option<TileLibraryRef>,
 }
 
 impl ForeignFnDecl {
@@ -140,7 +151,11 @@ impl ForeignFnDecl {
         let Some(attr) = find_attr(&item.attrs, FOREIGN_ATTR) else {
             return Ok(None);
         };
-        let ForeignAttr { symbol, const_args } = parse_foreign_attr(attr)?;
+        let ForeignAttr {
+            symbol,
+            const_args,
+            tile_library,
+        } = parse_foreign_attr(attr)?;
         let sig = &item.sig;
         let ident = sig.ident.clone();
         let symbol = symbol.unwrap_or_else(|| ident.to_string());
@@ -192,6 +207,7 @@ impl ForeignFnDecl {
             const_params,
             params,
             results,
+            tile_library,
         };
         decl.check_written_results(sig)?;
         Ok(Some(decl))
@@ -331,13 +347,19 @@ fn type_text(ty: &Type) -> String {
 struct ForeignAttr {
     symbol: Option<String>,
     const_args: Option<LitStr>,
+    tile_library: Option<TileLibraryRef>,
 }
 
 fn parse_foreign_attr(attr: &Attribute) -> syn::Result<ForeignAttr> {
     let mut symbol = None;
     let mut const_args = None;
+    let mut tile_library = None;
     if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok(ForeignAttr { symbol, const_args });
+        return Ok(ForeignAttr {
+            symbol,
+            const_args,
+            tile_library,
+        });
     }
     attr.parse_nested_meta(|meta| {
         if meta.path.is_ident("name") {
@@ -346,11 +368,55 @@ fn parse_foreign_attr(attr: &Attribute) -> syn::Result<ForeignAttr> {
         } else if meta.path.is_ident("const_args") {
             const_args = Some(meta.value()?.parse::<LitStr>()?);
             Ok(())
+        } else if meta.path.is_ident("tilelib") {
+            let lit = meta.value()?.parse::<LitStr>()?;
+            let library = TileLibraryRef::parse(&lit.value())
+                .map_err(|message| syn::Error::new(lit.span(), message))?;
+            tile_library = Some(library);
+            Ok(())
         } else {
-            Err(meta.error("expected `name = \"...\"` or `const_args = \"...\"`"))
+            Err(meta
+                .error("expected `name = \"...\"`, `const_args = \"...\"` or `tilelib = \"...\"`"))
         }
     })?;
-    Ok(ForeignAttr { symbol, const_args })
+    Ok(ForeignAttr {
+        symbol,
+        const_args,
+        tile_library,
+    })
+}
+
+/// The tile libraries named by the foreign declarations among `items`,
+/// including those in inline submodules, in declaration order and
+/// de-duplicated. Invalid declarations are skipped; the macro reports them.
+pub fn declared_tile_libraries(items: &[Item]) -> Vec<TileLibraryRef> {
+    fn walk(items: &[Item], out: &mut Vec<TileLibraryRef>) {
+        for item in items {
+            match item {
+                Item::Verbatim(tokens) => {
+                    let library = ForeignFnDecl::parse_verbatim(tokens)
+                        .ok()
+                        .flatten()
+                        .and_then(|item| ForeignFnDecl::from_item_fn(&item).ok().flatten())
+                        .and_then(|decl| decl.tile_library);
+                    if let Some(library) = library {
+                        if !out.contains(&library) {
+                            out.push(library);
+                        }
+                    }
+                }
+                Item::Mod(submodule) => {
+                    if let Some((_, items)) = &submodule.content {
+                        walk(items, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &mut out);
+    out
 }
 
 fn const_param(param: &GenericParam) -> syn::Result<ConstParam> {
@@ -780,6 +846,80 @@ mod tests {
             let message = parse(tokens).unwrap_err().to_string();
             assert!(message.contains(reason), "{message} (expected: {reason})");
         }
+    }
+
+    #[test]
+    fn tilelib_names_or_locates_the_library() {
+        let decl = parse(quote! {
+            #[cutile::foreign(tilelib = "cufftdx.tilelib")]
+            unsafe fn fft(#[inout] x: Tile<f32, { [8] }>) -> Tile<f32, { [8] }>;
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            decl.tile_library,
+            Some(TileLibraryRef::Name("cufftdx.tilelib".into()))
+        );
+        let none = parse(quote! {
+            #[cutile::foreign(name = "g")]
+            unsafe fn f(x: f32);
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(none.tile_library, None);
+
+        let absolute = if cfg!(windows) {
+            "C:\\libs\\a.tilelib"
+        } else {
+            "/opt/libs/a.tilelib"
+        };
+        let decl = parse(quote! {
+            #[cutile::foreign(tilelib = #absolute)]
+            unsafe fn f(x: f32);
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            decl.tile_library,
+            Some(TileLibraryRef::Path(absolute.into()))
+        );
+
+        for bad in ["", "lib/a.tilelib", "../a.tilelib", ".", ".."] {
+            let message = parse(quote! {
+                #[cutile::foreign(tilelib = #bad)]
+                unsafe fn f(x: f32);
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(message.contains("tilelib"), "{bad}: {message}");
+        }
+    }
+
+    #[test]
+    fn declared_tile_libraries_are_collected_once() {
+        let module: ItemMod = syn::parse2(quote! {
+            mod m {
+                #[cutile::foreign(tilelib = "a.tilelib")]
+                unsafe fn f(x: f32);
+                #[cutile::foreign(tilelib = "a.tilelib")]
+                unsafe fn g(x: f32);
+                #[cutile::foreign]
+                unsafe fn h(x: f32);
+                mod inner {
+                    #[cutile::foreign(tilelib = "b.tilelib")]
+                    unsafe fn k(x: f32);
+                }
+            }
+        })
+        .unwrap();
+        let libraries = declared_tile_libraries(&module.content.as_ref().unwrap().1);
+        assert_eq!(
+            libraries,
+            [
+                TileLibraryRef::Name("a.tilelib".into()),
+                TileLibraryRef::Name("b.tilelib".into())
+            ]
+        );
     }
 
     #[test]

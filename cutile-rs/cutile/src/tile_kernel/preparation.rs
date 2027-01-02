@@ -101,7 +101,8 @@ impl<F: Fn() -> Module> KernelCompileJob<F> {
             )?;
             control.check().map_err(anyhow::Error::from)?;
             check_environment(&key, &self.effective_options)?;
-            if binary.links_tile_libraries && !specialization.tile_libraries.unchanged() {
+            if !binary.links_tile_libraries.is_empty() && !specialization.tile_libraries.unchanged()
+            {
                 return Err(
                     anyhow::anyhow!("tile libraries changed during kernel preparation").into(),
                 );
@@ -149,7 +150,7 @@ impl PreparedKernel {
 
     fn check_environment(&self) -> Result<(), Error> {
         check_environment(&self.key, &self.effective_options)?;
-        if self.binary.links_tile_libraries && !self.tile_libraries.unchanged() {
+        if !self.binary.links_tile_libraries.is_empty() && !self.tile_libraries.unchanged() {
             return Err(anyhow::anyhow!("tile libraries changed during kernel preparation").into());
         }
         Ok(())
@@ -182,7 +183,7 @@ impl PreparedKernel {
                 &key.display_hash(),
                 Some(control),
             )?;
-            if kernel.1 && !self.tile_libraries.unchanged() {
+            if !kernel.1.is_empty() && !self.tile_libraries.unchanged() {
                 return Err(anyhow::anyhow!(
                     "tile libraries changed while installing prepared kernel"
                 )

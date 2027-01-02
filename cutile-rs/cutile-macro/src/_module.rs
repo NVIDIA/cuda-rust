@@ -1206,14 +1206,38 @@ pub fn emit_module_ast_self_and_registry_entry(
             .unwrap_or(raw_item_source)
     };
 
-    emit_ast_self_and_registry(
+    let tile_libraries = item
+        .content
+        .as_ref()
+        .map(|(_, items)| cutile_compiler::foreign_decl::declared_tile_libraries(items))
+        .unwrap_or_default();
+    let registry_path = get_registry_path(tile_rust_crate_root);
+    let tile_library_entries = tile_libraries.iter().enumerate().map(|(i, library)| {
+        let value = library.to_string();
+        let ident = format_ident!(
+            "__CUTILE_TILE_LIBRARY_{}_{i}",
+            item.ident.to_string().to_uppercase()
+        );
+        quote! {
+            // A tile library a foreign declaration of this module names: the
+            // host looks it up before a kernel compiles.
+            #[#registry_path::linkme::distributed_slice(#registry_path::CUTILE_TILE_LIBRARIES)]
+            #[linkme(crate = #registry_path::linkme)]
+            static #ident: &'static str = #value;
+        }
+    });
+    let ast_and_registry = emit_ast_self_and_registry(
         &item.ident,
         &source_text,
         &source_file,
         base_line,
         base_col,
         tile_rust_crate_root,
-    )
+    );
+    quote! {
+        #ast_and_registry
+        #(#tile_library_entries)*
+    }
 }
 
 /// Emit `__module_ast_self()` + linker-registry entry given pre-computed

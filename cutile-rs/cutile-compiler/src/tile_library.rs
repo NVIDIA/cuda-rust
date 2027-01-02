@@ -3,28 +3,44 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Tile libraries (`.tilelib`) that implement foreign tile functions,
-//! configured on the host.
+//! Tile libraries (`.tilelib`) that implement foreign tile functions.
 //!
-//! A `#[cutile::foreign]` declaration names only the library function. The
-//! host chooses the libraries that `tileiras` links:
+//! A kernel that calls foreign functions links:
 //!
+//! - the libraries its foreign declarations name with
+//!   `#[cutile::foreign(tilelib = "..")]` ([`TileLibraryRef`]), for the
+//!   functions it calls;
 //! - process-wide defaults ([`set_default_tile_libraries`],
 //!   [`add_default_tile_library`]), for libraries every kernel may use;
 //! - per-launch additions ([`crate::hints::CompileOptions::tile_library`]).
 //!
-//! Both lists are combined, canonicalized, sorted and de-duplicated before
-//! linking ([`resolve_tile_libraries`]). Each resolved library is identified
+//! A library named by its file name is looked up, in order:
+//!
+//! 1. among the libraries the host configures, for every kernel
+//!    ([`set_default_tile_libraries`], [`add_default_tile_library`]) or for
+//!    one launch (`TileKernel::add_tile_libraries`,
+//!    [`crate::hints::CompileOptions::tile_library`]): one with that file
+//!    name is used, with its dependencies and settings;
+//! 2. in the directories of [`TILELIB_PATH_ENV`] (`CUDA_RUST_TILELIB_PATH`),
+//!    a list in the platform's `PATH` syntax: the first directory that holds
+//!    a file of that name.
+//!
+//! A library named by an absolute path is linked from that path, without a
+//! lookup. A library that cannot be found is an error before the kernel
+//! links, which names the library and the directories searched.
+//!
+//! The libraries are combined, canonicalized, sorted and de-duplicated
+//! before linking ([`resolve_tile_libraries`]). Each resolved library is identified
 //! by its canonical path and the SHA-256 of its contents, plus, for an
 //! implementation-provider library, the contents of the files it loads and
 //! the settings that change its generated code. All of it is cache-key
 //! material, in memory and on disk. A file is hashed again only when its
 //! stamp (identity, length and times) changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
@@ -72,6 +88,138 @@ impl TileLibrarySpec {
         self.settings.insert(key.into(), value.into());
         self
     }
+}
+
+/// The environment variable that lists the directories searched for a tile
+/// library a foreign declaration names by its file name, in the platform's
+/// `PATH` syntax (`dir1:dir2` on Linux, `dir1;dir2` on Windows). Empty
+/// entries are ignored.
+pub const TILELIB_PATH_ENV: &str = "CUDA_RUST_TILELIB_PATH";
+
+/// The tile library a foreign declaration names with
+/// `#[cutile::foreign(tilelib = "..")]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TileLibraryRef {
+    /// A file name, such as `cufftdx.tilelib`, looked up among the
+    /// configured libraries, then in [`TILELIB_PATH_ENV`].
+    Name(String),
+    /// An absolute path, linked as it is.
+    Path(PathBuf),
+}
+
+impl TileLibraryRef {
+    /// Parses the value of a `tilelib = ".."` argument: an absolute path, or
+    /// a file name without directories.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let path = Path::new(value);
+        if path.is_absolute() {
+            return Ok(Self::Path(path.to_path_buf()));
+        }
+        let mut components = path.components();
+        match (components.next(), components.next()) {
+            (Some(std::path::Component::Normal(name)), None) if name == path.as_os_str() => {
+                Ok(Self::Name(value.to_string()))
+            }
+            _ => Err(format!(
+                "`tilelib = \"{value}\"` must be the library's file name (such as \
+                 `cufftdx.tilelib`), which the host looks up in `{TILELIB_PATH_ENV}`, or an \
+                 absolute path"
+            )),
+        }
+    }
+}
+
+/// The value as written in the declaration.
+impl std::fmt::Display for TileLibraryRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => f.write_str(name),
+            Self::Path(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+/// The directories of [`TILELIB_PATH_ENV`], in order, without empty entries.
+pub(crate) fn tile_library_search_path() -> Vec<PathBuf> {
+    std::env::var_os(TILELIB_PATH_ENV)
+        .map(|value| {
+            std::env::split_paths(&value)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tile libraries named by every foreign declaration linked into the
+/// binary (`#[cutile::foreign(tilelib = "..")]`), sorted and de-duplicated.
+pub(crate) fn declared_tile_libraries() -> &'static [TileLibraryRef] {
+    static DECLARED: OnceLock<Vec<TileLibraryRef>> = OnceLock::new();
+    DECLARED.get_or_init(|| {
+        crate::registry::CUTILE_TILE_LIBRARIES
+            .iter()
+            .filter_map(|value| TileLibraryRef::parse(value).ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    })
+}
+
+/// Where a [`TileLibraryRef`] was found.
+#[derive(Debug, Clone)]
+enum Located {
+    /// A configured library has its file name; it is linked with the
+    /// configured libraries.
+    Configured,
+    /// A file, resolved.
+    File(TileLibrary),
+}
+
+/// Looks up `library`: a name among the `configured` libraries, then in the
+/// `search` directories; a path as it is. The error says where it looked.
+fn locate(
+    library: &TileLibraryRef,
+    configured: &[TileLibrarySpec],
+    search: &[PathBuf],
+) -> Result<Located, String> {
+    let path = match library {
+        TileLibraryRef::Path(path) => path.clone(),
+        TileLibraryRef::Name(name) => {
+            if configured
+                .iter()
+                .any(|spec| spec.path.file_name() == Some(std::ffi::OsStr::new(name)))
+            {
+                return Ok(Located::Configured);
+            }
+            let Some(path) = search
+                .iter()
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_file())
+            else {
+                let searched = if search.is_empty() {
+                    format!("`{TILELIB_PATH_ENV}` is not set or empty")
+                } else {
+                    format!(
+                        "searched `{TILELIB_PATH_ENV}`: {}",
+                        search
+                            .iter()
+                            .map(|dir| format!("`{}`", dir.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                return Err(format!(
+                    "tile library `{name}` was not found ({searched}). Add the directory \
+                     that holds it to `{TILELIB_PATH_ENV}`, or configure the library with \
+                     `.add_tile_libraries([TileLibrarySpec::new(path)])`, \
+                     `CompileOptions::tile_library` or `add_default_tile_library`"
+                ));
+            };
+            path
+        }
+    };
+    let spec = TileLibrarySpec::new(path);
+    let mut resolved = resolve_tile_libraries([&spec]).map_err(|e| e.to_string())?;
+    Ok(Located::File(resolved.remove(0)))
 }
 
 static DEFAULTS: RwLock<Vec<TileLibrarySpec>> = RwLock::new(Vec::new());
@@ -202,7 +350,8 @@ fn hash_file(path: &Path, what: &str) -> Result<(PathBuf, [u8; 32], FileStamp), 
     let cannot_open = |e: std::io::Error| {
         JITError::Generic(format!(
             "{what} `{display}` cannot be opened: {e}. Check the tile libraries configured \
-             with `CompileOptions::tile_library` and `set_default_tile_libraries`."
+             with `CompileOptions::tile_library` and `set_default_tile_libraries`, and the \
+             `tilelib` of the foreign declarations."
         ))
     };
     let metadata = std::fs::metadata(path).map_err(cannot_open)?;
@@ -308,42 +457,90 @@ pub fn resolve_tile_libraries<'a>(
 }
 
 /// The tile libraries a compiled `module` links: none without foreign calls,
-/// else `specs` resolved (see [`resolve_tile_libraries`]). A module with
-/// foreign calls and no configured library is an error that names the
-/// callees.
+/// else `specs` resolved (see [`resolve_tile_libraries`]) and the libraries
+/// the called foreign declarations name, looked up now. A module with
+/// foreign calls and no library is an error that names the callees.
 pub fn link_tile_libraries(
     module: &cutile_ir::Module,
     specs: &[TileLibrarySpec],
 ) -> Result<Vec<TileLibrary>, JITError> {
-    link(module, specs.is_empty(), || resolve_tile_libraries(specs))
+    TileLibrarySnapshot::with_declared(0, specs, &[], tile_library_search_path()).link(module)
 }
 
-/// The libraries `module` links: none without foreign calls, else
-/// `resolve()`, or, when no library is configured, an error that names the
-/// callees.
+/// The libraries `module` links: none without foreign calls; else the
+/// `configured` ones and those the called declarations name (`declared`
+/// holds the ones already looked up; the rest are looked up in `search`).
+/// Without either, an error that names the callees.
 fn link(
     module: &cutile_ir::Module,
-    unconfigured: bool,
-    resolve: impl FnOnce() -> Result<Vec<TileLibrary>, JITError>,
+    configured: &Result<Vec<TileLibrary>, String>,
+    configured_specs: &[TileLibrarySpec],
+    declared: &BTreeMap<TileLibraryRef, Result<Located, String>>,
+    search: &[PathBuf],
 ) -> Result<Vec<TileLibrary>, JITError> {
     let callees = module.foreign_callees();
     if callees.is_empty() {
         return Ok(Vec::new());
     }
-    if unconfigured {
+    // The libraries the callees name, each with the callees that need it,
+    // and the callees whose declarations name none.
+    let mut named: BTreeMap<TileLibraryRef, Vec<&str>> = BTreeMap::new();
+    let mut unnamed = Vec::new();
+    for callee in &callees {
+        match module.tile_libraries.get(callee) {
+            Some(value) => {
+                let library = TileLibraryRef::parse(value).map_err(JITError::Generic)?;
+                named.entry(library).or_default().push(callee.as_str());
+            }
+            None => unnamed.push(callee.as_str()),
+        }
+    }
+    let configured = configured.clone().map_err(JITError::Generic)?;
+    // A callee without `tilelib` relies on a configured library.
+    if configured.is_empty() && !unnamed.is_empty() {
         return Err(JITError::Generic(format!(
             "the kernel calls foreign tile function(s) {} but no tile library is configured; \
-             add the library that implements them with \
+             name the library that implements them in the declaration with \
+             `#[cutile::foreign(tilelib = \"name.tilelib\")]`, or add it with \
+             `.add_tile_libraries([TileLibrarySpec::new(path)])`, \
              `CompileOptions::new().tile_library(TileLibrarySpec::new(path))` or \
              `set_default_tile_libraries`",
-            callees
+            unnamed
                 .iter()
                 .map(|c| format!("`{c}`"))
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
     }
-    resolve()
+    let mut libraries: BTreeMap<PathBuf, TileLibrary> = configured
+        .into_iter()
+        .map(|library| (library.path.clone(), library))
+        .collect();
+    for (library, users) in named {
+        let located = match declared.get(&library) {
+            Some(located) => located.clone(),
+            None => locate(&library, configured_specs, search),
+        };
+        match located {
+            Ok(Located::Configured) => {}
+            Ok(Located::File(file)) => {
+                // A configured entry for the same file keeps its
+                // dependencies and settings.
+                libraries.entry(file.path.clone()).or_insert(file);
+            }
+            Err(message) => {
+                return Err(JITError::Generic(format!(
+                    "foreign tile function(s) {} need {message}",
+                    users
+                        .iter()
+                        .map(|c| format!("`{c}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )))
+            }
+        }
+    }
+    Ok(libraries.into_values().collect())
 }
 
 /// SHA-256 over resolved libraries (paths and digests), or `None` without
@@ -389,10 +586,20 @@ pub struct TileLibrarySnapshot {
     /// [`default_tile_libraries_generation`], read before the default
     /// libraries were.
     generation: u64,
-    /// The resolved libraries, or why they cannot be resolved: a kernel
-    /// without foreign calls links none, so the error is reported only when
-    /// it does.
+    /// The configured libraries, resolved, or why they cannot be resolved: a
+    /// kernel without foreign calls links none, so the error is reported
+    /// only when it does.
     libraries: Result<Vec<TileLibrary>, String>,
+    /// The configured libraries as given, which a declared library name
+    /// can match.
+    specs: Vec<TileLibrarySpec>,
+    /// Every library a foreign declaration in the binary names, looked up:
+    /// the key covers them before the kernel compiles, so before it is
+    /// known which ones it calls. One that cannot be found is an error only
+    /// for a kernel that calls it.
+    declared: BTreeMap<TileLibraryRef, Result<Located, String>>,
+    /// The directories of [`TILELIB_PATH_ENV`] when the snapshot was taken.
+    search: Vec<PathBuf>,
 }
 
 impl TileLibrarySnapshot {
@@ -400,38 +607,88 @@ impl TileLibrarySnapshot {
     /// [`default_tile_libraries_generation`] read before the default
     /// libraries among `specs` were, so that a change of the defaults in
     /// between makes [`Self::unchanged`] false.
+    ///
+    /// The libraries that foreign declarations name are looked up now, in
+    /// the directories [`TILELIB_PATH_ENV`] lists now.
     pub fn new(generation: u64, specs: &[TileLibrarySpec]) -> Self {
+        Self::with_declared(
+            generation,
+            specs,
+            declared_tile_libraries(),
+            tile_library_search_path(),
+        )
+    }
+
+    fn with_declared(
+        generation: u64,
+        specs: &[TileLibrarySpec],
+        declared: &[TileLibraryRef],
+        search: Vec<PathBuf>,
+    ) -> Self {
+        let declared = declared
+            .iter()
+            .map(|library| (library.clone(), locate(library, specs, &search)))
+            .collect();
         Self {
             generation,
             libraries: resolve_tile_libraries(specs).map_err(|e| e.to_string()),
+            specs: specs.to_vec(),
+            declared,
+            search,
         }
+    }
+
+    /// The configured libraries and the declared libraries found, merged by
+    /// canonical path; `None` when the configured ones cannot be resolved.
+    fn all_files(&self) -> Option<Vec<TileLibrary>> {
+        let mut libraries: BTreeMap<PathBuf, TileLibrary> = self
+            .libraries
+            .as_ref()
+            .ok()?
+            .iter()
+            .map(|library| (library.path.clone(), library.clone()))
+            .collect();
+        for located in self.declared.values() {
+            if let Ok(Located::File(file)) = located {
+                libraries
+                    .entry(file.path.clone())
+                    .or_insert_with(|| file.clone());
+            }
+        }
+        Some(libraries.into_values().collect())
     }
 
     /// The digest of the resolved libraries (see [`tile_libraries_digest`]):
     /// `None` without any, or when they cannot be resolved, in which case a
     /// compile that links them reports why.
     pub fn digest(&self) -> Option<String> {
-        self.libraries
-            .as_ref()
-            .ok()
-            .and_then(|libraries| tile_libraries_digest(libraries))
+        self.all_files()
+            .and_then(|libraries| tile_libraries_digest(&libraries))
     }
 
     /// The libraries a compiled `module` links (see [`link_tile_libraries`]).
     pub fn link(&self, module: &cutile_ir::Module) -> Result<Vec<TileLibrary>, JITError> {
-        let unconfigured = matches!(&self.libraries, Ok(libraries) if libraries.is_empty());
-        link(module, unconfigured, || {
-            self.libraries.clone().map_err(JITError::Generic)
-        })
+        link(
+            module,
+            &self.libraries,
+            &self.specs,
+            &self.declared,
+            &self.search,
+        )
     }
 
     /// Whether every resolved file still has the stamp it had when it was
     /// hashed. After a compile, false means `tileiras` may have linked a
     /// newer build than the digest describes.
     pub fn files_unchanged(&self) -> bool {
+        let declared = self.declared.values().filter_map(|located| match located {
+            Ok(Located::File(file)) => Some(file),
+            _ => None,
+        });
         self.libraries
             .iter()
             .flatten()
+            .chain(declared)
             .all(|library| library.stamps.unchanged())
     }
 
@@ -441,13 +698,26 @@ impl TileLibrarySnapshot {
         self.generation == default_tile_libraries_generation() && self.files_unchanged()
     }
 
-    /// This snapshot without its files, for a kernel that calls no foreign
-    /// function and so links no library: [`Self::unchanged`] then checks the
-    /// generation only, without a `stat` per file.
-    pub fn without_files(self) -> Self {
+    /// This snapshot with only the files a compiled kernel links (canonical
+    /// paths, as [`Self::link`] returned them), for its launch site:
+    /// [`Self::unchanged`] then checks the generation and those files, a
+    /// `stat` each, and none for a kernel that links no library. Use it for
+    /// that check only; the key's digest covers the whole snapshot.
+    pub fn only_linked(self, linked: &[PathBuf]) -> Self {
+        let linked = |library: &TileLibrary| linked.contains(&library.path);
         Self {
             generation: self.generation,
-            libraries: Ok(Vec::new()),
+            libraries: Ok(self
+                .libraries
+                .map(|libraries| libraries.into_iter().filter(linked).collect())
+                .unwrap_or_default()),
+            specs: Vec::new(),
+            declared: self
+                .declared
+                .into_iter()
+                .filter(|(_, located)| matches!(located, Ok(Located::File(file)) if linked(file)))
+                .collect(),
+            search: Vec::new(),
         }
     }
 }
@@ -559,5 +829,109 @@ mod tests {
         let snapshot = TileLibrarySnapshot::new(0, &[spec]);
         std::fs::write(dir.join("s.tilelib"), b"rebuilt").unwrap();
         assert!(!snapshot.files_unchanged(), "a rebuilt library");
+    }
+
+    #[test]
+    fn tilelib_values_are_names_or_absolute_paths() {
+        assert_eq!(
+            TileLibraryRef::parse("cufftdx.tilelib"),
+            Ok(TileLibraryRef::Name("cufftdx.tilelib".into()))
+        );
+        let absolute = std::env::temp_dir().join("x.tilelib");
+        assert_eq!(
+            TileLibraryRef::parse(&absolute.to_string_lossy()),
+            Ok(TileLibraryRef::Path(absolute.clone()))
+        );
+        for bad in ["", ".", "..", "lib/x.tilelib", "./x.tilelib", "x/"] {
+            let message = TileLibraryRef::parse(bad).unwrap_err();
+            assert!(message.contains(TILELIB_PATH_ENV), "{bad}: {message}");
+        }
+    }
+
+    fn located_path(located: Result<Located, String>) -> PathBuf {
+        match located {
+            Ok(Located::File(file)) => file.path,
+            other => panic!("expected a file, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn names_are_looked_up_in_order_after_the_configured_libraries() {
+        let dir = scratch("lookup");
+        for sub in ["empty", "one", "two"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("one/l.tilelib"), b"one").unwrap();
+        std::fs::write(dir.join("two/l.tilelib"), b"two").unwrap();
+        let name = TileLibraryRef::Name("l.tilelib".into());
+        let search = [dir.join("empty"), dir.join("two"), dir.join("one")];
+
+        // The first directory that holds the file.
+        let found = located_path(locate(&name, &[], &search));
+        assert_eq!(
+            found,
+            std::fs::canonicalize(dir.join("two/l.tilelib")).unwrap()
+        );
+
+        // A configured library with that file name, anywhere, is used.
+        let configured = [TileLibrarySpec::new(dir.join("one/l.tilelib"))];
+        assert!(matches!(
+            locate(&name, &configured, &search),
+            Ok(Located::Configured)
+        ));
+
+        // An absolute path is not looked up.
+        let path = TileLibraryRef::Path(dir.join("one/l.tilelib"));
+        let found = located_path(locate(&path, &configured, &search));
+        assert_eq!(
+            found,
+            std::fs::canonicalize(dir.join("one/l.tilelib")).unwrap()
+        );
+        let missing = TileLibraryRef::Path(dir.join("empty/l.tilelib"));
+        let message = locate(&missing, &[], &search).unwrap_err();
+        assert!(message.contains("cannot be opened"), "{message}");
+
+        // Not found: the error names the library and every directory.
+        let other = TileLibraryRef::Name("other.tilelib".into());
+        let message = locate(&other, &[], &search).unwrap_err();
+        assert!(message.contains("other.tilelib"), "{message}");
+        for dir in &search {
+            assert!(message.contains(&dir.display().to_string()), "{message}");
+        }
+        let message = locate(&other, &[], &[]).unwrap_err();
+        assert!(message.contains("is not set or empty"), "{message}");
+    }
+
+    #[test]
+    fn found_declared_libraries_are_key_material() {
+        let dir = scratch("declared");
+        std::fs::write(dir.join("d.tilelib"), b"d").unwrap();
+        let declared = [
+            TileLibraryRef::Name("d.tilelib".into()),
+            TileLibraryRef::Name("missing.tilelib".into()),
+        ];
+        let snapshot = TileLibrarySnapshot::with_declared(0, &[], &declared, vec![dir.clone()]);
+        let digest = snapshot.digest();
+        assert!(digest.is_some(), "a found library is in the key");
+        assert_eq!(
+            digest,
+            tile_libraries_digest(
+                &resolve_tile_libraries([&TileLibrarySpec::new(dir.join("d.tilelib"))]).unwrap()
+            ),
+            "a library that is not found is not"
+        );
+        assert_eq!(
+            TileLibrarySnapshot::with_declared(0, &[], &declared, vec![]).digest(),
+            None
+        );
+        assert!(snapshot.files_unchanged());
+        std::fs::write(dir.join("d.tilelib"), b"rebuilt").unwrap();
+        assert!(!snapshot.files_unchanged(), "a rebuilt declared library");
+        assert!(
+            snapshot.clone().only_linked(&[]).files_unchanged(),
+            "a library the kernel does not link is not checked"
+        );
+        let linked = std::fs::canonicalize(dir.join("d.tilelib")).unwrap();
+        assert!(!snapshot.only_linked(&[linked]).files_unchanged());
     }
 }

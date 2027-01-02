@@ -396,6 +396,25 @@ impl<'m> CUDATileFunctionCompiler<'m> {
             Ok(None) => unreachable!("dispatched on the foreign attribute"),
             Err(e) => return self.jit_error_result(&call.span(), &e.to_string()),
         };
+        if let Some(library) = &decl.tile_library {
+            let library = library.to_string();
+            match module.tile_libraries.get(&decl.symbol) {
+                Some(existing) if *existing != library => {
+                    return self.jit_error_result(
+                        &call.span(),
+                        &format!(
+                            "foreign tile function `{}` is declared with two different \
+                             tile libraries: `{existing}` and `{library}`",
+                            decl.symbol
+                        ),
+                    );
+                }
+                Some(_) => {}
+                None => {
+                    module.tile_libraries.insert(decl.symbol.clone(), library);
+                }
+            }
+        }
         let location = self.ir_location(&call.span());
         if let Some(capabilities) = &self.target_capabilities {
             cutile_ir::requirements::Feature::ForeignCall

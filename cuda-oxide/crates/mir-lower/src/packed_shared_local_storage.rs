@@ -27,8 +27,8 @@ use crate::convert::types::{
 };
 use dialect_mir::ops::{
     MirAllocaOp, MirArrayElementAddrOp, MirAssertOp, MirCallOp, MirCastOp, MirCondBranchOp,
-    MirDbgValueListOp, MirDbgValueOp, MirFieldAddrOp, MirGotoOp, MirLoadOp, MirPtrOffsetOp,
-    MirReturnOp, MirStoreOp,
+    MirDbgValueListOp, MirDbgValueOp, MirFieldAddrOp, MirGotoOp, MirLoadOp, MirMemsetOp,
+    MirPtrOffsetOp, MirReturnOp, MirStoreOp,
 };
 use dialect_mir::types::{MirPtrType, MirStructType, MirTupleType};
 use llvm_export::types as llvm_types;
@@ -590,6 +590,11 @@ fn validate_and_plan_uses(
             if Operation::get_op::<MirPtrOffsetOp>(operation, ctx).is_some() {
                 return pliron::input_err_noloc!(
                     "packed-AS3 carrier locals do not support pointer arithmetic"
+                );
+            }
+            if Operation::get_op::<MirMemsetOp>(operation, ctx).is_some() {
+                return pliron::input_err_noloc!(
+                    "packed-AS3 carrier locals do not support byte-level memset"
                 );
             }
 
@@ -1462,5 +1467,41 @@ mod tests {
         let error = crate::lower_mir_to_llvm(&mut ctx, module)
             .expect_err("carrier address call must fail closed in the full lowering pipeline");
         assert!(error.to_string().contains("call boundary"));
+    }
+
+    #[test]
+    fn carrier_address_rejects_memset() {
+        let mut ctx = make_ctx();
+        let (packed, _, _) = packed_shared_fixture(&mut ctx);
+        let (module, block) = build_kernel(&mut ctx, vec![], vec![]);
+        let slot = append_alloca(&mut ctx, block, packed);
+
+        let u8_ty: TypeHandle = IntegerType::get(&ctx, 8, Signedness::Unsigned).into();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let fill_op = mir::MirUndefOp::new(&mut ctx, u8_ty);
+        fill_op.get_operation().insert_at_back(block, &ctx);
+        let fill = fill_op.get_operation().deref(&ctx).get_result(0);
+        let count_op = mir::MirUndefOp::new(&mut ctx, u64_ty);
+        count_op.get_operation().insert_at_back(block, &ctx);
+        let count = count_op.get_operation().deref(&ctx).get_result(0);
+
+        let memset =
+            mir::MirMemsetOp::build(&mut ctx, slot, fill, count).expect("mir.memset build");
+        memset.insert_at_back(block, &ctx);
+        append_mir_return(&mut ctx, block, vec![]);
+
+        let alloca = slot
+            .defining_op()
+            .expect("alloca result must have a defining op");
+        let error = crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect_err("carrier address memset must fail closed in the full lowering pipeline");
+        assert!(
+            error.to_string().contains("byte-level memset"),
+            "unexpected diagnostic: {error}"
+        );
+        assert!(
+            carrier_storage_type(&ctx, alloca).is_none(),
+            "a rejected carrier plan must not leave partial lowering capabilities behind"
+        );
     }
 }

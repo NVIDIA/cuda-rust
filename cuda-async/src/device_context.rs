@@ -16,6 +16,7 @@
 //! The compiled-kernel cache and its single-flight dedup live in `cutile::tile_kernel`,
 //! since they key on a type from `cutile-compiler`.
 
+use crate::context_state::ContextCell;
 use crate::error::{device_assert, device_error, DeviceError};
 use crate::scheduling_policies::{SchedulingPolicy, StreamPoolRoundRobin};
 use cuda_core::{Context, Function, MemPool, Module, Stream};
@@ -146,14 +147,14 @@ pub struct AsyncDeviceContext {
 
 pub struct AsyncDeviceContexts {
     default_device: Cell<usize>,
-    devices: Cell<Option<HashMap<usize, AsyncDeviceContext>>>,
+    devices: ContextCell<HashMap<usize, AsyncDeviceContext>>,
 }
 
 // Manage a statically accessible device context, and their associated streams.
 thread_local!(static DEVICE_CONTEXTS: AsyncDeviceContexts = const {
     AsyncDeviceContexts {
         default_device: Cell::new(DEFAULT_DEVICE_ID),
-        devices: Cell::new(None),
+        devices: ContextCell::new(),
     }
 });
 
@@ -176,25 +177,26 @@ pub fn get_default_device() -> usize {
 ///
 /// Returns [`DeviceError::Context`] if contexts have already been initialized on
 /// this thread. The existing contexts are left untouched.
+///
+/// # Panics
+///
+/// Panics if called from a [`with_global_device_context`] or
+/// [`with_global_device_context_mut`] callback while the context map is borrowed.
 pub fn init_device_contexts(
     default_device_id: usize,
     num_devices: usize,
 ) -> Result<(), DeviceError> {
     DEVICE_CONTEXTS.with(|ctx| {
-        // `Cell<Option<_>>` has no non-consuming `is_some`, so the map has to
-        // be taken out to inspect it. Put a live map straight back: the old
-        // `replace(None).is_none()` check discarded every existing context
-        // (streams, pools, policies) while reporting "already initialized".
-        if let Some(existing) = ctx.devices.take() {
-            ctx.devices.set(Some(existing));
-            return Err(device_error(
-                default_device_id,
-                "Context already initialized.",
-            ));
-        }
-        ctx.default_device.set(default_device_id);
-        ctx.devices.set(Some(HashMap::with_capacity(num_devices)));
-        Ok(())
+        let initialized = ctx.devices.initialize(|| {
+            let map = HashMap::with_capacity(num_devices);
+            ctx.default_device.set(default_device_id);
+            map
+        });
+        device_assert(
+            default_device_id,
+            initialized,
+            "Context already initialized.",
+        )
     })
 }
 
@@ -274,48 +276,15 @@ pub fn init_with_default_policy(
     })
 }
 
-/// Holds the thread's context map while a closure runs against it, and puts it
-/// back into the thread-local `Cell` on **every** exit path, including `?`
-/// early returns and panics. Without this, a failed lookup (an invalid device
-/// ordinal, a driver error while creating the default policy) dropped the map
-/// on the floor — and with it every live stream, pool, and policy of the
-/// thread, which the next call then silently re-created from scratch.
-struct MapLease<'c> {
-    cell: &'c Cell<Option<HashMap<usize, AsyncDeviceContext>>>,
-    map: Option<HashMap<usize, AsyncDeviceContext>>,
-}
-
-impl Drop for MapLease<'_> {
-    fn drop(&mut self) {
-        self.cell.set(self.map.take());
-    }
-}
-
 /// Runs `f` against the current thread's context map, lazily initializing the
-/// map itself if this thread has none yet. The map is leased for the duration
-/// of `f` and restored afterwards (see [`MapLease`]).
+/// map itself if this thread has none yet. The explicit Borrowed state rejects
+/// re-entry, and the lease restores the map on errors and panic unwinding.
 fn with_context_map<R>(
-    device_id: usize,
     f: impl FnOnce(&mut HashMap<usize, AsyncDeviceContext>) -> Result<R, DeviceError>,
 ) -> Result<R, DeviceError> {
     DEVICE_CONTEXTS.with(|ctx| {
-        let map = match ctx.devices.take() {
-            Some(map) => map,
-            None => {
-                init_device_contexts_default()?;
-                ctx.devices
-                    .take()
-                    .ok_or(device_error(device_id, "Failed to initialize context"))?
-            }
-        };
-        let mut lease = MapLease {
-            cell: &ctx.devices,
-            map: Some(map),
-        };
-        f(lease
-            .map
-            .as_mut()
-            .expect("leased map is present until drop"))
+        ctx.devices
+            .with(|| HashMap::with_capacity(DEFAULT_NUM_DEVICES), f)
     })
 }
 
@@ -331,11 +300,19 @@ fn ensure_device_context(
     Ok(())
 }
 
+/// Borrows a device's thread-local state for the duration of `f`.
+///
+/// # Panics
+///
+/// Panics on nested context-map access, including pool or policy lookups from
+/// `f`, even for another device. Clone needed handles before running code that
+/// may access the map; [`with_device_policy`] does this for scheduling callbacks.
+/// The map is restored during unwinding, without poisoning it.
 pub fn with_global_device_context<F, R>(device_id: usize, f: F) -> Result<R, DeviceError>
 where
     F: FnOnce(&AsyncDeviceContext) -> R,
 {
-    with_context_map(device_id, |map| {
+    with_context_map(|map| {
         ensure_device_context(map, device_id)?;
         let device_context = map
             .get(&device_id)
@@ -344,11 +321,18 @@ where
     })
 }
 
+/// Mutably borrows a device's thread-local state for the duration of `f`.
+///
+/// # Panics
+///
+/// Has the same no-nesting contract as [`with_global_device_context`]. On panic
+/// unwinding the map is restored and remains usable; mutations already made
+/// by `f` are retained, not rolled back. There is no poisoning.
 pub fn with_global_device_context_mut<F, R>(device_id: usize, f: F) -> Result<R, DeviceError>
 where
     F: FnOnce(&mut AsyncDeviceContext) -> R,
 {
-    with_context_map(device_id, |map| {
+    with_context_map(|map| {
         ensure_device_context(map, device_id)?;
         let device_context = map
             .get_mut(&device_id)
@@ -358,11 +342,15 @@ where
 }
 
 /// Run a closure with a reference to the scheduling policy for `device_id`.
+///
+/// Clones the policy and releases the context map before calling `f`, so stream
+/// selection and execution-context construction may look up pools or policies.
 pub fn with_device_policy<F, R>(device_id: usize, f: F) -> Result<R, DeviceError>
 where
     F: FnOnce(&Arc<dyn SchedulingPolicy>) -> R,
 {
-    with_global_device_context(device_id, |device_context| f(&device_context.policy))
+    let policy = global_policy(device_id)?;
+    Ok(f(&policy))
 }
 
 /// Get a cloned `Arc` of the scheduling policy for `device_id`.
@@ -373,13 +361,15 @@ pub fn global_policy(device_id: usize) -> Result<Arc<dyn SchedulingPolicy>, Devi
     with_global_device_context(device_id, |device_context| device_context.policy.clone())
 }
 
+/// Runs `f` with a cloned deallocator stream after releasing the context map.
 pub unsafe fn with_deallocator_stream<F, R>(device_id: usize, f: F) -> Result<R, DeviceError>
 where
     F: FnOnce(&Arc<Stream>) -> R,
 {
-    with_global_device_context(device_id, |device_context| {
-        f(&device_context.deallocator_stream)
-    })
+    let stream = with_global_device_context(device_id, |device_context| {
+        device_context.deallocator_stream.clone()
+    })?;
+    Ok(f(&stream))
 }
 
 /// Run a closure with the shared primary CUDA context for a device ordinal.
@@ -493,12 +483,14 @@ pub fn pool_for_stream(stream: &Arc<Stream>) -> Option<Arc<MemPool>> {
 /// [`DeviceOp::sync()`](crate::device_operation::DeviceOp::sync) and by the
 /// [`IntoFuture`](std::future::IntoFuture) implementation to schedule operations
 /// when no explicit device is given.
+/// The policy is cloned before invoking `f`; the callback does not hold a
+/// context-map borrow and may construct an execution context or query its pool.
 pub fn with_default_device_policy<F, R>(f: F) -> Result<R, DeviceError>
 where
     F: FnOnce(&Arc<dyn SchedulingPolicy>) -> R,
 {
     let default_device = get_default_device();
-    with_global_device_context(default_device, |device_context| f(&device_context.policy))
+    with_device_policy(default_device, f)
 }
 
 // Kernel operations — compile, cache, and retrieve GPU kernels.
@@ -549,13 +541,11 @@ mod context_map_tests {
 
     use super::*;
 
-    /// Whether this thread's context map exists, without consuming it.
+    /// Assert the thread's map exists without allowing lazy reinitialization.
     fn context_map_is_initialized() -> bool {
         DEVICE_CONTEXTS.with(|ctx| {
-            let map = ctx.devices.take();
-            let initialized = map.is_some();
-            ctx.devices.set(map);
-            initialized
+            ctx.devices
+                .with(|| panic!("context map was lost"), |_| true)
         })
     }
 
@@ -583,6 +573,15 @@ mod context_map_tests {
 
         insert_device_context_once(&mut map, 7, || Ok(42)).unwrap();
         assert_eq!(map.get(&7), Some(&42));
+    }
+
+    fn assert_reentry_panic(panic: Box<dyn std::any::Any + Send>) {
+        let message = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .expect("panic message");
+        assert!(message.contains("re-entrant access to device context"));
     }
 
     /// A second `init_device_contexts` is rejected *and* the first map stays
@@ -615,6 +614,61 @@ mod context_map_tests {
             );
             assert!(with_global_device_context_mut(9999, |_| ()).is_err());
             assert!(context_map_is_initialized());
+        });
+    }
+
+    /// Reject re-entry before attempting to create even a nonexistent device.
+    #[test]
+    fn nested_public_access_panics_before_device_lookup() {
+        on_fresh_thread(|| {
+            let accesses: [fn() -> Result<(), DeviceError>; 3] = [
+                || with_global_device_context(9999, |_| ()),
+                || with_global_device_context_mut(9999, |_| ()),
+                || get_device_pool(9999).map(|_| ()),
+            ];
+            with_context_map(|_| {
+                for access in accesses {
+                    let panic = std::panic::catch_unwind(access).unwrap_err();
+                    assert_reentry_panic(panic);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(context_map_is_initialized());
+        });
+    }
+
+    #[test]
+    fn nested_initialization_preserves_default_device() {
+        on_fresh_thread(|| {
+            init_device_contexts(7, 1).unwrap();
+            let panic = std::panic::catch_unwind(|| {
+                with_context_map(|_| init_device_contexts(8, 1)).unwrap();
+            })
+            .unwrap_err();
+            assert_reentry_panic(panic);
+            assert_eq!(get_default_device(), 7);
+            assert!(context_map_is_initialized());
+        });
+    }
+
+    #[test]
+    fn rejected_reinit_preserves_default_device() {
+        on_fresh_thread(|| {
+            init_device_contexts(7, 1).unwrap();
+            assert!(init_device_contexts(8, 1).is_err());
+            assert_eq!(get_default_device(), 7);
+            assert!(context_map_is_initialized());
+        });
+    }
+
+    #[test]
+    fn lazy_initialization_keeps_selected_default_device() {
+        on_fresh_thread(|| {
+            set_default_device(7);
+            with_context_map(|_| Ok(())).unwrap();
+            assert_eq!(get_default_device(), 7);
+            assert!(init_device_contexts(8, 1).is_err());
         });
     }
 }

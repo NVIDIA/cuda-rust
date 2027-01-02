@@ -102,6 +102,19 @@ let future = my_kernel(out, input).schedule(&policy)?;
 Operations chained with `.then()` share a single stream and always
 execute in order. Operations on different streams may overlap.
 
+The per-thread device context map has explicit `Uninitialized`, `Available`,
+and `Borrowed` states. `with_global_device_context` and its `_mut` variant
+borrow that map while their callbacks run. Nested map access, including
+pool/policy lookups or initialization for another device, panics immediately.
+During panic unwinding the map is restored without poisoning; mutations
+already made by a mutable callback remain in place.
+
+`with_device_policy`, `with_default_device_policy`, and
+`with_deallocator_stream` clone their handles and release the map before
+calling user code. Their callbacks can query pools and construct execution
+contexts. Code using the low-level context callbacks should likewise clone
+needed handles before invoking operations that access the map.
+
 ## Execution and Completion
 
 `.sync()` / `.sync_on()` submit the work and block on `cuStreamSynchronize`.

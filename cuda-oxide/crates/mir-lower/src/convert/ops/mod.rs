@@ -15,6 +15,7 @@
 //! |------------------|-------------------------------------|-----------------------------|
 //! | [`aggregate`]    | Struct, tuple, enum ops             | Composite type manipulation |
 //! | [`arithmetic`]   | Binary ops, comparisons, shifts     | Math and logic operations   |
+//! | [`black_box`]    | `core::hint::black_box` placeholder | Opaque optimization barrier |
 //! | [`call`]         | Function calls                      | With argument flattening    |
 //! | [`cast`]         | Type conversions                    | All cast variants           |
 //! | [`constants`]    | `mir.constant`, `mir.float_constant`| Literal values              |
@@ -34,6 +35,7 @@
 
 pub mod aggregate;
 pub mod arithmetic;
+pub mod black_box;
 pub mod call;
 pub mod cast;
 pub mod constants;

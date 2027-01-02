@@ -230,6 +230,35 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         }
     }
 
+    /// Returns an error if the label of a `break` or `continue` (`exit`) is
+    /// not the label of the innermost loop. A Tile IR `break` or `continue`
+    /// applies to the loop that contains it and cannot leave an outer loop.
+    fn names_innermost_loop(
+        &self,
+        exit: &str,
+        label: &Option<syn::Lifetime>,
+        ctx: &CompilerContext,
+    ) -> Result<(), JITError> {
+        let Some(label) = label else {
+            return Ok(());
+        };
+        let innermost_label = ctx
+            .innermost_loop
+            .as_ref()
+            .and_then(|innermost| innermost.label.as_deref());
+        if innermost_label == Some(label.ident.to_string().as_str()) {
+            return Ok(());
+        }
+        self.jit_error_result(
+            &label.span(),
+            &format!(
+                "`{exit} {label}` names a loop that is not the innermost one, which is not \
+                 supported: a Tile IR `{exit}` acts on the loop it is in. Leave the outer loop \
+                 through its own condition, for example with a flag that the inner loop sets"
+            ),
+        )
+    }
+
     pub fn compile_block(
         &self,
         module: &mut Module,
@@ -351,13 +380,14 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         };
                     }
                     Stmt::Expr(expr, semicolon) => match expr {
-                        Expr::Continue(_continue_expr) => {
+                        Expr::Continue(continue_expr) => {
                             let Some(loop_carry_var_names) = &ctx.carry_vars else {
                                 return self.jit_error_result(
                                     &expr.span(),
                                     "`continue` cannot be used outside of a loop",
                                 );
                             };
+                            self.names_innermost_loop("continue", &continue_expr.label, ctx)?;
                             terminator_encountered = Some(BlockTerminator::Continue);
                             let loop_carry_values = ctx.unpack_some_vars(loop_carry_var_names)?;
                             let (op_id, _) =
@@ -366,19 +396,20 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                     .build(module);
                             append_op(module, block_id, op_id);
                         }
-                        Expr::Break(_break_expr) => {
+                        Expr::Break(break_expr) => {
                             let Some(loop_carry_var_names) = &ctx.carry_vars else {
                                 return self.jit_error_result(
                                     &expr.span(),
                                     "Executing break outside of loop is not supported.",
                                 );
                             };
+                            self.names_innermost_loop("break", &break_expr.label, ctx)?;
                             // `cuda_tile.for` has no early exit: a `cuda_tile.break`
                             // nested in it is rejected by the assembler ("can only
                             // be nested within 'cuda_tile.loop', 'cuda_tile.if'"),
                             // so the kernel would fail at `tileiras` time with an
                             // IR-level message. Reject it here, at the source.
-                            if ctx.innermost_loop == Some(LoopKind::For) {
+                            if ctx.loop_kind() == Some(LoopKind::For) {
                                 return self.jit_error_result(
                                     &expr.span(),
                                     "`break` inside a `for` loop is not supported: Tile IR `for` loops \
@@ -434,7 +465,7 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                             if !is_fn_body
                                 && ctx.kernel_entry
                                 && !ctx.inside_for
-                                && ctx.innermost_loop == Some(LoopKind::Loop)
+                                && ctx.loop_kind() == Some(LoopKind::Loop)
                             {
                                 if let Some(caps) = &self.target_capabilities {
                                     caps.require_version(
@@ -522,15 +553,24 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         )?;
                     }
                 }
-                // A constant-folded branch or bare block is emitted directly
-                // into this block. Do not emit code after its kernel return.
-                if module
-                    .block(block_id)
-                    .ops
-                    .last()
-                    .is_some_and(|id| module.op(*id).opcode == Opcode::Return)
-                {
-                    terminator_encountered = Some(BlockTerminator::Return);
+                // Stop after a `break`, a `continue` or a kernel return.
+                // The statement can be the exit itself, or a constant-folded
+                // branch or a bare block that wrote the exit into this
+                // block. Tile IR does not permit an operation after a
+                // terminator.
+                let ended =
+                    module
+                        .block(block_id)
+                        .ops
+                        .last()
+                        .and_then(|id| match module.op(*id).opcode {
+                            Opcode::Return => Some(BlockTerminator::Return),
+                            Opcode::Break => Some(BlockTerminator::Break),
+                            Opcode::Continue => Some(BlockTerminator::Continue),
+                            _ => None,
+                        });
+                if ended.is_some() {
+                    terminator_encountered = ended;
                     break;
                 }
             }

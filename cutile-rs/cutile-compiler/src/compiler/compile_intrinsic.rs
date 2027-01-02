@@ -495,6 +495,40 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         )))
     }
 
+    /// Returns the element type for the result of `scalar_to_tile` or
+    /// `tile_to_scalar` when the call names a type that differs from the
+    /// operand type. The named type must be an integer type with the width
+    /// of the operand type (`u32` for `i32`); other types are an error.
+    /// Returns `None` if the result keeps the operand type.
+    fn named_cast_element(
+        &self,
+        operand: &TileRustValue,
+        named: Option<&TileRustType>,
+        function: &str,
+        span: &proc_macro2::Span,
+    ) -> Result<Option<String>, JITError> {
+        let primitives = self.modules.primitives();
+        let (Some(from), Some(to)) = (
+            operand.ty.get_instantiated_rust_element_type(primitives),
+            named.and_then(|ty| ty.get_instantiated_rust_element_type(primitives)),
+        ) else {
+            return Ok(None);
+        };
+        if from == to {
+            return Ok(None);
+        }
+        match super::_type::integer_relabel(&from, &to) {
+            None => Ok(None),
+            Some(true) => Ok(Some(to)),
+            Some(false) => self.jit_error_result(
+                span,
+                &format!(
+                    "`{function}` converts nothing: its operand is of `{from}` and its result of `{to}`; convert the operand first"
+                ),
+            ),
+        }
+    }
+
     /// Compiles a `compiler_op` (intrinsic) function call.
     /// The compiler implements Rust-related functionality, such as polymorphism,
     /// for these functions.
@@ -1913,6 +1947,43 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                 }
                 let mut new_value = args[0].clone();
                 let old_type = new_value.ty.rust_ty.clone();
+                // The call can name an element type for the result that
+                // differs from the operand type. Rust permits this.
+                if matches!(
+                    compiler_op_function.as_str(),
+                    "scalar_to_tile" | "tile_to_scalar"
+                ) {
+                    let named = self.named_cast_element(
+                        &new_value,
+                        return_type.as_ref(),
+                        &compiler_op_function,
+                        &call_expr.span(),
+                    )?;
+                    if let Some(element) = named {
+                        let named_ty = if compiler_op_function == "scalar_to_tile" {
+                            TileRustType::from_scalar_tile(&element)
+                        } else {
+                            let scalar = syn::parse_str::<syn::Type>(&element)
+                                .expect("an element type's name is a type");
+                            self.compile_type(&scalar, generic_vars, &HashMap::new())?
+                        };
+                        if let Some(named_ty) = named_ty {
+                            // Keep the known bounds only if they are in the
+                            // range of the named type.
+                            if let Some(bounds) = new_value.bounds {
+                                let fits = crate::value_facts::int_value_domain(&element)
+                                    .is_some_and(|domain| {
+                                        domain.start <= bounds.start && bounds.end <= domain.end
+                                    });
+                                if !fits {
+                                    new_value.bounds = None;
+                                }
+                            }
+                            new_value.ty = named_ty;
+                            return Ok(Some(new_value));
+                        }
+                    }
+                }
                 match compiler_op_function.as_str() {
                     "scalar_to_tile" => {
                         let element_type = get_rust_element_type_primitive(&old_type);

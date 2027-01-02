@@ -45,6 +45,14 @@ pub fn scalar_from_name(name: &str) -> Option<ScalarType> {
     }
 }
 
+/// Returns `true` if `from` and `to` are integer types of the same width,
+/// such as `i32` and `u32`. Tile IR has one type for both. Returns `None`
+/// if `from` or `to` is not the name of an element type.
+pub fn integer_relabel(from: &str, to: &str) -> Option<bool> {
+    let (from, to) = (scalar_from_name(from)?, scalar_from_name(to)?);
+    Some(from == to && from.is_integer())
+}
+
 /// Returns the pre-parsed `cutile_ir::ir::Type` from a `TileRustType`.
 ///
 /// Prefers the eagerly parsed `tile_ir_ty` field. Falls back to

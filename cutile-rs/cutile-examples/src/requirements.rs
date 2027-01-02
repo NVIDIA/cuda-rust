@@ -43,6 +43,11 @@ pub const PDL: Requirements = Requirements {
     feature: Feature::ProgrammaticDependentLaunch,
 };
 
+/// Calls a SIMT device function supplied by a tile library.
+pub const FOREIGN_CALL: Requirements = Requirements {
+    feature: Feature::ForeignCall,
+};
+
 impl Requirements {
     /// Returns false with a `SKIP <example>:` diagnostic for unmet requirements.
     /// Uses the selected assembler, including `CUTILE_TILEIRAS_PATH`, and the
@@ -111,6 +116,8 @@ mod tests {
             (PDL, BytecodeVersion::V13_4, "sm_89", false),
             (PDL, BytecodeVersion::V13_4, "sm_90", true),
             (PDL, BytecodeVersion::V13_4, "sm_120", true),
+            (FOREIGN_CALL, BytecodeVersion::V13_4, "sm_120", false),
+            (FOREIGN_CALL, BytecodeVersion::V13_5, "sm_120", true),
         ] {
             assert_eq!(
                 requirements
@@ -185,6 +192,7 @@ mod tests {
                 "nvfp4" | "nvfp4_moe" | "mxfp8" => "BLOCK_SCALED_MMA",
                 "fused_qkv" => "FP8",
                 "gemm_split_k" => "INBOUNDS",
+                "block_radix_sort" => "FOREIGN_CALL",
                 "pdl" => "PDL",
                 _ => "BASELINE",
             };

@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use super::common::{anyhow_to_pliron, byte_offset_gep, emit_integer_constant, spill_enum_value};
+use super::addressing::field_alignment_from_base;
+use super::common::{
+    anyhow_to_pliron, byte_offset_gep, emit_integer_constant, proven_pointer_align,
+    spill_enum_value,
+};
 use super::enum_layout::{
     canonicalize_bool_value_bytes, coerce_enum_payload_storage, emit_carrier_constant,
     enum_carrier_bits_for_variant,
@@ -205,6 +209,11 @@ pub(crate) fn convert_construct_enum(
             coerce_enum_payload_storage(ctx, rewriter, canonical_operand, storage_ty)?;
         let store_op = llvm::StoreOp::new(ctx, stored_operand, field_ptr);
         rewriter.insert_operation(ctx, store_op.get_operation());
+        if let Some(field_align) =
+            field_alignment_from_base(abi_align, slot_map.field_offsets[flat])
+        {
+            llvm_export::ops::set_op_alignment(ctx, store_op.get_operation(), field_align);
+        }
     }
     let load_op = llvm::LoadOp::new(ctx, slot_ptr, llvm_struct_ty);
     rewriter.insert_operation(ctx, load_op.get_operation());
@@ -307,6 +316,11 @@ pub(crate) fn convert_set_discriminant(
     let carrier_ptr = byte_offset_gep(ctx, rewriter, enum_ptr, tag_offset);
     let store_op = llvm::StoreOp::new(ctx, carrier, carrier_ptr);
     rewriter.insert_operation(ctx, store_op.get_operation());
+
+    let base_align = proven_pointer_align(ctx, enum_ptr, enum_ty.abi_align());
+    if let Some(carrier_align) = field_alignment_from_base(base_align, tag_offset) {
+        llvm_export::ops::set_op_alignment(ctx, store_op.get_operation(), carrier_align);
+    }
 
     rewriter.erase_operation(ctx, op);
     Ok(())
@@ -597,6 +611,11 @@ pub(crate) fn convert_enum_payload(
                 enum_payload_storage_type(ctx, semantic_ty).map_err(anyhow_to_pliron)?;
             let load_op = llvm::LoadOp::new(ctx, field_ptr, storage_ty);
             rewriter.insert_operation(ctx, load_op.get_operation());
+            if let Some(field_align) =
+                field_alignment_from_base(abi_align, slot_map.field_offsets[flat])
+            {
+                llvm_export::ops::set_op_alignment(ctx, load_op.get_operation(), field_align);
+            }
             let stored = load_op.get_operation().deref(ctx).get_result(0);
             let semantic = coerce_enum_payload_storage(ctx, rewriter, stored, semantic_ty)?;
             rewriter.replace_operation_with_values(ctx, op, vec![semantic]);
@@ -2200,6 +2219,119 @@ mod tests {
                 "single discriminant {bits} must not be truncated"
             );
             assert_eq!(count_ops::<llvm::SExtOp>(&ctx, &body) == 1, expects_sext);
+        }
+    }
+
+    #[test]
+    fn packed_enum_stamps_proven_alignment_on_payload_and_discriminant_ops() {
+        let mut ctx = make_ctx();
+        let u64_ty: TypeHandle = IntegerType::get(&ctx, 64, Signedness::Unsigned).into();
+        let f64_ty: TypeHandle = pliron::builtin::types::FP64Type::get(&ctx).into();
+
+        // Direct 2-aligned packed enum: 8-byte carrier at byte 2, colliding
+        // u64/f64 payloads at byte 10 so f64 is slotless and round-trips
+        // through memory. Every payload and carrier memory op must be stamped
+        // with align 2 (gcd(2, 2) / gcd(2, 10)), never natural align 8.
+        let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "PackedAligned2".into(),
+            u64_ty,
+            vec![0, 1],
+            vec![
+                EnumVariant::new_with_layout("Int".into(), vec![u64_ty], vec![10], vec![8]),
+                EnumVariant::new_with_layout("Float".into(), vec![f64_ty], vec![10], vec![8]),
+            ],
+            EnumEncoding {
+                tag_offset: 2,
+                total_size: 18,
+                abi_align: 2,
+                layout_kind: EnumLayoutKind::Direct,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 64,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let enum_ptr_ty: TypeHandle = MirPtrType::get_generic(&mut ctx, enum_ty, true).into();
+        let (module, block) = build_kernel(&mut ctx, vec![f64_ty, enum_ptr_ty], vec![f64_ty]);
+        let f64_arg = block.deref(&ctx).get_argument(0);
+        let enum_ptr = block.deref(&ctx).get_argument(1);
+
+        let construct = Operation::new(
+            &mut ctx,
+            mir::MirConstructEnumOp::get_concrete_op_info(),
+            vec![enum_ty],
+            vec![f64_arg],
+            vec![],
+            0,
+        );
+        mir::MirConstructEnumOp::new(construct)
+            .set_attr_construct_enum_variant_index(&ctx, VariantIndexAttr(1));
+        construct.insert_at_back(block, &ctx);
+        let enum_val = construct.deref(&ctx).get_result(0);
+
+        let payload = Operation::new(
+            &mut ctx,
+            mir::MirEnumPayloadOp::get_concrete_op_info(),
+            vec![f64_ty],
+            vec![enum_val],
+            vec![],
+            0,
+        );
+        let payload_op = mir::MirEnumPayloadOp::new(payload);
+        payload_op.set_attr_payload_variant_index(&ctx, VariantIndexAttr(1));
+        payload_op.set_attr_payload_field_index(&ctx, FieldIndexAttr(0));
+        payload.insert_at_back(block, &ctx);
+        let extracted = payload.deref(&ctx).get_result(0);
+
+        let set_discr = Operation::new(
+            &mut ctx,
+            mir::MirSetDiscriminantOp::get_concrete_op_info(),
+            vec![],
+            vec![enum_ptr],
+            vec![],
+            0,
+        );
+        let set_discr_op = mir::MirSetDiscriminantOp::new(set_discr);
+        set_discr_op.set_attr_set_discriminant_variant_index(&ctx, VariantIndexAttr(0));
+        set_discr_op.set_attr_set_discriminant_enum_ty(
+            &ctx,
+            pliron::builtin::attributes::TypeAttr::new(enum_ty),
+        );
+        set_discr.insert_at_back(block, &ctx);
+
+        append_mir_return(&mut ctx, block, vec![extracted]);
+
+        crate::lower_mir_to_llvm(&mut ctx, module)
+            .expect("packed enum construct, payload, and set_discriminant must lower");
+
+        let body = kernel_blocks(&ctx, module);
+        let stores = find_all::<llvm::StoreOp>(&ctx, &body);
+        assert!(
+            !stores.is_empty(),
+            "expected spill, slotless payload, and discriminant stores"
+        );
+        for store in &stores {
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, store.get_operation()),
+                Some(2),
+                "every store on a 2-aligned packed enum must carry align 2, not natural align 8"
+            );
+        }
+
+        let loads = find_all::<llvm::LoadOp>(&ctx, &body);
+        assert!(
+            !loads.is_empty(),
+            "expected spill and slotless payload loads"
+        );
+        for load in &loads {
+            assert_eq!(
+                llvm_export::ops::op_alignment(&ctx, load.get_operation()),
+                Some(2),
+                "every load on a 2-aligned packed enum must carry align 2, not natural align 8"
+            );
         }
     }
 }

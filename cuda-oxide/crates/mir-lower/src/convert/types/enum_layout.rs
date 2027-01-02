@@ -15,14 +15,17 @@ use pliron::builtin::types::{IntegerType, Signedness};
 use pliron::context::Context;
 use pliron::r#type::TypeHandle;
 
-use super::layout::{alignment_anchor_type, make_enum_filler_type, mir_type_contains_i1};
+use super::layout::{
+    alignment_anchor_type, make_enum_filler_type, mir_type_contains_i1, natural_layout_walk,
+    packed_layout_walk,
+};
 use super::pointer_storage::{
     PointerOverlapRejection, analyze_pointer_overlap, llvm_type_contains_pointer,
 };
 use super::struct_layout::{StructLayoutInfo, build_struct_slot_map};
 use super::{
     convert_type, is_zero_sized_type, llvm_type_contains_i1, llvm_type_is_byte_faithful,
-    llvm_type_size_align, natural_struct_layout,
+    llvm_type_size_align,
 };
 use crate::convert::enum_payload_storage::{
     MAX_ENUM_PAYLOAD_ARRAY_REWRITE_LEAVES, enum_payload_storage_type,
@@ -392,25 +395,22 @@ pub(crate) fn build_enum_slot_map(
     // claims: (byte position, byte size, converted type), no two overlap.
     let mut claims: Vec<(u64, u64, TypeHandle)> = Vec::new();
     let carrier_claim = if let Some(carrier_ty) = carrier_ty {
-        let (carrier_size, carrier_align) =
-            llvm_type_size_align(ctx, carrier_ty).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "enum slot map: `{}` carrier has unsupported LLVM layout",
-                    name
-                )
-            })?;
+        let (carrier_size, _) = llvm_type_size_align(ctx, carrier_ty).ok_or_else(|| {
+            anyhow::anyhow!(
+                "enum slot map: `{}` carrier has unsupported LLVM layout",
+                name
+            )
+        })?;
         let expected_size = u64::from(carrier_width).div_ceil(8);
         if carrier_size != expected_size
-            || tag_offset % carrier_align.max(1) != 0
             || tag_offset
                 .checked_add(carrier_size)
                 .is_none_or(|end| end > total_size)
         {
             return Err(anyhow::anyhow!(
-                "enum slot map: `{}` carrier (size {}, align {}) cannot sit at byte {} of {}",
+                "enum slot map: `{}` carrier (size {}) cannot sit at byte {} of {}",
                 name,
                 carrier_size,
-                carrier_align,
                 tag_offset,
                 total_size
             ));
@@ -459,7 +459,7 @@ pub(crate) fn build_enum_slot_map(
         let storage_ty = enum_payload_storage_type(ctx, llvm_ty).map_err(|error| {
             anyhow::anyhow!("enum slot map: `{}` field {}: {error}", name, flat)
         })?;
-        let (size, align) = llvm_type_size_align(ctx, storage_ty).ok_or_else(|| {
+        let (size, _) = llvm_type_size_align(ctx, storage_ty).ok_or_else(|| {
             anyhow::anyhow!(
                 "enum slot map: `{}` field {} has unsupported LLVM size/alignment",
                 name,
@@ -488,15 +488,6 @@ pub(crate) fn build_enum_slot_map(
                 size,
                 offset,
                 total_size
-            ));
-        }
-        if !offset.is_multiple_of(align.max(1)) {
-            return Err(anyhow::anyhow!(
-                "enum slot map: `{}` field {} requires alignment {} but rustc offset {} is not aligned; packed enum payload access is not yet supported",
-                name,
-                flat,
-                align,
-                offset
             ));
         }
 
@@ -691,43 +682,65 @@ pub(crate) fn build_enum_slot_map(
         llvm_fields.push(filler);
     }
 
-    // Sanity: the struct we just built must be exactly rustc's size.
-    // Arrays of enums step by this size, so a mismatch means every
-    // element after the first is read from the wrong place. That is a
-    // guaranteed miscompile, hence a hard error, not a debug check.
-    let (_end, natural_size, natural_align) = natural_struct_layout(ctx, &llvm_fields)
+    // Sanity: the struct we just built must match rustc's byte layout and
+    // total size exactly. Arrays of enums step by this size, so a mismatch
+    // means every element after the first is read from the wrong place.
+    let (natural_offsets, natural_end, natural_align) = natural_layout_walk(ctx, &llvm_fields)
         .ok_or_else(|| anyhow::anyhow!("enum slot map: `{}` has unsupported LLVM layout", name))?;
-    if natural_size != total_size {
-        return Err(anyhow::anyhow!(
-            "enum slot map: `{}` lowered to {} bytes but rustc says {}",
-            name,
-            natural_size,
-            total_size
-        ));
-    }
+    let natural_size = natural_end.div_ceil(natural_align) * natural_align;
     let required_align = abi_align.max(1);
-    if natural_align > required_align {
-        return Err(anyhow::anyhow!(
-            "enum slot map: `{}` lowered with alignment {} but rustc requires {}; explicit over-aligned enum storage is not yet supported",
-            name,
-            natural_align,
-            abi_align
-        ));
-    }
-    if natural_align < required_align {
-        // The byte claims alone can under-align the storage, e.g. when the
-        // only claim is an i8 niche carrier inside a 4-aligned enum. Raise
-        // the struct's alignment with a zero-length anchor, the same helper
-        // union storage uses; it occupies no bytes, so every slot index
-        // simply shifts by one. The anchor is capped at 16 bytes (see
-        // `alignment_anchor_type`); Rust alignment above that is stamped on
-        // the memory operations typed as the enum.
-        let anchor = alignment_anchor_type(ctx, required_align);
-        llvm_fields.insert(0, anchor);
-        for slot in &mut slot_of_claim {
-            *slot += 1;
+
+    let claims_match_offsets = |offsets: &[u64]| {
+        claims
+            .iter()
+            .zip(&slot_of_claim)
+            .all(|(claim, &slot)| offsets[slot as usize] == claim.0)
+    };
+
+    let struct_layout = if natural_size == total_size
+        && natural_align <= required_align
+        && claims_match_offsets(&natural_offsets)
+    {
+        if natural_align < required_align {
+            // The byte claims alone can under-align the storage, e.g. when the
+            // only claim is an i8 niche carrier inside a 4-aligned enum. Raise
+            // the struct's alignment with a zero-length anchor, the same helper
+            // union storage uses; it occupies no bytes, so every slot index
+            // simply shifts by one. The anchor is capped at 16 bytes (see
+            // `alignment_anchor_type`); Rust alignment above that is stamped on
+            // the memory operations typed as the enum.
+            let anchor = alignment_anchor_type(ctx, required_align);
+            llvm_fields.insert(0, anchor);
+            for slot in &mut slot_of_claim {
+                *slot += 1;
+            }
         }
-    }
+
+        llvm_types::StructLayout::Unpacked
+    } else {
+        // Rustc's layout is tighter than LLVM's natural alignment (for example,
+        // `Option<P>` where `P` is `#[repr(packed)]` or `#[repr(packed(N))]`
+        // and carries a wider niche carrier or payload). A packed LLVM struct
+        // (`<{ ... }>`) has alignment 1 and places every slot sequentially with
+        // zero implicit padding; accept it only when every claim lands at its
+        // exact rustc byte offset and the total byte count equals `total_size`.
+        let (packed_offsets, packed_end) =
+            packed_layout_walk(ctx, &llvm_fields).ok_or_else(|| {
+                anyhow::anyhow!("enum slot map: `{}` has unsupported LLVM layout", name)
+            })?;
+
+        if packed_end != total_size || !claims_match_offsets(&packed_offsets) {
+            return Err(anyhow::anyhow!(
+                "enum slot map: `{}` lowered to {} bytes (packed {}) but rustc says {}",
+                name,
+                natural_size,
+                packed_end,
+                total_size
+            ));
+        }
+
+        llvm_types::StructLayout::Packed
+    };
 
     let field_slots = claim_of_field
         .into_iter()
@@ -745,11 +758,8 @@ pub(crate) fn build_enum_slot_map(
         })
         .collect();
     Ok(EnumSlotMap {
-        llvm_struct_ty: llvm_types::StructType::get_unnamed(
-            ctx,
-            (llvm_fields, llvm_types::StructLayout::Unpacked),
-        )
-        .into(),
+        llvm_struct_ty: llvm_types::StructType::get_unnamed(ctx, (llvm_fields, struct_layout))
+            .into(),
         carrier_slot: carrier_claim.map(|claim| slot_of_claim[claim]),
         carrier_llvm_ty: carrier_ty,
         field_slots,
@@ -940,8 +950,20 @@ mod tests {
         );
     }
 
+    fn assert_packed_enum_layout(ctx: &Context, map: &EnumSlotMap, expected_size: u64) {
+        let ty_ref = map.llvm_struct_ty.deref(ctx);
+        let struct_ty = ty_ref
+            .downcast_ref::<llvm_types::StructType>()
+            .expect("enum lowers to LLVM struct");
+        assert_eq!(struct_ty.layout(), llvm_types::StructLayout::Packed);
+        assert_eq!(
+            llvm_type_size_align(ctx, map.llvm_struct_ty),
+            Some((expected_size, 1))
+        );
+    }
+
     #[test]
-    fn enum_slot_map_rejects_misaligned_inhabited_payload() {
+    fn enum_slot_map_packs_misaligned_inhabited_payload() {
         let mut ctx = make_ctx();
         let tag = mir_uint(&mut ctx, 8);
         let word = mir_uint(&mut ctx, 32);
@@ -959,10 +981,186 @@ mod tests {
             4,
         )
         .into();
-        let error = build_enum_slot_map(&mut ctx, enum_ty)
-            .err()
-            .expect("misaligned payload must be rejected");
-        assert!(error.to_string().contains("offset 1 is not aligned"));
+
+        let map = build_enum_slot_map(&mut ctx, enum_ty)
+            .expect("misaligned payload should lower to packed enum storage");
+
+        assert_packed_enum_layout(&ctx, &map, 8);
+        assert_eq!(map.carrier_slot, Some(0));
+        assert_eq!(map.field_slots, vec![Some(1)]);
+    }
+
+    #[test]
+    fn enum_slot_map_packs_option_of_packed_struct_with_niche() {
+        let mut ctx = make_ctx();
+
+        // Issue #1900: `Option<P2>` where `P2` is `#[repr(C, packed)]` (21 bytes,
+        // align 1) with an 8-byte niche carrier at byte 0. Unpacked LLVM storage
+        // would round 21 up to 24; packed storage preserves exact 21-byte size.
+        let i8_mir = mir_uint(&mut ctx, 8);
+        let i16_mir = mir_uint(&mut ctx, 16);
+        let i64_mir = mir_uint(&mut ctx, 64);
+
+        let packed_payload: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "P2".into(),
+            vec![
+                "f0_tag".into(),
+                "f0_val".into(),
+                "f1".into(),
+                "f2".into(),
+                "f3".into(),
+            ],
+            vec![i64_mir, i64_mir, i16_mir, i16_mir, i8_mir],
+            vec![0, 1, 2, 3, 4],
+            vec![0, 8, 16, 18, 20],
+            21,
+            1,
+        )
+        .into();
+
+        let enum_ty: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "Option".into(),
+            i8_mir,
+            vec![0, 1],
+            vec![
+                EnumVariant::unit("None".into()),
+                EnumVariant::new_with_layout(
+                    "Some".into(),
+                    vec![packed_payload],
+                    vec![0],
+                    vec![21],
+                ),
+            ],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 21,
+                abi_align: 1,
+                layout_kind: EnumLayoutKind::Niche,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 64,
+                untagged_variant: 1,
+                niche_variant_start: 0,
+                niche_variant_end: 0,
+                niche_start: 2,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let map = build_enum_slot_map(&mut ctx, enum_ty)
+            .expect("Option of packed struct with wide niche carrier must succeed");
+
+        assert_packed_enum_layout(&ctx, &map, 21);
+        assert_eq!(map.carrier_slot, Some(0));
+        assert_eq!(map.field_slots, vec![None]);
+    }
+
+    #[test]
+    fn enum_slot_map_packs_underaligned_packed2_enum() {
+        let mut ctx = make_ctx();
+        let i8_mir = mir_uint(&mut ctx, 8);
+        let i64_mir = mir_uint(&mut ctx, 64);
+
+        // Natural size matches total_size (16), but abi_align is 2 while
+        // the wide carrier/payload has natural align 8.
+        let packed2: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Packed2".into(),
+            vec!["a".into(), "b".into()],
+            vec![i64_mir, i64_mir],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            2,
+        )
+        .into();
+
+        let opt_packed2: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "Option".into(),
+            i8_mir,
+            vec![0, 1],
+            vec![
+                EnumVariant::unit("None".into()),
+                EnumVariant::new_with_layout("Some".into(), vec![packed2], vec![0], vec![16]),
+            ],
+            EnumEncoding {
+                tag_offset: 0,
+                total_size: 16,
+                abi_align: 2,
+                layout_kind: EnumLayoutKind::Niche,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 64,
+                untagged_variant: 1,
+                niche_variant_start: 0,
+                niche_variant_end: 0,
+                niche_start: 2,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let packed2_map = build_enum_slot_map(&mut ctx, opt_packed2)
+            .expect("under-aligned packed(2) enum must lower to packed struct");
+
+        assert_packed_enum_layout(&ctx, &packed2_map, 16);
+        assert_eq!(packed2_map.carrier_slot, Some(0));
+    }
+
+    #[test]
+    fn enum_slot_map_packs_unaligned_carrier() {
+        let mut ctx = make_ctx();
+        let i8_mir = mir_uint(&mut ctx, 8);
+        let i64_mir = mir_uint(&mut ctx, 64);
+
+        let packed2: TypeHandle = MirStructType::get_with_full_layout(
+            &mut ctx,
+            "Packed2".into(),
+            vec!["a".into(), "b".into()],
+            vec![i64_mir, i64_mir],
+            vec![0, 1],
+            vec![0, 8],
+            16,
+            2,
+        )
+        .into();
+
+        // 8-byte carrier sitting at unaligned byte offset 2 of 18 (abi_align 2).
+        let unaligned_carrier: TypeHandle = MirEnumType::get_with_encoding(
+            &mut ctx,
+            "Option".into(),
+            i8_mir,
+            vec![0, 1],
+            vec![
+                EnumVariant::unit("None".into()),
+                EnumVariant::new_with_layout("Some".into(), vec![packed2], vec![2], vec![16]),
+            ],
+            EnumEncoding {
+                tag_offset: 2,
+                total_size: 18,
+                abi_align: 2,
+                layout_kind: EnumLayoutKind::Niche,
+                carrier_kind: EnumCarrierKind::Integer,
+                carrier_width: 64,
+                untagged_variant: 1,
+                niche_variant_start: 0,
+                niche_variant_end: 0,
+                niche_start: 2,
+                variant_inhabited: vec![1, 1],
+                ..EnumEncoding::default()
+            },
+        )
+        .into();
+
+        let unaligned_carrier_map = build_enum_slot_map(&mut ctx, unaligned_carrier)
+            .expect("unaligned 8-byte carrier at offset 2 of 18 must lower to packed struct");
+
+        assert_packed_enum_layout(&ctx, &unaligned_carrier_map, 18);
+        assert_eq!(unaligned_carrier_map.carrier_slot, Some(1));
     }
 
     #[test]

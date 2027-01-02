@@ -124,6 +124,7 @@ pub struct Context {
     pub(crate) owned: bool,
     pub(crate) _keep_alive: KeepAlive,
     pub(crate) error_state: std::sync::atomic::AtomicU32,
+    pub(crate) retire: crate::completion::RetireResources,
 }
 
 unsafe impl Send for Context {}
@@ -131,10 +132,17 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
-        if !self.owned {
+        let has_retire = self.retire.has_resources();
+        if !self.owned && !has_retire {
             return;
         }
         let _guard = teardown_lock();
+        if has_retire {
+            self.retire.teardown(self);
+        }
+        if !self.owned {
+            return;
+        }
         // Streams hold an Arc<Context>, so by the time the last device handle
         // for this ordinal drops, every pooled handle is idle; the context
         // release below reclaims them. Discard so a later re-retain cannot
@@ -143,9 +151,16 @@ impl Drop for Context {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&(self.cu_ctx as usize));
-        let _ = self.bind_to_thread();
-        let ctx = std::mem::replace(&mut self.cu_ctx, std::ptr::null_mut());
-        if !ctx.is_null() {
+        let _ = crate::completion::with_relaxed_capture_mode(|| {
+            let _ = self.bind_to_thread_unchecked();
+            let ctx = std::mem::replace(&mut self.cu_ctx, std::ptr::null_mut());
+            if !ctx.is_null() {
+                let _ = unsafe { primary_ctx::release(self.cu_device) };
+            }
+            Ok(())
+        });
+        if !self.cu_ctx.is_null() {
+            self.cu_ctx = std::ptr::null_mut();
             let _ = unsafe { primary_ctx::release(self.cu_device) };
         }
     }
@@ -185,6 +200,7 @@ impl Context {
             owned: true,
             _keep_alive: KeepAlive::none(),
             error_state: std::sync::atomic::AtomicU32::new(0),
+            retire: crate::completion::RetireResources::default(),
         });
         context.bind_to_thread()?;
         Ok(context)
@@ -217,6 +233,7 @@ impl Context {
             owned: false,
             _keep_alive: KeepAlive::none(),
             error_state: std::sync::atomic::AtomicU32::new(0),
+            retire: crate::completion::RetireResources::default(),
         })
     }
 
@@ -248,6 +265,7 @@ impl Context {
             owned: false,
             _keep_alive: KeepAlive::owner(owner),
             error_state: std::sync::atomic::AtomicU32::new(0),
+            retire: crate::completion::RetireResources::default(),
         })
     }
 
@@ -289,6 +307,14 @@ impl Context {
     /// Binds this context to the calling thread if not already current.
     pub fn bind_to_thread(&self) -> Result<(), DriverError> {
         self.check_err()?;
+        self.bind_to_thread_unchecked()
+    }
+
+    /// Binds this context to the calling thread without observing or clearing
+    /// `error_state`. Used by internal retirement and destructor paths so
+    /// background cleanup never steals an unobserved user error or fails to
+    /// retire healthy allocations because of an unrelated sticky error.
+    pub(crate) fn bind_to_thread_unchecked(&self) -> Result<(), DriverError> {
         if match ctx::get_current()? {
             Some(curr_ctx) => curr_ctx != self.cu_ctx,
             None => true,
@@ -648,7 +674,13 @@ impl Event {
 
     /// Blocks the calling thread until this event has completed.
     pub fn synchronize(&self) -> Result<(), DriverError> {
-        self.context.bind_to_thread()?;
+        self.context.check_err()?;
+        self.synchronize_unchecked()
+    }
+
+    /// Internal synchronize without consuming `context.error_state`.
+    pub(crate) fn synchronize_unchecked(&self) -> Result<(), DriverError> {
+        self.context.bind_to_thread_unchecked()?;
         // SAFETY: the handle is valid and its context is current.
         unsafe { crate::cudarc_shim::event::synchronize(self.cu_event) }
     }
@@ -658,7 +690,13 @@ impl Event {
     /// (or the event was never recorded), `Ok(false)` while it is still in
     /// flight. Any other driver result is returned as the error.
     pub fn query(&self) -> Result<bool, DriverError> {
-        self.context.bind_to_thread()?;
+        self.context.check_err()?;
+        self.query_unchecked()
+    }
+
+    /// Internal non-blocking query without consuming `context.error_state`.
+    pub(crate) fn query_unchecked(&self) -> Result<bool, DriverError> {
+        self.context.bind_to_thread_unchecked()?;
         // SAFETY: the handle is valid and its context is current.
         match unsafe { crate::cudarc_shim::event::query(self.cu_event) } {
             Ok(()) => Ok(true),
@@ -688,9 +726,13 @@ impl Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        self.context.record_err(self.context.bind_to_thread());
-        // Safety: owned handle; the driver defers destruction while in use.
-        let _ = unsafe { crate::cudarc_shim::event::destroy(self.cu_event) };
+        let bind_res = crate::completion::with_relaxed_capture_mode(|| {
+            self.context.bind_to_thread_unchecked()?;
+            // Safety: owned handle; the driver defers destruction while in use.
+            let _ = unsafe { crate::cudarc_shim::event::destroy(self.cu_event) };
+            Ok(())
+        });
+        self.context.record_err(bind_res);
     }
 }
 
@@ -746,33 +788,60 @@ impl Drop for RetiredStream {
                 .push(self.handle);
         } else {
             let _guard = teardown_lock();
-            if self.context.bind_to_thread().is_err() {
+            let result = crate::completion::with_relaxed_capture_mode(|| {
+                self.context.bind_to_thread_unchecked()?;
+                unsafe { stream::destroy(self.handle as cuda_bindings::CUstream) }
+            });
+            if let Err(err) = result {
                 // Preserve the context rather than releasing a resource whose
                 // teardown the driver could not perform safely.
+                self.context.record_err(Err::<(), _>(err));
                 std::mem::forget(self.context.clone());
-                return;
             }
-            self.context
-                .record_err(unsafe { stream::destroy(self.handle as cuda_bindings::CUstream) });
         }
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let retired = RetiredStream {
+        let query_res = crate::completion::with_relaxed_capture_mode(|| {
+            self.context.bind_to_thread_unchecked()?;
+            let status = crate::completion::query_stream_capture_status(self)?;
+            if status != cuda_bindings::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE {
+                return Err(DriverError(
+                    cuda_bindings::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                ));
+            }
+            // Preserve priority semantics: only default-priority streams enter
+            // the pool used by Context::new_stream.
+            let reusable = if self.context.owned {
+                let mut priority = std::mem::MaybeUninit::uninit();
+                let res = unsafe {
+                    cuda_bindings::cuStreamGetPriority(self.cu_stream, priority.as_mut_ptr())
+                        .result()
+                };
+                res.is_ok() && unsafe { priority.assume_init() } == 0
+            } else {
+                false
+            };
+            let idle = unsafe { stream::query(self.cu_stream) }?;
+            Ok((reusable, idle))
+        });
+        let mut retired = RetiredStream {
             handle: self.cu_stream as usize,
             context: self.context.clone(),
             owned: self.owned,
-            // Preserve priority semantics: only default-priority streams enter
-            // the pool used by Context::new_stream.
-            reusable: self.context.owned && self.priority().ok() == Some(0),
+            reusable: false,
             _keep_alive: self._keep_alive.clone(),
         };
-        match self.query() {
-            Ok(true) => drop(retired),
-            Ok(false) => {
-                let _ = crate::completion::retain_until_complete(retired, self);
+        match query_res {
+            Ok((reusable, true)) => {
+                retired.reusable = reusable;
+                drop(retired);
+            }
+            Ok((reusable, false)) => {
+                retired.reusable = reusable;
+                let _ = crate::completion::retain_until_complete_unchecked(retired, self);
             }
             Err(_) => std::mem::forget(retired),
         }

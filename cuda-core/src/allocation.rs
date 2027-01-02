@@ -78,7 +78,15 @@ impl Accesses {
 
 enum Owner {
     Synchronous,
-    StreamOrdered(Arc<Stream>),
+    StreamOrdered {
+        stream: Arc<Stream>,
+        /// Pooled `CU_EVENT_DISABLE_TIMING` handle recorded on `stream`
+        /// immediately after allocation. `None` when adoption via
+        /// [`RawDeviceBuffer::from_raw_parts_async`] could not record an
+        /// ordering event (e.g. active capture or driver failure); such
+        /// allocations are quarantined on drop instead of freed unordered.
+        alloc_event: Option<usize>,
+    },
     Borrowed,
     Foreign(#[allow(dead_code)] Arc<dyn DeviceAllocation>),
 }
@@ -98,32 +106,91 @@ impl Drop for Allocation {
         }
         let ptr = self.ptr;
         let context = self.context.clone();
-        let allocation_stream = match &self.owner {
-            Owner::StreamOrdered(s) => Some(s.clone()),
+        let stream_ordered = match &mut self.owner {
+            Owner::StreamOrdered {
+                stream,
+                alloc_event,
+            } => {
+                let Some(raw_event) = alloc_event.take() else {
+                    // `from_raw_parts_async` could not record an ordering event
+                    // and already stored the driver error in `context.error_state`.
+                    // Quarantine immediately without overwriting that error or
+                    // issuing an unordered or capture-violating free.
+                    std::mem::forget((context, stream.clone()));
+                    return;
+                };
+                Some((stream.clone(), raw_event))
+            }
             _ => None,
         };
         // All safe users hold an independent access lease until completion.
         // Driver teardown is retired on a worker, never on the dropping thread.
-        crate::completion::defer(move || {
-            if let Err(error) = context.bind_to_thread() {
-                context.record_err(Err::<(), _>(error));
-                std::mem::forget((context, allocation_stream));
-                return;
+        crate::completion::defer(move || match stream_ordered {
+            Some((allocation_stream, raw_event)) => {
+                let ev = raw_event as cuda_bindings::CUevent;
+                let result = crate::completion::with_relaxed_capture_mode(|| {
+                    context.bind_to_thread_unchecked()?;
+                    let retire_stream = context.retire.retire_stream()?;
+                    // SAFETY: `retire_stream` is this context's private
+                    // non-blocking retirement stream (never captured), and `ev`
+                    // was recorded after `ptr`'s allocation on
+                    // `allocation_stream`. Waiting on `ev` orders
+                    // `cuMemFreeAsync` after the allocation without touching
+                    // `allocation_stream` (which may be capturing a graph).
+                    unsafe {
+                        crate::cudarc_shim::stream::wait_event(
+                            retire_stream,
+                            ev,
+                            cuda_bindings::CUevent_wait_flags_enum_CU_EVENT_WAIT_DEFAULT,
+                        )?;
+                        crate::memory::free_async(ptr, retire_stream)
+                    }
+                });
+                match result {
+                    Ok(()) => {
+                        context.retire.release_event(&context, ev);
+                    }
+                    Err(error) => {
+                        context.record_err(Err::<(), _>(error));
+                        context.retire.discard_event(&context, ev);
+                        std::mem::forget((context, allocation_stream));
+                    }
+                }
             }
-            let result = if let Some(stream) = &allocation_stream {
-                // SAFETY: the allocation is no longer accessed and the retained
-                // stream is the one on which its allocation became valid.
-                unsafe { crate::memory::free_async(ptr, stream.cu_stream()) }
-            } else {
-                // SAFETY: ownership of this synchronous allocation is unique.
-                unsafe { crate::memory::free_sync(ptr) }
-            };
-            if let Err(error) = result {
-                context.record_err(Err::<(), _>(error));
-                std::mem::forget((context, allocation_stream));
+            None => {
+                let result = crate::completion::with_relaxed_capture_mode(|| {
+                    context.bind_to_thread_unchecked()?;
+                    // SAFETY: ownership of this synchronous allocation is unique.
+                    unsafe { crate::memory::free_sync(ptr) }
+                });
+                if let Err(error) = result {
+                    context.record_err(Err::<(), _>(error));
+                    std::mem::forget(context);
+                }
             }
         });
     }
+}
+
+fn record_allocation_event(
+    context: &Context,
+    stream: &Stream,
+) -> Result<cuda_bindings::CUevent, DriverError> {
+    context.bind_to_thread_unchecked()?;
+    let status = crate::completion::query_stream_capture_status(stream)?;
+    if status != cuda_bindings::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE {
+        return Err(DriverError(
+            cuda_bindings::cudaError_enum_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+        ));
+    }
+    let ev = context.retire.acquire_event()?;
+    // SAFETY: `ev` belongs to `context` (currently bound) and `stream` is valid
+    // on the same context and verified non-capturing.
+    if let Err(err) = unsafe { crate::cudarc_shim::event::record(ev, stream.cu_stream()) } {
+        context.retire.discard_event(context, ev);
+        return Err(err);
+    }
+    Ok(ev)
 }
 
 /// A byte view sharing an allocation owner and access tracker with every derived
@@ -179,20 +246,63 @@ impl RawDeviceBuffer {
 
     /// Adopts a stream-ordered CUDA allocation.
     ///
+    /// Records an internal ordering event on `stream` so drop-time
+    /// deallocation can retire on the context's private retirement stream
+    /// without touching `stream` during later CUDA graph capture.
+    ///
     /// # Safety
     /// `ptr` must uniquely own `bytes` bytes from `cuMemAllocAsync` or its pool
-    /// variant on `stream`. The caller must establish allocation ordering for
-    /// every use and retain the allocation through outstanding work.
+    /// variant on `stream`, and `stream` must not be actively capturing a CUDA
+    /// graph (nor concurrently entering or exiting capture). If `stream` is
+    /// capturing or recording the ordering event fails, this method records
+    /// the driver error on `stream.context()` and quarantines the allocation on
+    /// drop rather than issuing an unordered or capture-violating free. The
+    /// caller must establish allocation ordering for every use and retain the
+    /// allocation through outstanding work.
     pub unsafe fn from_raw_parts_async(
         ptr: CUdeviceptr,
         bytes: usize,
         stream: Arc<Stream>,
     ) -> Self {
+        let context = stream.context().clone();
+        let alloc_event = if ptr == 0 {
+            None
+        } else {
+            match record_allocation_event(&context, &stream) {
+                Ok(ev) => Some(ev as usize),
+                Err(err) => {
+                    context.record_err(Err::<(), _>(err));
+                    None
+                }
+            }
+        };
+        Self::new(
+            ptr,
+            bytes,
+            context,
+            Owner::StreamOrdered {
+                stream,
+                alloc_event,
+            },
+        )
+    }
+
+    /// Adopts a stream-ordered CUDA allocation whose ordering event has already
+    /// been recorded on `stream`.
+    pub(crate) unsafe fn from_raw_parts_async_with_event(
+        ptr: CUdeviceptr,
+        bytes: usize,
+        stream: Arc<Stream>,
+        alloc_event: cuda_bindings::CUevent,
+    ) -> Self {
         Self::new(
             ptr,
             bytes,
             stream.context().clone(),
-            Owner::StreamOrdered(stream),
+            Owner::StreamOrdered {
+                stream,
+                alloc_event: Some(alloc_event as usize),
+            },
         )
     }
 
@@ -238,7 +348,7 @@ impl RawDeviceBuffer {
     }
     pub(crate) fn allocation_stream(&self) -> Option<&Arc<Stream>> {
         match &self.allocation.owner {
-            Owner::StreamOrdered(stream) => Some(stream),
+            Owner::StreamOrdered { stream, .. } => Some(stream),
             _ => None,
         }
     }
@@ -319,9 +429,20 @@ impl RawDeviceBuffer {
         );
         let mut allocation = Arc::try_unwrap(self.allocation)
             .unwrap_or_else(|_| panic!("cannot detach a shared or in-flight allocation"));
-        let stream = match &allocation.owner {
+        let stream = match &mut allocation.owner {
             Owner::Synchronous => None,
-            Owner::StreamOrdered(stream) => Some(stream.clone()),
+            Owner::StreamOrdered {
+                stream,
+                alloc_event,
+            } => {
+                if let Some(ev) = alloc_event.take() {
+                    allocation
+                        .context
+                        .retire
+                        .release_event(&allocation.context, ev as cuda_bindings::CUevent);
+                }
+                Some(stream.clone())
+            }
             _ => panic!("cannot detach an allocation owned externally"),
         };
         let ptr = std::mem::replace(&mut allocation.ptr, 0);

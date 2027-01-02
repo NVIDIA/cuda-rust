@@ -122,6 +122,7 @@ pub struct Context {
     pub(crate) cu_ctx: cuda_bindings::CUcontext,
     pub(crate) ordinal: usize,
     pub(crate) owned: bool,
+    pub(crate) stream_pool: Option<Arc<StreamPool>>,
     pub(crate) _keep_alive: KeepAlive,
     pub(crate) error_state: std::sync::atomic::AtomicU32,
 }
@@ -135,18 +136,42 @@ impl Drop for Context {
             return;
         }
         let _guard = teardown_lock();
-        // Streams hold an Arc<Context>, so by the time the last device handle
-        // for this ordinal drops, every pooled handle is idle; the context
-        // release below reclaims them. Discard so a later re-retain cannot
-        // pop a handle from a torn-down context.
-        stream_pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&(self.cu_ctx as usize));
         let _ = self.bind_to_thread();
         let ctx = std::mem::replace(&mut self.cu_ctx, std::ptr::null_mut());
         if !ctx.is_null() {
-            let _ = unsafe { primary_ctx::release(self.cu_device) };
+            // Serialize primary-context release with registry transitions so a
+            // concurrent Context::new cannot observe a torn-down epoch or race
+            // `active_contexts: 1 -> 0` against `0 -> 1`.
+            let pool_ref = self.stream_pool.as_ref();
+            let mut registry = primary_pools()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let release_res = unsafe { primary_ctx::release(self.cu_device) };
+            if let Some(pool) = pool_ref {
+                if let std::collections::hash_map::Entry::Occupied(mut occ) =
+                    registry.entry(pool.device_id)
+                {
+                    if Arc::ptr_eq(pool, &occ.get().pool) {
+                        occ.get_mut().active_contexts = occ.get().active_contexts.saturating_sub(1);
+                        if occ.get().active_contexts == 0 {
+                            // Keep the dormant slot only when release succeeded and
+                            // the driver still reports the primary context active
+                            // (e.g., an external library also retains it). This is
+                            // strictly a cache hint: the next Context::new verifies
+                            // `cuCtxGetId == slot.ctx_id` after retaining, so any
+                            // intervening external release or reset discards stale
+                            // handles rather than reusing them.
+                            let still_active = release_res.is_ok()
+                                && unsafe { primary_ctx::is_active(self.cu_device) }
+                                    .unwrap_or(false);
+                            if !still_active {
+                                let removed = occ.remove();
+                                removed.pool.clear();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -177,12 +202,56 @@ impl Context {
         let cu_ordinal = ordinal_to_c_int(ordinal)?;
         unsafe { init(0)? };
         let cu_device = device::get(cu_ordinal)?;
-        let cu_ctx = unsafe { primary_ctx::retain(cu_device) }?;
+        let device_id = DeviceIdentity::from_device(cu_device)?;
+        let (cu_ctx, pool) = {
+            let mut registry = primary_pools()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cu_ctx = unsafe { primary_ctx::retain(cu_device) }?;
+            let ctx_id = match unsafe { ctx::get_id(cu_ctx) } {
+                Ok(id) => id,
+                Err(err) => {
+                    let _ = unsafe { primary_ctx::release(cu_device) };
+                    return Err(err);
+                }
+            };
+            let pool = match registry.entry(device_id) {
+                std::collections::hash_map::Entry::Occupied(mut occ)
+                    if occ.get().ctx_id == ctx_id =>
+                {
+                    occ.get_mut().active_contexts += 1;
+                    Arc::clone(&occ.get().pool)
+                }
+                std::collections::hash_map::Entry::Occupied(mut occ) => {
+                    // The prior primary-context lifetime ended (external release
+                    // or reset); discard dormant handles before starting fresh.
+                    occ.get().pool.clear();
+                    let pool = Arc::new(StreamPool::new(device_id, ctx_id));
+                    occ.insert(PrimaryPoolSlot {
+                        ctx_id,
+                        active_contexts: 1,
+                        pool: Arc::clone(&pool),
+                    });
+                    pool
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let pool = Arc::new(StreamPool::new(device_id, ctx_id));
+                    vac.insert(PrimaryPoolSlot {
+                        ctx_id,
+                        active_contexts: 1,
+                        pool: Arc::clone(&pool),
+                    });
+                    pool
+                }
+            };
+            (cu_ctx, pool)
+        };
         let context = Arc::new(Context {
             cu_device,
             cu_ctx,
             ordinal,
             owned: true,
+            stream_pool: Some(pool),
             _keep_alive: KeepAlive::none(),
             error_state: std::sync::atomic::AtomicU32::new(0),
         });
@@ -215,6 +284,7 @@ impl Context {
             cu_ctx: cu_ctx as cuda_bindings::CUcontext,
             ordinal,
             owned: false,
+            stream_pool: None,
             _keep_alive: KeepAlive::none(),
             error_state: std::sync::atomic::AtomicU32::new(0),
         })
@@ -246,6 +316,7 @@ impl Context {
             cu_ctx: cu_ctx as cuda_bindings::CUcontext,
             ordinal,
             owned: false,
+            stream_pool: None,
             _keep_alive: KeepAlive::owner(owner),
             error_state: std::sync::atomic::AtomicU32::new(0),
         })
@@ -310,20 +381,12 @@ impl Context {
     ///
     /// On an owned device the handle may be one parked by an earlier stream's
     /// drop (see [`Stream`]). On a borrowed device it is always freshly
-    /// created: the pool is keyed by context identity and holds handles from the
-    /// primary contexts this crate retains, which need not be the context the
-    /// external owner handed to [`borrow_raw`](Self::borrow_raw).
+    /// created: pooled handles belong to the primary-context lifetime retained
+    /// by this crate, which need not match the context the external owner
+    /// handed to [`borrow_raw`](Self::borrow_raw).
     pub fn new_stream(self: &Arc<Self>) -> Result<Arc<Stream>, DriverError> {
         self.bind_to_thread()?;
-        let pooled = if self.owned {
-            stream_pool()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get_mut(&(self.cu_ctx as usize))
-                .and_then(Vec::pop)
-        } else {
-            None
-        };
+        let pooled = self.stream_pool.as_deref().and_then(StreamPool::pop);
         let cu_stream = match pooled {
             Some(handle) => handle as cuda_bindings::CUstream,
             None => stream::create(stream::StreamKind::NonBlocking)?,
@@ -572,10 +635,10 @@ pub struct PoolMemStats {
 ///
 /// Drop returns without waiting for queued GPU work. An event-backed retirement
 /// queue retains the context and foreign owner until completion. Idle default
-/// priority streams on owned contexts enter a pool keyed by CUDA context
-/// identity; streams on borrowed contexts and priority streams are destroyed
-/// after completion. Completion errors retain resources rather than reuse a
-/// handle that may still be active.
+/// priority streams on owned contexts enter a pool shared across the active
+/// primary-context lifetime (`cuCtxGetId`); streams on borrowed contexts and
+/// priority streams are destroyed after completion. Completion errors retain
+/// resources rather than reuse a handle that may still be active.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stream {
     pub(crate) cu_stream: cuda_bindings::CUstream,
@@ -584,19 +647,113 @@ pub struct Stream {
     pub(crate) _keep_alive: KeepAlive,
 }
 
-/// Per-context pool of idle stream handles (all created `NonBlocking` by
-/// [`Context::new_stream`]). `cuStreamDestroy` racing concurrent driver
-/// activity from other threads segfaults inside libcuda (reproducible in
-/// parallel test runs; a leak-streams experiment ran 10/10 clean where
-/// destroy-paths crashed ~half the runs), so owned streams are never
-/// destroyed: drops return the handle here, `new_stream` reuses it, and the
-/// last `Context` drop for an ordinal discards the pooled handles — the
-/// primary-context release reclaims them.
-fn stream_pool() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>> {
-    static POOL: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
+/// Hardware/MIG device identity derived from `cuDeviceGetUuid_v2`, independent
+/// of enumeration ordinal ordering and raw `CUcontext` pointer addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DeviceIdentity([u8; 16]);
+
+impl DeviceIdentity {
+    fn from_device(dev: cuda_bindings::CUdevice) -> Result<Self, DriverError> {
+        let uuid = device::get_uuid(dev)?;
+        Ok(Self(uuid.bytes.map(|b| b as u8)))
+    }
+}
+
+/// Shared pool of idle default-priority `CUstream` handles scoped to a single
+/// primary-context lifetime (`cuCtxGetId`).
+///
+/// `cuStreamDestroy` racing concurrent driver activity from other threads
+/// segfaults inside libcuda (reproducible in parallel test runs; a leak-streams
+/// experiment ran 10/10 clean where destroy-paths crashed ~half the runs), so
+/// owned default-priority streams are never destroyed via `cuStreamDestroy`:
+/// drops park idle handles here, `Context::new_stream` reuses them, sibling
+/// `Context::new` handles on the same device share this `Arc<StreamPool>`, and
+/// the pool is cleared once the primary-context lifetime ends (either on the
+/// last `Context::drop` when the primary context becomes inactive, or on the
+/// next `Context::new` when `cuCtxGetId` changes after an external release or
+/// reset).
+///
+/// Holds raw `usize` stream handles only — never `Arc<Context>` or `Weak` — so
+/// `Arc::strong_count(&ctx)` is unaffected and ownership remains strictly
+/// acyclic.
+pub(crate) struct StreamPool {
+    device_id: DeviceIdentity,
+    ctx_id: u64,
+    generation: u64,
+    handles: std::sync::Mutex<Vec<usize>>,
+}
+
+impl std::fmt::Debug for StreamPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamPool")
+            .field("ctx_id", &self.ctx_id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamPool {
+    fn new(device_id: DeviceIdentity, ctx_id: u64) -> Self {
+        static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            device_id,
+            ctx_id,
+            generation: NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            handles: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn pop(&self) -> Option<usize> {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+    }
+
+    fn push(&self, handle: usize) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(handle);
+    }
+
+    fn clear(&self) {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    #[cfg(test)]
+    fn snapshot(&self) -> Vec<usize> {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+struct PrimaryPoolSlot {
+    ctx_id: u64,
+    active_contexts: usize,
+    pool: Arc<StreamPool>,
+}
+
+/// Cold-path registry mapping each physical/MIG [`DeviceIdentity`] to the
+/// [`StreamPool`] of its active primary-context lifetime.
+///
+/// Accessed only on `Context::new` and `Context::drop`; hot-path stream
+/// checkout/return uses `Context::stream_pool` directly with no global lock and
+/// no hash-map lookup.
+///
+/// Strict lock ordering (deadlock-free DAG):
+/// `teardown_lock()` -> `primary_pools()` -> `StreamPool::handles`.
+fn primary_pools(
+) -> &'static std::sync::Mutex<std::collections::HashMap<DeviceIdentity, PrimaryPoolSlot>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<DeviceIdentity, PrimaryPoolSlot>>,
     > = std::sync::OnceLock::new();
-    POOL.get_or_init(Default::default)
+    REGISTRY.get_or_init(Default::default)
 }
 
 /// Serializes destructive driver teardown (stream destroy, module unload,
@@ -738,12 +895,9 @@ impl Drop for RetiredStream {
             return;
         }
         if self.reusable {
-            stream_pool()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(self.context.cu_ctx() as usize)
-                .or_default()
-                .push(self.handle);
+            if let Some(pool) = self.context.stream_pool.as_deref() {
+                pool.push(self.handle);
+            }
         } else {
             let _guard = teardown_lock();
             if self.context.bind_to_thread().is_err() {
@@ -1184,11 +1338,10 @@ mod tests {
 
     /// Snapshot of parked handles for this CUDA context.
     fn pooled_handles(context: &Context) -> Vec<usize> {
-        stream_pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(context.cu_ctx() as usize))
-            .cloned()
+        context
+            .stream_pool
+            .as_deref()
+            .map(StreamPool::snapshot)
             .unwrap_or_default()
     }
 
@@ -1271,6 +1424,55 @@ mod tests {
              where a later owned Context for this ordinal could pop it"
         );
         assert!(pooled_handles(&owner).contains(&parked));
+    }
+
+    #[test]
+    fn sibling_contexts_share_pool_and_last_drop_clears_registry() {
+        if !has_gpu() {
+            return;
+        }
+        let _serialized = pool_tests_lock();
+        let c1 = Context::new(0).unwrap();
+        let c2 = Context::new(0).unwrap();
+        let p1 = c1.stream_pool.as_ref().expect("owned pool");
+        let p2 = c2.stream_pool.as_ref().expect("owned pool");
+        assert!(Arc::ptr_eq(p1, p2), "siblings must share one StreamPool");
+        assert_eq!(p1.generation, p2.generation);
+        assert_eq!(p1.ctx_id, p2.ctx_id);
+        let dev_id = p1.device_id;
+        let gen1 = p1.generation;
+        let ctx_id1 = p1.ctx_id;
+
+        let handle = {
+            let s = c1.new_stream().unwrap();
+            s.cu_stream() as usize
+        };
+        assert!(pooled_handles(&c1).contains(&handle));
+        drop(c2);
+        assert!(
+            pooled_handles(&c1).contains(&handle),
+            "dropping sibling must keep pooled handle intact"
+        );
+        drop(c1);
+
+        // With no external primary-context retainer, last drop removes registry entry.
+        let still_present = primary_pools()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&dev_id);
+        assert!(
+            !still_present,
+            "registry entry must be removed when primary context becomes inactive"
+        );
+
+        let c3 = Context::new(0).unwrap();
+        let p3 = c3.stream_pool.as_ref().expect("fresh owned pool");
+        assert!(p3.generation > gen1, "new epoch must advance generation");
+        assert_ne!(p3.ctx_id, ctx_id1, "new epoch must observe new cuCtxGetId");
+        assert!(
+            pooled_handles(&c3).is_empty(),
+            "new epoch must start with empty pool"
+        );
     }
 
     #[test]

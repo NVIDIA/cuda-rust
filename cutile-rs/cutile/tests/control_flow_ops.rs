@@ -149,6 +149,30 @@ mod control_flow_ops_module {
         output.store(acc);
     }
 
+    /// The end of the range is the maximum value of `i32`. The compiler
+    /// rejects this kernel.
+    #[cutile::entry()]
+    fn inclusive_range_to_i32_max_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 2147483640i32..=2147483647i32 {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
+    /// The end of the range is the maximum value of `u32`. The compiler
+    /// rejects this kernel.
+    #[cutile::entry()]
+    fn inclusive_range_to_u32_max_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
+        let mut acc: Tile<f32, S> = constant(0.0f32, output.shape());
+        for _i in 4294967290u32..=4294967295u32 {
+            let ones: Tile<f32, S> = constant(1.0f32, output.shape());
+            acc = acc + ones;
+        }
+        output.store(acc);
+    }
+
     #[cutile::entry()]
     fn while_loop_test_kernel<const S: [i32; 1]>(output: &mut Tensor<f32, S>) {
         // Test while loop
@@ -705,6 +729,61 @@ fn compile_inclusive_range_test() {
             module_op_str.contains("constant <i32: 5> : tile<i32>"),
             "Expected the second loop to run up to 5"
         );
+    });
+}
+
+/// `end + 1` wraps if `end` is the maximum value of its type. The first
+/// loop of `inclusive_range_test_kernel` ends at an argument, so the kernel
+/// asserts that the argument is less than the maximum. The second loop ends
+/// at the constant 4 and needs no assert.
+#[test]
+fn compile_inclusive_range_asserts_end_below_maximum() {
+    common::with_test_stack(|| {
+        let module_op_str = compile_ir(
+            "inclusive_range_test_kernel",
+            &[128.to_string()],
+            &[("output", &[1])],
+        );
+        let asserts = module_op_str
+            .lines()
+            .filter(|line| line.contains("assert") && line.contains("maximum value of `i32`"))
+            .count();
+        assert_eq!(
+            asserts, 1,
+            "Expected one assert on the end of the first loop:\n{module_op_str}"
+        );
+    });
+}
+
+/// A `..=` range that ends at the maximum value of its type is a compile
+/// error.
+#[test]
+fn compile_inclusive_range_to_type_maximum_is_rejected() {
+    common::with_test_stack(|| {
+        for (kernel, ty) in [
+            ("inclusive_range_to_i32_max_kernel", "i32"),
+            ("inclusive_range_to_u32_max_kernel", "u32"),
+        ] {
+            let result = common::compile_to_ir(
+                __module_ast_self,
+                "control_flow_ops_module",
+                kernel,
+                &[128.to_string()],
+                &[("output", &[1])],
+                &[],
+                &[],
+                None,
+                &CompileOptions::default(),
+            );
+            let error = match result {
+                Ok(ir) => panic!("Expected `{kernel}` to be rejected, got:\n{ir}"),
+                Err(error) => format!("{error:?}"),
+            };
+            assert!(
+                error.contains(&format!("maximum value of `{ty}`")),
+                "Expected an error about the maximum value of `{ty}`, got: {error}"
+            );
+        }
     });
 }
 

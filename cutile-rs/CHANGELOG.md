@@ -84,7 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Keep FP16 operands in the experimental FP16-output GEMM instead of widening
   them before MMA; retain FP32 accumulation and a final FP16 conversion.
 - Run a `for` loop over `start..=end` through `end`. The range was compiled as
-  `start..end`, so the loop stopped one round early.
+  `start..end`, so the loop stopped one round early. An end that is the maximum
+  value of its type is rejected: at compile time if the compiler knows the end,
+  otherwise by an assert in the kernel.
 - Fix scalar padding broadcasts for multidimensional masked pointer loads.
 - Compare the counter of a `for` loop over unsigned integers as unsigned. It
   was compared as signed, so a range that reaches 2^31 did not run.

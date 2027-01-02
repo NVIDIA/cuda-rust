@@ -1173,6 +1173,122 @@ impl<'m> CUDATileFunctionCompiler<'m> {
         Ok(())
     }
 
+    /// Rejects the end of a `start..=end` range that is the maximum value of
+    /// its integer type.
+    ///
+    /// The upper bound of the Tile IR loop is `end + 1`. The type of `end`
+    /// cannot hold that sum for its maximum value: the sum wraps and the loop
+    /// does not run. The result depends on what the compiler knows about
+    /// `end`:
+    ///
+    /// - `end` is always less than the maximum: no code is emitted.
+    /// - `end` is always the maximum: a compile error.
+    /// - Other cases: an assert in the kernel stops it if `end` is the
+    ///   maximum.
+    ///
+    /// `scalar_ty` is the scalar type of `end`, from which the constant of
+    /// the comparison is built.
+    #[allow(clippy::too_many_arguments)]
+    fn reject_inclusive_end_at_type_maximum(
+        &self,
+        module: &mut Module,
+        block_id: BlockId,
+        end_val: &TileRustValue,
+        scalar_ty: &TileRustType,
+        generic_vars: &GenericVars,
+        ctx: &mut CompilerContext,
+        span: &proc_macro2::Span,
+    ) -> Result<(), JITError> {
+        let Some(TileIrType::Tile(tile)) = &scalar_ty.tile_ir_ty else {
+            return Ok(());
+        };
+        let bits: u32 = match tile.element_type {
+            TileElementType::Scalar(ScalarType::I8) => 8,
+            TileElementType::Scalar(ScalarType::I16) => 16,
+            TileElementType::Scalar(ScalarType::I32) => 32,
+            TileElementType::Scalar(ScalarType::I64) => 64,
+            _ => return Ok(()),
+        };
+        let element = end_val
+            .ty
+            .get_instantiated_rust_element_type(self.modules.primitives());
+        let unsigned = element
+            .as_deref()
+            .is_some_and(|element| super::utils::rust_int_signedness(element) == "unsigned");
+        let type_name = element.unwrap_or_else(|| format!("its {bits}-bit type"));
+        // The maximum as an `i64`. A `u64` maximum has no `i64` value; its
+        // constant is the bit pattern, which `-1` gives.
+        let (maximum, maximum_bits): (Option<i64>, i64) = match (unsigned, bits) {
+            (true, 64) => (None, -1),
+            (true, _) => {
+                let max = (1i64 << bits) - 1;
+                (Some(max), max)
+            }
+            (false, 64) => (Some(i64::MAX), i64::MAX),
+            (false, _) => {
+                let max = (1i64 << (bits - 1)) - 1;
+                (Some(max), max)
+            }
+        };
+        let message = format!(
+            "the end of this `..=` range is the maximum value of `{type_name}`; the loop \
+             counts up to `end + 1`, which `{type_name}` cannot hold"
+        );
+        if let Some(bounds) = end_val.bounds {
+            match maximum {
+                Some(max) if bounds.end < max => return Ok(()),
+                Some(max) if bounds.start >= max => {
+                    return self.jit_error_result(
+                        span,
+                        &format!("{message}. Use a range of a wider type, or `start..end`"),
+                    );
+                }
+                // A `u64` value that the bounds give as not negative is at
+                // most `i64::MAX`.
+                None if bounds.start >= 0 => return Ok(()),
+                None if bounds.is_exact() && bounds.start == -1 => {
+                    return self.jit_error_result(span, &format!("{message}. Use `start..end`"));
+                }
+                _ => {}
+            }
+        }
+        let Some(_) = end_val.value else {
+            return Ok(());
+        };
+        let max_val = self.compile_constant_from_exact_bounds(
+            module,
+            block_id,
+            Bounds::exact(maximum_bits),
+            scalar_ty.clone(),
+            span,
+        )?;
+        let below = self.compile_binary_op_from_values(
+            module,
+            block_id,
+            end_val.clone(),
+            max_val,
+            &TileBinaryOp::Ne,
+            generic_vars,
+            ctx,
+            None,
+            span,
+        )?;
+        let Some(below_result) = below.value else {
+            return Ok(());
+        };
+        self.deny_residual_check(
+            "the check that the end of a `..=` range is less than the maximum of its type",
+            "Use `start..end`, or an end that the compiler can bound",
+            span,
+        )?;
+        let (assert_op, _) = OpBuilder::new(Opcode::Assert, self.ir_location(span))
+            .attr("message", Attribute::String(message))
+            .operand(below_result)
+            .build(module);
+        append_op(module, block_id, assert_op);
+        Ok(())
+    }
+
     fn value_dim_origin(value: &TileRustValue) -> Option<DimOrigin> {
         value.dim_origin.clone().or_else(|| {
             value
@@ -2435,9 +2551,10 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                         );
                     };
                     // `start..=end` includes `end`, so the upper bound of
-                    // the loop is `end + 1`. Known limit: if `end` is the
-                    // maximum value of its type, `end + 1` wraps and the
-                    // loop does not run.
+                    // the loop is `end + 1`. The type of `end` cannot hold
+                    // that sum if `end` is the maximum value of the type.
+                    // `reject_inclusive_end_at_type_maximum` rejects that
+                    // case before the sum is built.
                     let end_val = if matches!(range_expr.limits, syn::RangeLimits::Closed(_)) {
                         // The `1` has the type of `end`. A value from
                         // `tile_to_scalar` keeps the type instance of its
@@ -2450,6 +2567,15 @@ impl<'m> CUDATileFunctionCompiler<'m> {
                                 .compile_type(&end_val.ty.rust_ty, generic_vars, &HashMap::new())?
                                 .unwrap_or_else(|| end_val.ty.clone()),
                         };
+                        self.reject_inclusive_end_at_type_maximum(
+                            module,
+                            block_id,
+                            &end_val,
+                            &one_ty,
+                            generic_vars,
+                            ctx,
+                            &end_expr.span(),
+                        )?;
                         let one = self.compile_constant_from_exact_bounds(
                             module,
                             block_id,
